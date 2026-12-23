@@ -1,0 +1,324 @@
+# a box to write in, as the draft and the fields of the panel are
+#
+# the cursor is the number of bytes before it, so it is always between two characters.
+
+use plain
+use slab.terminal
+use std.math
+use std.text
+
+# what is written and where
+# ---
+# said:    the text
+# cursor:  how many bytes of it come before the cursor
+# columns: how wide a row is, as last laid out
+def textbox as {
+    said:    str
+    cursor:  int
+    columns: int = 80
+}
+
+# whether a character separates words
+# ---
+# c:   the character
+# ret: whether it does
+fun character_is_space(c: str) bool do
+    ret c == " " or c == "\n"
+end
+
+# replace the text and put the cursor at its end
+# ---
+# text_: the new text
+fun textbox.set(text_: str) do
+    this.said = text_
+    this.cursor = text_.len
+end
+
+# insert at the cursor
+# ---
+# piece: what to insert
+fun textbox.insert(piece: str) do
+    this.said = this.said[..this.cursor] + piece + this.said[(this.cursor + 1)..]
+    this.cursor = this.cursor + piece.len
+end
+
+# remove a span and leave the cursor in its place
+# ---
+# from: how many bytes come before the span
+# to:   how many bytes come before its end
+fun textbox.remove(from: int, to: int) do
+    this.said = this.said[..from] + this.said[(to + 1)..]
+    this.cursor = from
+end
+
+# whether a byte is inside a character and not its first
+# ---
+# at:  the byte's position
+# ret: whether it is
+fun textbox.byte_continues(at: int) bool do
+    ret at >= 1 and at <= this.said.len and text.byte(this.said, at) >= 128 and text.byte(this.said, at) < 192
+end
+
+# where the character before the cursor starts
+# ---
+# ret: how many bytes come before it
+fun textbox.character_start() int do
+    var at: int = math.max(this.cursor - 1, 0) as int
+    for this.byte_continues(at + 1) do
+        at = at - 1
+    end
+    ret at
+end
+
+# where the character after the cursor ends
+# ---
+# ret: how many bytes come before its end
+fun textbox.character_end() int do
+    var at: int = math.min(this.cursor + 1, this.said.len) as int
+    for this.byte_continues(at + 1) do
+        at = at + 1
+    end
+    ret at
+end
+
+# where the word before the cursor starts
+# ---
+# ret: how many bytes come before it
+fun textbox.word_start() int do
+    var at: int = this.cursor
+    for at > 0 and character_is_space(this.said[at]) do
+        at = at - 1
+    end
+    for at > 0 and not character_is_space(this.said[at]) do
+        at = at - 1
+    end
+    ret at
+end
+
+# where the word after the cursor ends
+# ---
+# ret: how many bytes come before its end
+fun textbox.word_end() int do
+    var at: int = this.cursor
+    for at < this.said.len and character_is_space(this.said[at + 1]) do
+        at = at + 1
+    end
+    for at < this.said.len and not character_is_space(this.said[at + 1]) do
+        at = at + 1
+    end
+    ret at
+end
+
+# where the line a place is on starts
+# ---
+# from: how many bytes come before the place
+# ret:  how many bytes come before the line
+fun textbox.line_start(from: int) int do
+    var at: int = from
+    for at > 0 and this.said[at] != "\n" do
+        at = at - 1
+    end
+    ret at
+end
+
+# where the line a place is on ends
+# ---
+# from: how many bytes come before the place
+# ret:  how many bytes come before its end
+fun textbox.line_end(from: int) int do
+    var at: int = from
+    for at < this.said.len and this.said[at + 1] != "\n" do
+        at = at + 1
+    end
+    ret at
+end
+
+# move the cursor to a column of a row
+# ---
+# laid:   the text as lay gives it
+# row:    the row, from 1
+# column: how many columns into it. a shorter row takes the cursor at its end
+fun textbox.cursor_set_row(laid: any, row: int, column: int) do
+    var starts: []int = laid.starts
+    var at: int = starts[row]
+    var used: int = 0
+    for at < this.said.len and this.said[at + 1] != "\n" do
+        var size: int = plain.character_size(this.said, at + 1)
+        used = used + terminal.width(this.said[(at + 1)..(at + size)])
+
+        # the end of a wrapped row is the start of the next one
+        if used > column or (row < starts.len and at + size >= starts[row + 1]) do
+            brk
+        end
+        at = at + size
+    end
+    this.cursor = at
+end
+
+# do what a key held with ctrl or alt does
+# ---
+# name: the key's name
+# ctrl: whether it was held with ctrl
+# ret:  whether it means anything here
+fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
+    if name == "left" or (name == "b" and not ctrl) do
+        this.cursor = this.word_start()
+        ret true
+    end
+    if name == "right" or (name == "f" and not ctrl) do
+        this.cursor = this.word_end()
+        ret true
+    end
+    if name == "backspace" or (name == "w" and ctrl) do
+        this.remove(this.word_start(), this.cursor)
+        ret true
+    end
+    if not ctrl do
+        ret false
+    end
+
+    if name == "a" do
+        this.cursor = this.line_start(this.cursor)
+    end
+    or name == "e" do
+        this.cursor = this.line_end(this.cursor)
+    end
+    or name == "u" do
+        this.remove(this.line_start(this.cursor), this.cursor)
+    end
+    or name == "k" do
+        this.remove(this.cursor, this.line_end(this.cursor))
+    end
+    or name == "j" do
+        this.insert("\n")
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# move the cursor to another row
+# ---
+# step: -1 for the row above, 1 for the one below
+# ret:  whether there is one
+fun textbox.cursor_move(step: int) bool do
+    var laid: any = this.lay(this.columns)
+    var row: int = (laid.y as int) + step
+    if row < 0 or row == (laid.lines as []any).len do
+        ret false
+    end
+    this.cursor_set_row(laid, row + 1, laid.x as int)
+    ret true
+end
+
+# take a key
+# ---
+# key: the key event
+# ret: whether it was used, which up and down are not at the first and the last row
+fun textbox.key_take(key: any) bool do
+    var name: str = key.key
+    if name == "enter" do
+        this.insert("\n")
+        ret true
+    end
+    if key.ctrl or key.alt do
+        ret this.key_take_shortcut(name, key.ctrl)
+    end
+
+    if name == "backspace" do
+        this.remove(this.character_start(), this.cursor)
+    end
+    or name == "delete" do
+        this.remove(this.cursor, this.character_end())
+    end
+    or name == "left" do
+        this.cursor = this.character_start()
+    end
+    or name == "right" do
+        this.cursor = this.character_end()
+    end
+    or name == "home" do
+        this.cursor = this.line_start(this.cursor)
+    end
+    or name == "end" do
+        this.cursor = this.line_end(this.cursor)
+    end
+    or name == "up" do
+        ret this.cursor_move(-1)
+    end
+    or name == "down" do
+        ret this.cursor_move(1)
+    end
+    or key.text != nil do
+        this.insert(key.text)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# lay the text out, broken between words where possible
+# ---
+# columns: how wide a line may be, one column of it left free for the cursor
+# ret:     { lines, starts, x, y }: the rows, how many bytes come before each, and the
+#          cursor's column and row from 0
+fun textbox.lay(columns: int) any do
+    this.columns = columns
+    var lines: []str = []
+    var starts: []int = [0]
+    var word: int = 0
+    var used: int = 0
+
+    var at: int = 0
+    for at < this.said.len do
+        var size: int = plain.character_size(this.said, at + 1)
+        var character: str = this.said[(at + 1)..(at + size)]
+        var wide: int = terminal.width(character)
+        if character == "\n" do
+            lines.push(this.said[(starts[starts.len] + 1)..at])
+            starts.push(at + size)
+            word = at + size
+            used = 0
+        end
+
+        # spaces never start a row, so they may go past the end of one
+        or character == " " do
+            word = at + size
+            used = used + wide
+        end
+        or used + wide < columns do
+            used = used + wide
+        end
+
+        # the word goes to the next row, or is cut when it is longer than one
+        or do
+            var from: int = at
+            if word > starts[starts.len] do
+                from = word
+            end
+            lines.push(this.said[(starts[starts.len] + 1)..from])
+            starts.push(from)
+            used = terminal.width(this.said[(from + 1)..(at + size)])
+        end
+        at = at + size
+    end
+    lines.push(this.said[(starts[starts.len] + 1)..])
+
+    # spaces past the end are not shown
+    for i, line in lines do
+        for terminal.width(line) >= columns do
+            line = line[..(line.len - 1)]
+        end
+        lines[i] = line
+    end
+
+    # a place between two rows belongs to the second
+    var y: int = 1
+    for y < starts.len and starts[y + 1] <= this.cursor do
+        y = y + 1
+    end
+    var before: int = terminal.width(this.said[(starts[y] + 1)..this.cursor])
+    ret { lines: lines, starts: starts, x: math.min(before, columns - 1), y: y - 1 }
+end

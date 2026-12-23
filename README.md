@@ -2,7 +2,7 @@
 
 A small agent harness made of replaceable extensions.
 
-slab carries nine extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo and the terminal. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does four things: it keeps the journal, enforces grants, routes calls between extensions and loads them.
+slab carries nine extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo and the terminal. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
 
 The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
 
@@ -29,7 +29,9 @@ slab log                  # the session's journal
 slab list                 # the extensions here and what each may do
 ```
 
-slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting:
+On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
+
+slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
 ```toml
 # slab.toml
@@ -46,7 +48,7 @@ theme = "light"                # or dark
 color = { accent = "#d98a4e" } # any of the theme's colors
 ```
 
-There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again.
+There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.
 
 ## Change it
 

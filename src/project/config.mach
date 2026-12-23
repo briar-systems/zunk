@@ -14,7 +14,11 @@
 # the project's may have arrived with a repository, so it has no effect until approved.
 
 use slab.core.ext.approval.approval_exists;
+use slab.core.ext.setting.SETTING_FROM_PERSON;
+use slab.core.ext.setting.SETTING_FROM_PROJECT;
+use slab.core.ext.setting.SETTING_FROM_RUN;
 use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.SettingOrigin;
 use slab.core.ext.setting.setting_list_drop;
 use slab.core.ext.setting.setting_list_set;
 use slab.core.ext.setting.setting_list_take_table;
@@ -116,22 +120,34 @@ pub fun config_home_path() str {
 # ---
 # config: the config
 # file:   the file's path, absolute. a missing file changes nothing
+# origin: whose file it is. the project's has to be approved when held
 # held:   the file has to be approved
 # why:    receives what is wrong with it
 # ret:    whether it is approved and valid
-pub fun config_read(config: *Config, file: str, held: bool, why: *Bytes) bool {
+fun config_read(config: *Config, file: str, origin: SettingOrigin, held: bool, why: *Bytes) bool {
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
     if (sel got.err) { ret true; }
     fin { vector_drop[u8](?got.ok); }
 
     # compare the bytes that were read, since the file may change a moment later
-    if (held && !config_is_approved(got.ok.data, got.ok.len)) {
+    if (held && origin == SETTING_FROM_PROJECT && !config_is_approved(?got.ok)) {
         bytes_append_str(why, file);
         bytes_append_str(why, " is new or has changed. read it, then approve it with: slab approve");
         ret false;
     }
+    ret config_read_text(config, ?got.ok, file, origin, why);
+}
 
-    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, got.ok.data, got.ok.len);
+# read the text of a slab.toml into a config
+# ---
+# config: the config
+# text:   the text
+# file:   the path of its file, which paths in it are relative to
+# origin: whose file it is
+# why:    receives what is wrong with it
+# ret:    whether it is valid
+pub fun config_read_text(config: *Config, text: *Bytes, file: str, origin: SettingOrigin, why: *Bytes) bool {
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text.data, text.len);
     if (sel parsed.err) {
         bytes_append_str(why, file);
         bytes_append_str(why, " is not valid TOML");
@@ -149,19 +165,63 @@ pub fun config_read(config: *Config, file: str, held: bool, why: *Bytes) bool {
     val choices: opt[*value.Table] = lookup.get_table(t, "role");
     if (sel choices.some) { config_take_choices(config, choices.some); }
     val settings: opt[*value.Table] = lookup.get_table(t, "setting");
-    if (sel settings.some) { config_take_settings(config, settings.some); }
+    if (sel settings.some) { config_take_settings(config, settings.some, origin); }
     ret true;
+}
+
+# where the parts of a config are from
+# ---
+# person:  the path of the person's slab.toml, or nil
+# project: the path of the project's
+# run:     settings from the command line, each as ext.key=value
+pub rec ConfigSources {
+    person:  str;
+    project: str;
+    run:     Vector[str];
+}
+
+# read the person's config, then the project's, then the command line's settings
+# ---
+# config:  receives the config, released with config_drop whatever is returned
+# sources: where to read it from
+# held:    the project's file has to be approved
+# why:     receives what is wrong
+# ret:     whether all of it is valid
+pub fun config_read_sources(config: *Config, sources: *ConfigSources, held: bool, why: *Bytes) bool {
+    @config = config_make();
+    if (sources.person != nil && !config_read(config, sources.person, SETTING_FROM_PERSON, held, why)) { ret false; }
+    if (!config_read(config, sources.project, SETTING_FROM_PROJECT, held, why))                        { ret false; }
+
+    var i: usize = 0;
+    for (i < sources.run.len) {
+        if (!config_set(config, sources.run.data[i], why)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# release the sources of a config
+# ---
+# sources: the sources
+pub fun config_sources_drop(sources: *ConfigSources) {
+    text_drop(sources.person);
+    text_drop(sources.project);
+    var i: usize = 0;
+    for (i < sources.run.len) {
+        text_drop(sources.run.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?sources.run);
 }
 
 # whether a config file's text is approved
 # ---
 # text: the text
-# n:    its byte length
 # ret:  whether it is
-fun config_is_approved(text: *u8, n: usize) bool {
+pub fun config_is_approved(text: *Bytes) bool {
     var h: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?h); }
-    blob_hash(text, n, ?h);
+    blob_hash(text.data, text.len, ?h);
     ret approval_exists(bytes_str(?h));
 }
 
@@ -226,7 +286,8 @@ fun config_take_choices(config: *Config, t: *value.Table) {
 # ---
 # config: the config
 # t:      the table
-fun config_take_settings(config: *Config, t: *value.Table) {
+# origin: whose file it is in
+fun config_take_settings(config: *Config, t: *value.Table, origin: SettingOrigin) {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val name: opt[str]          = lookup.table_key(t, i);
@@ -236,7 +297,7 @@ fun config_take_settings(config: *Config, t: *value.Table) {
         if (sel held.none) { cnt; }
 
         val v: *value.Value = held.some;
-        if (v.tag == value.TYPE_TABLE) { setting_list_take_table(?config_find_extension(config, name.some).settings, ?v.data.table); }
+        if (v.tag == value.TYPE_TABLE) { setting_list_take_table(?config_find_extension(config, name.some).settings, ?v.data.table, origin); }
     }
 }
 
@@ -271,14 +332,14 @@ pub fun config_set(config: *Config, said: str, why: *Bytes) bool {
     # keep a value that is json as it is
     if (text[0] != 0 && json_doc_parse(text, str_len(text), ?doc)) {
         json_doc_drop(?doc);
-        setting_list_set(?config_find_extension(config, name).settings, key, text);
+        setting_list_set(?config_find_extension(config, name).settings, key, text, SETTING_FROM_RUN);
         ret true;
     }
 
     # quote any other as a string
     var quoted: Bytes = vector_make[u8]();
     json_write_string(?quoted, text);
-    setting_list_set(?config_find_extension(config, name).settings, key, bytes_str(?quoted));
+    setting_list_set(?config_find_extension(config, name).settings, key, bytes_str(?quoted), SETTING_FROM_RUN);
     vector_drop[u8](?quoted);
     ret true;
 }

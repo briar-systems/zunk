@@ -3,8 +3,10 @@
 # it hears of every journal entry and every key, and draws the screen after each. a turn is
 # sent to the loop without waiting for it, so the screen stays alive while the turn runs.
 
+use command
 use editor
 use look
+use panel
 use plain
 use question
 use slab.journal
@@ -51,60 +53,31 @@ var messages_queued: []str = []
 var model_name: str = ""
 var model_tokens: num = nil
 
-# list every command: the screen's own, and each role that starts with command.
-# ---
-# ret: the commands, each { name, about }
-fun command_list() []any do
-    var commands: []any = [{ name: "help", about: "show the keys and commands" }, { name: "quit", about: "leave" }]
-    for provided in role.list("command.") do
-        var name: str = provided.name
-        commands.push({ name: name[9..], about: (provided.about or {}).about or "" })
-    end
-    ret commands
-end
+# how wide the screen has to be to show the panel beside the conversation, and the least and
+# the most the panel then takes. on a smaller one it covers the conversation
+var SIDE_SCREEN: int = 100
+var SIDE_LEAST: int = 44
+var SIDE_MOST: int = 64
 
-# find the commands a name could mean
-# ---
-# name: a command's name or the start of one
-# ret:  the command of exactly that name, or else all that start with it
-fun command_find(name: str) []any do
-    var found: []any = []
-    for command in command_list() do
-        if command.name == name do
-            ret [command]
-        end
-        if text.starts(command.name, name) do
-            found.push(command)
-        end
-    end
-    ret found
-end
+# where things are, as last drawn: how many columns the conversation has, how many rows it
+# takes and which of its rows is the first, the first row and the part of the draft below it,
+# and the first of the commands that are offered. what is below counts from the conversation's
+# end, and is -1 while it is not there
+var view_columns: int = 0
+var view_rows: int = 0
+var view_first: int = 1
+var view_draft: int = -1
+var view_draft_above: int = 0
+var view_offered: int = -1
 
 # find the commands to offer below the draft
 # ---
 # ret: the commands the draft could become, none when it is not a command
 fun command_offer() []any do
-    if not text.starts(editor.draft, "/") or text.find(editor.draft, " ") != 0 do
+    if not text.starts(editor.draft.said, "/") or text.find(editor.draft.said, " ") != 0 do
         ret []
     end
-    ret command_find(editor.draft[2..])
-end
-
-# show the keys and commands
-fun help_show() do
-    var help: str = "enter         send, or answer a question\n"
-    help = help + "alt+enter     new line\n"
-    help = help + "esc           stop the turn\n"
-    help = help + "tab           go between a question and what you write, or finish a command\n"
-    help = help + "up, down      move, and from the first and last row go through sent messages\n"
-    help = help + "ctrl+left     go back a word, ctrl+right forward\n"
-    help = help + "page up       scroll back, page down forward\n"
-    help = help + "ctrl+o        show long output in full, or cut it again\n"
-    help = help + "ctrl+d        leave\n"
-    for command in command_list() do
-        help = help + "\n/{command.name:<12} {command.about}"
-    end
-    transcript.block_add("note", help)
+    ret command.command_find(editor.draft.said[2..])
 end
 
 # leave, with the last answer, the way back and what was not sent left on the terminal
@@ -159,10 +132,10 @@ fun turn_finish(is_done: bool) do
         turn_send(message)
         ret
     end
-    if editor.draft != "" do
-        message = message + "\n" + editor.draft
+    if editor.draft.said != "" do
+        message = message + "\n" + editor.draft.said
     end
-    editor.draft_set(message)
+    editor.draft.set(message)
 end
 
 # run a command
@@ -171,23 +144,23 @@ end
 # ret:  whether it was taken, so the draft can go
 fun command_run(line: str) bool do
     var name: str = text.split(line, " ")[1]
-    var found: []any = command_find(name)
+    var found: []any = command.command_find(name)
     if found.len == 0 do
         transcript.block_add("warn", "there is no command /{name}. /help lists them")
         ret false
     end
     if found.len > 1 do
         var names: []str = []
-        for command in found do
-            names.push("/" + command.name)
+        for one in found do
+            names.push("/" + one.name)
         end
         transcript.block_add("warn", "which one: " + text.join(names, ", ") + "?")
         ret false
     end
 
     var full: str = found[1].name
-    if full == "help" do
-        help_show()
+    if full == "help" or full == "settings" do
+        panel.panel_open(full)
         ret true
     end
     if full == "quit" do
@@ -204,7 +177,7 @@ end
 
 # send the draft: run it as a command, start a turn with it, or queue it while one runs
 fun draft_send() do
-    var message: str = text.trim(editor.draft)
+    var message: str = text.trim(editor.draft.said)
     if message == "" do
         ret
     end
@@ -243,8 +216,11 @@ fun key_take_interrupt() do
     if turn_is_running do
         turn_stop()
     end
-    or editor.draft != "" do
-        editor.draft_set("")
+    or panel.is_open do
+        panel_leave()
+    end
+    or editor.draft.said != "" do
+        editor.draft.set("")
     end
     or do
         screen_quit()
@@ -260,13 +236,48 @@ fun key_take_quit() do
     screen_quit()
 end
 
+# close the panel, and go to the question that came in the meantime
+fun panel_leave() do
+    panel.panel_close()
+    if question.asked != nil and editor.draft.said == "" do
+        question.question_focus()
+    end
+end
+
+# do what an item of the panel asks for
+# ---
+# act: what the panel gave, { command } or {}
+fun panel_follow(act: any) do
+    if not panel.is_open do
+        panel_leave()
+    end
+    if act.command == nil do
+        ret
+    end
+    if act.command != "settings" and act.command != "help" do
+        panel_leave()
+    end
+    command_run(act.command)
+end
+
+# answer the question
+# ---
+# choice: the id of the choice, or "" when none was made yet
+fun question_answer(choice: str) do
+    if choice != "" do
+        var id: any = question.asked.id
+        question.question_close()
+        journal.append("answer", { ask: id, choice: choice })
+    end
+end
+
 # take a key that works whatever is on the screen
 # ---
 # key: the key event
 # ret: whether it was one
 fun key_take_global(key: any) bool do
     var name: str = key.key
-    if key.ctrl and name == "d" and editor.draft == "" do
+    if key.ctrl and name == "d" and (panel.is_focused or editor.draft.said == "") do
         key_take_quit()
         ret true
     end
@@ -276,10 +287,13 @@ fun key_take_global(key: any) bool do
         key_take_interrupt()
     end
     or key.ctrl and name == "o" do
-        transcript.block_toggle_expanded()
+        transcript.block_toggle_all()
+    end
+    or name == "escape" and turn_is_running do
+        turn_stop()
     end
     or name == "escape" do
-        turn_stop()
+        panel_leave()
     end
     or name == "pageup" do
         screen_scroll(-(screen_height // 2))
@@ -297,19 +311,24 @@ end
 # ---
 # key: the key event
 fun key_take(key: any) do
-    if key_take_global(key) do
+    # the panel goes first, so esc closes it before it stops a turn
+    if panel.is_focused do
+        var act: any = panel.panel_take_key(key)
+        if act != nil do
+            quit_is_asked = false
+            panel_follow(act)
+            ret
+        end
+    end
+    if key_take_global(key) or panel.is_focused do
         ret
     end
 
     # while the question has the keyboard, the draft gets what the question does not use
     if question.asked != nil do
-        var id: any = question.asked.id
         var choice: str = question.question_take_key(key)
         if choice != nil do
-            if choice != "" do
-                question.question_close()
-                journal.append("answer", { ask: id, choice: choice })
-            end
+            question_answer(choice)
             ret
         end
     end
@@ -317,7 +336,13 @@ fun key_take(key: any) do
     if key.key == "tab" do
         var offered: []any = command_offer()
         if offered.len > 0 do
-            editor.draft_set("/" + offered[1].name + " ")
+            editor.draft.set("/" + offered[1].name + " ")
+        end
+        or panel.is_open do
+            panel.is_focused = true
+        end
+        or do
+            panel.panel_open(panel.page_name)
         end
         ret
     end
@@ -326,6 +351,132 @@ fun key_take(key: any) do
         ret
     end
     editor.key_take(key)
+end
+
+# take pasted text
+# ---
+# said: the text
+fun paste_take(said: str) do
+    var pasted: str = text.replace(text.replace(said, "\r\n", "\n"), "\r", "\n")
+    if panel.is_focused do
+        panel.panel_take_paste(pasted)
+        ret
+    end
+    question.is_focused = false
+    editor.draft.insert(pasted)
+end
+
+# take a click below the conversation
+# ---
+# x: the column, from 0
+# y: the row, from 0 at the end of the conversation
+fun click_take_under(x: int, y: int) do
+    if y == view_height_under() do
+        panel.panel_open(panel.page_name)
+        ret
+    end
+    if view_draft >= 0 and y >= view_draft - 1 do
+        question.is_focused = false
+        var laid: any = editor.draft.lay(editor.draft.columns)
+        var row: int = math.clamp(y - view_draft + view_draft_above + 1, 1, (laid.lines as []any).len) as int
+        editor.draft.cursor_set_row(laid, row, math.max(x - look.MARGIN.len, 0) as int)
+        ret
+    end
+
+    var offered: []any = command_offer()
+    if view_offered >= 0 and y >= view_offered and y - view_offered < offered.len do
+        editor.draft.set("/" + offered[y - view_offered + 1].name + " ")
+        ret
+    end
+    if question.asked != nil and y < question.rows_used do
+        var at: int = question.question_find_choice(y)
+        if at != 0 do
+            question_answer(question.question_take_click(at))
+        end
+        or not question.is_focused do
+            question.question_focus()
+        end
+    end
+end
+
+# say which row below the conversation has the status
+# ---
+# ret: the row, from 0 at the end of the conversation
+fun view_height_under() int do
+    ret screen_height - view_rows - 1
+end
+
+# take something the mouse did, which counts where it was pressed
+# ---
+# event: the mouse event
+fun mouse_take(event: any) do
+    if event.act != "press" or event.button != "left" do
+        ret
+    end
+    quit_is_asked = false
+    var x: int = event.x as int
+    var y: int = event.y as int
+    if panel_is_at(x, y) do
+        panel_follow(panel.panel_take_click(x - view_panel_from(), y))
+        ret
+    end
+
+    # the keyboard goes where the click went
+    panel.is_focused = false
+    if panel_is_covering() do
+        panel_leave()
+        ret
+    end
+    if y >= view_rows do
+        click_take_under(x, y - view_rows)
+    end
+    or transcript.blocks.len > 0 do
+        transcript.block_toggle_at(view_first + y)
+    end
+end
+
+# whether the panel is shown in place of the conversation
+# ---
+# ret: whether it is
+fun panel_is_covering() bool do
+    ret panel.is_open and screen_width < SIDE_SCREEN
+end
+
+# say where the panel starts
+# ---
+# ret: its first column, from 0
+fun view_panel_from() int do
+    if panel_is_covering() do
+        ret 0
+    end
+    ret view_columns
+end
+
+# whether a place on the screen is on the panel
+# ---
+# x:   the column, from 0
+# y:   the row, from 0
+# ret: whether it is
+fun panel_is_at(x: int, y: int) bool do
+    if panel_is_covering() do
+        ret y < screen_height - 1
+    end
+    ret panel.is_open and x >= view_columns
+end
+
+# take a turn of the wheel, which scrolls what is under the pointer
+# ---
+# event: the wheel event
+fun wheel_take(event: any) do
+    var rows: int = 3
+    if event.up do
+        rows = -3
+    end
+    if panel_is_at(event.x as int, event.y as int) do
+        panel.panel_scroll(rows)
+        ret
+    end
+    screen_scroll(rows)
 end
 
 # take a terminal event
@@ -340,14 +491,36 @@ fun event_take(event: any) do
         key_take(event)
     end
     or event.kind == "paste" do
-        question.is_focused = false
-        editor.draft_insert(text.replace(text.replace(event.text, "\r\n", "\n"), "\r", "\n"))
+        paste_take(event.text)
     end
-    or event.kind == "wheel" and event.up do
-        screen_scroll(-3)
+    or event.kind == "mouse" do
+        mouse_take(event)
     end
     or event.kind == "wheel" do
-        screen_scroll(3)
+        wheel_take(event)
+    end
+end
+
+# have the terminal report the mouse, or not, as the setting says
+fun mouse_load() do
+    var track: str = "off"
+    if session.setting("mouse") do
+        track = "press"
+    end
+    terminal.mouse(track)
+end
+
+# take in that a setting has changed
+# ---
+# extension: the extension it belongs to
+fun setting_take(extension: str) do
+    if extension == "terminal" do
+        look.color_load()
+        transcript.block_refresh()
+        mouse_load()
+    end
+    if panel.is_open do
+        panel.page_load()
     end
 end
 
@@ -367,6 +540,15 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "fault" and entry.data.extension == "loop" do
         turn_finish(false)
+    end
+    or entry.kind == "setting" do
+        setting_take(entry.data.extension)
+    end
+    or entry.kind == "choice" do
+        panel.option_take(entry.data)
+    end
+    or entry.kind == "panel" do
+        panel.page_take(entry.data)
     end
 end
 
@@ -409,7 +591,7 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
-    question.question_open(q, editor.draft == "")
+    question.question_open(q, editor.draft.said == "" and not panel.is_focused)
     screen_draw()
     ret nil
 end
@@ -449,6 +631,9 @@ end
 fun state_describe() []any do
     if quit_is_asked do
         ret [look.chip("leave?", look.color.warn), look.dim("  ctrl+d ends the turn")]
+    end
+    if question.asked != nil and panel.is_focused do
+        ret [look.chip("your turn", look.color.warn), look.dim("  esc goes to it")]
     end
     if question.asked != nil and question.is_focused do
         ret [look.chip("your turn", look.color.warn), look.dim("  ↑↓ enter, tab writes")]
@@ -503,15 +688,18 @@ end
 #            is in sight, "" when all of it is
 fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
     var room: int = look.band_room(columns)
-    var laid: any = editor.draft_lay(room)
+    var laid: any = editor.draft.lay(room)
     var lines: []any = laid.lines as []any
     var y: int = laid.y as int
     var above: int = math.max(y - most + 1, 0) as int
     var last: int = math.min(above + most, lines.len) as int
+    view_draft = rows.len
+    view_draft_above = above
 
     var place: any = { x: (laid.x as int) + look.MARGIN.len, y: rows.len + y - above, cut: "" }
     if is_padded do
         place.y = place.y + 1
+        view_draft = view_draft + 1
     end
     if last - above < lines.len do
         place.cut = "lines {above + 1}-{last} of {lines.len}"
@@ -521,8 +709,8 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
     for i in (above + 1)..last do
         inner.push(lines[i])
     end
-    if editor.draft == "" do
-        inner = [[look.dim(plain.line_cut("say what to do, /help lists the rest", room))]]
+    if editor.draft.said == "" do
+        inner = [[look.dim(plain.line_cut("say what to do, tab for settings and help", room))]]
     end
     look.band_lay(rows, inner, columns, look.color.inset, is_padded)
     ret place
@@ -547,16 +735,18 @@ fun notice_lay(rows: []any, columns: int) do
 
     # the first command is the one tab takes
     var offered: []any = []
-    for i, command in command_offer() do
+    for i, one in command_offer() do
         if i <= COMMANDS_OFFERED do
             var fg: str = ""
             if i == 1 do
                 fg = look.color.accent
             end
-            offered.push([look.part("/{command.name:<12}", fg), look.dim(" " + plain.line_cut(command.about, look.band_room(columns) - 14))])
+            offered.push([look.part("/{one.name:<12}", fg), look.dim(" " + plain.line_cut(one.about, look.band_room(columns) - 14))])
         end
     end
+    view_offered = -1
     if offered.len > 0 do
+        view_offered = rows.len
         look.band_lay(rows, offered, columns, look.color.panel)
     end
 end
@@ -591,7 +781,8 @@ fun conversation_lay(columns: int, room: int) []any do
         rows = welcome_lay(columns)
     end
     or do
-        rows = transcript.row_slice(count - scroll_back - room + 1, count - scroll_back)
+        view_first = math.max(count - scroll_back - room + 1, 1) as int
+        rows = transcript.row_slice(view_first, count - scroll_back)
     end
 
     # the draft is at the bottom from the start, so it never moves
@@ -610,22 +801,24 @@ fun screen_show(rows: []any, x: int = -1, y: int = -1) do
     terminal.draw(rows, x, y, { fg: look.color.text, bg: look.color.page })
 end
 
-# draw the whole screen
-fun screen_draw() do
-    if screen_width < 20 or screen_height < 8 do
-        screen_show(["slab needs", "more room"])
-        ret
-    end
-
+# lay out the conversation with what is below it
+# ---
+# columns: how many columns there are
+# ret:     { rows, x, y }: a row for each of the screen's, and the cursor's place from 0, x
+#          being -1 when there is none
+fun main_lay(columns: int) any do
     # free space is the first thing a small window goes without
     var is_padded: bool = screen_height >= 20
+    view_columns = columns
+    view_draft = -1
+    view_offered = -1
 
     # a question takes the place of an empty draft
     var under: []any = []
-    var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft != ""
+    var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft.said != ""
     if question.asked != nil do
         var most: int = math.max(screen_height * 2 // 3, math.min(screen_height - 5, 14)) as int
-        question.question_lay(under, screen_width, most)
+        question.question_lay(under, columns, most)
     end
 
     # the draft gives way before anything else does: the status and a line of the
@@ -633,39 +826,79 @@ fun screen_draw() do
     var place: any = nil
     var draft_cut: str = ""
     if is_writing do
-        notice_lay(under, screen_width)
+        notice_lay(under, columns)
         var taken: int = 2
         if is_padded do
             taken = 4
         end
         var lines: int = math.clamp(screen_height - under.len - taken, 1, DRAFT_LINES) as int
-        place = draft_lay(under, screen_width, lines, is_padded)
+        place = draft_lay(under, columns, lines, is_padded)
         draft_cut = place.cut
     end
 
     # a question that does not fit could hide what it is about, so it is not shown in part
     var room: int = screen_height - under.len - 1
     if room < 0 do
-        screen_show(["slab has a question that needs", "a larger window. esc stops"])
-        ret
+        ret { rows: ["slab has a question that needs", "a larger window. esc stops"], x: -1, y: -1 }
     end
+    view_rows = room
 
     # the status says how far the conversation is scrolled, so it comes after it
-    var rows: []any = conversation_lay(screen_width, room)
+    var rows: []any = conversation_lay(columns, room)
     for row in under do
         rows.push(row)
     end
-    status_lay(rows, screen_width, draft_cut)
-    if place == nil or (question.asked != nil and question.is_focused) do
-        screen_show(rows)
+    status_lay(rows, columns, draft_cut)
+    if place == nil or panel.is_focused or (question.asked != nil and question.is_focused) do
+        ret { rows: rows, x: -1, y: -1 }
+    end
+    ret { rows: rows, x: place.x, y: (place.y as int) + room }
+end
+
+# draw the whole screen
+fun screen_draw() do
+    if screen_width < 20 or screen_height < 8 do
+        screen_show(["slab needs", "more room"])
         ret
     end
-    screen_show(rows, place.x as int, (place.y as int) + room)
+
+    # the status stays below a panel that covers the rest
+    if panel_is_covering() do
+        var covering: any = panel.panel_lay(screen_width, screen_height - 1)
+        var covered: []any = covering.rows as []any
+        status_lay(covered, screen_width, "")
+        screen_show(covered, covering.x as int, covering.y as int)
+        ret
+    end
+
+    var columns: int = screen_width
+    if panel.is_open do
+        columns = screen_width - (math.clamp(screen_width * 2 // 5, SIDE_LEAST, SIDE_MOST) as int)
+    end
+    var main: any = main_lay(columns)
+    if not panel.is_open do
+        screen_show(main.rows as []any, main.x as int, main.y as int)
+        ret
+    end
+
+    # put the two side by side, row by row
+    var side: any = panel.panel_lay(screen_width - columns, screen_height)
+    var beside: []any = side.rows as []any
+    var rows: []any = []
+    for i, row in main.rows as []any do
+        rows.push(look.row_join(look.row_shade(row, columns, look.color.page), beside[i]))
+    end
+    if side.x != -1 do
+        screen_show(rows, (side.x as int) + columns, side.y as int)
+        ret
+    end
+    screen_show(rows, main.x as int, main.y as int)
 end
 
 role.provide("ask", screen_ask)
 journal.on("", screen_on_entry)
-terminal.open(screen_on_event, session.setting("mouse"))
+mouse_load()
+terminal.open(screen_on_event)
 
 # a session that is continued is shown from its start
 for entry in journal.read(1) do

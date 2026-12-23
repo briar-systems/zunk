@@ -25,7 +25,12 @@ use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
 use slab.core.ext.manifest.manifest_read;
 use slab.core.ext.manifest.manifest_resolve_grants;
+use slab.core.ext.setting.SETTING_FROM_DEFAULT;
+use slab.core.ext.setting.SETTING_FROM_RUN;
+use slab.core.ext.setting.SETTING_ORIGIN_NAMES;
 use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_accepts;
+use slab.core.ext.setting.setting_kind;
 use slab.core.ext.setting.setting_list_find;
 use slab.core.ext.setting.setting_list_set;
 use slab.core.grant.GRANT_TERMINAL;
@@ -52,9 +57,11 @@ use slab.util.json.json_value_get;
 use slab.util.json.json_write_close;
 use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
 use slab.util.json.json_write_string;
 use slab.util.json.json_write_string_n;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.object_drop;
@@ -82,6 +89,20 @@ use std.types.view.View;
 # the name on the core's own journal entries
 pub val CORE_NAME: str = "slab";
 
+# what keeps settings beyond the session. the core has no idea of files, so whoever puts slab
+# together gives it one
+# ---
+# context: the first argument of both functions
+# change:  keeps a setting's new value, given as extension, name and json text, or nil to forget
+#          the one it kept. it gives the setting that applies then, whose json is nil when that
+#          is the default and is released with text_drop, or the reason it could not
+# drop:    releases the context
+pub rec SettingStore {
+    context: ptr;
+    change:  fun(ptr, str, str, str, *Setting, *Bytes) bool;
+    drop:    fun(ptr);
+}
+
 # a running slab
 # ---
 # workspace: the folder it works in, absolute and with its links followed
@@ -93,6 +114,8 @@ pub val CORE_NAME: str = "slab";
 # count:     how many modules there are
 # screen:    there is a terminal, so an extension that needs one can be loaded
 # started:   roles can be called
+# store:     keeps changed settings, its functions nil when nothing does
+# changing:  held while a setting changes or all are read
 # lock:      guards over
 # ended:     broadcast once over
 # over:      slab was asked to end
@@ -107,6 +130,8 @@ pub rec Core {
     count:     usize;
     screen:    bool;
     started:   bool;
+    store:     SettingStore;
+    changing:  mutex.Mutex;
     lock:      mutex.Mutex;
     ended:     condition.Condition;
     over:      bool;
@@ -143,6 +168,9 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.screen  = false;
     core.started = false;
 
+    core.store    = SettingStore{};
+    core.changing = mutex.make();
+
     core.lock     = mutex.make();
     core.ended    = condition.make();
     core.over     = false;
@@ -174,16 +202,19 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
     if (given != nil) {
         var i: usize = 0;
         for (i < given.len) {
-            # a setting it does not have is most often one mistyped
-
-            if (setting_list_find(?manifest.settings, given.data[i].name) == nil) {
+            val setting: *Setting = setting_list_find(?manifest.settings, given.data[i].name);
+            var ok:      bool     = setting != nil;
+            if (ok) { ok = setting_accepts(setting, given.data[i].json, why); }
+            or {
                 bytes_append_str(why, "it has no setting ");
                 bytes_append_str(why, given.data[i].name);
+            }
+            if (!ok) {
                 manifest_drop(?manifest);
                 ret false;
             }
 
-            setting_list_set(?manifest.settings, given.data[i].name, given.data[i].json);
+            setting_list_set(?manifest.settings, given.data[i].name, given.data[i].json, given.data[i].origin);
             i = i + 1;
         }
     }
@@ -287,11 +318,117 @@ pub fun core_close(core: *Core) {
     }
 
     vector_drop[*Instance](?core.running);
+    if (core.store.drop != nil) { core.store.drop(core.store.context); }
     role_table_drop(?core.roles);
     journal_close(?core.journal);
     text_drop(core.workspace);
     text_drop(core.session);
     text_drop(core.farewell);
+}
+
+# find a running extension
+# ---
+# core: the core
+# name: its name
+# ret:  the extension, or nil
+fun core_find_instance(core: *Core, name: str) *Instance {
+    var i: usize = 0;
+    for (i < core.running.len) {
+        if (str_equals(core.running.data[i].about.name, name)) { ret core.running.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# change a setting for good: check it, have it kept, apply it with the grants that depend on it,
+# and journal it as a setting entry
+# ---
+# core:      the core
+# extension: the extension it belongs to
+# name:      the setting's name
+# text:      the new value as json text, or nil to forget the one that was kept
+# why:       receives the reason on failure, appended
+# ret:       whether it changed
+pub fun core_change_setting(core: *Core, extension: str, name: str, text: str, why: *Bytes) bool {
+    mutex.lock(?core.changing);
+    fin { mutex.unlock(?core.changing); }
+
+    val instance: *Instance = core_find_instance(core, extension);
+    var setting:  *Setting  = nil;
+    if (instance != nil) { setting = setting_list_find(?instance.about.settings, name); }
+    if (setting == nil) {
+        bytes_append_str(why, "there is no setting ");
+        bytes_append_str(why, extension);
+        bytes_append_byte(why, '.');
+        bytes_append_str(why, name);
+        ret false;
+    }
+    if (text != nil && !setting_accepts(setting, text, why)) { ret false; }
+
+    # without a store the change is for this run
+    var applies: Setting = Setting{origin: SETTING_FROM_RUN};
+    if (core.store.change != nil) {
+        if (!core.store.change(core.store.context, extension, name, text, ?applies, why)) { ret false; }
+    }
+    or (text != nil)         { applies.json = text_copy(text); }
+    if (applies.json == nil) { applies = Setting{json: text_copy(setting.base), origin: SETTING_FROM_DEFAULT}; }
+    fin { text_drop(applies.json); }
+
+    mutex.lock(?instance.guard);
+    setting_list_set(?instance.about.settings, name, applies.json, applies.origin);
+    manifest_resolve_grants(?instance.about, core.workspace);
+    mutex.unlock(?instance.guard);
+
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    json_write_open(?data, '{');
+    json_write_key(?data, "extension");
+    json_write_string(?data, extension);
+    json_write_key(?data, "name");
+    json_write_string(?data, name);
+    json_write_key(?data, "value");
+    json_write_raw(?data, applies.json);
+    json_write_key(?data, "origin");
+    json_write_string(?data, SETTING_ORIGIN_NAMES[applies.origin]);
+    json_write_close(?data, '}');
+    core_note(core, "setting", bytes_str(?data));
+    ret true;
+}
+
+# describe every setting of an extension
+# ---
+# core:     the core
+# instance: the extension
+# out:      receives a json array, appended
+pub fun core_write_settings(core: *Core, instance: *Instance, out: *Bytes) {
+    mutex.lock(?core.changing);
+    fin { mutex.unlock(?core.changing); }
+
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < instance.about.settings.len) {
+        val setting: *Setting = ?instance.about.settings.data[i];
+        i = i + 1;
+
+        json_write_open(out, '{');
+        json_write_key(out, "name");
+        json_write_string(out, setting.name);
+        json_write_key(out, "about");
+        json_write_string(out, setting.about);
+        json_write_key(out, "kind");
+        json_write_string(out, setting_kind(setting));
+        json_write_key(out, "value");
+        json_write_raw(out, setting.json);
+        json_write_key(out, "base");
+        json_write_raw(out, setting.base);
+        json_write_key(out, "origin");
+        json_write_string(out, SETTING_ORIGIN_NAMES[setting.origin]);
+        json_write_key(out, "choices");
+        if (setting.choices == nil) { json_write_raw(out, "null"); }
+        or                          { json_write_raw(out, setting.choices); }
+        json_write_close(out, '}');
+    }
+    json_write_close(out, ']');
 }
 
 # add a journal entry of the core's own

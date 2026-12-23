@@ -1,20 +1,9 @@
-# the box a person writes in: a draft, its cursor and the messages sent before
-#
-# the cursor is the number of bytes before it, so it is always between two characters.
+# the message a person is writing, and the ones sent before
 
-use plain
-use slab.terminal
-use std.math
-use std.text
-
-# how wide a row of the box is, as last laid out
-var box_columns: int = 80
+use box
 
 # what is being written
-var draft: str = ""
-
-# how many bytes of the draft come before the cursor
-var cursor: int = 0
+var draft: box.textbox = box.textbox{}
 
 # messages sent before, oldest first
 var history: []str = []
@@ -25,152 +14,15 @@ var history_at: int = 1
 # the new draft while a message of the history is shown
 var history_draft: str = ""
 
-# replace the draft and put the cursor at its end
-# ---
-# said: the new draft
-fun draft_set(said: str) do
-    draft = said
-    cursor = said.len
-end
-
-# insert at the cursor
-# ---
-# said: what to insert
-fun draft_insert(said: str) do
-    draft = draft[..cursor] + said + draft[(cursor + 1)..]
-    cursor = cursor + said.len
-end
-
-# remove a span and leave the cursor in its place
-# ---
-# from: how many bytes come before the span
-# to:   how many bytes come before its end
-fun draft_remove(from: int, to: int) do
-    draft = draft[..from] + draft[(to + 1)..]
-    cursor = from
-end
-
 # take the draft to send it, and add it to the history
 # ---
 # ret: the draft
 fun draft_take() str do
-    var said: str = draft
+    var said: str = draft.said
     history.push(said)
     history_at = history.len + 1
-    draft_set("")
+    draft.set("")
     ret said
-end
-
-# whether a byte is inside a character and not its first
-# ---
-# at:  the byte's position
-# ret: whether it is
-fun byte_continues(at: int) bool do
-    ret at >= 1 and at <= draft.len and text.byte(draft, at) >= 128 and text.byte(draft, at) < 192
-end
-
-# where the character before the cursor starts
-# ---
-# ret: how many bytes come before it
-fun character_start() int do
-    var at: int = math.max(cursor - 1, 0) as int
-    for byte_continues(at + 1) do
-        at = at - 1
-    end
-    ret at
-end
-
-# where the character after the cursor ends
-# ---
-# ret: how many bytes come before its end
-fun character_end() int do
-    var at: int = math.min(cursor + 1, draft.len) as int
-    for byte_continues(at + 1) do
-        at = at + 1
-    end
-    ret at
-end
-
-# whether a character separates words
-# ---
-# c:   the character
-# ret: whether it does
-fun character_is_space(c: str) bool do
-    ret c == " " or c == "\n"
-end
-
-# where the word before the cursor starts
-# ---
-# ret: how many bytes come before it
-fun word_start() int do
-    var at: int = cursor
-    for at > 0 and character_is_space(draft[at]) do
-        at = at - 1
-    end
-    for at > 0 and not character_is_space(draft[at]) do
-        at = at - 1
-    end
-    ret at
-end
-
-# where the word after the cursor ends
-# ---
-# ret: how many bytes come before its end
-fun word_end() int do
-    var at: int = cursor
-    for at < draft.len and character_is_space(draft[at + 1]) do
-        at = at + 1
-    end
-    for at < draft.len and not character_is_space(draft[at + 1]) do
-        at = at + 1
-    end
-    ret at
-end
-
-# where the line a place is on starts
-# ---
-# from: how many bytes come before the place
-# ret:  how many bytes come before the line
-fun line_start(from: int) int do
-    var at: int = from
-    for at > 0 and draft[at] != "\n" do
-        at = at - 1
-    end
-    ret at
-end
-
-# where the line a place is on ends
-# ---
-# from: how many bytes come before the place
-# ret:  how many bytes come before its end
-fun line_end(from: int) int do
-    var at: int = from
-    for at < draft.len and draft[at + 1] != "\n" do
-        at = at + 1
-    end
-    ret at
-end
-
-# move the cursor to a column of a row
-# ---
-# laid:   the draft as draft_lay gives it
-# row:    the row, from 1
-# column: how many columns into it. a shorter row takes the cursor at its end
-fun cursor_set_row(laid: any, row: int, column: int) do
-    var starts: []int = laid.starts
-    var at: int = starts[row]
-    var used: int = 0
-    for at < draft.len and draft[at + 1] != "\n" do
-        var size: int = plain.character_size(draft, at + 1)
-        used = used + terminal.width(draft[(at + 1)..(at + size)])
-
-        # the end of a wrapped row is the start of the next one
-        if used > column or (row < starts.len and at + size >= starts[row + 1]) do
-            brk
-        end
-        at = at + size
-    end
-    cursor = at
 end
 
 # show another message of the history
@@ -183,168 +35,27 @@ fun history_move(step: int) do
     end
 
     if history_at == history.len + 1 do
-        history_draft = draft
+        history_draft = draft.said
     end
     history_at = at
     if at == history.len + 1 do
-        draft_set(history_draft)
+        draft.set(history_draft)
         ret
     end
-    draft_set(history[at])
+    draft.set(history[at])
 end
 
-# move up a row, or to an older message from the first one
-fun cursor_move_up() do
-    var laid: any = draft_lay(box_columns)
-    if laid.y == 0 do
-        history_move(-1)
-        ret
-    end
-    cursor_set_row(laid, laid.y as int, laid.x as int)
-end
-
-# move down a row, or to a newer message from the last one
-fun cursor_move_down() do
-    var laid: any = draft_lay(box_columns)
-    var row: int = (laid.y as int) + 1
-    if row == (laid.lines as []any).len do
-        history_move(1)
-        ret
-    end
-    cursor_set_row(laid, row + 1, laid.x as int)
-end
-
-# do what a key held with ctrl or alt does
-# ---
-# name: the key's name
-# ctrl: whether it was held with ctrl
-# ret:  whether it means anything here
-fun key_take_shortcut(name: str, ctrl: bool) bool do
-    if name == "left" or (name == "b" and not ctrl) do
-        cursor = word_start()
-        ret true
-    end
-    if name == "right" or (name == "f" and not ctrl) do
-        cursor = word_end()
-        ret true
-    end
-    if name == "backspace" or (name == "w" and ctrl) do
-        draft_remove(word_start(), cursor)
-        ret true
-    end
-    if not ctrl do
-        ret false
-    end
-
-    if name == "a" do
-        cursor = line_start(cursor)
-    end
-    or name == "e" do
-        cursor = line_end(cursor)
-    end
-    or name == "u" do
-        draft_remove(line_start(cursor), cursor)
-    end
-    or name == "k" do
-        draft_remove(cursor, line_end(cursor))
-    end
-    or name == "j" do
-        draft_insert("\n")
-    end
-    or do
-        ret false
-    end
-    ret true
-end
-
-# take a key
+# take a key. up and down go through the history past the first and the last row
 # ---
 # key: the key event
 fun key_take(key: any) do
-    var name: str = key.key
-    if name == "enter" do
-        draft_insert("\n")
+    if draft.key_take(key) do
         ret
     end
-    if key.ctrl or key.alt do
-        key_take_shortcut(name, key.ctrl)
-        ret
+    if key.key == "up" do
+        history_move(-1)
     end
-
-    if name == "backspace" do
-        draft_remove(character_start(), cursor)
+    or key.key == "down" do
+        history_move(1)
     end
-    or name == "delete" do
-        draft_remove(cursor, character_end())
-    end
-    or name == "left" do
-        cursor = character_start()
-    end
-    or name == "right" do
-        cursor = character_end()
-    end
-    or name == "home" do
-        cursor = line_start(cursor)
-    end
-    or name == "end" do
-        cursor = line_end(cursor)
-    end
-    or name == "up" do
-        cursor_move_up()
-    end
-    or name == "down" do
-        cursor_move_down()
-    end
-    or key.text != nil do
-        draft_insert(key.text)
-    end
-end
-
-# lay the draft out
-# ---
-# columns: how wide a line may be, one column of it left free for the cursor
-# ret:     { lines, starts, x, y }: the rows, how many bytes come before each, and the
-#          cursor's column and row from 0
-fun draft_lay(columns: int) any do
-    box_columns = columns
-    var lines: []str = [""]
-    var starts: []int = [0]
-    var used: int = 0
-    var x: int = 0
-    var y: int = 0
-
-    var at: int = 0
-    for at < draft.len do
-        var size: int = plain.character_size(draft, at + 1)
-        var character: str = draft[(at + 1)..(at + size)]
-
-        # a character that does not fit starts the next line, and the cursor before it too
-        var wide: int = terminal.width(character)
-        if character != "\n" and used + wide >= columns do
-            lines.push("")
-            starts.push(at)
-            used = 0
-        end
-        if at == cursor do
-            x = used
-            y = lines.len - 1
-        end
-
-        if character == "\n" do
-            lines.push("")
-            starts.push(at + size)
-            used = 0
-        end
-        or do
-            lines[lines.len] = lines[lines.len] + character
-            used = used + wide
-        end
-        at = at + size
-    end
-
-    if cursor == draft.len do
-        x = used
-        y = lines.len - 1
-    end
-    ret { lines: lines, starts: starts, x: x, y: y }
 end

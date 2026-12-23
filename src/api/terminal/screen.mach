@@ -41,6 +41,7 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
 
 # called on the main thread with each terminal event as json text
 pub def ScreenListener: fun(ptr, str);
@@ -57,7 +58,7 @@ pub def ScreenCondition: fun(ptr) bool;
 # is_open:    an extension has the terminal
 # listener:   called with each event
 # context:    the listener's first argument
-# has_mouse:  the terminal reports the mouse
+# track:      how much of the mouse to report, an index of TRACK_NAMES
 # width:      the terminal's columns, 0 until it is entered
 # height:     the terminal's rows
 # frame:      the newest frame
@@ -69,7 +70,7 @@ rec ScreenState {
     is_open:    bool;
     listener:   ScreenListener;
     context:    ptr;
-    has_mouse:  bool;
+    track:      usize;
     width:      i32;
     height:     i32;
     frame:      buffer.Buffer;
@@ -91,19 +92,62 @@ fun screen_restore() {
 
 # take the terminal
 # ---
-# listener:  called with each event, on the main thread
-# ctx:       the listener's first argument
-# has_mouse: report the wheel, which takes selecting text with the mouse from the terminal
-# ret:       false when it is taken already
-pub fun screen_open(listener: ScreenListener, ctx: ptr, has_mouse: bool) bool {
+# listener: called with each event, on the main thread
+# ctx:      the listener's first argument
+# ret:      false when it is taken already
+pub fun screen_open(listener: ScreenListener, ctx: ptr) bool {
     mutex.lock(?screen_state.lock);
     fin { mutex.unlock(?screen_state.lock); }
     if (screen_state.is_open) { ret false; }
-    screen_state.is_open   = true;
-    screen_state.listener  = listener;
-    screen_state.context   = ctx;
-    screen_state.has_mouse = has_mouse;
+    screen_state.is_open  = true;
+    screen_state.listener = listener;
+    screen_state.context  = ctx;
     ret true;
+}
+
+# how much of the mouse a name stands for
+# ---
+# name:  the name in slab.terminal.mouse
+# track: what the terminal is asked to report
+rec TrackName {
+    name:  str;
+    track: session.Track;
+}
+
+# how many names there are
+val TRACK_NAME_COUNT: usize = 4;
+# every name
+val TRACK_NAMES: [TRACK_NAME_COUNT]TrackName = [TRACK_NAME_COUNT]TrackName{
+    TrackName{name: "off", track: session.Track.off{}},
+    TrackName{name: "press", track: session.Track.press{}},
+    TrackName{name: "drag", track: session.Track.drag{}},
+    TrackName{name: "motion", track: session.Track.motion{}}
+};
+
+# choose how much of the mouse the terminal reports, now or once it is entered
+# ---
+# name: a name of TRACK_NAMES
+# ret:  whether it is one
+pub fun screen_track_mouse(name: str) bool {
+    var i: usize = 0;
+    for (i < TRACK_NAME_COUNT && !str_equals(TRACK_NAMES[i].name, name)) { i = i + 1; }
+    if (i == TRACK_NAME_COUNT) { ret false; }
+
+    mutex.lock(?screen_state.lock);
+    screen_state.track = i;
+    if (screen_state.queue != nil) { os.io_queue_wake(screen_state.queue); }
+    mutex.unlock(?screen_state.lock);
+    ret true;
+}
+
+# the mouse reports that are asked for
+# ---
+# ret: how much, an index of TRACK_NAMES
+fun screen_find_track() usize {
+    mutex.lock(?screen_state.lock);
+    val track: usize = screen_state.track;
+    mutex.unlock(?screen_state.lock);
+    ret track;
 }
 
 # whether an extension has the terminal
@@ -154,10 +198,8 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
 
     # enter the terminal. a refused allocation restores it before the process ends
     var s:     session.Session;
-    var mouse: session.Track = session.Track.off{};
-    if (screen_state.has_mouse) { mouse = session.Track.press{}; }
-    val on: err[session.Error] = session.enter(?s, memory_allocator, session.Options{paste: true, mouse: mouse, keys: false});
-    if (sel on.err) { ret "the terminal refused to start"; }
+    var track: usize = screen_find_track();
+    if (!screen_enter(?s, track)) { ret "the terminal refused to start"; }
 
     screen_session    = ?s;
     memory_on_refused = screen_restore;
@@ -190,6 +232,15 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
     var wait: i64 = 0;
     var tick: i64 = clock_now() + SCREEN_TICK_MS;
     for (is_running(ctx)) {
+        # a session's reports are chosen as it is entered, so another choice needs a new one
+        if (track != screen_find_track()) {
+            track = screen_find_track();
+            session.leave(?s);
+            if (!screen_enter(?s, track)) { ret "the terminal refused to start again"; }
+            session.watch(?s, wake.ok);
+            screen_ask_frame();
+        }
+
         val got: res[io.Input, session.Error] = session.poll(?s, wait);
         if (sel got.err)               { ret "the terminal went away"; }
         if (screen_is_signalled(?src)) { ret nil; }
@@ -207,6 +258,23 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
         wait = 100;
     }
     ret nil;
+}
+
+# enter the terminal
+# ---
+# s:     receives the session
+# track: how much of the mouse to report, an index of TRACK_NAMES
+# ret:   whether the terminal took it
+fun screen_enter(s: *session.Session, track: usize) bool {
+    val on: err[session.Error] = session.enter(s, memory_allocator, session.Options{paste: true, mouse: TRACK_NAMES[track].track, keys: false});
+    ret !sel on.err;
+}
+
+# have the newest frame shown again
+fun screen_ask_frame() {
+    mutex.lock(?screen_state.lock);
+    screen_state.is_pending = true;
+    mutex.unlock(?screen_state.lock);
 }
 
 # take pending events off the loop's queue
@@ -297,6 +365,52 @@ val KEY_NAMES: [KEY_NAME_COUNT]KeyName = [KEY_NAME_COUNT]KeyName{
     KeyName{code: io.KEY_DELETE, name: "delete"}
 };
 
+# add the modifiers held during an event
+# ---
+# b:    the event
+# mods: the MOD_ bits
+fun screen_event_add_mods(b: *Bytes, mods: u8) {
+    json_write_key(b, "ctrl");
+    json_write_bool(b, (mods & io.MOD_CTRL) != 0);
+    json_write_key(b, "alt");
+    json_write_bool(b, (mods & io.MOD_ALT) != 0);
+    json_write_key(b, "shift");
+    json_write_bool(b, (mods & io.MOD_SHIFT) != 0);
+}
+
+# what mouse buttons are called in mouse events, by their number in loom
+val BUTTON_NAMES: [4]str = [4]str{"left", "middle", "right", "none"};
+# what a press, a release and a move are called, by their number in loom
+val MOUSE_ACT_NAMES: [3]str = [3]str{"press", "release", "move"};
+
+# emit an event for something the mouse did
+# ---
+# m: what it did
+fun screen_emit_mouse(m: io.Mouse) {
+    var b: Bytes;
+    if (m.act == io.WHEEL_UP || m.act == io.WHEEL_DOWN) {
+        b = screen_event_begin("wheel");
+        json_write_key(?b, "up");
+        json_write_bool(?b, m.act == io.WHEEL_UP);
+    }
+    or {
+        b = screen_event_begin("mouse");
+        json_write_key(?b, "act");
+        json_write_string(?b, MOUSE_ACT_NAMES[m.act]);
+        json_write_key(?b, "button");
+        json_write_string(?b, BUTTON_NAMES[m.button & 3]);
+        json_write_key(?b, "clicks");
+        json_write_int(?b, m.clicks::i64);
+    }
+
+    json_write_key(?b, "x");
+    json_write_int(?b, m.x::i64);
+    json_write_key(?b, "y");
+    json_write_int(?b, m.y::i64);
+    screen_event_add_mods(?b, m.mods);
+    screen_emit(?b);
+}
+
 # emit an event for each key, paste and turn of the wheel
 # ---
 # in: the round's input
@@ -328,12 +442,7 @@ fun screen_on_input(in: io.Input) {
         if (io.is_text(k)) { json_write_string(?b, name); }
         or                 { json_write_raw(?b, "null"); }
 
-        json_write_key(?b, "ctrl");
-        json_write_bool(?b, (k.mods & io.MOD_CTRL) != 0);
-        json_write_key(?b, "alt");
-        json_write_bool(?b, (k.mods & io.MOD_ALT) != 0);
-        json_write_key(?b, "shift");
-        json_write_bool(?b, (k.mods & io.MOD_SHIFT) != 0);
+        screen_event_add_mods(?b, k.mods);
         screen_emit(?b);
     }
 
@@ -346,14 +455,8 @@ fun screen_on_input(in: io.Input) {
 
     i = 0;
     for (i < in.nmouse) {
-        val act: io.Act = in.mouse[i].act;
+        screen_emit_mouse(in.mouse[i]);
         i = i + 1;
-
-        if (act != io.WHEEL_UP && act != io.WHEEL_DOWN) { cnt; }
-        var b: Bytes = screen_event_begin("wheel");
-        json_write_key(?b, "up");
-        json_write_bool(?b, act == io.WHEEL_UP);
-        screen_emit(?b);
     }
 }
 

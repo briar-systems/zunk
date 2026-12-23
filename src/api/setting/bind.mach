@@ -1,0 +1,115 @@
+# native functions of slab.setting, which setting.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.call_write_value;
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_change_setting;
+use slab.core.core.core_write_settings;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_SETTING;
+use slab.core.grant.grant_list_allows;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("setting.mevl")]
+pub val SETTING_API_DECLARATIONS: [_]u8;
+
+# slab.setting.list
+# ---
+# call: the native call
+# ret:  the extensions with their settings
+fun setting_api_list(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var out:  Bytes          = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    json_write_open(?out, '[');
+    var i: usize = 0;
+    for (i < host.core.running.len) {
+        val instance: *Instance = host.core.running.data[i];
+        i = i + 1;
+
+        # one it may not change is left out, which is no refusal to journal
+        mutex.lock(?host.instance.guard);
+        val is_allowed: bool = grant_list_allows(?host.instance.about.grants, GRANT_SETTING, instance.about.name);
+        mutex.unlock(?host.instance.guard);
+        if (!is_allowed) { cnt; }
+
+        json_write_open(?out, '{');
+        json_write_key(?out, "name");
+        json_write_string(?out, instance.about.name);
+        json_write_key(?out, "about");
+        json_write_string(?out, instance.about.about);
+        json_write_key(?out, "settings");
+        core_write_settings(host.core, instance, ?out);
+        json_write_close(?out, '}');
+    }
+    json_write_close(?out, ']');
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# change or forget the setting a call names
+# ---
+# call: the native call
+# json: the new value as json text, or nil to forget the one that was kept
+fun setting_api_apply(call: *vm.Call, json: str) {
+    val host:      *ExtensionHost = vm.host(call);
+    val extension: str            = call_copy_text(call, 0);
+    val name:      str            = call_copy_text(call, 1);
+    var why:       Bytes          = vector_make[u8]();
+    fin {
+        text_drop(extension);
+        text_drop(name);
+    }
+
+    if (!call_is_granted(call, GRANT_SETTING, extension) || core_change_setting(host.core, extension, name, json, ?why)) {
+        vector_drop[u8](?why);
+        ret;
+    }
+    call_fail(call, ?why);
+}
+
+# slab.setting.change
+# ---
+# call: the native call
+# ret:  nil
+fun setting_api_change(call: *vm.Call) vm.Value {
+    var json: Bytes;
+    fin { vector_drop[u8](?json); }
+    if (call_write_value(call, 2, ?json)) { setting_api_apply(call, bytes_str(?json)); }
+    ret vm.NIL;
+}
+
+# slab.setting.reset
+# ---
+# call: the native call
+# ret:  nil
+fun setting_api_reset(call: *vm.Call) vm.Value {
+    setting_api_apply(call, nil);
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun setting_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.setting.list", setting_api_list);
+    vm.native(program, "slab.setting.change", setting_api_change);
+    vm.native(program, "slab.setting.reset", setting_api_reset);
+}

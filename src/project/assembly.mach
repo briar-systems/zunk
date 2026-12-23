@@ -17,13 +17,14 @@ use slab.project.builtin.BUILTIN_NAMES;
 use slab.project.builtin.builtin_exists;
 use slab.project.builtin.builtin_open;
 use slab.project.config.Config;
+use slab.project.config.ConfigSources;
 use slab.project.config.ExtensionConfig;
 use slab.project.config.config_drop;
 use slab.project.config.config_find_extension;
 use slab.project.config.config_home_path;
-use slab.project.config.config_make;
-use slab.project.config.config_read;
-use slab.project.config.config_set;
+use slab.project.config.config_read_sources;
+use slab.project.config.config_sources_drop;
+use slab.project.store.store_make;
 use slab.project.workspace.WORKSPACE_CONFIG_NAME;
 use slab.project.workspace.Workspace;
 use slab.project.workspace.workspace_drop;
@@ -66,35 +67,19 @@ pub rec AssemblyOptions {
     count:    usize;
 }
 
-# read the person's config, then the project's, then the command line's settings
+# say where the config of a workspace is from
 # ---
-# config:    receives the config, released with config_drop whatever is returned
 # workspace: the workspace
 # options:   the assembly options
-# held:      the project's slab.toml has to be approved
-# why:       receives what is wrong
-# ret:       whether all of it is valid
-pub fun assembly_read_config(config: *Config, workspace: *Workspace, options: *AssemblyOptions, held: bool, why: *Bytes) bool {
-    @config = config_make();
-
-    val home: str = config_home_path();
-    if (home != nil) {
-        val ok: bool = config_read(config, home, false, why);
-        text_drop(home);
-        if (!ok) { ret false; }
-    }
-
-    val file: str  = path_resolve(workspace.root, WORKSPACE_CONFIG_NAME);
-    val ok:   bool = config_read(config, file, held, why);
-    text_drop(file);
-    if (!ok) { ret false; }
-
-    var i: usize = 0;
+# ret:       the sources, released with config_sources_drop
+pub fun assembly_find_sources(workspace: *Workspace, options: *AssemblyOptions) ConfigSources {
+    var sources: ConfigSources = ConfigSources{person: config_home_path(), project: path_resolve(workspace.root, WORKSPACE_CONFIG_NAME), run: vector_make[str]()};
+    var i:       usize         = 0;
     for (i < options.settings.len) {
-        if (!config_set(config, options.settings.data[i], why)) { ret false; }
+        vector_push[str](?sources.run, text_copy(options.settings.data[i]));
         i = i + 1;
     }
-    ret true;
+    ret sources;
 }
 
 # read an extension's files, carried or from its folder
@@ -164,9 +149,16 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, why: *Bytes) bool 
     var workspace: Workspace = workspace_find(options.dir);
     fin { workspace_drop(?workspace); }
 
+    # the store takes the sources over once there is a core
+    var sources: ConfigSources = assembly_find_sources(?workspace, options);
+    var is_kept: bool          = false;
+    fin {
+        if (!is_kept) { config_sources_drop(?sources); }
+    }
+
     var config: Config;
     fin { config_drop(?config); }
-    if (!assembly_read_config(?config, ?workspace, options, true, why)) { ret false; }
+    if (!config_read_sources(?config, ?sources, true, why)) { ret false; }
 
     if (!workspace_prepare(?workspace)) {
         bytes_append_str(why, "slab cannot keep its sessions in ");
@@ -188,6 +180,9 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, why: *Bytes) bool 
         bytes_append_str(why, file);
         ret false;
     }
+
+    core.store = store_make(sources);
+    is_kept    = true;
 
     core.screen = options.screen;
     var i: usize = 0;

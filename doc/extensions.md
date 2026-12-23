@@ -43,16 +43,29 @@ name    = "weather"
 version = "0.1.0"
 about   = "a tool that looks up the weather"
 
-[setting]
-url = "https://example.com/api"
-key = "WEATHER_KEY"
+[setting.url]
+about   = "where the forecast is from"
+default = "https://example.com/api"
+
+[setting.key]
+about   = "the name of the environment variable that holds the key"
+default = "WEATHER_KEY"
+
+[setting.unit]
+about   = "how a temperature is written"
+default = "celsius"
+choices = ["celsius", "fahrenheit"]
 
 [grant]
 net = ["$url"]
 env = ["$key"]
 ```
 
-Every setting has a default here. `[setting.weather]` in slab.toml overrides it, and so does `slab -s weather.url=...`.
+Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings panel shows. `choices` lists the values it can have when only some make sense. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
+
+A person can change a setting while slab runs. Call `session.setting` when you need the value, and not once at the start, and the change counts at once. When you have to act on it, listen for the `setting` entry.
+
+Which values make sense is sometimes only known while slab runs, as with the models an api has. Provide the role `choice.weather.city` for the setting `city`, and answer by telling a `choice` entry with the values. A person can pick one of them or write another.
 
 Grants are everything the extension may do outside slab:
 
@@ -63,6 +76,7 @@ Grants are everything the extension may do outside slab:
 | `net` | `host:port` |
 | `env` | names of environment variables |
 | `terminal` | `the screen` |
+| `setting` | names of extensions whose settings it may see and change, and with them their grants |
 
 `*` is anything, `$name` is the value of a setting, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
@@ -72,11 +86,12 @@ Grants are everything the extension may do outside slab:
 |---|---|
 | `slab.role` | providing and calling roles |
 | `slab.journal` | reading, appending and listening to entries |
-| `slab.session` | settings, the project folder, sleeping, leaving |
+| `slab.session` | its own settings, the project folder, sleeping, leaving |
+| `slab.setting` | the settings of every extension, to show and change |
 | `slab.file` | files, with every change journaled |
 | `slab.process` | programs and shell commands |
 | `slab.http` | requests, streams and server sent events |
-| `slab.terminal` | the screen, the keyboard, and any color or background |
+| `slab.terminal` | the screen, the keyboard, the mouse, and any color or background |
 | `slab.json` | json text |
 
 Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are there too. `std.file` is refused, since it would go around the grants and the journal. What `std.console.print` prints becomes a `print` entry, because the terminal belongs to one extension.
@@ -93,6 +108,8 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `check.*` | `{ turn }` | nil when it passes, or what to fix |
 | `ask` | `{ id, tool, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }` |
 | `command.*` | `{ text }` | nothing |
+| `panel.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `panel` entry |
+| `choice.*` | nothing | nothing. the values are a `choice` entry |
 
 A tool that fails, fails with the text the model should see. A message is `{ role, text, calls, call, name }`, role being `user`, `assistant` or `tool`.
 
@@ -112,8 +129,46 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files }` |
 | `note` | `{ text }`, for the person |
+| `panel` | `{ name, items }`, what a page of the panel shows, told and not stored |
+| `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |
+| `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
 | `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab |
 | `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
+
+## A page of the panel
+
+An extension puts a page beside the settings by providing a role that starts with `panel.`:
+
+```
+use slab.journal
+use slab.role
+
+var is_loud: bool = false
+
+fun page_tell(sent: any) any do
+    if sent.id == "loud" do
+        is_loud = sent.value
+    end
+    journal.tell("panel", { name: "bell", items: [
+        { kind: "title", label: "bell", about: "how it rings" },
+        { kind: "switch", id: "loud", label: "loud", value: is_loud, about: "wake the neighbours" }
+    ] })
+    ret nil
+end
+
+role.provide("panel.bell", page_tell, { title: "bell" })
+```
+
+It is sent `{}` when the page opens, and `{ id, value }` when a person changes an item. It tells its items after that, and at any other time they change. The screen does not wait for it.
+
+| Item | Value |
+|---|---|
+| `title` | none. `label` and `about` head what follows |
+| `fact` | text to read |
+| `switch` | a bool |
+| `choice` | one of its `choices` |
+| `text`, `number`, `list`, `table` | what it says, which a person writes |
+| `action` | none. it is sent when a person picks it |
 
 ## Replacing a carried one
 

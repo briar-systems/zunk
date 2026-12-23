@@ -3,6 +3,8 @@
 # model { system, messages, tools } returns { text, calls, usage, model }, where a call is
 # { id, name, input }. an input that is not valid json is nil, and its text is kept in raw.
 # the text is told as message.part entries while it arrives.
+#
+# choice.openai.model tells which models the api has, for whoever lets a person choose one.
 
 use slab.http
 use slab.journal
@@ -11,8 +13,9 @@ use slab.role
 use slab.session
 use std.text
 
-# the model to ask, or "" until the first call looks one up
-var model_name: str = session.setting("model")
+# the first model the api lists, or "" until it was looked up, and the api that listed it
+var model_first: str = ""
+var model_first_url: str = ""
 
 # build the headers of a request
 # ---
@@ -98,16 +101,54 @@ fun request_send(method: str, path: str, body: str) rec do
     fail "the setting tries must be at least 1"
 end
 
-# find a model when the settings name none
+# list the models of the api
 # ---
-# ret: the id of the first model the api lists
-fun model_find_first() str do
+# ret: their ids
+fun model_list() []str do
     var listed: any = json.parse(stream_read_all(request_send("GET", "/models", "")))
-    var models: []any = listed.data as []any
-    if models.len == 0 do
-        fail "the api at {session.setting("url")} lists no models"
+    var ids: []str = []
+    for model in listed.data as []any do
+        ids.push(model.id)
     end
-    ret models[1].id
+    ret ids
+end
+
+# find the model to ask
+# ---
+# ret: the one the settings name, or else the first one the api lists
+fun model_find() str do
+    var name: str = session.setting("model")
+    if name != "" do
+        ret name
+    end
+
+    var url: str = session.setting("url")
+    if model_first == "" or model_first_url != url do
+        var ids: []str = model_list()
+        if ids.len == 0 do
+            fail "the api at {url} lists no models"
+        end
+        model_first = ids[1]
+        model_first_url = url
+    end
+    ret model_first
+end
+
+# tell which values the setting model can have
+# ---
+# _:   not used
+# ret: nil
+fun model_offer(_: any) any do
+    var choices: []str = []
+    var failure: err = try do
+        choices = model_list()
+    end
+    var why: str = nil
+    if failure != nil do
+        why = failure.message
+    end
+    journal.tell("choice", { setting: "openai.model", choices: choices, why: why })
+    ret nil
 end
 
 # turn a message into the api's form
@@ -132,15 +173,16 @@ end
 
 # build the body of a chat request
 # ---
+# name:  the model to ask
 # shown: what context built
 # ret:   the body
-fun request_build(shown: any) rec do
+fun request_build(name: str, shown: any) rec do
     var messages: []any = [{ role: "system", content: shown.system }]
     for message in shown.messages as []any do
         messages.push(message_convert(message))
     end
     var body: rec = {
-        model: model_name,
+        model: name,
         messages: messages,
         stream: true,
         stream_options: { include_usage: true }
@@ -199,12 +241,13 @@ end
 # read an answer from its events, telling its text as it arrives
 # ---
 # stream: the stream
+# asked:  the model that was asked, which the api may call by another name
 # ret:    { text, calls, usage, model }
-fun answer_read(stream: rec) any do
+fun answer_read(stream: rec, asked: str) any do
     var parts: []str = []
     var calls: []any = []
     var usage: any = nil
-    var name: str = model_name
+    var name: str = asked
     var is_finished: bool = false
 
     for do
@@ -249,10 +292,9 @@ end
 # shown: what context built
 # ret:   { text, calls, usage, model }
 fun model_answer(shown: any) any do
-    if model_name == "" do
-        model_name = model_find_first()
-    end
-    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(shown))))
+    var name: str = model_find()
+    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(name, shown))), name)
 end
 
 role.provide("model", model_answer)
+role.provide("choice.openai.model", model_offer)

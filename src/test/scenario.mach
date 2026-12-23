@@ -1,22 +1,33 @@
 # whole sessions in a temporary workspace, with a scripted model and no terminal
 
-#[testing]
 use slab.api.module.API_MODULES;
 use slab.api.module.API_MODULE_COUNT;
 use slab.core.core.Core;
 use slab.core.core.core_add_extension;
+use slab.core.core.core_change_setting;
 use slab.core.core.core_close;
 use slab.core.core.core_open;
 use slab.core.core.core_start;
 use slab.core.ext.bundle.BUNDLE_MAIN;
 use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
 use slab.core.ext.bundle.bundle_add;
 use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_find;
 use slab.core.ext.bundle.bundle_make;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.manifest.manifest_drop;
+use slab.core.ext.manifest.manifest_read;
+#[testing]
+use slab.core.ext.setting.SETTING_FROM_RUN;
 use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_accepts;
 use slab.core.ext.setting.setting_list_drop;
 use slab.core.ext.setting.setting_list_set;
+use slab.core.grant.GRANT_NET;
+use slab.core.grant.grant_list_allows;
 use slab.core.journal.journal.JournalEntry;
 use slab.core.journal.journal.journal_get;
 use slab.core.journal.journal.journal_last_id;
@@ -24,14 +35,18 @@ use slab.core.role.role.role_call;
 use slab.project.builtin.BUILTIN_COUNT;
 use slab.project.builtin.BUILTIN_NAMES;
 use slab.project.builtin.builtin_open;
+use slab.project.config.ConfigSources;
+use slab.project.store.store_make;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
 use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
 use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
@@ -139,7 +154,7 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
 
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
-    if (setting != nil) { setting_list_set(?settings, setting, json); }
+    if (setting != nil) { setting_list_set(?settings, setting, json, SETTING_FROM_RUN); }
     ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
 }
 
@@ -156,7 +171,7 @@ fun scenario_add_builtin(scenario: *Scenario, name: str, setting: str, json: str
     fin { bundle_drop(?files); }
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
-    if (setting != nil) { setting_list_set(?settings, setting, json); }
+    if (setting != nil) { setting_list_set(?settings, setting, json, SETTING_FROM_RUN); }
     ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
 }
 
@@ -334,4 +349,73 @@ test builtin__every_extension_loads {
         i = i + 1;
     }
     if (!core_start(?s.core) || s.core.running.len != BUILTIN_COUNT) { ret 3; }
+}
+
+test setting__changes_for_the_run_with_its_grants {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"ask\"", "[]"))     { ret 1; }
+    if (!scenario_add_builtin(?s, "openai", nil, nil)) { ret 2; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 3; }
+
+    # what a setting cannot be is refused, and says why
+    s.why.len = 0;
+    if (core_change_setting(?s.core, "approve", "mode", "\"never\"", ?s.why) || !scenario_said(?s, "one of")) { ret 4; }
+    s.why.len = 0;
+    if (core_change_setting(?s.core, "approve", "speed", "1", ?s.why) || !scenario_said(?s, "approve.speed")) { ret 5; }
+
+    # the net grant of openai follows its url, both ways
+    val openai: *Instance = s.core.running.data[s.core.running.len - 1];
+    if (!core_change_setting(?s.core, "openai", "url", "\"http://localhost:9/v1\"", ?s.why)) { ret 6; }
+    if (!grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:9"))                  { ret 7; }
+    if (grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:11434"))               { ret 8; }
+    if (!scenario_has_entry(?s, "setting", "\"origin\":\"run\""))                            { ret 9; }
+    if (!core_change_setting(?s.core, "openai", "url", nil, ?s.why))                         { ret 10; }
+    if (!grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:11434"))              { ret 11; }
+    if (!scenario_has_entry(?s, "setting", "\"origin\":\"default\""))                        { ret 12; }
+}
+
+test setting__is_kept_in_the_file_of_the_person {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"ask\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+
+    var sources: ConfigSources = ConfigSources{person: path_resolve(s.root, "person/slab.toml"), project: path_resolve(s.root, "slab.toml"), run: vector_make[str]()};
+    vector_push[str](?sources.run, text_copy("loop.tries=0"));
+    vector_push[str](?sources.run, text_copy("loop.steps=2"));
+    s.core.store = store_make(sources);
+    if (!core_start(?s.core)) { ret 2; }
+
+    # the change counts more than the command line, which still has its say on the rest
+    if (!core_change_setting(?s.core, "loop", "tries", "7", ?s.why))                                   { ret 3; }
+    if (!scenario_file_is(?s, "person/slab.toml", "[setting.loop]\ntries = 7\n"))                      { ret 4; }
+    if (!scenario_has_entry(?s, "setting", "\"value\":7,\"origin\":\"person\""))                       { ret 5; }
+    if (!core_change_setting(?s.core, "loop", "tries", nil, ?s.why))                                   { ret 6; }
+    if (!scenario_file_is(?s, "person/slab.toml", ""))                                                 { ret 7; }
+    if (!core_change_setting(?s.core, "loop", "steps", nil, ?s.why))                                   { ret 8; }
+    if (!scenario_has_entry(?s, "setting", "\"name\":\"steps\",\"value\":100,\"origin\":\"default\"")) { ret 9; }
+}
+
+test setting__default_is_one_it_can_have {
+    if (!memory_test_init()) { ret 1; }
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        var files:    Bundle   = builtin_open(BUILTIN_NAMES[i]);
+        var manifest: Manifest = Manifest{};
+        var why:      Bytes    = vector_make[u8]();
+        fin {
+            bundle_drop(?files);
+            manifest_drop(?manifest);
+            vector_drop[u8](?why);
+        }
+        val file: *BundleFile = bundle_find(?files, BUNDLE_MANIFEST);
+        if (!manifest_read(file.text, file.len, ?manifest, ?why)) { ret 2; }
+
+        var k: usize = 0;
+        for (k < manifest.settings.len) {
+            if (!setting_accepts(?manifest.settings.data[k], manifest.settings.data[k].base, ?why)) { ret 3; }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
 }
