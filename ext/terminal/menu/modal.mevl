@@ -6,6 +6,9 @@
 #     key(on, event) bool             take a key, and say whether it was used
 #     lay(on, columns, room) any      { rows, x, y }, with no more rows than there is room for
 #     field(on) any                   the box that is written in, or nil
+#     drag(on, x, y, clicks)          take the mouse in its rows, clicks being 0 while it is
+#                                     moved with its button held. nil when its parts can only
+#                                     be clicked
 #     place                           where the keyboard is, for the bar
 
 use draw.look
@@ -44,32 +47,34 @@ fun field_find(on: layer.layer) any do
 end
 
 # what picks one of several values
-var EDITOR_OPTION: any = { open: option.option_open, key: option.option_key_take, lay: option.option_lay, field: field_find, place: "options" }
+var EDITOR_OPTION: any = { open: option.option_open, key: option.option_key_take, lay: option.option_lay, drag: option.option_drag, field: field_find, place: "options" }
 
 # what has more items in it
-var EDITOR_PARTS: any = { open: parts.parts_open, key: parts.parts_key_take, lay: parts.parts_lay, field: field_none, place: "menu" }
+var EDITOR_PARTS: any = { open: parts.parts_open, key: parts.parts_key_take, lay: parts.parts_lay, drag: nil, field: field_none, place: "menu" }
 
 # the editor of each kind
 var EDITORS: any = {
     switch:  EDITOR_OPTION,
     choice:  EDITOR_OPTION,
-    number:  { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "number" },
-    text:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "line" },
-    path:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "line" },
-    prose:   { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "prose" },
-    any:     { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "prose" },
-    key:     { open: press.press_open, key: press.press_key_take, lay: press.press_lay, field: field_none, place: "press" },
-    color:   { open: palette.palette_open, key: palette.palette_key_take, lay: palette.palette_lay, field: field_none, place: "palette" },
-    view:    { open: view.view_open, key: view.view_key_take, lay: view.view_lay, field: field_none, place: "view" },
+    number:  { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "number" },
+    text:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "line" },
+    path:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "line" },
+    prose:   { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "prose" },
+    any:     { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "prose" },
+    key:     { open: press.press_open, key: press.press_key_take, lay: press.press_lay, drag: nil, field: field_none, place: "press" },
+    color:   { open: palette.palette_open, key: palette.palette_key_take, lay: palette.palette_lay, drag: palette.palette_drag, field: field_none, place: "palette" },
+    view:    { open: view.view_open, key: view.view_key_take, lay: view.view_lay, drag: view.view_drag, field: field_none, place: "view" },
     list:    EDITOR_PARTS,
     table:   EDITOR_PARTS,
     menu:    EDITOR_PARTS
 }
 
-# the box as last drawn: its first column and row, and its rows
+# the box as last drawn: its first column and row, its rows, and how many of them are above
+# those of the editor
 var box_x: int = 0
 var box_y: int = 0
 var box_rows: []any = []
+var box_above: int = 0
 
 # find the editor of a layer, and begin with it when that was not done yet
 # ---
@@ -101,6 +106,30 @@ fun modal_place() str do
     ret place
 end
 
+# ask before what was written is lost. it is asked once, and a key other than esc takes the
+# question back
+# ---
+# ret: whether it is, and the box has to stay
+fun modal_ask() bool do
+    var on: layer.layer = layer.layer_find()
+    if on.asked or EDITORS[on.item.kind].open != write.write_open or not write.write_is_pending(on) do
+        ret false
+    end
+    on.problem = "what you wrote is not kept yet. {key.key_show(key.keys.keep)} keeps it, and esc drops it"
+    ret true
+end
+
+# say what the keys do with the marked item of a box that has a menu in it
+# ---
+# ret: what menu.able_find says, or nil when the box has none
+fun modal_able() any do
+    var on: layer.layer = layer.layer_find()
+    if editor_find(on).place != "menu" do
+        ret nil
+    end
+    ret (on.state.menu as menu.menu).able_find()
+end
+
 # take a key
 # ---
 # event: the key event
@@ -111,9 +140,14 @@ fun modal_key_take(event: any) do
     # a search inside ends before its box closes
     var is_searching: bool = editor.place == "menu" and on.state.menu.filter != ""
     if key.key_name(event) == "escape" and not is_searching do
+        if modal_ask() do
+            on.asked = true
+            ret
+        end
         layer.layer_close()
         ret
     end
+    on.asked = false
     if key.key_does(event, "reset") and editor.place != "menu" and editor.field(on) == nil and on.item.reset != nil do
         layer.layer_close()
         on.item.reset()
@@ -147,17 +181,73 @@ fun modal_scroll(rows: int) do
     end
 end
 
-# take a click. one beside the box closes it
+# take a press of the mouse. one beside the box closes it
+# ---
+# x:      the column, from 0
+# y:      the row, from 0
+# clicks: how often it was clicked
+# ret:    whether the editor wants to know where it is moved
+fun modal_press(x: int, y: int, clicks: int) bool do
+    var row: int = y - box_y + 1
+    if row < 1 or row > box_rows.len or x < box_x or x >= box_x + look.row_width(box_rows[1]) do
+        if not modal_ask() do
+            layer.layer_close()
+        end
+        ret false
+    end
+    if look.row_click(box_rows[row], x - box_x) and modal_place() != "palette" do
+        ret false
+    end
+
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+    if editor.drag == nil or row <= box_above do
+        ret false
+    end
+    editor.drag(on, x - box_x, row - 1 - box_above, clicks)
+    ret true
+end
+
+# take a move of the mouse with its button held, after a press the editor wanted
 # ---
 # x: the column, from 0
 # y: the row, from 0
-fun modal_click(x: int, y: int) do
-    var row: int = y - box_y + 1
-    if row < 1 or row > box_rows.len or x < box_x or x >= box_x + look.row_width(box_rows[1]) do
-        layer.layer_close()
+fun modal_drag(x: int, y: int) do
+    var on: layer.layer = layer.layer_find()
+    editor_find(on).drag(on, x - box_x, y - box_y - box_above, 0)
+end
+
+# read what is selected in the box
+# ---
+# ret: the text, "" when nothing is
+fun modal_read() str do
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+    if editor.place == "view" do
+        ret view.view_read(on)
+    end
+    var field: any = editor.field(on)
+    if field == nil do
+        ret ""
+    end
+    ret (field as box.textbox).selection_read()
+end
+
+# drop the selection in the box, and with cut what was selected too
+# ---
+# is_cut: whether to
+fun modal_deselect(is_cut: bool) do
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+    if editor.place == "view" do
+        on.state.span = nil
         ret
     end
-    look.row_click(box_rows[row], x - box_x)
+    var field: box.textbox = editor.field(on)
+    if is_cut do
+        field.selection_remove()
+    end
+    field.anchor = -1
 end
 
 # name the item on top with the ones it is a part of
@@ -176,6 +266,18 @@ fun title_describe(columns: int) []any do
         path = ""
     end
     ret [look.dim(path), look.part(name, "", true)]
+end
+
+# add the row with the box's title
+# ---
+# rows:  receives the row
+# more:  in which direction there is more to see, or ""
+# close: what closes the box
+# wide:  how wide the box is
+fun title_add(rows: []any, more: str, close: any, wide: int) do
+    var room: int = look.band_room(wide)
+    var right: []any = [look.dim(more), close]
+    menu.row_add(rows, look.row_split(title_describe(room - look.row_width(right) - 2), right, room), wide, look.color.inset)
 end
 
 # draw the box over the screen
@@ -197,9 +299,12 @@ fun modal_draw(rows: []any, columns: int) any do
     end
     var close: any = look.dim(" ×")
     close.act = fun(_: int) do
-        layer.layer_close()
+        if not modal_ask() do
+            layer.layer_close()
+        end
     end
-    menu.row_add(head, look.row_split(title_describe(look.band_room(wide) - 4), [close], look.band_room(wide)), wide, shade)
+    var title: int = head.len + 1
+    title_add(head, "", close, wide)
     if most >= 10 do
         if (on.item.about or "") != "" do
             menu.text_add(head, on.item.about, wide, shade)
@@ -221,8 +326,15 @@ fun modal_draw(rows: []any, columns: int) any do
     end
 
     var laid: any = editor.lay(on, wide, math.max(most - head.len - foot.len, 1) as int)
+
+    # what the box cannot show is known now
+    if editor.place == "menu" do
+        var row: []any = []
+        title_add(row, on.state.menu.more_describe(), close, wide)
+        head[title] = row[1]
+    end
     box_rows = head
-    var above: int = head.len
+    box_above = head.len
     for row in laid.rows as []any do
         box_rows.push(row)
     end
@@ -237,5 +349,5 @@ fun modal_draw(rows: []any, columns: int) any do
     if laid.x == -1 do
         ret { x: -1, y: -1 }
     end
-    ret { x: box_x + laid.x, y: box_y + above + laid.y }
+    ret { x: box_x + laid.x, y: box_y + box_above + laid.y }
 end

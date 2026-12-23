@@ -31,6 +31,8 @@ slab list                 # the extensions here and what each may do
 
 On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
 
+Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
+
 slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
 ```toml

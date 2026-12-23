@@ -1,0 +1,223 @@
+# selecting text in rows that are already laid out
+#
+# a row knows what of it was said and what was only drawn: a part that is quiet is left out of
+# a copy, and one with join says that its row goes on where the last one had to be broken, and
+# with which spaces. so a copy is the text as it was, whatever the width of the screen.
+
+use draw.look
+use draw.plain
+use slab.terminal
+use std.math
+use std.text
+
+# what is selected, from where it was begun to where it goes. rows count from 1, and columns
+# from 0 up to the one behind the last
+# ---
+# row:       the row it was begun on
+# column:    the column it was begun at
+# to_row:    the row it goes to, which may be above
+# to_column: the column it goes to
+def span as {
+    row:       int
+    column:    int
+    to_row:    int
+    to_column: int
+}
+
+# begin to select
+# ---
+# row:    the row
+# column: the column
+# ret:    the span, with nothing in it yet
+fun span_make(row: int, column: int) span do
+    ret span{ row: row, column: column, to_row: row, to_column: column }
+end
+
+# whether nothing is selected
+# ---
+# ret: whether the span ends where it begins
+fun span.is_empty() bool do
+    ret this.row == this.to_row and this.column == this.to_column
+end
+
+# say what is selected on a row
+# ---
+# row: the row
+# ret: { from, to }, the first column and the one behind the last, or nil when nothing is
+fun span.columns_find(row: int) any do
+    var is_forward: bool = this.row < this.to_row or (this.row == this.to_row and this.column <= this.to_column)
+    var first: any = { row: this.row, column: this.column }
+    var last: any = { row: this.to_row, column: this.to_column }
+    if not is_forward do
+        first = { row: this.to_row, column: this.to_column }
+        last = { row: this.row, column: this.column }
+    end
+    if row < first.row or row > last.row do
+        ret nil
+    end
+
+    var found: any = { from: 0, to: 100000 }
+    if row == first.row do
+        found.from = first.column
+    end
+    if row == last.row do
+        found.to = last.column
+    end
+    ret found
+end
+
+# cut the text between two columns out of a text
+# ---
+# said: the text
+# from: the first column, from 0
+# to:   the column behind the last
+# ret:  { before, inside, after }
+fun text_divide(said: str, from: num, to: num) any do
+    var before: int = 0
+    var inside: int = 0
+    var column: int = 0
+    var at: int = 1
+    for at <= said.len do
+        var size: int = plain.character_size(said, at)
+        if column < from do
+            before = at + size - 1
+        end
+        if column < to do
+            inside = at + size - 1
+        end
+        column = column + terminal.width(said[at..(at + size - 1)])
+        at = at + size
+    end
+    inside = math.max(inside, before) as int
+    ret { before: said[..before], inside: said[(before + 1)..inside], after: said[(inside + 1)..] }
+end
+
+# show what is selected
+# ---
+# rows:  the rows, changed in place
+# first: which row the first of them is
+fun span.paint(rows: []any, first: int) do
+    for i, row in rows do
+        var found: any = this.columns_find(first + i - 1)
+        if found != nil and row is []any do
+            rows[i] = row_paint(row as []any, found.from, found.to)
+        end
+    end
+end
+
+# show that part of a row is selected
+# ---
+# row:  the row
+# from: the first column
+# to:   the column behind the last
+# ret:  the row
+fun row_paint(row: []any, from: num, to: num) []any do
+    var painted: []any = []
+    var column: int = 0
+    for p in row do
+        var one: any = p
+        if p is str do
+            one = look.part(p)
+        end
+        var wide: int = terminal.width(one.text)
+        if one.quiet or column + wide <= from or column >= to do
+            painted.push(one)
+        end
+        or do
+            var cut: any = text_divide(one.text, from - column, to - column)
+            painted.push(look.part_with(one, "text", cut.before))
+            # in the color of text, since an accent may not stand out from the shade
+            painted.push(look.part(cut.inside, "", one.bold, look.color.select))
+            painted.push(look.part_with(one, "text", cut.after))
+        end
+        column = column + wide
+    end
+    ret painted
+end
+
+# read what is selected
+# ---
+# rows: the rows it is on, the first of them its first
+# ret:  the text as it was before it was laid out
+fun span.read(rows: []any) str do
+    var first: int = math.min(this.row, this.to_row) as int
+    var pieces: []str = []
+    for i, row in rows do
+        var found: any = this.columns_find(first + i - 1)
+        if found != nil do
+            var said: str = ""
+            var join: str = nil
+            var column: int = 0
+            var parts: []any = look.row_join([], row)
+            for p in parts do
+                var one: any = p
+                if p is str do
+                    one = look.part(p)
+                end
+                join = join or one.join
+                if not one.quiet do
+                    said = said + text_divide(one.text, found.from - column, found.to - column).inside
+                end
+                column = column + terminal.width(one.text)
+            end
+
+            if i > 1 do
+                pieces.push(join or "\n")
+            end
+            pieces.push(space_drop(said))
+        end
+    end
+    ret text.join(pieces)
+end
+
+# drop the spaces at the end of a text, which only fill a row up
+# ---
+# said: the text
+# ret:  it without them
+fun space_drop(said: str) str do
+    var end_: int = said.len
+    for end_ > 0 and said[end_] == " " do
+        end_ = end_ - 1
+    end
+    ret said[..end_]
+end
+
+# select the word at a place
+# ---
+# row:    the row it is on
+# number: which row that is
+# column: the column
+# ret:    the span, with nothing in it when there is no word
+fun word_find(row: any, number: int, column: int) span do
+    var found: span = span_make(number, column)
+    var from: int = 0
+    var at: int = 0
+    var is_past: bool = false
+    for p in look.row_join([], row) do
+        var one: any = p
+        if p is str do
+            one = look.part(p)
+        end
+        var k: int = 1
+        for k <= (one.text as str).len do
+            var size: int = plain.character_size(one.text, k)
+            var character: str = (one.text as str)[k..(k + size - 1)]
+            if one.quiet or character == " " do
+                is_past = is_past or at >= column
+                if not is_past do
+                    from = at + 1
+                end
+            end
+            or not is_past do
+                found.column = from
+                found.to_column = at + terminal.width(character)
+            end
+            at = at + terminal.width(character)
+            k = k + size
+        end
+    end
+    if found.to_column <= column do
+        ret span_make(number, column)
+    end
+    ret found
+end

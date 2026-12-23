@@ -100,6 +100,7 @@ fun process_spawn_result(got: res[exec.Child, exec.Error], why: *Bytes) opt[exec
 # ---
 # command:  the command
 # cwd:      the folder it runs in
+# from:     the path of a file it reads as its input, or nil for an empty input
 # ms:       how many milliseconds it may run
 # stop:     ends it once this is not 0
 # code:     receives its exit code, or 128 plus the signal that ended it
@@ -107,7 +108,7 @@ fun process_spawn_result(got: res[exec.Child, exec.Error], why: *Bytes) opt[exec
 # listener: called with new output while it runs
 # context:  the listener's first argument
 # ret:      how it ended
-pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code: *i64, out: *Bytes, listener: ProcessListener, context: ptr) ProcessEnd {
+pub fun process_run(command: ProcessCommand, cwd: str, from: str, ms: i64, stop: *i64, code: *i64, out: *Bytes, listener: ProcessListener, context: ptr) ProcessEnd {
     var kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
     if (sel kept.err) {
         bytes_append_str(out, "there is nowhere to keep what it writes");
@@ -115,13 +116,14 @@ pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code
     }
     fin { fs.temp_close_and_remove(?kept.ok); }
 
-    val empty: res[stream.File, io_error.Error] = fs.open(PROCESS_NULL_DEVICE);
-    if (sel empty.err) {
-        bytes_append_str(out, "it could not be given an empty input");
+    if (from == nil) { from = PROCESS_NULL_DEVICE; }
+    val opened: res[stream.File, io_error.Error] = fs.open(from);
+    if (sel opened.err) {
+        bytes_append_str(out, "it could not be given its input");
         ret PROCESS_NOT_STARTED;
     }
 
-    var input: stream.File = empty.ok;
+    var input: stream.File = opened.ok;
     fin { stream.close(?input); }
 
     var options: exec.SpawnOptions = exec.spawn_options();

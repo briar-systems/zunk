@@ -12,4 +12,5 @@
 - A panel at the side of the terminal with settings and help, which extensions can add pages to. Values change in place, and open in a box with an editor for their kind, a color picker among them.
 - A bar with the keys that work now, all of which can be changed.
 - Every color of both themes, the margins and how much is shown are settings.
+- Selecting with the mouse and the keyboard, and copy, cut and paste, in the conversation and wherever text is written. `slab.terminal` has the clipboard for any extension.
 - The mouse, for the terminal and for any extension that draws on it.

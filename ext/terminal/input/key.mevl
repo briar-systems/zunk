@@ -11,10 +11,11 @@ use std.text
 # the key of each name
 var keys: any = session.setting("keys")
 
-# what the bar shows for each place, the most useful first, since what does not fit is left out
+# what the bar shows for each place, the most useful first, since what does not fit is left out.
+# one that needs something is only there when the marked item has that
 var BARS: any = {
     draft: [
-        { does: "send", label: "send" }, { does: "newline", label: "new line" }, { does: "panel", label: "panel" },
+        { does: "send", label: "send" }, { does: "newline", label: "new line" }, { does: "paste", label: "paste" }, { does: "panel", label: "panel" },
         { does: "settings", label: "settings" }, { does: "help", label: "help" },
         { does: "expand", label: "full output" }, { does: "leave", label: "leave" }
     ],
@@ -29,19 +30,19 @@ var BARS: any = {
     ],
     waiting: [{ does: "panel", label: "answer the question" }, { does: "send", label: "send next" }, { does: "stop", label: "stop the turn" }],
     panel: [
-        { key: "enter", label: "open" }, { key: "escape", label: "close" }, { key: "right", shown: "←→", label: "change" },
-        { does: "reset", label: "reset" }, { key: "tab", label: "next page" }, { shown: "letters", label: "search" },
+        { key: "enter", label: "open", needs: "enter" }, { key: "right", shown: "←→", label: "change", needs: "step" },
+        { does: "reset", label: "reset", needs: "reset" }, { key: "escape", label: "close" }, { key: "tab", label: "next page" }, { shown: "letters", label: "search" },
         { key: "down", shown: "↑↓", label: "move" }
     ],
     menu: [
-        { key: "enter", label: "open" }, { key: "escape", label: "back" }, { key: "right", shown: "←→", label: "change" },
-        { does: "reset", label: "reset" }, { shown: "letters", label: "search" }, { key: "down", shown: "↑↓", label: "move" }
+        { key: "enter", label: "open", needs: "enter" }, { key: "right", shown: "←→", label: "change", needs: "step" },
+        { does: "reset", label: "reset", needs: "reset" }, { key: "escape", label: "back" }, { shown: "letters", label: "search" }, { key: "down", shown: "↑↓", label: "move" }
     ],
     list: [
-        { key: "enter", label: "change" }, { key: "escape", label: "back" }, { does: "reset", label: "remove" },
-        { key: "alt+up", shown: "alt+↑↓", label: "move it" }, { key: "down", shown: "↑↓", label: "move" }
+        { key: "enter", label: "change", needs: "enter" }, { does: "reset", label: "remove", needs: "reset" },
+        { key: "alt+up", shown: "alt+↑↓", label: "move it", needs: "reset" }, { key: "escape", label: "back" }, { key: "down", shown: "↑↓", label: "move" }
     ],
-    checks: [{ key: "enter", label: "on or off" }, { key: "down", shown: "↑↓", label: "move" }, { key: "escape", label: "back" }],
+    checks: [{ key: "enter", label: "on or off", needs: "enter" }, { key: "down", shown: "↑↓", label: "move" }, { key: "escape", label: "back" }],
     options: [{ key: "enter", label: "pick" }, { key: "escape", label: "back" }, { key: "down", shown: "↑↓", label: "move" }, { shown: "letters", label: "search" }],
     line: [{ key: "enter", label: "keep" }, { key: "escape", label: "back" }],
     number: [{ key: "enter", label: "keep" }, { key: "up", shown: "↑↓", label: "more or less" }, { key: "escape", label: "back" }],
@@ -49,7 +50,12 @@ var BARS: any = {
     press: [{ shown: "any key", label: "take it" }, { key: "escape", label: "back" }],
     palette: [
         { key: "enter", label: "keep" }, { key: "escape", label: "back" }, { key: "right", shown: "↑↓←→", label: "pick" },
-        { key: "tab", label: "field or slider" }, { shown: "0-9 a-f", label: "write it" }
+        { key: "tab", label: "slider" }, { shown: "0-9 a-f", label: "write" }
+    ],
+    selected: [{ does: "copy", label: "copy" }, { key: "escape", label: "drop the selection" }],
+    written: [
+        { does: "copy", label: "copy" }, { does: "cut", label: "cut" }, { does: "paste", label: "paste over it" },
+        { key: "backspace", shown: "backspace", label: "delete" }, { key: "right", shown: "shift+←→", label: "select more" }
     ],
     view: [{ key: "down", shown: "↑↓", label: "scroll" }, { key: "escape", label: "back" }]
 }
@@ -132,12 +138,25 @@ end
 # ---
 # place:   where the keyboard is, a name in BARS
 # columns: how wide the bar is
+# able:    what can be done with the marked item, as menu.able_find says it, or nil
 # press:   what a click on a key calls, with the key's event
 # ret:     the row
-fun bar_lay(place: str, columns: int, press: fun(any)) []any do
+fun bar_lay(place: str, columns: int, able: any, press: fun(any)) []any do
     var row: []any = [look.margin]
     var used: int = look.margin.len
     for one in BARS[place] as []any do
+        # enter is called what it does with the item
+        var label: str = one.label
+        if one.needs != nil and able != nil do
+            var can: any = able[one.needs]
+            if can == false or can == "" do
+                cnt
+            end
+            if can is str do
+                label = can
+            end
+        end
+
         var name: str = one.key or keys[one.does] or ""
         var act: any = nil
         if name != "" do
@@ -146,7 +165,7 @@ fun bar_lay(place: str, columns: int, press: fun(any)) []any do
             end
         end
 
-        var parts: []any = look.row_act([look.part(one.shown or key_show(name), "", true), look.dim(" " + one.label)], act)
+        var parts: []any = look.row_act([look.part(one.shown or key_show(name), "", true), look.dim(" " + label)], act)
         var wide: int = look.row_width(parts)
         if used + wide + look.margin.len > columns do
             brk
