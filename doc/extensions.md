@@ -119,6 +119,7 @@ Grants are everything the extension may do outside slab:
 | `env` | names of environment variables |
 | `terminal` | `the screen` |
 | `setting` | names of extensions whose settings it may see and change, and with them their grants |
+| `extension` | names of extensions it may see, switch, approve and remove, `*` being needed to add one |
 
 `*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
@@ -128,8 +129,9 @@ Grants are everything the extension may do outside slab:
 |---|---|
 | `slab.role` | providing and calling roles |
 | `slab.journal` | reading, appending and listening to entries |
-| `slab.session` | its own settings, the project folder, sleeping, leaving |
+| `slab.session` | its own settings, the project folder, sleeping, leaving, and keeping something over a reopen |
 | `slab.setting` | the settings of every extension, to show and change |
+| `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled |
 | `slab.process` | programs and shell commands |
 | `slab.http` | requests, streams and server sent events |
@@ -173,9 +175,11 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files }` |
 | `note` | `{ text }`, for the person |
-| `panel` | `{ name, items }`, what a page of the panel shows, told and not stored |
+| `panel` | `{ name, items, mark }`, what a page of the panel shows, and the id of the item to go to, if any, told and not stored |
 | `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |
 | `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
+| `extension` | what `slab.extension.look` found, told by slab and not stored |
+| `reopen` | nothing. slab is about to open the session again, so keep what is not in the journal. told and not stored |
 | `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab |
 | `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
 
@@ -203,7 +207,7 @@ end
 role.provide("panel.bell", page_tell, { title: "bell" })
 ```
 
-It is sent `{}` when the page opens, `{ id, value }` when a person changes an item, `{ id, reset: true }` when they put one back that said `is_changed`, and `{ id }` for an action. It tells its items after that, and at any other time they change. The screen does not wait for it.
+It is sent `{}` when the page opens, `{ id, value }` when a person changes an item, `{ id, reset: true }` when they put one back that said `is_changed`, `{ id }` for an action, and `{ id, open: true }` when they open a view that said `is_loaded = false`. It tells its items after that, and at any other time they change. The screen does not wait for it.
 
 An item has an `id` nothing else on the page has, a `label` and an `about`, and one of these kinds:
 
@@ -211,16 +215,20 @@ An item has an `id` nothing else on the page has, a `label` and an `about`, and 
 |---|---|
 | `title` | a heading over what follows |
 | `fact` | something to know, its `value` |
-| `view` | a long text to read, its `value`, opened on its own. `sum` is what its row says of it |
+| `view` | a long text to read, its `value`, opened on its own. with `is_loaded: false` the value can follow once it is opened |
 | `action` | something to do. `confirm` is asked before it is done |
 | `menu` | more `items`, opened on their own, with a `value` to sum them up |
 | `setting` | a setting of any extension, in the place you want it. `setting` names it, as `"bell.volume"`, and `at` leads to a value inside of a table, as `["night", "volume"]`, with `base` for what counts until it is set |
 | any kind a setting can have | a `value` to change, with all a setting says about its values |
 
-`note` says more about the value, and `is_fixed` keeps it from being changed.
+`note` says more about the value, `sum` is what the row says in the place of it, and `is_fixed` keeps it from being changed.
 
 ## Replacing a carried one
 
-`slab eject loop my/loop` copies the loop out and prints what to put in slab.toml. To add to one and not replace it, provide its role and call it, as [example/atomic](../example/atomic/main.mevl) does.
+"copy out" on the extensions page puts a copy into slab's `ext` folder in your config folder and runs that from then on. `slab eject loop my/loop` copies the loop to a folder you choose and prints what to put in slab.toml. To add to one and not replace it, provide its role and call it, as [example/atomic](../example/atomic/main.mevl) does.
 
-`undo = false` under `[ext]` leaves one out.
+`undo = false` under `[ext]` leaves one out, and `clock = { path = "./clock", on = false }` keeps the folder of one that is off.
+
+## Sharing one
+
+Put the folder into a git repository. Anyone can add it on the extensions page by the repository's address, with `#folder` at its end when it is not at the top, as `https://example.com/me/tools#clock`. slab clones it with `git`, shows what it asks for, and remembers where it is from, so "look for changes" gets it again later. A new version has to be approved like the first.

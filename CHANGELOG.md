@@ -5,12 +5,15 @@
 ### Added
 
 - The core: a journal, grants, roles and extensions in their own vms.
-- Nine carried extensions: loop, context, openai, files, shell, approve, check, undo and terminal.
+- Ten carried extensions: loop, context, openai, files, shell, approve, check, undo, extensions and terminal.
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
 - A panel at the side of the terminal with settings and help, which extensions can add pages to. Values change in place, and open in a box with an editor for their kind, a color picker among them.
 - A page with what the model is told: the system prompt as sent, the instruction files that were looked for, and the tools. The prompt is a template, can differ per model, and each tool can be turned off or described differently.
+- A page with every extension: its state, what it may do, the roles it answers, its settings and its files. One is added from a folder or a git repository, approved, turned on and off, copied out, removed, and chosen for a role, without leaving the conversation. `slab.extension` is the same for any extension.
+- An extension that cannot run no longer keeps slab from starting on the terminal. No tool runs until it is put right.
+- `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
 - A grant can take its scopes from a setting that is a list, and `~` is the home folder.
 - A bar with the keys that work now, all of which can be changed.

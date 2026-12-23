@@ -1,0 +1,249 @@
+# native functions of slab.extension, which extension.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.core.core.CORE_NO_STORE;
+use slab.core.core.ExtensionApproval;
+use slab.core.core.ExtensionChange;
+use slab.core.core.ExtensionHost;
+use slab.core.core.ExtensionSwitch;
+use slab.core.core.core_change_extension;
+use slab.core.core.core_reopen;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_EXTENSION;
+use slab.core.grant.grant_list_allows;
+use slab.core.role.role.RoleChoice;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("extension.mevl")]
+pub val EXTENSION_API_DECLARATIONS: [_]u8;
+
+# what a call that is not about one extension needs a grant for
+val EXTENSION_ANY: str = "*";
+
+# whether a call may go on: it has the grant, and there is a store that knows extensions
+# ---
+# call: the native call, which fails when it may not
+# name: the extension it is about, or EXTENSION_ANY
+# ret:  whether it may
+fun extension_api_may(call: *vm.Call, name: str) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (!call_is_granted(call, GRANT_EXTENSION, name)) { ret false; }
+    if (host.core.store.context != nil)                { ret true; }
+    vm.fail(call, CORE_NO_STORE);
+    ret false;
+}
+
+# slab.extension.list
+# ---
+# call: the native call
+# ret:  the extensions the grant covers
+fun extension_api_list(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var all:  Bytes          = vector_make[u8]();
+    var out:  Bytes          = vector_make[u8]();
+    var why:  Bytes          = vector_make[u8]();
+    fin {
+        vector_drop[u8](?all);
+        vector_drop[u8](?out);
+    }
+    if (host.core.store.extension_list == nil) {
+        bytes_append_str(?why, CORE_NO_STORE);
+        ret call_fail(call, ?why);
+    }
+    if (!host.core.store.extension_list(host.core.store.context, host.core, ?all, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(all.data, all.len, ?doc)) { ret vm.fail(call, "the list cannot be read"); }
+    fin { json_doc_drop(?doc); }
+
+    # one it may do nothing with is left out, which is no refusal to journal
+    json_write_open(?out, '[');
+    var i: usize = 0;
+    for (i < json_value_count(json_doc_root(?doc))) {
+        val one:  *JsonValue = json_value_at(json_doc_root(?doc), i);
+        val name: str        = json_value_copy_text(json_value_get(one, "name"));
+        i = i + 1;
+
+        mutex.lock(?host.instance.guard);
+        val is_allowed: bool = grant_list_allows(?host.instance.about.grants, GRANT_EXTENSION, name);
+        mutex.unlock(?host.instance.guard);
+        text_drop(name);
+        if (is_allowed) { json_write_value(?out, one); }
+    }
+    json_write_close(?out, ']');
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.extension.files
+# ---
+# call: the native call
+# ret:  the extension's files
+fun extension_api_files(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val name: str            = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    var needed: str = name;
+    if (name[0] == 0)                     { needed = EXTENSION_ANY; }
+    if (!extension_api_may(call, needed)) { ret vm.NIL; }
+
+    var out: Bytes = vector_make[u8]();
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    if (!host.core.store.extension_files(host.core.store.context, name, ?out, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.extension.look
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_look(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val from: str            = call_copy_text(call, 0);
+    fin { text_drop(from); }
+    if (!extension_api_may(call, EXTENSION_ANY)) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!host.core.store.extension_look(host.core.store.context, host.core, from, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# make a change
+# ---
+# call:   the native call, which fails when it cannot be made
+# name:   the extension it is about, or EXTENSION_ANY
+# change: the change
+# ret:    nil
+fun extension_api_change(call: *vm.Call, name: str, change: ExtensionChange) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (!extension_api_may(call, name)) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!core_change_extension(host.core, change, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.extension.add
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_add(call: *vm.Call) vm.Value {
+    val hash: str = call_copy_text(call, 0);
+    fin { text_drop(hash); }
+    ret extension_api_change(call, EXTENSION_ANY, ExtensionChange.add{hash});
+}
+
+# slab.extension.switch
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_switch(call: *vm.Call) vm.Value {
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    ret extension_api_change(call, name, ExtensionChange.switch{ExtensionSwitch{name: name, is_on: vm.arg_bool(call, 1)}});
+}
+
+# slab.extension.approve
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_approve(call: *vm.Call) vm.Value {
+    val name: str = call_copy_text(call, 0);
+    val hash: str = call_copy_text(call, 1);
+    fin {
+        text_drop(name);
+        text_drop(hash);
+    }
+    ret extension_api_change(call, name, ExtensionChange.approve{ExtensionApproval{name: name, hash: hash}});
+}
+
+# slab.extension.remove
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_remove(call: *vm.Call) vm.Value {
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    ret extension_api_change(call, name, ExtensionChange.remove{name});
+}
+
+# slab.extension.copy
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_copy(call: *vm.Call) vm.Value {
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    ret extension_api_change(call, name, ExtensionChange.copy{name});
+}
+
+# slab.extension.choose
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_choose(call: *vm.Call) vm.Value {
+    val role: str = call_copy_text(call, 0);
+    var name: str = nil;
+    if (call.count > 1 && !vm.is_nil(vm.arg(call, 1))) { name = call_copy_text(call, 1); }
+    fin {
+        text_drop(role);
+        text_drop(name);
+    }
+    ret extension_api_change(call, EXTENSION_ANY, ExtensionChange.choose{RoleChoice{role: role, name: name}});
+}
+
+# slab.extension.apply
+# ---
+# call: the native call
+# ret:  nil
+fun extension_api_apply(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (extension_api_may(call, EXTENSION_ANY)) { core_reopen(host.core); }
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun extension_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.extension.list", extension_api_list);
+    vm.native(program, "slab.extension.files", extension_api_files);
+    vm.native(program, "slab.extension.look", extension_api_look);
+    vm.native(program, "slab.extension.add", extension_api_add);
+    vm.native(program, "slab.extension.switch", extension_api_switch);
+    vm.native(program, "slab.extension.approve", extension_api_approve);
+    vm.native(program, "slab.extension.remove", extension_api_remove);
+    vm.native(program, "slab.extension.copy", extension_api_copy);
+    vm.native(program, "slab.extension.choose", extension_api_choose);
+    vm.native(program, "slab.extension.apply", extension_api_apply);
+}

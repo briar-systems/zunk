@@ -1,32 +1,39 @@
-# keeping settings the person changes while slab runs, in the slab.toml they belong to
+# keeping what a person changes while slab runs, in the slab.toml it belongs to
 #
 # a setting the project's file sets is changed there, and any other in the person's own file.
-# a change counts more than the command line, which only spoke for the start.
+# a change counts more than the command line, which only spoke for the start. which extensions
+# there are is kept the same way, and counts once slab is opened again.
 
-use slab.core.core.SettingStore;
-use slab.core.ext.approval.approval_add;
+use slab.core.core.Core;
+use slab.core.core.ExtensionChange;
+use slab.core.core.Store;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_open;
 use slab.core.ext.setting.SETTING_FROM_PERSON;
-use slab.core.ext.setting.SETTING_FROM_PROJECT;
 use slab.core.ext.setting.Setting;
 use slab.core.ext.setting.SettingOrigin;
 use slab.core.ext.setting.setting_list_find;
-use slab.core.journal.blob.blob_hash;
-use slab.project.config.Config;
-use slab.project.config.ConfigSources;
-use slab.project.config.config_drop;
-use slab.project.config.config_find_extension;
-use slab.project.config.config_is_approved;
-use slab.project.config.config_make;
-use slab.project.config.config_read_sources;
-use slab.project.config.config_read_text;
-use slab.project.config.config_sources_drop;
-use slab.project.edit.edit_remove_setting;
-use slab.project.edit.edit_set_setting;
+use slab.project.config.change.change_write;
+use slab.project.config.config.Config;
+use slab.project.config.config.ConfigSources;
+use slab.project.config.config.config_drop;
+use slab.project.config.config.config_find_extension;
+use slab.project.config.config.config_read_sources;
+use slab.project.config.config.config_sources_drop;
+use slab.project.ext.describe.extension_open_files;
+use slab.project.ext.describe.extension_read_config;
+use slab.project.ext.describe.extension_write_list;
+use slab.project.ext.describe.extension_write_texts;
+use slab.project.ext.fetch.Fetch;
+use slab.project.ext.fetch.fetch_drop;
+use slab.project.ext.fetch.fetch_make;
+use slab.project.ext.fetch.fetch_start;
+use slab.project.ext.manage.manage_change;
+use slab.project.ext.manage.manage_folder;
 use slab.util.memory.Bytes;
-use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
-use slab.util.memory.memory_allocator;
 use slab.util.memory.object_drop;
 use slab.util.memory.object_make;
 use slab.util.memory.text_copy;
@@ -34,54 +41,150 @@ use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_remove;
-use slab.util.path.path_follow_links;
-use std.collections.vector.Vector;
-use fs: std.filesystem;
+use std.sync.atomic;
+use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.error.err;
-use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
-use std.types.string.str_equals;
+
+# what a store works with
+# ---
+# sources: where the config is from
+# fetch:   the extension that was looked at last
+rec StoreContext {
+    sources: ConfigSources;
+    fetch:   Fetch;
+}
 
 # make a store over the files of a config
 # ---
 # sources: where the config is from, owned by the store from here
 # ret:     the store
-pub fun store_make(sources: ConfigSources) SettingStore {
-    val kept: *ConfigSources = object_make[ConfigSources]();
-    @kept = sources;
-    ret SettingStore{context: kept, change: store_change, drop: store_drop};
+pub fun store_make(sources: ConfigSources) Store {
+    val kept: *StoreContext = object_make[StoreContext]();
+    kept.sources = sources;
+    kept.fetch   = fetch_make();
+    ret Store{
+        context:          kept,
+        setting_change:   store_change_setting,
+        extension_list:   store_list_extensions,
+        extension_files:  store_write_files,
+        extension_look:   store_look,
+        extension_change: store_change_extension,
+        drop:             store_drop
+    };
 }
 
 # release a store
 # ---
-# context: its ConfigSources
+# context: its StoreContext
 fun store_drop(context: ptr) {
-    val sources: *ConfigSources = context;
-    config_sources_drop(sources);
-    object_drop[ConfigSources](sources);
+    val kept: *StoreContext = context;
+    fetch_drop(?kept.fetch);
+    config_sources_drop(?kept.sources);
+    object_drop[StoreContext](kept);
 }
 
-# keep a setting's new value, or forget the one that is kept, for SettingStore.change
+# write every extension there is, for Store.extension_list
 # ---
-# context:   the ConfigSources
+# context: the StoreContext
+# core:    the core, which knows what runs
+# out:     receives the json array, appended
+# why:     receives the reason on failure, appended
+# ret:     whether the config can be read
+fun store_list_extensions(context: ptr, core: *Core, out: *Bytes, why: *Bytes) bool {
+    val kept:   *StoreContext = context;
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!extension_read_config(?kept.sources, true, ?config, why)) { ret false; }
+    extension_write_list(core, ?config, out);
+    ret true;
+}
+
+# write what is in an extension's files, for Store.extension_files
+# ---
+# context: the StoreContext
+# name:    the extension, or "" for the one that was looked at last
+# out:     receives the json array, appended
+# why:     receives the reason on failure, appended
+# ret:     whether there are any
+fun store_write_files(context: ptr, name: str, out: *Bytes, why: *Bytes) bool {
+    val kept:  *StoreContext = context;
+    var files: Bundle;
+    if (name[0] == 0) {
+        if (atomic.load(?kept.fetch.busy) != 0) {
+            bytes_append_str(why, "slab still looks at it");
+            ret false;
+        }
+        mutex.lock(?kept.fetch.lock);
+        fin { mutex.unlock(?kept.fetch.lock); }
+        if (kept.fetch.dir == nil) {
+            bytes_append_str(why, "no extension was looked at");
+            ret false;
+        }
+        if (!bundle_open(kept.fetch.dir, ?files, why)) { ret false; }
+    }
+    or {
+        var config: Config;
+        fin { config_drop(?config); }
+        if (!extension_read_config(?kept.sources, true, ?config, why))                { ret false; }
+        if (!extension_open_files(config_find_extension(?config, name), ?files, why)) { ret false; }
+    }
+
+    extension_write_texts(?files, out);
+    bundle_drop(?files);
+    ret true;
+}
+
+# look at an extension that is not here yet, for Store.extension_look
+# ---
+# context: the StoreContext
+# core:    the core, which is told what was found
+# from:    a folder or the address of a git repository
+# why:     receives the reason on failure, appended
+# ret:     whether it looks now
+fun store_look(context: ptr, core: *Core, from: str, why: *Bytes) bool {
+    val kept: *StoreContext = context;
+    val base: str           = manage_folder(?kept.sources);
+    if (base == nil) {
+        bytes_append_str(why, "this host has no folder for settings");
+        ret false;
+    }
+    fin { text_drop(base); }
+    ret fetch_start(?kept.fetch, core, from, base, why);
+}
+
+# change which extensions run, for Store.extension_change
+# ---
+# context: the StoreContext
+# change:  the change
+# why:     receives the reason on failure, appended
+# ret:     whether it was made
+fun store_change_extension(context: ptr, change: ExtensionChange, why: *Bytes) bool {
+    val kept: *StoreContext = context;
+    ret manage_change(?kept.sources, ?kept.fetch, change, why);
+}
+
+# keep a setting's new value, or forget the one that is kept, for Store.setting_change
+# ---
+# context:   the StoreContext
 # extension: the extension it belongs to
 # name:      the setting's name
 # json:      the value as json text, or nil to forget it
 # applies:   receives the value that counts from now on, its json nil for the default
 # why:       receives the reason on failure, appended
 # ret:       whether it was kept
-fun store_change(context: ptr, extension: str, name: str, json: str, applies: *Setting, why: *Bytes) bool {
-    val sources: *ConfigSources = context;
+fun store_change_setting(context: ptr, extension: str, name: str, json: str, applies: *Setting, why: *Bytes) bool {
+    val kept:    *StoreContext  = context;
+    val sources: *ConfigSources = ?kept.sources;
     store_forget_run(sources, extension, name);
 
     # the file that sets it now is the one to change
     var origin: SettingOrigin = SETTING_FROM_PERSON;
     var is_set: bool          = false;
-    if (!store_find(sources, extension, name, applies, why)) { ret false; }
+    if (!store_find_setting(sources, extension, name, applies, why)) { ret false; }
     if (applies.json != nil) {
         is_set = true;
         origin = applies.origin;
@@ -90,8 +193,12 @@ fun store_change(context: ptr, extension: str, name: str, json: str, applies: *S
     }
     if (json == nil && !is_set) { ret true; }
 
-    if (!store_edit(sources, origin, extension, name, json, why)) { ret false; }
-    ret store_find(sources, extension, name, applies, why);
+    var heading: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?heading); }
+    bytes_append_str(?heading, "setting.");
+    bytes_append_str(?heading, extension);
+    if (!change_write(sources, origin, bytes_str(?heading), name, json, why)) { ret false; }
+    ret store_find_setting(sources, extension, name, applies, why);
 }
 
 # forget what the command line said about a setting
@@ -112,11 +219,8 @@ fun store_forget_run(sources: *ConfigSources, extension: str, name: str) {
         val said: str   = sources.run.data[i];
         var n:    usize = 0;
         for (n < start.len && said[n] == start.data[n]) { n = n + 1; }
-        if (n == start.len) {
-            text_drop(said);
-            vector_remove[str](?sources.run, i, 1);
-        }
-        or { i = i + 1; }
+        if (n == start.len) { vector_remove[str](sources.run, i, 1); }
+        or                  { i = i + 1; }
     }
 }
 
@@ -128,7 +232,7 @@ fun store_forget_run(sources: *ConfigSources, extension: str, name: str) {
 # out:       receives its value and origin, the json nil when nothing is said about it
 # why:       receives the reason on failure, appended
 # ret:       whether the config can be read
-fun store_find(sources: *ConfigSources, extension: str, name: str, out: *Setting, why: *Bytes) bool {
+fun store_find_setting(sources: *ConfigSources, extension: str, name: str, out: *Setting, why: *Bytes) bool {
     @out = Setting{};
     var config: Config;
     fin { config_drop(?config); }
@@ -137,85 +241,4 @@ fun store_find(sources: *ConfigSources, extension: str, name: str, out: *Setting
     val had: *Setting = setting_list_find(?config_find_extension(?config, extension).settings, name);
     if (had != nil) { @out = Setting{json: text_copy(had.json), origin: had.origin}; }
     ret true;
-}
-
-# change a setting in a file
-# ---
-# sources:   where the config is from
-# origin:    whose file to change
-# extension: the extension it belongs to
-# name:      the setting's name
-# json:      the value as json text, or nil to remove it
-# why:       receives the reason on failure, appended
-# ret:       whether the file says it now
-fun store_edit(sources: *ConfigSources, origin: SettingOrigin, extension: str, name: str, json: str, why: *Bytes) bool {
-    var file: str = sources.person;
-    if (origin == SETTING_FROM_PROJECT) { file = sources.project; }
-    if (file == nil) {
-        bytes_append_str(why, "this host has no folder for settings");
-        ret false;
-    }
-
-    var text: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?text); }
-    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
-    if (sel got.ok) {
-        bytes_append(?text, got.ok.data, got.ok.len);
-        vector_drop[u8](?got.ok);
-    }
-    val was_approved: bool = config_is_approved(?text);
-
-    var is_said: bool = true;
-    if (json == nil) { edit_remove_setting(?text, extension, name); }
-    or               { is_said = edit_set_setting(?text, extension, name, json); }
-
-    # a file written in a way the edit does not know is left alone
-    if (!is_said || !store_says(?text, file, origin, extension, name, json)) {
-        bytes_append_str(why, "slab cannot change this in ");
-        bytes_append_str(why, file);
-        bytes_append_str(why, " by itself. change it there");
-        ret false;
-    }
-
-    # a file that is a link stays one
-    val at: str = path_follow_links(file);
-    fin { text_drop(at); }
-    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, at, text.data, text.len, 0o644, 0o700);
-    if (sel wrote.err) {
-        bytes_append_str(why, file);
-        bytes_append_str(why, " cannot be written to");
-        ret false;
-    }
-
-    # the person made this change, so a file they had approved stays approved
-    if (origin == SETTING_FROM_PROJECT && was_approved) {
-        var hash: Bytes = vector_make[u8]();
-        blob_hash(text.data, text.len, ?hash);
-        approval_add(bytes_str(?hash), file);
-        vector_drop[u8](?hash);
-    }
-    ret true;
-}
-
-# whether the text of a file is valid and gives a setting a value
-# ---
-# text:      the text
-# file:      the file's path
-# origin:    whose file it is
-# extension: the extension the setting belongs to
-# name:      the setting's name
-# json:      the value as json text, or nil for none
-# ret:       whether it does
-fun store_says(text: *Bytes, file: str, origin: SettingOrigin, extension: str, name: str, json: str) bool {
-    var why:    Bytes  = vector_make[u8]();
-    var config: Config = config_make();
-    fin {
-        vector_drop[u8](?why);
-        config_drop(?config);
-    }
-    if (!config_read_text(?config, text, file, origin, ?why)) { ret false; }
-
-    val had: *Setting = setting_list_find(?config_find_extension(?config, extension).settings, name);
-    if (had == nil || json == nil) { ret had == nil && json == nil; }
-    ret str_equals(had.json, json);
 }

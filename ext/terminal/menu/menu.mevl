@@ -4,15 +4,15 @@
 # an item is a value as value.mevl has it, or one of
 #
 #     title    what the items below it are about: label, about
-#     fact     something to know: label, value
+#     fact     something to know: label, value, fg for its color
 #     action   something to do: label, about, act, and confirm, asked before it is done
-#     view     a text to read, opened on its own: label, about, value, and sum, what its row says
-#              of it
+#     view     a text to read, opened on its own: label, about, value
 #     menu     more items, opened on their own: label, about, value, items
 #
-# besides { id, label, about, value } an item can have note, more about its value, is_changed
-# when somebody chose it, apply(wanted) and reset() to change it, and offer, the setting whose
-# choice role knows its values.
+# besides { id, label, about, value } an item can have note, more about its value, sum, what its
+# row says in the place of it, is_changed when somebody chose it, is_own when they made it, so
+# reset takes it away, apply(wanted) and reset() to
+# change it, and offer, the setting whose choice role knows its values.
 
 use draw.look
 use draw.plain
@@ -257,7 +257,7 @@ fun menu.restore() do
     if one == nil or one.reset == nil do
         ret
     end
-    if RESET_ASKED[one.kind] and not one.is_entry and this.asked != "reset" do
+    if (RESET_ASKED[one.kind] or one.is_own) and not one.is_entry and this.asked != "reset" do
         this.asked = "reset"
         ret
     end
@@ -266,12 +266,12 @@ end
 
 # say what the keys do with the marked item
 # ---
-# ret: { enter, step, reset }: what enter is called, "" when it does nothing, and whether the
-#      other two do something
+# ret: { enter, step, reset, move }: what enter and reset are called, "" when they do nothing, and
+#      whether the other two do something
 fun menu.able_find() any do
     var one: any = this.find()
     if one == nil do
-        ret { enter: "", step: false, reset: false }
+        ret { enter: "", step: false, reset: "", move: false }
     end
     var enter: str = "open"
     if one.kind == "action" do
@@ -283,7 +283,14 @@ fun menu.able_find() any do
             enter = "turn off"
         end
     end
-    ret { enter: enter, step: one.apply != nil and STEPPED[one.kind] == true, reset: one.reset != nil }
+    var reset: str = ""
+    if one.reset != nil do
+        reset = "reset"
+        if one.is_entry or one.is_own do
+            reset = "remove"
+        end
+    end
+    ret { enter: enter, step: one.apply != nil and STEPPED[one.kind] == true, reset: reset, move: one.is_entry == true }
 end
 
 # take a key
@@ -402,7 +409,11 @@ end
 # said:    the text
 # columns: how wide the menu is
 # shade:   its shade
-fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str) do
+# fg:      the color of the text, "" for that of what matters less
+fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str, fg: str) do
+    if fg == "" do
+        fg = look.color.muted
+    end
     var wide: int = 0
     if label != "" do
         wide = math.max(terminal.width(label) + 2, LABEL_COLUMNS) as int
@@ -412,7 +423,7 @@ fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str) do
         if i > 1 do
             label = text.repeat(" ", wide)
         end
-        row_add(rows, [look.part(label), look.dim(line)], columns, shade)
+        row_add(rows, [look.part(label), look.part(line, fg)], columns, shade)
     end
 end
 
@@ -433,8 +444,8 @@ fun menu.value_lay(one: any, columns: int, is_marked: bool) []any do
     or one.kind == "menu" and one.value != nil do
         said = "{one.value}"
     end
-    or one.kind == "view" do
-        said = one.sum or ""
+    if one.sum != nil do
+        said = one.sum
     end
 
     # what somebody chose stands out from what came with slab
@@ -504,7 +515,7 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
         ret
     end
     if one.kind == "fact" do
-        pair_lay(rows, one.label or "", "{one.value}", columns, shade)
+        pair_lay(rows, one.label or "", "{one.value}", columns, shade, look.color[one.fg or ""] or "")
         ret
     end
 
@@ -526,8 +537,12 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
 
     # values keep to the right, so a long one does not look like the text beside a title
     var label: str = plain.line_cut(one.label, room)
-    var left: int = math.max(room - math.max(terminal.width(label) + 3, LABEL_COLUMNS), 6) as int
-    row_add(rows, look.row_split([look.part(label, "", is_marked)], this.value_lay(one, left, is_marked), room), columns, shade, act)
+    var name: []any = [look.part(label, "", is_marked)]
+    if one.is_changed do
+        name.push(look.part(" •", look.color.accent))
+    end
+    var left: int = math.max(room - math.max(look.row_width(name) + 3, LABEL_COLUMNS), 6) as int
+    row_add(rows, look.row_split(name, this.value_lay(one, left, is_marked), room), columns, shade, act)
     if not is_marked do
         ret
     end
@@ -545,10 +560,14 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
         text_add(rows, one.note, columns, shade, act)
     end
     if this.asked == "reset" do
-        text_add(rows, "this puts back all of it. {key.key_show(key.keys.reset)} again does it", columns, shade, act, look.color.warn)
+        var said: str = "puts back the default"
+        if one.is_own do
+            said = "removes {one.label}"
+        end
+        text_add(rows, "{key.key_show(key.keys.reset)} again {said}", columns, shade, act, look.color.warn)
     end
     if this.asked == "enter" do
-        text_add(rows, one.confirm + " enter does it", columns, shade, act, look.color.warn)
+        text_add(rows, "{one.confirm} enter again to {one.label}.", columns, shade, act, look.color.warn)
     end
     if this.problem != "" do
         text_add(rows, this.problem, columns, shade, nil, look.color.bad)

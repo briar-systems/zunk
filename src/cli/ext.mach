@@ -3,32 +3,24 @@
 use slab.cli.options.CliOptions;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
-use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
-use slab.core.ext.bundle.BundleFile;
 use slab.core.ext.bundle.bundle_drop;
-use slab.core.ext.bundle.bundle_find;
 use slab.core.ext.bundle.bundle_hash;
 use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
-use slab.core.ext.manifest.manifest_read;
-use slab.core.ext.manifest.manifest_resolve_grants;
-use slab.core.ext.setting.setting_list_set;
 use slab.core.grant.Grant;
 use slab.core.journal.blob.blob_hash;
 use slab.project.assembly.assembly_find_sources;
-use slab.project.assembly.assembly_open_bundle;
-use slab.project.builtin.BUILTIN_COUNT;
-use slab.project.builtin.BUILTIN_NAMES;
-use slab.project.builtin.builtin_exists;
-use slab.project.builtin.builtin_open;
-use slab.project.config.Config;
-use slab.project.config.ConfigSources;
-use slab.project.config.ExtensionConfig;
-use slab.project.config.config_drop;
-use slab.project.config.config_find_extension;
-use slab.project.config.config_read_sources;
-use slab.project.config.config_sources_drop;
+use slab.project.config.config.Config;
+use slab.project.config.config.ConfigSources;
+use slab.project.config.config.ExtensionConfig;
+use slab.project.config.config.config_drop;
+use slab.project.config.config.config_sources_drop;
+use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.describe.extension_open_files;
+use slab.project.ext.describe.extension_read_config;
+use slab.project.ext.describe.extension_read_manifest;
+use slab.project.ext.manage.manage_copy_files;
 use slab.project.workspace.WORKSPACE_CONFIG_NAME;
 use slab.project.workspace.Workspace;
 use slab.project.workspace.workspace_drop;
@@ -51,7 +43,6 @@ use std.print;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -75,13 +66,7 @@ fun ext_fail(why: *Bytes) i64 {
 fun ext_config_find(options: *CliOptions, workspace: *Workspace, config: *Config, why: *Bytes) bool {
     var sources: ConfigSources = assembly_find_sources(workspace, ?options.slab);
     fin { config_sources_drop(?sources); }
-    if (!config_read_sources(config, ?sources, false, why)) { ret false; }
-    var i: usize = 0;
-    for (i < BUILTIN_COUNT) {
-        config_find_extension(config, BUILTIN_NAMES[i]);
-        i = i + 1;
-    }
-    ret true;
+    ret extension_read_config(?sources, false, config, why);
 }
 
 # describe an extension and everything it may do, for a person to read
@@ -93,18 +78,9 @@ fun ext_config_find(options: *CliOptions, workspace: *Workspace, config: *Config
 # why:       receives what is wrong with its manifest
 # ret:       whether its manifest is valid
 fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
-    val file:     *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
     var manifest: Manifest;
     fin { manifest_drop(?manifest); }
-    if (!manifest_read(file.text, file.len, ?manifest, why)) { ret false; }
-
-    # with its settings applied, so the scopes shown are the ones that will count
-    var i: usize = 0;
-    for (i < extension.settings.len) {
-        setting_list_set(?manifest.settings, extension.settings.data[i].name, extension.settings.data[i].json, extension.settings.data[i].origin);
-        i = i + 1;
-    }
-    manifest_resolve_grants(?manifest, root);
+    if (!extension_read_manifest(files, extension, root, ?manifest, why)) { ret false; }
 
     bytes_append_str(out, manifest.name);
     bytes_append_byte(out, ' ');
@@ -119,7 +95,7 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
         bytes_append_byte(out, '\n');
     }
 
-    i = 0;
+    var i: usize = 0;
     for (i < manifest.grants.len) {
         val grant: *Grant = ?manifest.grants.data[i];
         i = i + 1;
@@ -174,7 +150,7 @@ pub fun ext_list_main(options: *CliOptions) i64 {
         # one that cannot run is listed with the reason
         var files: Bundle;
         why.len = 0;
-        if (assembly_open_bundle(extension, ?files, false, ?why)) {
+        if (extension_open_files(extension, ?files, ?why)) {
             ext_describe(?files, extension, workspace.root, ?out, ?why);
             bundle_drop(?files);
         }
@@ -251,7 +227,7 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
 
         var files: Bundle;
         why.len = 0;
-        if (!assembly_open_bundle(extension, ?files, false, ?why)) { ret ext_fail(?why); }
+        if (!extension_open_files(extension, ?files, ?why)) { ret ext_fail(?why); }
         fin { bundle_drop(?files); }
 
         var h: Bytes = vector_make[u8]();
@@ -298,32 +274,11 @@ pub fun ext_eject_main(options: *CliOptions) i64 {
 
     val dir: str = path_resolve(options.slab.dir, to);
     fin { text_drop(dir); }
-    val had: res[bool, io_error.Error] = fs.exists(dir);
-    if (sel had.ok && had.ok) {
-        print.eprintlnf("slab: {} is there already", dir);
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    if (!manage_copy_files(name, dir, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
         ret 1;
-    }
-
-    var files: Bundle = builtin_open(name);
-    fin { bundle_drop(?files); }
-    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, dir, 0o755);
-    if (sel made.err) {
-        print.eprintlnf("slab: {} cannot be made", dir);
-        ret 1;
-    }
-
-    var i: usize = 0;
-    for (i < files.files.len) {
-        val file: *BundleFile = ?files.files.data[i];
-        val at:   str         = path_resolve(dir, file.path);
-        i = i + 1;
-
-        val wrote: err[fs.FsError] = fs.write_bytes(at, file.text, file.len, 0o644);
-        text_drop(at);
-        if (sel wrote.err) {
-            print.eprintlnf("slab: {} cannot be written to", dir);
-            ret 1;
-        }
     }
 
     print.printlnf("{} is in {}. to run yours, put this in slab.toml and approve it with: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);

@@ -18,6 +18,7 @@
 
 use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.instance_stop;
+use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Request;
 use slab.core.role.mailbox.mailbox_post;
 use slab.core.role.mailbox.request_make;
@@ -41,6 +42,7 @@ use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
 use std.collections.vector.Vector;
 use std.sync.atomic;
 use std.sync.mutex;
@@ -87,10 +89,12 @@ pub rec RoleChoice {
 # lock:    guards all, and every instance's waiting
 # all:     the roles, in the order they were first provided
 # choices: the providers slab.toml names
+# barred:  why no tool may be called, or nil
 pub rec RoleTable {
     lock:    mutex.Mutex;
     all:     Vector[Role];
     choices: Vector[RoleChoice];
+    barred:  str;
 }
 
 # the reason a call fails with when it was told to stop
@@ -100,7 +104,7 @@ pub val ROLE_STOPPED: str = "stopped";
 # ---
 # ret: the table, released with role_table_drop
 pub fun role_table_make() RoleTable {
-    ret RoleTable{lock: mutex.make(), all: vector_make[Role](), choices: vector_make[RoleChoice]()};
+    ret RoleTable{lock: mutex.make(), all: vector_make[Role](), choices: vector_make[RoleChoice](), barred: nil};
 }
 
 # release a table
@@ -130,6 +134,42 @@ pub fun role_table_drop(table: *RoleTable) {
         i = i + 1;
     }
     vector_drop[RoleChoice](?table.choices);
+    text_drop(table.barred);
+}
+
+# let no tool be called from here on. only while extensions load
+# ---
+# table: the role table
+# why:   the reason such a call fails with, copied
+pub fun role_table_bar(table: *RoleTable, why: str) {
+    if (table.barred == nil) { table.barred = text_copy(why); }
+}
+
+# take an extension out of every role. only while extensions load
+# ---
+# table:    the role table
+# instance: the extension
+pub fun role_table_forget(table: *RoleTable, instance: *Instance) {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+    var i: usize = 0;
+    for (i < table.all.len) {
+        val role: *Role = ?table.all.data[i];
+        val at:   usize = role_provider_index(role, instance);
+        if (at < role.providers.len) {
+            text_drop(role.providers.data[at].about);
+            vector_remove[RoleProvider](?role.providers, at, 1);
+        }
+
+        # a role nobody provides is none
+        if (role.providers.len > 0) {
+            i = i + 1;
+            cnt;
+        }
+        text_drop(role.name);
+        vector_drop[RoleProvider](?role.providers);
+        vector_remove[Role](?table.all, i, 1);
+    }
 }
 
 # look up a role. the caller holds the lock
@@ -372,7 +412,13 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
 # out:   receives the result as json text, or the reason it failed, appended
 # ret:   whether it succeeded
 pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
-    if (str_starts_with(name, ROLE_TOOL_PREFIX) && !role_ask_gates(table, from, name, data, out)) { ret false; }
+    if (str_starts_with(name, ROLE_TOOL_PREFIX)) {
+        if (table.barred != nil) {
+            bytes_append_str(out, table.barred);
+            ret false;
+        }
+        if (!role_ask_gates(table, from, name, data, out)) { ret false; }
+    }
     ret role_deliver(table, from, name, data, out);
 }
 
@@ -422,6 +468,23 @@ pub fun role_send(table: *RoleTable, name: str, data: str, why: *Bytes) bool {
     ret role_post(table, nil, name, data, nil, why);
 }
 
+# whether the provider of a role has nothing to do
+# ---
+# table: the role table
+# name:  the role's name
+# ret:   whether it has not, true when nobody provides it
+pub fun role_is_idle(table: *RoleTable, name: str) bool {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+    val role: *Role = role_table_find(table, name);
+    if (role == nil) { ret true; }
+
+    val mailbox: *Mailbox = ?role_top_provider(role).owner.mailbox;
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+    ret atomic.load(?mailbox.busy) == 0 && mailbox.queue.len == 0;
+}
+
 # stop a role's provider and every extension it waits for in turn. a second stop interrupts
 # whichever ignored the first
 # ---
@@ -440,7 +503,8 @@ pub fun role_stop(table: *RoleTable, name: str) {
     }
 }
 
-# write the roles below a prefix as a json array of { name, by, about }
+# write the roles below a prefix as a json array of { name, by, about, all, chosen }: all is
+# every extension that provides it, the one that answers first, and chosen the one slab.toml names
 # ---
 # table:  the role table
 # prefix: what their names start with
@@ -463,6 +527,18 @@ pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
         json_write_string(out, role_top_provider(role).owner.about.name);
         json_write_key(out, "about");
         json_write_raw(out, role_top_provider(role).about);
+        json_write_key(out, "all");
+        json_write_open(out, '[');
+        var k: usize = role.providers.len;
+        for (k > 0) {
+            k = k - 1;
+            json_write_string(out, role.providers.data[k].owner.about.name);
+        }
+        json_write_close(out, ']');
+        val said: str = role_table_choice(table, role.name);
+        json_write_key(out, "chosen");
+        if (said == nil) { json_write_raw(out, "null"); }
+        or               { json_write_string(out, said); }
         json_write_close(out, '}');
     }
 

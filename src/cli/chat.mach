@@ -1,63 +1,118 @@
 # slab without a command: a conversation on the terminal, drawn by the extension that opens it
 
+use slab.api.terminal.screen.screen_close;
 use slab.api.terminal.screen.screen_is_open;
 use slab.api.terminal.screen.screen_run;
 use slab.cli.options.CliOptions;
+use slab.core.core.CORE_NAME;
 use slab.core.core.Core;
+use slab.core.core.ExtensionKept;
 use slab.core.core.core_close;
+use slab.core.core.core_drop_kept;
+use slab.core.core.core_end;
+use slab.core.core.core_take_kept;
+use slab.core.core.core_tell;
+use slab.core.role.role.role_is_idle;
 use slab.project.assembly.assembly_open;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use std.collections.vector.Vector;
 use std.print;
 use std.sync.mutex;
 use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.bool.true;
+use std.types.size.usize;
 use std.types.string.str;
 
-# whether slab was not asked to end yet, for screen_run
+# whether slab was asked neither to end nor to open the session again, for screen_run. it is only
+# opened again between turns
 # ---
 # ctx: the core
 # ret: whether it goes on
 fun chat_is_running(ctx: ptr) bool {
     val core: *Core = ctx;
     mutex.lock(?core.lock);
-    val on: bool = !core.over;
+    val is_over: bool = core.over;
+    val again:   bool = core.again;
     mutex.unlock(?core.lock);
-    ret on;
+    ret !is_over && !(again && role_is_idle(?core.roles, "loop"));
 }
 
-# run a conversation until it ends
+# run a conversation until it ends. it goes on in a new core each time the extensions change
 # ---
 # options: the parsed command line
 # ret:     the exit status
 pub fun chat_main(options: *CliOptions) i64 {
+    var kept: Vector[ExtensionKept] = vector_make[ExtensionKept]();
+    fin { core_drop_kept(?kept); }
+    options.slab.screen = true;
+    for {
+        var status: i64 = 0;
+        if (!chat_run(options, ?kept, ?status)) { ret status; }
+    }
+    ret 0;
+}
+
+# run a conversation until it ends or is to be opened again
+# ---
+# options: the parsed command line, whose session is set to the one to open again
+# kept:    what extensions kept from the last time, replaced by what they keep now
+# status:  receives the exit status
+# ret:     whether to open it again
+fun chat_run(options: *CliOptions, kept: *Vector[ExtensionKept], status: *i64) bool {
     var why: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?why); }
 
     var core: Core;
-    options.slab.screen = true;
-    if (!assembly_open(?core, ?options.slab, ?why)) {
+    if (!assembly_open(?core, ?options.slab, kept, ?why)) {
         print.eprintlnf("slab: {}", bytes_str(?why));
-        ret 2;
+        @status = 2;
+        ret false;
     }
 
     # an extension took the terminal while it loaded, or none will
-    var said: str = "no extension draws on the terminal";
+    var said: str = "no extension draws on the terminal. slab list shows which there are, and [ext] in slab.toml which are left out";
     if (screen_is_open()) { said = screen_run(chat_is_running, ?core); }
+    if (said != nil)      { chat_print_failures(?core); }
 
-    # the farewell belongs to the core, so it is taken before the core goes
+    # whoever wants something back keeps it when it hears of this
+    val again: bool = said == nil && core.again && !core.over;
+    if (again) { core_tell(?core, CORE_NAME, "reopen", "{}"); }
+    core_end(?core);
+    screen_close();
+
+    val session: str = text_copy(core.session);
+    text_drop(options.slab.session);
+    options.slab.session = session;
+    core_take_kept(?core, kept);
+
     val farewell: str = core.farewell;
     core.farewell = nil;
     core_close(?core);
     fin { text_drop(farewell); }
+    if (again) { ret true; }
 
     if (said != nil) {
         print.eprintlnf("slab: {}", said);
-        ret 2;
+        @status = 2;
+        ret false;
     }
     if (farewell != nil) { print.println(farewell); }
-    ret 0;
+    ret false;
+}
+
+# print why extensions did not start, for when there is no screen to say so
+# ---
+# core: the core
+fun chat_print_failures(core: *Core) {
+    var i: usize = 0;
+    for (i < core.failures.len) {
+        print.eprintlnf("slab: {} cannot run: {}", core.failures.data[i].name, core.failures.data[i].why);
+        i = i + 1;
+    }
 }

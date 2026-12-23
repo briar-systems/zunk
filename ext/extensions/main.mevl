@@ -1,0 +1,597 @@
+# the page where a person sees what slab is made of, and changes it
+#
+# every change is kept in slab.toml by slab itself, which then opens the session again with the
+# extensions there are. until that is done the page shows what will be.
+
+use slab.extension
+use slab.journal
+use slab.role
+use slab.session
+use std.list
+use std.text
+
+# what was looked at last, as the extension entry told it, or nil
+var found: any = nil
+
+# where slab looks for an extension now, "" when it does not
+var looking: str = ""
+
+# what files say, by extension, "" being the one that was looked at. read once one is opened
+var texts: any = {}
+
+# what the last thing a person did led to, when it was refused
+var problem: str = ""
+
+# what a person changed last, and whether slab was opened again since, which makes it count
+var done: str = (session.kept() or {}).done or ""
+var is_counted: bool = done != ""
+var is_done_shown: bool = false
+
+# how each state is shown: its name, its color and the title it is under
+var STATES: any = {
+    new:     { said: "wants approval", fg: "warn", group: "needs you" },
+    broken:  { said: "cannot run", fg: "bad", group: "needs you" },
+    later:   { said: "starts soon", fg: "text", group: "" },
+    running: { said: "on", fg: "", group: "" },
+    off:     { said: "off", fg: "", group: "off" }
+}
+
+# the titles of the page, with what each is about
+var GROUPS: []any = [
+    { name: "needs you", about: "no tool runs while one of these should run and cannot" },
+    { name: "added", about: "by you" },
+    { name: "from this project", about: "its slab.toml says where they are" },
+    { name: "came with slab", about: "copy one out to change it" },
+    { name: "off", about: "" }
+]
+
+# say how large something is
+# ---
+# size: its bytes
+# ret:  the size
+fun size_describe(size: num) str do
+    if size < 1000 do
+        ret "{size} bytes"
+    end
+    ret "{size / 1000:.1} kB"
+end
+
+# shorten a path in the project or the home folder, and leave any other scope as it is
+# ---
+# scope: the scope of a grant
+# ret:   how a person would say it
+fun scope_describe(scope: str) str do
+    var folder: str = session.folder()
+    if scope == folder do
+        ret "this project"
+    end
+    if text.starts(scope, folder) do
+        ret scope[(folder.len + 2)..]
+    end
+    ret scope
+end
+
+# list what an extension may do
+# ---
+# grants: its grants
+# ret:    a fact for each
+fun grant_items(grants: []any) []any do
+    if grants.len == 0 do
+        ret [{ kind: "fact", label: "", value: "nothing outside of slab" }]
+    end
+    var items: []any = []
+    for grant in grants do
+        var given: []str = []
+        var refused: []str = []
+        for scope in grant.scopes do
+            var said: str = scope
+            if text.starts(said, "!") do
+                refused.push(scope_describe(said[2..]))
+            end
+            or do
+                given.push(scope_describe(said))
+            end
+        end
+        var said: str = "{grant.about} {text.join(given, ", ")}"
+        if refused.len > 0 do
+            said = said + ", but not " + text.join(refused, ", ")
+        end
+        items.push({ kind: "fact", label: grant.kind, value: said })
+    end
+    ret items
+end
+
+# list the files of an extension, each to be read
+# ---
+# name:  the extension, or "" for the one that was looked at
+# files: its files
+# ret:   a view of each
+fun file_items(name: str, files: []any) []any do
+    var items: []any = []
+    for file in files do
+        var said: any = nil
+        for one in (texts[name] or []) do
+            if one.path == file.path do
+                said = one.text
+            end
+        end
+        items.push({ kind: "view", id: "file/{name}/{file.path}", label: file.path, sum: size_describe(file.size), value: said, is_loaded: said != nil })
+    end
+    ret items
+end
+
+# list the roles an extension answers, or would without another one above it
+# ---
+# name:  the extension
+# roles: every role, as role.list gives them
+# ret:   the roles
+fun role_filter(name: str, roles: []any) []any do
+    var mine: []any = []
+    for one in roles do
+        for provider in one.all do
+            if provider == name do
+                mine.push(one)
+            end
+        end
+    end
+    ret mine
+end
+
+# list the roles nobody answers without an extension
+# ---
+# name:  the extension
+# roles: every role
+# ret:   their names
+fun role_only(name: str, roles: []any) []str do
+    var names: []str = []
+    for one in role_filter(name, roles) do
+        if (one.all as []any).len == 1 do
+            names.push(one.name)
+        end
+    end
+    ret names
+end
+
+# list the roles that belong to another one, as model.name does to model
+# ---
+# base:  the name of that one
+# by:    who has to be able to answer them, or nil for anyone
+# roles: the roles to look through
+# ret:   the names of those with a choice
+fun role_parts(base: str, by: any, roles: []any) []str do
+    var names: []str = []
+    for one in roles do
+        if text.starts(one.name, base + ".") and (one.all as []any).len > 1 and (by == nil or list.find(one.all, by) != 0) do
+            names.push(one.name)
+        end
+    end
+    ret names
+end
+
+# list what an extension answers to
+# ---
+# name:  the extension
+# roles: every role
+# ret:   a fact for each role, and a choice where there are several to choose from
+fun role_items(name: str, roles: []any) []any do
+    var mine: []any = role_filter(name, roles)
+    if mine.len == 0 do
+        ret []
+    end
+    var items: []any = [{ kind: "title", label: "answers to", about: "what others call it for" }]
+    for one in mine do
+        if (one.all as []any).len == 1 do
+            items.push({ kind: "fact", label: "", value: one.name })
+            cnt
+        end
+
+        # who answers model answers model.name too, so they are chosen together
+        var base: str = text.split(one.name, ".")[1]
+        var is_part: bool = false
+        for other in mine do
+            is_part = is_part or (other.name == base and one.name != base and (other.all as []any).len > 1)
+        end
+        if is_part do
+            cnt
+        end
+        var about: str = "who answers it. the one that does can call the others"
+        var parts: []str = role_parts(one.name, nil, mine)
+        if parts.len > 0 do
+            about = "who answers it, and {text.join(parts, ", ")}. the one that does can call the others"
+        end
+        items.push({ kind: "choice", id: "role/{one.name}", label: one.name, value: one.by, choices: one.all, is_changed: one.chosen != nil, about: about })
+    end
+    ret items
+end
+
+# say what is lost when an extension does not run
+# ---
+# one:   the extension
+# roles: every role
+# ret:   a sentence or two, to be confirmed
+fun loss_describe(one: any, roles: []any) str do
+    var said: str = ""
+    for grant in one.grants or [] do
+        if grant.kind == "terminal" do
+            said = "slab has no screen without it, and it is turned on again in slab.toml. "
+        end
+    end
+    if one.name == "extensions" do
+        said = "this page is gone then, and it is turned on again in slab.toml. "
+    end
+    var lost: []str = role_only(one.name, roles)
+    if lost.len > 0 do
+        said = said + "nothing else answers to {text.join(lost, ", ")}. "
+    end
+    ret text.trim(said)
+end
+
+# list what can be done with an extension
+# ---
+# one:   the extension
+# roles: every role
+# ret:   an action for each thing
+fun action_items(one: any, roles: []any) []any do
+    var items: []any = []
+    var id: str = "/" + one.name
+    if one.state == "new" do
+        items.push({ kind: "action", id: "approve" + id, label: "approve", about: "let it run with the files and permissions below" })
+    end
+    if one.state == "off" do
+        items.push({ kind: "action", id: "on" + id, label: "turn on" })
+    end
+    or one.carried or one.folder != nil do
+        items.push({ kind: "action", id: "off" + id, label: "turn off", about: "keep it, but leave it out", confirm: loss_describe(one, roles) })
+    end
+    if one.from != nil do
+        items.push({ kind: "action", id: "update" + id, label: "look for changes", about: "get {one.from} again, and show what it is now" })
+    end
+    if one.carried and one.folder == nil do
+        items.push({ kind: "action", id: "copy" + id, label: "copy out", about: "put its files into slab's ext folder and run those, so you can change them" })
+    end
+    if one.folder != nil or not one.carried do
+        var said: str = "forget it, and its settings. its files are kept"
+        if one.carried do
+            said = "forget it, and run the one that came with slab again. its files are kept"
+        end
+        items.push({ kind: "action", id: "remove" + id, label: "remove", about: said, confirm: "" })
+    end
+    ret items
+end
+
+# make the item of an extension
+# ---
+# one:   the extension, as slab.extension gives it
+# roles: every role
+# ret:   the item
+fun extension_item(one: any, roles: []any) any do
+    var state: any = STATES[one.state]
+    var items: []any = []
+    if one.state == "new" do
+        items.push({ kind: "fact", label: "why", value: "it is new here, or its files have changed since you approved them" })
+        if (one.problem or "") != "" do
+            items.push({ kind: "fact", label: "problem", value: "it cannot run as it is: {one.problem}", fg: "bad" })
+        end
+    end
+    or one.why != "" do
+        items.push({ kind: "fact", label: "why", value: one.why })
+    end
+    if one.version != nil do
+        items.push({ kind: "fact", label: "version", value: one.version })
+    end
+    if one.from != nil do
+        items.push({ kind: "fact", label: "from", value: one.from })
+    end
+    if one.folder != nil do
+        items.push({ kind: "fact", label: "folder", value: one.folder })
+    end
+    for item in action_items(one, roles) do
+        items.push(item)
+    end
+
+    if one.grants != nil do
+        items.push({ kind: "title", label: "may", about: "what it asked for" })
+        for item in grant_items(one.grants as []any) do
+            items.push(item)
+        end
+    end
+    for item in role_items(one.name, roles) do
+        items.push(item)
+    end
+    if one.running and (one.settings or []).len > 0 do
+        items.push({ kind: "title", label: "settings" })
+        for name in one.settings do
+            items.push({ kind: "setting", setting: "{one.name}.{name}" })
+        end
+    end
+    if one.files != nil do
+        items.push({ kind: "title", label: "files" })
+        for item in file_items(one.name, one.files as []any) do
+            items.push(item)
+        end
+    end
+
+    var item: any = { kind: "menu", id: "extension/" + one.name, label: one.name, value: state.said, about: one.about or one.why, items: items }
+    if state.fg != "" do
+        item.fg = state.fg
+    end
+    ret item
+end
+
+# find the title an extension is under
+# ---
+# one: the extension
+# ret: its name in GROUPS
+fun group_find(one: any) str do
+    if STATES[one.state].group != "" do
+        ret STATES[one.state].group
+    end
+    if one.by_project do
+        ret "from this project"
+    end
+    if one.folder != nil do
+        ret "added"
+    end
+    ret "came with slab"
+end
+
+# list what there is about the extension that was looked at
+# ---
+# all: every extension there is
+# ret: the items
+fun found_items(all: []any) []any do
+    if looking != "" do
+        ret [{ kind: "fact", label: "", value: "looking at {looking}" }]
+    end
+    if found == nil do
+        ret []
+    end
+    if not found.found do
+        ret [{ kind: "fact", label: "", value: found.why }]
+    end
+
+    var items: []any = [{ kind: "title", label: "{found.name} {found.version}", about: found.about }]
+    for one in all do
+        if one.name != found.name do
+            cnt
+        end
+        var is_same: bool = one.hash == found.hash
+        var from: str = one.from or one.folder or "slab itself"
+        if is_same and from == found.from do
+            items.push({ kind: "fact", label: "", value: "nothing has changed, these are the files it has already" })
+        end
+        or is_same do
+            items.push({ kind: "fact", label: "", value: "it takes the place of the one from {from}, which has the same files" })
+        end
+        or do
+            items.push({ kind: "fact", label: "", value: "it takes the place of the one from {from}, whose files are kept" })
+        end
+    end
+    items.push({ kind: "fact", label: "from", value: found.from })
+    for item in grant_items(found.grants as []any) do
+        items.push(item)
+    end
+    var confirm: str = "it may do all of the above."
+    if found.problem != "" do
+        items.push({ kind: "fact", label: "problem", value: found.problem, fg: "bad" })
+        confirm = "it cannot run as it is, and no tool does until it is put right or turned off."
+    end
+    items.push({ kind: "action", id: "add", label: "add it", about: "approve these files, and run them", confirm: confirm })
+    items.push({ kind: "action", id: "forget", label: "leave it" })
+    for item in file_items("", found.files as []any) do
+        items.push(item)
+    end
+    ret items
+end
+
+# tell what is on the page
+# ---
+# mark: the id of the item to mark, nil to leave that as it is, or "" for the first one that needs
+#       the person
+fun page_tell(mark: str = nil) do
+    var items: []any = [
+        { kind: "title", label: "extensions", about: "what slab is made of" },
+        { kind: "text", id: "look", label: "add one", value: "", sum: "", about: "a folder, or the address of a git repository. you see what it asks for before it runs" }
+    ]
+    if problem != "" do
+        items.push({ kind: "fact", label: "refused", value: problem, fg: "bad" })
+    end
+    if done != "" and is_counted do
+        items.push({ kind: "fact", label: "done", value: done, fg: "text" })
+    end
+    or done != "" do
+        items.push({ kind: "fact", label: "next", value: "{done}, as soon as no turn runs", fg: "text" })
+    end
+
+    var all: []any = []
+    var failure: err = try do
+        all = extension.list()
+    end
+    if failure != nil do
+        items.push({ kind: "fact", label: "", value: failure.message })
+    end
+    for item in found_items(all) do
+        items.push(item)
+    end
+
+    var roles: []any = role.list("")
+    for group in GROUPS do
+        var inside: []any = []
+        for one in all do
+            if group_find(one) == group.name do
+                inside.push(one)
+            end
+        end
+
+        # a name keeps its place, whatever else is turned on or off
+        list.sort(inside, fun(a: any, b: any) bool do
+            ret a.name < b.name
+        end)
+        if inside.len > 0 do
+            items.push({ kind: "title", label: group.name, about: group.about })
+        end
+        for one in inside do
+            if group.name == "needs you" and mark == "" do
+                mark = "extension/" + one.name
+            end
+            items.push(extension_item(one, roles))
+        end
+    end
+    if mark == "" do
+        mark = nil
+    end
+    journal.tell("panel", { name: "extensions", items: items, mark: mark })
+end
+
+# find an extension
+# ---
+# name: its name
+# ret:  the extension, as slab.extension gives it
+fun extension_find(name: str) any do
+    for one in extension.list() do
+        if one.name == name do
+            ret one
+        end
+    end
+    fail "there is no extension {name}"
+end
+
+# start to look at an extension
+# ---
+# from: where it is
+fun extension_look(from: str) do
+    found = nil
+    texts[""] = nil
+    extension.look(from)
+    looking = from
+end
+
+# what each action does with the extension it is for, and what that did, when slab has to be opened
+# again for it to count
+var ACTIONS: any = {
+    approve: { act: fun(name: str) do
+        extension.approve(name, extension_find(name).hash)
+    end, done: "is approved" },
+    on:      { act: fun(name: str) do
+        extension.switch(name, true)
+    end, done: "is turned on" },
+    off:     { act: fun(name: str) do
+        extension.switch(name, false)
+    end, done: "is turned off" },
+    copy:    { act: extension.copy, done: "runs from a copy you can change" },
+    remove:  { act: extension.remove, done: "is removed" },
+    update:  { act: fun(name: str) do
+        extension_look(extension_find(name).from)
+    end }
+}
+
+# have slab opened again, so that a change counts
+# ---
+# said: what was changed
+fun change_apply(said: str) do
+    done = said
+    is_counted = false
+    extension.apply()
+end
+
+# do what a person did on the page
+# ---
+# sent: what the panel sent, { id, value, reset, open }
+# ret:  the id of the item to mark next, or nil to leave that as it is
+fun item_take(sent: any) str do
+    var parts: []str = text.split(sent.id, "/")
+    if sent.id == "look" do
+        if text.trim(sent.value) != "" do
+            extension_look(text.trim(sent.value))
+        end
+    end
+    or sent.id == "forget" do
+        found = nil
+    end
+    or sent.id == "add" do
+        var name: str = found.name
+        extension.add(found.hash)
+        found = nil
+        change_apply("{name} is added")
+        ret "extension/" + name
+    end
+    or parts[1] == "file" do
+        texts[parts[2]] = extension.files(parts[2])
+    end
+    or parts[1] == "role" do
+        extension.choose(parts[2], sent.value)
+        for name in role_parts(parts[2], sent.value, role.list("")) do
+            extension.choose(name, sent.value)
+        end
+        if sent.value == nil do
+            change_apply("{parts[2]} is answered by whoever would without a choice")
+        end
+        or do
+            change_apply("{sent.value} answers to {parts[2]}")
+        end
+    end
+    or ACTIONS[parts[1]] != nil do
+        var action: any = ACTIONS[parts[1]]
+        action.act(parts[2])
+
+        # what was looked for is shown at the top of the page
+        if action.done == nil do
+            ret "look"
+        end
+        change_apply("{parts[2]} {action.done}")
+    end
+    ret nil
+end
+
+# the panel.extensions role: take what a person did, and tell the page
+# ---
+# sent: {} when the page opens, or what a person did
+# ret:  nil
+fun page_take(sent: any) any do
+    problem = ""
+
+    # what was done is said until a person goes on
+    if is_counted and is_done_shown do
+        done = ""
+    end
+    is_done_shown = is_counted
+    var mark: str = nil
+    if sent.id == nil do
+        texts = {}
+        mark = ""
+    end
+    or do
+        var failure: err = try do
+            mark = item_take(sent)
+        end
+        if failure != nil do
+            problem = failure.message
+        end
+    end
+    page_tell(mark)
+    ret nil
+end
+
+# take in what was found
+# ---
+# entry: the extension entry
+fun found_take(entry: any) do
+    looking = ""
+    found = entry.data
+    if found.found do
+        page_tell("add")
+        ret
+    end
+    page_tell()
+end
+
+# say what was done once more after slab opened the session again
+# ---
+# _: the reopen entry
+fun done_keep(_: any) do
+    session.keep({ done: done })
+end
+
+role.provide("panel.extensions", page_take, { title: "extensions" })
+journal.on("extension", found_take)
+journal.on("reopen", done_keep)

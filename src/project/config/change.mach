@@ -1,0 +1,208 @@
+# changing a slab.toml for a person: what is said in it now, and saying something else
+#
+# a file is only written when it reads back as meant, so one written in a way the edit does not
+# know is left alone.
+
+use slab.core.ext.approval.approval_add;
+use slab.core.ext.setting.SETTING_FROM_PERSON;
+use slab.core.ext.setting.SETTING_FROM_PROJECT;
+use slab.core.ext.setting.SettingOrigin;
+use slab.core.ext.setting.setting_copy_toml;
+use slab.core.journal.blob.blob_hash;
+use slab.project.config.config.Config;
+use slab.project.config.config.ConfigSources;
+use slab.project.config.config.config_drop;
+use slab.project.config.config.config_is_approved;
+use slab.project.config.config.config_make;
+use slab.project.config.config.config_read_text;
+use slab.project.config.edit.edit_remove;
+use slab.project.config.edit.edit_set;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_follow_links;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use toml.error.TomlError;
+use toml.lookup;
+use toml.parse;
+use toml.tree;
+use toml.value;
+
+# the path of a file of the config
+# ---
+# sources: where the config is from
+# origin:  whose file is meant
+# ret:     the path, or nil when there is none
+fun change_file(sources: *ConfigSources, origin: SettingOrigin) str {
+    if (origin == SETTING_FROM_PROJECT) { ret sources.project; }
+    ret sources.person;
+}
+
+# read a file of the config
+# ---
+# file: its path, or nil
+# ret:  its text, released with vector_drop. empty when there is no such file
+fun change_read_file(file: str) Bytes {
+    var text: Bytes = vector_make[u8]();
+    if (file == nil) { ret text; }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.ok) {
+        bytes_append(?text, got.ok.data, got.ok.len);
+        vector_drop[u8](?got.ok);
+    }
+    ret text;
+}
+
+# find what a text says about a name
+# ---
+# text:    the text of a slab.toml
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# ret:     the value as json text, released with text_drop, or nil when there is none
+fun change_copy_said(text: *Bytes, heading: str, name: str) str {
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text.data, text.len);
+    if (sel parsed.err) { ret nil; }
+    fin { tree.dnit(memory_allocator, ?parsed.ok); }
+
+    # a dot in a heading leads into the table below
+    var t:    *value.Table = ?parsed.ok;
+    var from: usize        = 0;
+    for {
+        var to: usize = from;
+        for (heading[to] != 0 && heading[to] != '.') { to = to + 1; }
+        val part:  str               = text_copy_n(?heading[from], to - from);
+        val below: opt[*value.Table] = lookup.get_table(t, part);
+        text_drop(part);
+        if (sel below.none) { ret nil; }
+        t = below.some;
+        if (heading[to] == 0) { brk; }
+        from = to + 1;
+    }
+
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val key:  opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel key.none)               { cnt; }
+        if (sel held.none)              { cnt; }
+        if (str_equals(key.some, name)) { ret setting_copy_toml(held.some); }
+    }
+    ret nil;
+}
+
+# find what a file of the config says about a name
+# ---
+# sources: where the config is from
+# origin:  whose file is read
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# ret:     the value as json text, released with text_drop, or nil when there is none
+pub fun change_find(sources: *ConfigSources, origin: SettingOrigin, heading: str, name: str) str {
+    var text: Bytes = change_read_file(change_file(sources, origin));
+    fin { vector_drop[u8](?text); }
+    ret change_copy_said(?text, heading, name);
+}
+
+# find whose file has the last word on a name
+# ---
+# sources: where the config is from
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# ret:     whose file it is, the person's when neither says anything
+pub fun change_find_origin(sources: *ConfigSources, heading: str, name: str) SettingOrigin {
+    val said: str = change_find(sources, SETTING_FROM_PROJECT, heading, name);
+    fin { text_drop(said); }
+    if (said != nil) { ret SETTING_FROM_PROJECT; }
+    ret SETTING_FROM_PERSON;
+}
+
+# say something else in a file of the config
+# ---
+# sources: where the config is from
+# origin:  whose file to change
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# json:    its value as json text, or nil to say nothing about it
+# why:     receives the reason on failure, appended
+# ret:     whether the file says it now
+pub fun change_write(sources: *ConfigSources, origin: SettingOrigin, heading: str, name: str, json: str, why: *Bytes) bool {
+    val file: str = change_file(sources, origin);
+    if (file == nil) {
+        bytes_append_str(why, "this host has no folder for settings");
+        ret false;
+    }
+
+    var text: Bytes = change_read_file(file);
+    fin { vector_drop[u8](?text); }
+    val was_approved: bool = config_is_approved(?text);
+
+    var is_said: bool = true;
+    if (json == nil) { edit_remove(?text, heading, name); }
+    or               { is_said = edit_set(?text, heading, name, json); }
+    if (!is_said || !change_is_said(?text, file, origin, heading, name, json)) {
+        bytes_append_str(why, "slab cannot change this in ");
+        bytes_append_str(why, file);
+        bytes_append_str(why, " by itself. change it there");
+        ret false;
+    }
+
+    # a file that is a link stays one
+    val at: str = path_follow_links(file);
+    fin { text_drop(at); }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, at, text.data, text.len, 0o644, 0o700);
+    if (sel wrote.err) {
+        bytes_append_str(why, file);
+        bytes_append_str(why, " cannot be written to");
+        ret false;
+    }
+
+    # the person made this change, so a file they had approved stays approved
+    if (origin == SETTING_FROM_PROJECT && was_approved) {
+        var hash: Bytes = vector_make[u8]();
+        blob_hash(text.data, text.len, ?hash);
+        approval_add(bytes_str(?hash), file);
+        vector_drop[u8](?hash);
+    }
+    ret true;
+}
+
+# whether a text is a valid slab.toml that says something about a name
+# ---
+# text:    the text
+# file:    the path of its file
+# origin:  whose file it is
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# json:    the value it should have as json text, or nil for none
+# ret:     whether it does
+fun change_is_said(text: *Bytes, file: str, origin: SettingOrigin, heading: str, name: str, json: str) bool {
+    var why:    Bytes  = vector_make[u8]();
+    var config: Config = config_make();
+    fin {
+        vector_drop[u8](?why);
+        config_drop(?config);
+    }
+    if (!config_read_text(?config, text, file, origin, ?why)) { ret false; }
+
+    val said: str = change_copy_said(text, heading, name);
+    fin { text_drop(said); }
+    if (said == nil || json == nil) { ret said == nil && json == nil; }
+    ret str_equals(said, json);
+}

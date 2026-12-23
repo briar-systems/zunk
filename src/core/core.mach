@@ -43,8 +43,11 @@ use slab.core.journal.journal.journal_kind_matches;
 use slab.core.journal.journal.journal_open;
 use slab.core.role.mailbox.mailbox_close;
 use slab.core.role.mailbox.mailbox_post;
+use slab.core.role.role.RoleChoice;
 use slab.core.role.role.RoleTable;
+use slab.core.role.role.role_table_bar;
 use slab.core.role.role.role_table_drop;
+use slab.core.role.role.role_table_forget;
 use slab.core.role.role.role_table_make;
 use slab.util.clock.clock_now;
 use slab.util.json.JsonDoc;
@@ -88,18 +91,84 @@ use std.types.view.View;
 # the name on the core's own journal entries
 pub val CORE_NAME: str = "slab";
 
-# what keeps settings beyond the session. the core has no idea of files, so whoever puts slab
-# together gives it one
+# a change to which extensions run
 # ---
-# context: the first argument of both functions
-# change:  keeps a setting's new value, given as extension, name and json text, or nil to forget
-#          the one it kept. it gives the setting that applies then, whose json is nil when that
-#          is the default and is released with text_drop, or the reason it could not
-# drop:    releases the context
-pub rec SettingStore {
-    context: ptr;
-    change:  fun(ptr, str, str, str, *Setting, *Bytes) bool;
-    drop:    fun(ptr);
+# add:     take in the one that was looked at last, whose files have this hash, and approve it
+# switch:  let one run or leave it out
+# approve: approve the files one has now, which have to have this hash
+# remove:  forget one that was added, by its name
+# choose:  have an extension answer a role, or the usual one again when its name is nil
+# copy:    copy one slab carries into a folder, by its name, and run that instead
+pub tag ExtensionChange: u8 {
+    add:     str;
+    switch:  ExtensionSwitch;
+    approve: ExtensionApproval;
+    remove:  str;
+    choose:  RoleChoice;
+    copy:    str;
+}
+
+# whether an extension is to run
+# ---
+# name:  its name
+# is_on: whether it is
+pub rec ExtensionSwitch {
+    name:  str;
+    is_on: bool;
+}
+
+# an approval of an extension's files
+# ---
+# name: its name
+# hash: the hash of what the person saw
+pub rec ExtensionApproval {
+    name: str;
+    hash: str;
+}
+
+# why nothing can be done with extensions while no store keeps them
+pub val CORE_NO_STORE: str = "extensions cannot be changed here";
+
+# what keeps settings and extensions beyond the session. the core has no idea of files, so
+# whoever puts slab together gives it one
+# ---
+# context:          the first argument of every function
+# setting_change:   keeps a setting's new value, given as extension, name and json text, or nil to
+#                   forget the one it kept. it gives the setting that applies then, whose json is
+#                   nil when that is the default and is released with text_drop, or the reason it
+#                   could not
+# extension_list:   writes every extension there is, with all a person has to know of it
+# extension_files:  writes the files of an extension, given by its name
+# extension_look:   looks at an extension in a folder or a git repository, and tells what it found
+#                   as an extension entry
+# extension_change: changes which extensions run once the core is opened again
+# drop:             releases the context
+pub rec Store {
+    context:          ptr;
+    setting_change:   fun(ptr, str, str, str, *Setting, *Bytes) bool;
+    extension_list:   fun(ptr, *Core, *Bytes, *Bytes) bool;
+    extension_files:  fun(ptr, str, *Bytes, *Bytes) bool;
+    extension_look:   fun(ptr, *Core, str, *Bytes) bool;
+    extension_change: fun(ptr, ExtensionChange, *Bytes) bool;
+    drop:             fun(ptr);
+}
+
+# an extension that cannot run
+# ---
+# name: its name
+# why:  the reason
+pub rec ExtensionFailure {
+    name: str;
+    why:  str;
+}
+
+# what an extension wants back when slab is opened again
+# ---
+# name: the extension
+# json: its value as json text
+pub rec ExtensionKept {
+    name: str;
+    json: str;
 }
 
 # a running slab
@@ -109,32 +178,38 @@ pub rec SettingStore {
 # journal:   the session's journal
 # roles:     the role table
 # running:   every extension, in the order they were added
+# failures:  those that cannot run, though they should. no tool runs while there is one
 # modules:   the modules extensions can import
 # count:     how many modules there are
 # screen:    there is a terminal, so an extension that needs one can be loaded
 # started:   roles can be called
-# store:     keeps changed settings, its functions nil when nothing does
+# store:     keeps changed settings and extensions, its functions nil when nothing does
 # changing:  held while a setting changes or all are read
-# lock:      guards over
+# lock:      guards over, again, farewell and kept
 # ended:     broadcast once over
 # over:      slab was asked to end
+# again:     slab was asked to open the session again, with the extensions there are then
 # farewell:  what to print once the terminal is back, or nil
+# kept:      what extensions want back then
 pub rec Core {
     workspace: str;
     session:   str;
     journal:   Journal;
     roles:     RoleTable;
     running:   Vector[*Instance];
+    failures:  Vector[ExtensionFailure];
     modules:   *Module;
     count:     usize;
     screen:    bool;
     started:   bool;
-    store:     SettingStore;
+    store:     Store;
     changing:  mutex.Mutex;
     lock:      mutex.Mutex;
     ended:     condition.Condition;
     over:      bool;
+    again:     bool;
     farewell:  str;
+    kept:      Vector[ExtensionKept];
 }
 
 # what a native function finds with vm.host: the extension that called it, and its core
@@ -161,19 +236,22 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.session   = text_copy(session);
     core.roles     = role_table_make();
     core.running   = vector_make[*Instance]();
+    core.failures  = vector_make[ExtensionFailure]();
 
     core.modules = modules;
     core.count   = count;
     core.screen  = false;
     core.started = false;
 
-    core.store    = SettingStore{};
+    core.store    = Store{};
     core.changing = mutex.make();
 
     core.lock     = mutex.make();
     core.ended    = condition.make();
     core.over     = false;
+    core.again    = false;
     core.farewell = nil;
+    core.kept     = vector_make[ExtensionKept]();
 
     if (!journal_open(?core.journal, file, blobs)) { ret false; }
     core.journal.listener = core_on_entry;
@@ -230,8 +308,64 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
     host.instance = instance;
     instance.host = host;
 
+    if (!instance_load(instance, files, core.modules, core.count, core_on_print, why)) {
+        # whatever it got to provide before it failed goes to the one below it
+        role_table_forget(?core.roles, instance);
+        core_drop_instance(instance);
+        ret false;
+    }
     vector_push[*Instance](?core.running, instance);
-    ret instance_load(instance, files, core.modules, core.count, core_on_print, why);
+    ret true;
+}
+
+# release an extension whose thread has ended or was never started
+# ---
+# instance: the extension
+fun core_drop_instance(instance: *Instance) {
+    object_drop[ExtensionHost](instance.host);
+    manifest_drop(?instance.about);
+    instance_drop(instance);
+}
+
+# go on without an extension that cannot run. it may have been there to refuse something, so no
+# tool runs until it is put right
+# ---
+# core: the core, not started yet
+# name: the extension
+# why:  why it cannot
+pub fun core_note_failure(core: *Core, name: str, why: str) {
+    vector_push[ExtensionFailure](?core.failures, ExtensionFailure{name: text_copy(name), why: text_copy(why)});
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    bytes_append_str(?said, "no tool runs while an extension that should run cannot, which is ");
+    bytes_append_str(?said, name);
+    role_table_bar(?core.roles, bytes_str(?said));
+}
+
+# tell everybody of an extension that cannot run, as a fault entry. it is not stored, since it is
+# told each time slab starts for as long as it is so
+# ---
+# core:    the core, started
+# failure: the failure
+fun core_tell_failure(core: *Core, failure: *ExtensionFailure) {
+    var said: Bytes = vector_make[u8]();
+    var data: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?said);
+        vector_drop[u8](?data);
+    }
+    bytes_append_str(?said, failure.name);
+    bytes_append_str(?said, " cannot run, so no tool does: ");
+    bytes_append_str(?said, failure.why);
+
+    json_write_open(?data, '{');
+    json_write_key(?data, "extension");
+    json_write_string(?data, failure.name);
+    json_write_key(?data, "why");
+    json_write_string(?data, bytes_str(?said));
+    json_write_close(?data, '}');
+    core_tell(core, CORE_NAME, "fault", bytes_str(?data));
 }
 
 # start every extension's thread. roles can be called from here on
@@ -243,6 +377,12 @@ pub fun core_start(core: *Core) bool {
     var i: usize = 0;
     for (i < core.running.len) {
         if (!instance_start(core.running.data[i])) { ret false; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < core.failures.len) {
+        core_tell_failure(core, ?core.failures.data[i]);
         i = i + 1;
     }
     ret true;
@@ -261,6 +401,75 @@ pub fun core_quit(core: *Core, said: str) {
     core.over = true;
     condition.broadcast(?core.ended);
     mutex.unlock(?core.lock);
+}
+
+# ask slab to open the session again, with the extensions there are then. whoever runs it does so
+# once no turn runs
+# ---
+# core: the core
+pub fun core_reopen(core: *Core) {
+    mutex.lock(?core.lock);
+    core.again = true;
+    mutex.unlock(?core.lock);
+}
+
+# keep a value for an extension until slab is opened again
+# ---
+# core: the core
+# name: the extension
+# json: the value as json text
+pub fun core_keep(core: *Core, name: str, json: str) {
+    mutex.lock(?core.lock);
+    fin { mutex.unlock(?core.lock); }
+    var i: usize = 0;
+    for (i < core.kept.len) {
+        if (str_equals(core.kept.data[i].name, name)) {
+            text_drop(core.kept.data[i].json);
+            core.kept.data[i].json = text_copy(json);
+            ret;
+        }
+        i = i + 1;
+    }
+    vector_push[ExtensionKept](?core.kept, ExtensionKept{name: text_copy(name), json: text_copy(json)});
+}
+
+# copy what was kept for an extension
+# ---
+# core: the core
+# name: the extension
+# ret:  the value as json text, released with text_drop. null when nothing was
+pub fun core_copy_kept(core: *Core, name: str) str {
+    mutex.lock(?core.lock);
+    fin { mutex.unlock(?core.lock); }
+    var i: usize = 0;
+    for (i < core.kept.len) {
+        if (str_equals(core.kept.data[i].name, name)) { ret text_copy(core.kept.data[i].json); }
+        i = i + 1;
+    }
+    ret text_copy("null");
+}
+
+# take what extensions keep out of a core, or give it to one
+# ---
+# core: the core, before it starts or after it ended
+# kept: is given what the core had, and the core what was in here
+pub fun core_take_kept(core: *Core, kept: *Vector[ExtensionKept]) {
+    val had: Vector[ExtensionKept] = core.kept;
+    core.kept = @kept;
+    @kept     = had;
+}
+
+# release what was kept
+# ---
+# kept: the values
+pub fun core_drop_kept(kept: *Vector[ExtensionKept]) {
+    var i: usize = 0;
+    for (i < kept.len) {
+        text_drop(kept.data[i].name);
+        text_drop(kept.data[i].json);
+        i = i + 1;
+    }
+    vector_drop[ExtensionKept](kept);
 }
 
 # how long extensions have to clean up when slab ends
@@ -291,10 +500,14 @@ fun core_is_busy(core: *Core) bool {
     ret false;
 }
 
-# end every extension and release the core
+# end every extension, after it handled the messages it has. what they keep can be taken then
 # ---
-# core: the core
-pub fun core_close(core: *Core) {
+# core: the core, which only core_close can be used on from here
+pub fun core_end(core: *Core) {
+    # what the store still does may tell the extensions something
+    if (core.store.drop != nil) { core.store.drop(core.store.context); }
+    core.store = Store{};
+
     # a second stop interrupts whichever ignored the first
     core_stop_extensions(core);
     val until: i64 = clock_now() + CORE_CLOSE_GRACE_MS;
@@ -306,18 +519,29 @@ pub fun core_close(core: *Core) {
         instance_finish(core.running.data[i]);
         i = i + 1;
     }
+}
 
-    i = 0;
+# end every extension and release the core
+# ---
+# core: the core
+pub fun core_close(core: *Core) {
+    core_end(core);
+
+    var i: usize = 0;
     for (i < core.running.len) {
-        val instance: *Instance = core.running.data[i];
-        object_drop[ExtensionHost](instance.host);
-        manifest_drop(?instance.about);
-        instance_drop(instance);
+        core_drop_instance(core.running.data[i]);
         i = i + 1;
     }
-
     vector_drop[*Instance](?core.running);
-    if (core.store.drop != nil) { core.store.drop(core.store.context); }
+
+    i = 0;
+    for (i < core.failures.len) {
+        text_drop(core.failures.data[i].name);
+        text_drop(core.failures.data[i].why);
+        i = i + 1;
+    }
+    vector_drop[ExtensionFailure](?core.failures);
+    core_drop_kept(?core.kept);
     role_table_drop(?core.roles);
     journal_close(?core.journal);
     text_drop(core.workspace);
@@ -330,7 +554,7 @@ pub fun core_close(core: *Core) {
 # core: the core
 # name: its name
 # ret:  the extension, or nil
-fun core_find_instance(core: *Core, name: str) *Instance {
+pub fun core_find_instance(core: *Core, name: str) *Instance {
     var i: usize = 0;
     for (i < core.running.len) {
         if (str_equals(core.running.data[i].about.name, name)) { ret core.running.data[i]; }
@@ -366,8 +590,8 @@ pub fun core_change_setting(core: *Core, extension: str, name: str, text: str, w
 
     # without a store the change is for this run
     var applies: Setting = Setting{origin: SETTING_FROM_RUN};
-    if (core.store.change != nil) {
-        if (!core.store.change(core.store.context, extension, name, text, ?applies, why)) { ret false; }
+    if (core.store.setting_change != nil) {
+        if (!core.store.setting_change(core.store.context, extension, name, text, ?applies, why)) { ret false; }
     }
     or (text != nil)         { applies.json = text_copy(text); }
     if (applies.json == nil) { applies = Setting{json: text_copy(setting.base), origin: SETTING_FROM_DEFAULT}; }
@@ -392,6 +616,22 @@ pub fun core_change_setting(core: *Core, extension: str, name: str, text: str, w
     json_write_close(?data, '}');
     core_note(core, "setting", bytes_str(?data));
     ret true;
+}
+
+# change which extensions run once the core is opened again
+# ---
+# core:   the core
+# change: the change
+# why:    receives the reason on failure, appended
+# ret:    whether it was made
+pub fun core_change_extension(core: *Core, change: ExtensionChange, why: *Bytes) bool {
+    mutex.lock(?core.changing);
+    fin { mutex.unlock(?core.changing); }
+    if (core.store.extension_change == nil) {
+        bytes_append_str(why, CORE_NO_STORE);
+        ret false;
+    }
+    ret core.store.extension_change(core.store.context, change, why);
 }
 
 # describe every setting of an extension

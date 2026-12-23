@@ -211,6 +211,35 @@ pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance
     ret instance;
 }
 
+# compile an extension's program
+# ---
+# files:   the extension's files
+# modules: the modules it can import
+# count:   how many modules there are
+# made:    receives the program, released with compile.dnit whatever is returned
+# why:     receives what is wrong with it, appended
+# ret:     whether it compiled
+fun instance_compile(files: *Bundle, modules: *Module, count: usize, made: *compile.Result, why: *Bytes) bool {
+    val main: *BundleFile   = bundle_find(files, BUNDLE_MAIN);
+    var lib:  ModuleLibrary = ModuleLibrary{files: files, modules: modules, count: count};
+    if (compile.text(made, memory_allocator, compile.Options{level: compile.FULL, find: library_find, ctx: ?lib}, "main", View{data: main.text, len: main.len})) { ret true; }
+    bytes_append(why, made.problems.data, made.problems.len);
+    ret false;
+}
+
+# whether an extension's program compiles, without running any of it
+# ---
+# files:   the extension's files
+# modules: the modules it can import
+# count:   how many modules there are
+# why:     receives what is wrong with it, appended
+# ret:     whether it does
+pub fun instance_check(files: *Bundle, modules: *Module, count: usize, why: *Bytes) bool {
+    var made: compile.Result;
+    fin { compile.dnit(?made); }
+    ret instance_compile(files, modules, count, ?made, why);
+}
+
 # compile an extension's program and run its top level, where it registers its functions
 # ---
 # x:       the instance, its seat set
@@ -221,14 +250,9 @@ pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance
 # why:     receives why it did not load
 # ret:     whether it compiled and ran
 pub fun instance_load(x: *Instance, files: *Bundle, modules: *Module, count: usize, out: vm.Output, why: *Bytes) bool {
-    val main: *BundleFile   = bundle_find(files, BUNDLE_MAIN);
-    var lib:  ModuleLibrary = ModuleLibrary{files: files, modules: modules, count: count};
     var made: compile.Result;
     fin { compile.dnit(?made); }
-    if (!compile.text(?made, memory_allocator, compile.Options{level: compile.FULL, find: library_find, ctx: ?lib}, "main", View{data: main.text, len: main.len})) {
-        bytes_append(why, made.problems.data, made.problems.len);
-        ret false;
-    }
+    if (!instance_compile(files, modules, count, ?made, why)) { ret false; }
 
     vm.init(?x.program, memory_allocator, vm.Options{threads: 1, ctx: x.host, out: out, err: out, limit: INSTANCE_LOAD_SECONDS});
     x.loaded = true;

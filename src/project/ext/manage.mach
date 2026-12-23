@@ -1,0 +1,451 @@
+# changing which extensions run: adding, switching, approving, choosing and copying out
+#
+# what a person decides is kept in slab.toml, and which files they approved beside it. one that
+# slab copied here is in the ext folder of the config folder, and one it replaces is kept there
+# as name.old.
+
+use slab.core.core.ExtensionApproval;
+use slab.core.core.ExtensionChange;
+use slab.core.core.ExtensionSwitch;
+use slab.core.ext.approval.approval_add;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.bundle.bundle_open;
+use slab.core.ext.setting.SETTING_FROM_PERSON;
+use slab.core.ext.setting.SETTING_FROM_PROJECT;
+use slab.core.ext.setting.SettingOrigin;
+use slab.core.role.role.RoleChoice;
+use slab.project.config.change.change_find;
+use slab.project.config.change.change_find_origin;
+use slab.project.config.change.change_write;
+use slab.project.config.config.Config;
+use slab.project.config.config.ConfigSources;
+use slab.project.config.config.ExtensionConfig;
+use slab.project.config.config.config_drop;
+use slab.project.config.config.config_find_extension;
+use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.builtin.builtin_open;
+use slab.project.ext.describe.extension_open_files;
+use slab.project.ext.describe.extension_read_config;
+use slab.project.ext.fetch.Fetch;
+use slab.project.ext.fetch.fetch_forget;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_value_is_string;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_is_inside;
+use slab.util.path.path_relative;
+use slab.util.path.path_resolve;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# the heading of slab.toml that says which extensions there are
+val MANAGE_EXTENSIONS: str = "ext";
+# the heading that says which extension answers a role
+val MANAGE_ROLES: str = "role";
+
+# change which extensions run
+# ---
+# sources: where the config is from
+# fetch:   the extension that was looked at
+# change:  the change
+# why:     receives the reason on failure, appended
+# ret:     whether it was made
+pub fun manage_change(sources: *ConfigSources, fetch: *Fetch, change: ExtensionChange, why: *Bytes) bool {
+    if (sel change.add)     { ret manage_add(sources, fetch, change.add, why); }
+    if (sel change.switch)  { ret manage_switch(sources, change.switch, why); }
+    if (sel change.approve) { ret manage_approve(sources, change.approve, why); }
+    if (sel change.remove)  { ret manage_remove(sources, change.remove, why); }
+    if (sel change.copy)    { ret manage_copy(sources, change.copy, why); }
+    if (sel change.choose) {
+        val choice: RoleChoice = change.choose;
+        ret manage_choose(sources, choice, why);
+    }
+    ret false;
+}
+
+# the folder slab copies extensions into
+# ---
+# sources: where the config is from
+# ret:     its path, released with text_drop, or nil when the host has no config folder
+pub fun manage_folder(sources: *ConfigSources) str {
+    if (sources.person == nil) { ret nil; }
+    ret path_resolve(sources.person, "../ext");
+}
+
+# say in slab.toml where an extension is and whether it runs
+# ---
+# sources: where the config is from
+# origin:  whose file to say it in
+# name:    the extension
+# dir:     its folder, as it is to be written
+# from:    the repository it was copied from, or nil
+# is_on:   whether it runs
+# why:     receives the reason on failure, appended
+# ret:     whether the file says it now
+fun manage_write(sources: *ConfigSources, origin: SettingOrigin, name: str, dir: str, from: str, is_on: bool, why: *Bytes) bool {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+
+    # the folder is all there is to say most of the time
+    if (from == nil && is_on) { json_write_string(?said, dir); }
+    or {
+        json_write_open(?said, '{');
+        json_write_key(?said, "path");
+        json_write_string(?said, dir);
+        if (from != nil) {
+            json_write_key(?said, "from");
+            json_write_string(?said, from);
+        }
+        if (!is_on) {
+            json_write_key(?said, "on");
+            json_write_bool(?said, false);
+        }
+        json_write_close(?said, '}');
+    }
+    ret change_write(sources, origin, MANAGE_EXTENSIONS, name, bytes_str(?said), why);
+}
+
+# say in slab.toml that an extension is in a folder and runs
+# ---
+# sources: where the config is from
+# name:    the extension
+# dir:     its folder, absolute
+# from:    the repository it was copied from, or nil
+# why:     receives the reason on failure, appended
+# ret:     whether slab.toml says it now
+fun manage_place(sources: *ConfigSources, name: str, dir: str, from: str, why: *Bytes) bool {
+    val origin: SettingOrigin = change_find_origin(sources, MANAGE_EXTENSIONS, name);
+    if (origin == SETTING_FROM_PROJECT || sources.person == nil) { ret manage_write(sources, origin, name, dir, from, true, why); }
+
+    # a path in the config folder is written from there, so the folder can move
+    val home: str = path_resolve(sources.person, "..");
+    fin { text_drop(home); }
+    if (!path_is_inside(home, dir)) { ret manage_write(sources, origin, name, dir, from, true, why); }
+    val short: str = path_relative(home, dir);
+    fin { text_drop(short); }
+    ret manage_write(sources, origin, name, short, from, true, why);
+}
+
+# how many former copies of an extension are kept beside it
+val MANAGE_FORMER_MAX: i64 = 1000;
+
+# make room for an extension's folder. one that is there is kept as name.old, or name.old2 and so
+# on when that is taken, since somebody may have changed it
+# ---
+# dir: the folder, absolute
+# why: receives the reason on failure, appended
+# ret: whether nothing is there now
+fun manage_make_room(dir: str, why: *Bytes) bool {
+    val had: res[bool, io_error.Error] = fs.exists(dir);
+    if (sel had.ok && !had.ok) { ret true; }
+
+    var name: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?name); }
+    var i: i64 = 1;
+    for (i <= MANAGE_FORMER_MAX) {
+        name.len = 0;
+        bytes_append_str(?name, dir);
+        bytes_append_str(?name, ".old");
+        if (i > 1) { bytes_append_int(?name, i); }
+        i = i + 1;
+
+        val taken: res[bool, io_error.Error] = fs.exists(bytes_str(?name));
+        if (sel taken.err) { brk; }
+        if (taken.ok)      { cnt; }
+        val moved: err[io_error.Error] = fs.rename(dir, bytes_str(?name));
+        if (!sel moved.err) { ret true; }
+        brk;
+    }
+    bytes_append_str(why, dir);
+    bytes_append_str(why, " is there already and cannot be moved away");
+    ret false;
+}
+
+# take in the extension that was looked at
+# ---
+# sources: where the config is from
+# fetch:   the extension that was looked at
+# hash:    the hash of the files the person saw
+# why:     receives the reason on failure, appended
+# ret:     whether it was
+fun manage_add(sources: *ConfigSources, fetch: *Fetch, hash: str, why: *Bytes) bool {
+    mutex.lock(?fetch.lock);
+    fin { mutex.unlock(?fetch.lock); }
+    if (fetch.hash == nil || !str_equals(fetch.hash, hash)) {
+        bytes_append_str(why, "this is not what was looked at last");
+        ret false;
+    }
+
+    # one that was copied goes to its own place
+    var from: str = nil;
+    if (fetch.copy != nil) {
+        val dir: str = path_resolve(fetch.base, fetch.name);
+        if (!manage_make_room(dir, why)) {
+            text_drop(dir);
+            ret false;
+        }
+        val moved: err[io_error.Error] = fs.rename(fetch.dir, dir);
+        if (sel moved.err) {
+            bytes_append_str(why, dir);
+            bytes_append_str(why, " cannot be written to");
+            text_drop(dir);
+            ret false;
+        }
+        text_drop(fetch.dir);
+        fetch.dir = dir;
+        from      = fetch.from;
+    }
+
+    if (!approval_add(hash, fetch.name)) {
+        bytes_append_str(why, "the approval could not be kept");
+        ret false;
+    }
+    if (!manage_place(sources, fetch.name, fetch.dir, from, why)) { ret false; }
+    fetch_forget(fetch);
+    ret true;
+}
+
+# let an extension run or leave it out
+# ---
+# sources: where the config is from
+# switch:  which, and whether it runs
+# why:     receives the reason on failure, appended
+# ret:     whether slab.toml says it now
+fun manage_switch(sources: *ConfigSources, switch: ExtensionSwitch, why: *Bytes) bool {
+    val origin: SettingOrigin = change_find_origin(sources, MANAGE_EXTENSIONS, switch.name);
+    val said:   str           = change_find(sources, origin, MANAGE_EXTENSIONS, switch.name);
+    fin { text_drop(said); }
+
+    # where it is has to stay there
+    var doc: JsonDoc;
+    if (said != nil && json_doc_parse(said, str_len(said), ?doc)) {
+        fin { json_doc_drop(?doc); }
+        val root: *JsonValue = json_doc_root(?doc);
+        var path: *JsonValue = nil;
+        var from: *JsonValue = nil;
+        if (json_value_is_string(root)) { path = root; }
+        if (json_value_is_object(root)) {
+            path = json_value_get(root, "path");
+            from = json_value_get(root, "from");
+        }
+
+        if (path != nil) {
+            val dir: str = json_value_copy_text(path);
+            var url: str = nil;
+            if (from != nil) { url = json_value_copy_text(from); }
+            fin {
+                text_drop(dir);
+                text_drop(url);
+            }
+            ret manage_write(sources, origin, switch.name, dir, url, switch.is_on, why);
+        }
+    }
+
+    if (switch.is_on) { ret change_write(sources, origin, MANAGE_EXTENSIONS, switch.name, "true", why); }
+    ret change_write(sources, origin, MANAGE_EXTENSIONS, switch.name, "false", why);
+}
+
+# approve the files an extension has now
+# ---
+# sources:  where the config is from
+# approval: the extension, and the hash of the files the person saw
+# why:      receives the reason on failure, appended
+# ret:      whether they are approved
+fun manage_approve(sources: *ConfigSources, approval: ExtensionApproval, why: *Bytes) bool {
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!extension_read_config(sources, true, ?config, why)) { ret false; }
+
+    var files: Bundle;
+    if (!extension_open_files(config_find_extension(?config, approval.name), ?files, why)) { ret false; }
+    fin { bundle_drop(?files); }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(?files, ?hash);
+
+    if (!str_equals(bytes_str(?hash), approval.hash)) {
+        bytes_append_str(why, "its files have changed since they were shown");
+        ret false;
+    }
+    if (approval_add(approval.hash, approval.name)) { ret true; }
+    bytes_append_str(why, "the approval could not be kept");
+    ret false;
+}
+
+# say nothing more about a name in the files of the config
+# ---
+# sources: where the config is from
+# heading: the heading the name is under, without its brackets
+# name:    the name
+# why:     receives the reason on failure, appended
+# ret:     whether no file says anything about it now
+fun manage_forget(sources: *ConfigSources, heading: str, name: str, why: *Bytes) bool {
+    var origins: [2]SettingOrigin = [2]SettingOrigin{SETTING_FROM_PROJECT, SETTING_FROM_PERSON};
+    var i:       usize            = 0;
+    for (i < 2) {
+        val said: str = change_find(sources, origins[i], heading, name);
+        fin { text_drop(said); }
+        if (said != nil && !change_write(sources, origins[i], heading, name, nil, why)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# forget an extension that slab does not carry, with its settings, or go back to the one it does.
+# the files stay, except that a copy slab made is moved to name.old
+# ---
+# sources: where the config is from
+# name:    the extension
+# why:     receives the reason on failure, appended
+# ret:     whether slab.toml says nothing of it now
+fun manage_remove(sources: *ConfigSources, name: str, why: *Bytes) bool {
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!extension_read_config(sources, true, ?config, why)) { ret false; }
+    val extension:  *ExtensionConfig = config_find_extension(?config, name);
+    val is_carried: bool             = builtin_exists(name);
+    if (extension.dir == nil && is_carried) {
+        bytes_append_str(why, name);
+        bytes_append_str(why, " came with slab. it can be turned off");
+        ret false;
+    }
+
+    # settings of an extension that is not there would be taken for a mistake
+    var heading: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?heading); }
+    bytes_append_str(?heading, "setting.");
+    bytes_append_str(?heading, name);
+    var i: usize = 0;
+    for (!is_carried && i < extension.settings.len) {
+        if (!manage_forget(sources, bytes_str(?heading), extension.settings.data[i].name, why)) { ret false; }
+        i = i + 1;
+    }
+    if (!manage_forget(sources, MANAGE_EXTENSIONS, name, why)) { ret false; }
+
+    val base: str = manage_folder(sources);
+    fin { text_drop(base); }
+    if (base != nil && extension.dir != nil && path_is_inside(base, extension.dir)) { ret manage_make_room(extension.dir, why); }
+    ret true;
+}
+
+# have an extension answer a role
+# ---
+# sources: where the config is from
+# choice:  the role and the extension, whose name is nil for the usual one
+# why:     receives the reason on failure, appended
+# ret:     whether slab.toml says it now
+fun manage_choose(sources: *ConfigSources, choice: RoleChoice, why: *Bytes) bool {
+    val origin: SettingOrigin = change_find_origin(sources, MANAGE_ROLES, choice.role);
+    if (choice.name == nil) { ret change_write(sources, origin, MANAGE_ROLES, choice.role, nil, why); }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    json_write_string(?said, choice.name);
+    ret change_write(sources, origin, MANAGE_ROLES, choice.role, bytes_str(?said), why);
+}
+
+# copy the files of a carried extension into a folder
+# ---
+# name: the extension
+# dir:  the folder, absolute, where nothing may be yet
+# why:  receives the reason on failure, appended
+# ret:  whether they are there
+pub fun manage_copy_files(name: str, dir: str, why: *Bytes) bool {
+    if (!builtin_exists(name)) {
+        bytes_append_str(why, "slab carries no extension of the name ");
+        bytes_append_str(why, name);
+        ret false;
+    }
+    val had: res[bool, io_error.Error] = fs.exists(dir);
+    if (sel had.ok && had.ok) {
+        bytes_append_str(why, dir);
+        bytes_append_str(why, " is there already");
+        ret false;
+    }
+
+    var files: Bundle = builtin_open(name);
+    fin { bundle_drop(?files); }
+    var i: usize = 0;
+    for (i < files.files.len) {
+        val file: *BundleFile = ?files.files.data[i];
+        val at:   str         = path_resolve(dir, file.path);
+        val up:   str         = path_resolve(at, "..");
+        i = i + 1;
+
+        val made:  err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o755);
+        val wrote: err[fs.FsError] = fs.write_bytes(at, file.text, file.len, 0o644);
+        text_drop(at);
+        text_drop(up);
+        if (sel wrote.err) {
+            bytes_append_str(why, dir);
+            bytes_append_str(why, " cannot be written to");
+            ret false;
+        }
+    }
+    ret true;
+}
+
+# copy a carried extension out, and run the copy from now on
+# ---
+# sources: where the config is from
+# name:    the extension
+# why:     receives the reason on failure, appended
+# ret:     whether the copy is there and approved, and slab.toml names it
+fun manage_copy(sources: *ConfigSources, name: str, why: *Bytes) bool {
+    val base: str = manage_folder(sources);
+    if (base == nil) {
+        bytes_append_str(why, "this host has no folder for settings");
+        ret false;
+    }
+    val dir: str = path_resolve(base, name);
+    fin {
+        text_drop(base);
+        text_drop(dir);
+    }
+    if (builtin_exists(name) && !manage_make_room(dir, why)) { ret false; }
+    if (!manage_copy_files(name, dir, why))                  { ret false; }
+
+    # these are the files slab ran all along
+    var files: Bundle;
+    if (!bundle_open(dir, ?files, why)) { ret false; }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(?files, ?hash);
+    bundle_drop(?files);
+    if (!approval_add(bytes_str(?hash), name)) {
+        bytes_append_str(why, "the approval could not be kept");
+        ret false;
+    }
+    ret manage_place(sources, name, dir, nil, why);
+}
