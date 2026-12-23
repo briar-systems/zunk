@@ -43,13 +43,14 @@ An extension provides a role by name, and others call the name.
 | `loop` | takes one turn | `loop` |
 | `context` | builds what the model is shown | `context` |
 | `model` | answers it | `openai` |
+| `model.name`, `model.list` | which model is asked, and which there are | `openai` |
 | `tool.*` | a tool the model can call | `files`, `shell` |
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
-| `panel.*` | a page of the panel at the side of the terminal | none, `terminal` has two of its own |
-| `choice.*` | tells which values a setting can have | `openai` |
+| `panel.*` | a page of the panel at the side of the terminal | `context`, and `terminal` has two of its own |
+| `choice.*` | tells which values a setting can have | `openai`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
 

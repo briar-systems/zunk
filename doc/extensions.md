@@ -120,7 +120,7 @@ Grants are everything the extension may do outside slab:
 | `terminal` | `the screen` |
 | `setting` | names of extensions whose settings it may see and change, and with them their grants |
 
-`*` is anything, `$name` is the value of a setting, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
+`*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
 ## Modules
 
@@ -145,6 +145,8 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `loop` | `{ text }` | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
 | `context` | nothing | `{ system, messages, tools }` |
 | `model` | what `context` returns | `{ text, calls, usage, model }`, each call `{ id, name, input }` |
+| `model.name` | nothing | the name of the model that would be asked now |
+| `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
 | `gate.*` | `{ role, by, value }` | nil to allow it, or the reason not to |
 | `check.*` | `{ turn }` | nil when it passes, or what to fix |
@@ -209,9 +211,10 @@ An item has an `id` nothing else on the page has, a `label` and an `about`, and 
 |---|---|
 | `title` | a heading over what follows |
 | `fact` | something to know, its `value` |
-| `view` | a long text to read, its `value`, opened on its own |
+| `view` | a long text to read, its `value`, opened on its own. `sum` is what its row says of it |
 | `action` | something to do. `confirm` is asked before it is done |
 | `menu` | more `items`, opened on their own, with a `value` to sum them up |
+| `setting` | a setting of any extension, in the place you want it. `setting` names it, as `"bell.volume"`, and `at` leads to a value inside of a table, as `["night", "volume"]`, with `base` for what counts until it is set |
 | any kind a setting can have | a `value` to change, with all a setting says about its values |
 
 `note` says more about the value, and `is_fixed` keeps it from being changed.

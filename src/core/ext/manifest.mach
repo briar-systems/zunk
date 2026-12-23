@@ -16,7 +16,7 @@
 
 use slab.core.ext.setting.SETTING_FROM_RUN;
 use slab.core.ext.setting.Setting;
-use slab.core.ext.setting.setting_list_copy_text;
+use slab.core.ext.setting.setting_list_copy_texts;
 use slab.core.ext.setting.setting_list_declare;
 use slab.core.ext.setting.setting_list_drop;
 use slab.core.ext.setting.setting_list_set;
@@ -45,7 +45,7 @@ use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.path.path_follow_links;
-use slab.util.path.path_resolve;
+use slab.util.path.path_resolve_written;
 use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -200,8 +200,7 @@ pub fun manifest_resolve_grants(manifest: *Manifest, workspace: str) {
         var grant: Grant  = Grant{kind: ask.kind, scopes: vector_make[str]()};
         var k:     usize  = 0;
         for (k < ask.scopes.len) {
-            val scope: str = manifest_resolve_scope(manifest, ask.kind, ask.scopes.data[k], workspace);
-            if (scope != nil) { vector_push[str](?grant.scopes, scope); }
+            manifest_resolve_scope(manifest, ask.kind, ask.scopes.data[k], workspace, ?grant.scopes);
             k = k + 1;
         }
         vector_push[Grant](?manifest.grants, grant);
@@ -209,51 +208,62 @@ pub fun manifest_resolve_grants(manifest: *Manifest, workspace: str) {
     }
 }
 
-# work out one scope
+# work out what is written as one scope, which is several when it names a setting with a list
 # ---
 # manifest:  the manifest, for its settings
 # kind:      the kind of grant it is in
 # written:   the scope as it is written
 # workspace: the folder relative paths start at
-# ret:       the scope as it is compared, released with text_drop. nil when it comes from an
-#            empty setting, which as a path would mean the whole workspace
-fun manifest_resolve_scope(manifest: *Manifest, kind: *GrantKind, written: str, workspace: str) str {
-    # a leading ! is put back at the end
+# out:       receives the scopes as they are compared, each owned
+fun manifest_resolve_scope(manifest: *Manifest, kind: *GrantKind, written: str, workspace: str, out: *Vector[str]) {
     val is_barred: bool = written[0] == '!';
     var said:      str  = written;
     if (is_barred) { said = ?written[1]; }
+    if (said[0] != '$') {
+        manifest_add_scope(kind, said, is_barred, workspace, out);
+        ret;
+    }
 
-    # the value of a setting, or the host of the url in it
-    var scope: str = nil;
-    if (said[0] == '$') {
-        scope = setting_list_copy_text(?manifest.settings, ?said[1]);
+    var texts: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?texts); }
+    setting_list_copy_texts(?manifest.settings, ?said[1], ?texts);
+    var i: usize = 0;
+    for (i < texts.len) {
+        # a request goes to the host of the url in it
         if (str_equals(kind.name, GRANT_NET)) {
-            val host: str = url_copy_host(scope);
-            text_drop(scope);
-            scope = host;
+            val host: str = url_copy_host(texts.data[i]);
+            manifest_add_scope(kind, host, is_barred, workspace, out);
+            text_drop(host);
         }
+        or { manifest_add_scope(kind, texts.data[i], is_barred, workspace, out); }
+        text_drop(texts.data[i]);
+        i = i + 1;
     }
-    or { scope = text_copy(said); }
-    if (scope[0] == 0) {
-        text_drop(scope);
-        ret nil;
-    }
+}
 
+# add a scope the way it is compared
+# ---
+# kind:      the kind of grant it is in
+# said:      the scope. an empty one, as from an empty setting, is left out, since as a path it
+#            would mean the whole workspace
+# is_barred: it takes its subjects out again
+# workspace: the folder relative paths start at
+# out:       receives the scope, owned
+fun manifest_add_scope(kind: *GrantKind, said: str, is_barred: bool, workspace: str, out: *Vector[str]) {
+    if (said[0] == 0) { ret; }
+
+    var scope: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?scope); }
+    if (is_barred) { bytes_append_byte(?scope, '!'); }
     if (grant_kind_is_path(kind)) {
-        val whole: str = path_resolve(workspace, scope);
-        text_drop(scope);
-        scope = path_follow_links(whole);
+        val whole: str = path_resolve_written(workspace, said);
+        val real:  str = path_follow_links(whole);
+        bytes_append_str(?scope, real);
         text_drop(whole);
+        text_drop(real);
     }
-    if (!is_barred) { ret scope; }
-
-    var barred: Bytes = vector_make[u8]();
-    bytes_append_byte(?barred, '!');
-    bytes_append_str(?barred, scope);
-    text_drop(scope);
-    scope = text_copy(bytes_str(?barred));
-    vector_drop[u8](?barred);
-    ret scope;
+    or { bytes_append_str(?scope, said); }
+    vector_push[str](out, text_copy(bytes_str(?scope)));
 }
 
 # release a manifest
@@ -275,9 +285,10 @@ test manifest_resolve_grants__uses_settings_and_drops_empty_ones {
         \\[setting]
         \\url = { default = "http://localhost:80/v1", about = "x" }
         \\none = { default = "", about = "x" }
+        \\some = { default = ["one", "/two"], about = "x" }
         \\[grant]
         \\net = ["$url"]
-        \\read = ["$none", "sub"]
+        \\read = ["$none", "sub", "$some"]
         \\env = ["$none"]
     ;
     var why:      Bytes = vector_make[u8]();
@@ -290,6 +301,10 @@ test manifest_resolve_grants__uses_settings_and_drops_empty_ones {
     if (!grant_list_allows(?manifest.grants, GRANT_READ, "/work/sub/a")) { ret 4; }
     if (grant_list_allows(?manifest.grants, GRANT_READ, "/work/a"))      { ret 5; }
     if (grant_list_allows(?manifest.grants, GRANT_ENV, ""))              { ret 6; }
+
+    # a list is a scope for each of its items
+    if (!grant_list_allows(?manifest.grants, GRANT_READ, "/work/one")) { ret 9; }
+    if (!grant_list_allows(?manifest.grants, GRANT_READ, "/two"))      { ret 10; }
 
     # a grant follows its setting
     setting_list_set(?manifest.settings, "url", "\"http://localhost:81/v1\"", SETTING_FROM_RUN);

@@ -4,10 +4,14 @@
 # always matches what happened. a message is { role, text, calls, call, name }, and the tools
 # are the roles that start with tool.
 
+use page
 use slab.file
 use slab.journal
 use slab.role
 use slab.session
+use std.math
+use std.text
+use std.time
 
 # a turn of the conversation
 # ---
@@ -107,40 +111,161 @@ fun turn_append(t: turn, messages: []any) do
     message_close_calls(open, messages)
 end
 
-# the project's own instructions
+# write a time as a date
 # ---
-# ret: the first file of the notes setting that can be read, with a heading, or ""
-fun note_read() str do
-    for name in session.setting("notes") as []any do
-        var note: str = ""
-        var failure: err = try do
-            note = file.read(name)
-        end
-        if failure == nil do
-            ret "\n\nThe project's own instructions, from {name}:\n\n" + note
-        end
+# seconds: the time, in seconds since 1970
+# ret:     the date it is at greenwich, as 2026-01-31
+fun date_show(seconds: num) str do
+    # counted from a march, so the day a leap year adds is the last of its year
+    var days: int = (seconds // 86400) as int + 719468
+    var era: int = days // 146097
+    var day: int = days - era * 146097
+    var year: int = (day - day // 1460 + day // 36524 - day // 146096) // 365
+    day = day - (365 * year + year // 4 - year // 100)
+    var month: int = (5 * day + 2) // 153
+    day = day - (153 * month + 2) // 5 + 1
+    year = year + era * 400
+    month = month + 3
+    if month > 12 do
+        month = month - 12
+        year = year + 1
     end
-    ret ""
+    ret "{year}-{month:02}-{day:02}"
 end
 
-# describe every tool to the model
+# whether a name fits a pattern
 # ---
-# ret: the tools, each { name, about, input }
-fun tool_list() []any do
+# pattern: the pattern, * standing for anything
+# name:    the name
+# ret:     whether it does
+fun pattern_fits(pattern: str, name: str) bool do
+    var pieces: []str = text.split(pattern, "*")
+    if pieces.len == 1 do
+        ret pattern == name
+    end
+    if not text.starts(name, pieces[1]) do
+        ret false
+    end
+    name = name[(pieces[1].len + 1)..]
+
+    # each piece is looked for behind the one before, and the last one has to be at the end
+    for i in 2..(pieces.len - 1) do
+        var at: int = text.find(name, pieces[i])
+        if at == 0 and pieces[i] != "" do
+            ret false
+        end
+        name = name[(math.max(at, 1) + pieces[i].len)..]
+    end
+    ret text.ends(name, pieces[pieces.len])
+end
+
+# find the model that will be asked
+# ---
+# ret: { name, why }, the name being "" when nobody can say it, and why the reason
+fun model_find() any do
+    # somebody else may answer for the model and say nothing about its name
+    var by: str = ""
+    for provided in role.list("model") do
+        if provided.name == "model" do
+            by = provided.by
+        end
+    end
+    for provided in role.list("model.name") do
+        if provided.by == by do
+            var found: any = { name: "" }
+            var failure: err = try do
+                found.name = role.call("model.name")
+            end
+            if failure != nil do
+                found.why = failure.message
+            end
+            ret found
+        end
+    end
+    ret { name: "", why: "the extension that answers for the model does not tell its name" }
+end
+
+# find what is different for a model
+# ---
+# name: the model
+# ret:  { pattern, system, add, limit, without }, the pattern being "" when nothing is
+fun rule_find(name: str) any do
+    var found: any = { pattern: "" }
+    for pattern, rule in session.setting("models") do
+        if pattern_fits(pattern, name) and (pattern as str).len > (found.pattern as str).len do
+            found = { pattern: pattern, system: rule.system, add: rule.add, limit: rule.limit, without: rule.without }
+        end
+    end
+    ret found
+end
+
+# read an instruction file
+# ---
+# path: its path
+# ret:  { path, text, why }, the text being nil when it is not there or cannot be read
+fun note_read(path: str) any do
+    var note: any = { path: path }
+    var failure: err = try do
+        note.text = file.read(path)
+    end
+    if failure != nil do
+        note.why = failure.message
+    end
+    ret note
+end
+
+# look for every instruction file
+# ---
+# ret: what note_read says of each, with is_used, whether the model is told what it says
+fun note_list() []any do
+    var notes: []any = []
+    for path in session.setting("mine") as []any do
+        var note: any = note_read(path)
+        note.is_used = note.text != nil
+        notes.push(note)
+    end
+
+    var is_found: bool = false
+    for path in session.setting("notes") as []any do
+        var note: any = note_read(path)
+        note.is_used = note.text != nil and (not is_found or session.setting("every"))
+        is_found = is_found or note.text != nil
+        notes.push(note)
+    end
+    ret notes
+end
+
+# list every tool there is
+# ---
+# rule: what is different for the model, as rule_find gives it
+# ret:  the tools, each { name, by, given, about, input, is_on, is_changed }: given is what its
+#       extension says about it, about what the model is told, and is_changed whether somebody
+#       chose any of that
+fun tool_list(rule: any) []any do
     var tools: []any = []
+    var changes: any = session.setting("tools")
     for provided in role.list("tool.") do
-        var name: str = provided.name
-        tools.push({ name: name[6..], about: provided.about.about, input: provided.about.input })
+        var name: str = (provided.name as str)[6..]
+        var change: any = changes[name] or {}
+        var is_on: bool = change.on != false
+        for other in (rule.without or []) as []any do
+            is_on = is_on and other != name
+        end
+        tools.push({
+            name: name, by: provided.by, given: provided.about.about,
+            about: change.about or provided.about.about, input: provided.about.input, is_on: is_on, is_changed: not is_on or changes[name] != nil
+        })
     end
     ret tools
 end
 
-# find where the conversation has to start to fit the limit setting. the newest turn is
-# always kept, and no turn is ever cut in half
+# find where the conversation has to start to fit a limit. the newest turn is always kept, and
+# no turn is ever cut in half
 # ---
-# ret: the index of the first turn to show, 0 when there are no turns
-fun turn_first_shown() int do
-    var room: int = session.setting("limit") as int
+# limit: about how many characters there is room for
+# ret:   the index of the first turn to show, 0 when there are no turns
+fun turn_first_shown(limit: num) int do
+    var room: num = limit
     var first: int = turns.len
     for back in 0..(turns.len - 1) do
         var at: int = turns.len - back
@@ -153,25 +278,118 @@ fun turn_first_shown() int do
     ret first
 end
 
+# fill in the system prompt
+# ---
+# rule:  what is different for the model
+# name:  the model
+# notes: the instruction files
+# tools: the tools
+# ret:   the prompt
+fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
+    var said: str = rule.system or session.setting("system")
+    if (rule.add or "") != "" do
+        said = said + "\n\n" + rule.add
+    end
+
+    var told: []str = []
+    for note in notes do
+        if note.is_used do
+            told.push(text.replace(session.setting("heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
+        end
+    end
+    var names: []str = []
+    for tool in tools do
+        if tool.is_on do
+            names.push(tool.name)
+        end
+    end
+
+    # the files come last, so nothing in them is taken for a name to fill in
+    said = text.replace(said, "\{folder}", session.folder())
+    said = text.replace(said, "\{model}", name)
+    said = text.replace(said, "\{tools}", text.join(names, ", "))
+    said = text.replace(said, "\{date}", date_show(time.now()))
+    ret text.trim(text.replace(said, "\{notes}", text.join(told, "\n\n")))
+end
+
+# work out all there is to know about what the model is told
+# ---
+# ret: { model, rule, notes, tools, system, limit, first }: the model as model_find gives it, and
+#      the index of the first turn that is shown
+fun context_find() any do
+    turn_read_new()
+    var model: any = model_find()
+    var rule: any = rule_find(model.name)
+    var notes: []any = note_list()
+    var tools: []any = tool_list(rule)
+    var limit: num = rule.limit or session.setting("limit")
+    var first: int = turn_first_shown(limit)
+
+    var system: str = system_build(rule, model.name, notes, tools)
+    if first > 1 and session.setting("cut") != "" do
+        system = system + "\n\n" + session.setting("cut")
+    end
+    ret { model: model, rule: rule, notes: notes, tools: tools, system: system, limit: limit, first: first }
+end
+
 # the context role
 # ---
+# _:   not used
 # ret: { system, messages, tools }
 fun context_build(_: any) any do
-    turn_read_new()
-
-    var first: int = turn_first_shown()
+    var found: any = context_find()
     var messages: []any = []
-    for at in first..turns.len do
+    for at in (found.first as int)..turns.len do
         if at > 0 do
             turn_append(turns[at], messages)
         end
     end
 
-    var system: str = "{session.setting("system")}\n\nThe project folder is {session.folder()}." + note_read()
-    if first > 1 do
-        system = system + "\n\nEarlier turns of this conversation were left out to save room."
+    var tools: []any = []
+    for tool in found.tools as []any do
+        if tool.is_on do
+            tools.push({ name: tool.name, about: tool.about, input: tool.input })
+        end
     end
-    ret { system: system, messages: messages, tools: tool_list() }
+    ret { system: found.system, messages: messages, tools: tools }
+end
+
+# tell which models the setting models can name
+# ---
+# _:   not used
+# ret: nil
+fun model_offer(_: any) any do
+    var told: any = { setting: "context.models", choices: [] }
+    var failure: err = try do
+        told.choices = role.call("model.list")
+    end
+    if failure != nil do
+        told.why = failure.message
+    end
+    journal.tell("choice", told)
+    ret nil
+end
+
+# tell which tools the setting tools can name
+# ---
+# _:   not used
+# ret: nil
+fun tool_offer(_: any) any do
+    var names: []str = []
+    for tool in tool_list({}) do
+        names.push(tool.name)
+    end
+    journal.tell("choice", { setting: "context.tools", choices: names })
+    ret nil
 end
 
 role.provide("context", context_build)
+role.provide("choice.context.models", model_offer)
+role.provide("choice.context.tools", tool_offer)
+role.provide("panel.context", fun(_: any) any do
+    page.page_open(context_find)
+    ret nil
+end, { title: "context" })
+journal.on("setting", fun(_: any) do
+    page.page_tell()
+end)

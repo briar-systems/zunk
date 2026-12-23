@@ -33,6 +33,8 @@ On the terminal, tab opens a panel at the side with every setting and what it is
 
 Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
 
+The context page shows what the model is told: the system prompt as it is sent, which instruction files were looked for and which are used, and every tool. The prompt is one template, nothing is added to it unseen, and each part can be changed or put back. A model can have a prompt, a limit and tools of its own, by its name or a part of it as `qwen*`. Instructions of your own go into `~/.config/slab/AGENTS.md`, and those of a project into its `AGENTS.md` or `CLAUDE.md`.
+
 slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
 ```toml
