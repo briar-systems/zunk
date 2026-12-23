@@ -22,6 +22,7 @@ use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.view.View;
 
 # how a program ended
 pub def ProcessEnd: u8;
@@ -36,6 +37,16 @@ pub val PROCESS_OUTPUT_MAX: usize = 64 << 20;
 
 # how long to sleep between looks at a running program
 val PROCESS_POLL_NS: i64 = 4000000;
+
+# the time between looks at what a running program has written
+val PROCESS_FOLLOW_MS: i64 = 250;
+
+# the most of it that is handed on at once
+val PROCESS_FOLLOW_BYTES: usize = 4096;
+
+# called while a program runs with the newest of what it wrote. when it wrote more than
+# PROCESS_FOLLOW_BYTES since the last time, the rest is skipped
+pub def ProcessListener: fun(ptr, View);
 
 # the file a program reads as its empty input
 $if ($mach.build.sys == $mach.sys.windows) {
@@ -87,14 +98,16 @@ fun process_spawn_result(got: res[exec.Child, exec.Error], why: *Bytes) opt[exec
 
 # run a command and wait for its end
 # ---
-# command: the command
-# cwd:     the folder it runs in
-# ms:      how many milliseconds it may run
-# stop:    ends it once this is not 0
-# code:    receives its exit code, or 128 plus the signal that ended it
-# out:     receives what it wrote to both outputs, or why it was not started, appended
-# ret:     how it ended
-pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code: *i64, out: *Bytes) ProcessEnd {
+# command:  the command
+# cwd:      the folder it runs in
+# ms:       how many milliseconds it may run
+# stop:     ends it once this is not 0
+# code:     receives its exit code, or 128 plus the signal that ended it
+# out:      receives what it wrote to both outputs, or why it was not started, appended
+# listener: called with new output while it runs
+# context:  the listener's first argument
+# ret:      how it ended
+pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code: *i64, out: *Bytes, listener: ProcessListener, context: ptr) ProcessEnd {
     var kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
     if (sel kept.err) {
         bytes_append_str(out, "there is nowhere to keep what it writes");
@@ -121,7 +134,7 @@ pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code
     val began: opt[exec.Child] = process_spawn(command, options, out);
     if (sel began.none) { ret PROCESS_NOT_STARTED; }
 
-    val how: ProcessEnd = process_attend(began.some, clock_now() + ms, stop, kept.ok.path, code);
+    val how: ProcessEnd = process_attend(began.some, clock_now() + ms, stop, kept.ok.path, code, listener, context);
 
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, kept.ok.path);
     if (sel got.ok) {
@@ -133,14 +146,24 @@ pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code
 
 # wait for a child, and end it when its time is up, it is stopped or it writes too much
 # ---
-# child:   the child
-# until:   when its time is up, on the clock of clock_now
-# stop:    a flag another thread sets to nonzero to end the wait
-# written: the path of the file its output goes to
-# code:    receives its exit code, or 128 plus the signal that ended it
-# ret:     how it ended
-fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code: *i64) ProcessEnd {
-    var how: ProcessEnd = PROCESS_EXITED;
+# child:    the child
+# until:    when its time is up, on the clock of clock_now
+# stop:     a flag another thread sets to nonzero to end the wait
+# written:  the path of the file its output goes to
+# code:     receives its exit code, or 128 plus the signal that ended it
+# listener: called with new output while it runs
+# context:  the listener's first argument
+# ret:      how it ended
+fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
+    var how:  ProcessEnd = PROCESS_EXITED;
+    var next: i64        = clock_now() + PROCESS_FOLLOW_MS;
+
+    # the program is followed through a handle of its own, which has its own place in the file
+    var reader: res[stream.File, io_error.Error] = fs.open(written);
+    fin {
+        if (sel reader.ok) { stream.close(?reader.ok); }
+    }
+
     for {
         val seen: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(child);
 
@@ -161,9 +184,31 @@ fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code
             if (how != PROCESS_EXITED) { exec.kill_group(child); }
         }
 
+        if (clock_now() >= next) {
+            if (sel reader.ok) { process_follow(reader.ok, listener, context); }
+            next = clock_now() + PROCESS_FOLLOW_MS;
+        }
+
         os.sleep(PROCESS_POLL_NS);
     }
     ret how;
+}
+
+# hand on what a running program wrote since the last time
+# ---
+# reader:   its output, at the place read last
+# listener: called with the newest of it, when there is any
+# context:  the listener's first argument
+fun process_follow(reader: stream.File, listener: ProcessListener, context: ptr) {
+    var piece: [PROCESS_FOLLOW_BYTES]u8;
+    var last:  usize = 0;
+    for {
+        val got: res[usize, io_error.Error] = stream.read(reader, ?piece[0], PROCESS_FOLLOW_BYTES);
+        if (sel got.err) { brk; }
+        if (got.ok == 0) { brk; }
+        last = got.ok;
+    }
+    if (last > 0) { listener(context, View{data: ?piece[0], len: last}); }
 }
 
 # the size of an output file

@@ -15,6 +15,7 @@ use slab.api.process.runner.ProcessCommand;
 use slab.api.process.runner.ProcessEnd;
 use slab.api.process.runner.process_run;
 use slab.core.core.ExtensionHost;
+use slab.core.core.core_tell;
 use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.core.grant.GRANT_RUN;
@@ -24,6 +25,7 @@ use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
 use slab.util.json.json_write_string_n;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
@@ -108,6 +110,20 @@ fun process_api_shell(call: *vm.Call) vm.Value {
     ret process_api_run_command(call, ProcessCommand.shell{command}, seconds);
 }
 
+# tell the listeners of process.part what a running program has written
+# ---
+# context: the ExtensionHost of the extension that runs it
+# piece:   the new output
+fun process_api_on_output(context: ptr, piece: View) {
+    val host: *ExtensionHost = context;
+    var data: Bytes          = effect_begin();
+    json_write_key(?data, "text");
+    json_write_string_n(?data, piece.data, piece.len);
+    json_write_close(?data, '}');
+    core_tell(host.core, host.instance.about.name, "process.part", bytes_str(?data));
+    vector_drop[u8](?data);
+}
+
 # run a command that is granted and journaled
 # ---
 # call:    the native call
@@ -119,7 +135,7 @@ fun process_api_run_command(call: *vm.Call, command: ProcessCommand, seconds: f6
     var out:  Bytes          = vector_make[u8]();
     var code: i64            = 0;
 
-    val how: ProcessEnd = process_run(command, host.core.workspace, (seconds * 1000.0)::i64, ?host.instance.mailbox.stop, ?code, ?out);
+    val how: ProcessEnd = process_run(command, host.core.workspace, (seconds * 1000.0)::i64, ?host.instance.mailbox.stop, ?code, ?out, process_api_on_output, host);
 
     if (how == PROCESS_NOT_STARTED) { ret call_fail(call, ?out); }
     fin { vector_drop[u8](?out); }
