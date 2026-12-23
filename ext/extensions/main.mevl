@@ -335,6 +335,19 @@ fun group_find(one: any) str do
     ret "came with slab"
 end
 
+# whether what was looked at is there already, with the same files and from the same place
+# ---
+# all: every extension there is
+# ret: whether it is
+fun found_is_known(all: []any) bool do
+    for one in all do
+        if one.name == found.name and one.hash == found.hash and one.state != "new" and (one.from or one.folder) == found.from do
+            ret true
+        end
+    end
+    ret false
+end
+
 # list what there is about the extension that was looked at
 # ---
 # all: every extension there is
@@ -351,16 +364,18 @@ fun found_items(all: []any) []any do
     end
 
     var items: []any = [{ kind: "title", label: "{found.name} {found.version}", about: found.about }]
+    if found_is_known(all) do
+        items.push({ kind: "fact", label: "", value: "nothing has changed, it has these files already" })
+        items.push({ kind: "action", id: "forget", label: "all right" })
+        ret items
+    end
     for one in all do
         if one.name != found.name do
             cnt
         end
         var is_same: bool = one.hash == found.hash
         var from: str = one.from or one.folder or "slab itself"
-        if is_same and from == found.from do
-            items.push({ kind: "fact", label: "", value: "nothing has changed, these are the files it has already" })
-        end
-        or is_same do
+        if is_same do
             items.push({ kind: "fact", label: "", value: "it takes the place of the one from {from}, which has the same files" })
         end
         or do
@@ -372,11 +387,13 @@ fun found_items(all: []any) []any do
         items.push(item)
     end
     var confirm: str = "it may do all of the above."
+    var about: str = "approve these files, and run them"
     if found.problem != "" do
         items.push({ kind: "fact", label: "problem", value: found.problem, fg: "bad" })
-        confirm = "it cannot run as it is, and no tool does until it is put right or turned off."
+        about = "approve these files, though they cannot run"
+        confirm = "no tool runs until it is put right or turned off."
     end
-    items.push({ kind: "action", id: "add", label: "add it", about: "approve these files, and run them", confirm: confirm })
+    items.push({ kind: "action", id: "add", label: "add it", about: about, confirm: confirm })
     items.push({ kind: "action", id: "forget", label: "leave it" })
     for item in file_items("", found.files as []any) do
         items.push(item)
@@ -507,12 +524,22 @@ fun item_take(sent: any) str do
     end
     or sent.id == "forget" do
         found = nil
+        extension.look("")
     end
     or sent.id == "add" do
         var name: str = found.name
+        var said: str = "{name} is added"
+        for one in extension.list() do
+            if one.name == name do
+                said = "{name} is replaced"
+                if one.from != nil and one.from == found.from do
+                    said = "{name} is updated"
+                end
+            end
+        end
         extension.add(found.hash)
         found = nil
-        change_apply("{name} is added")
+        change_apply(said)
         ret "extension/" + name
     end
     or parts[1] == "file" do
@@ -579,6 +606,10 @@ fun found_take(entry: any) do
     looking = ""
     found = entry.data
     if found.found do
+        if found_is_known(extension.list()) do
+            page_tell("forget")
+            ret
+        end
         page_tell("add")
         ret
     end
