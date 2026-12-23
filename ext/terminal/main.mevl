@@ -443,43 +443,46 @@ fun turn_describe() str do
     ret "thinking"
 end
 
-# say what goes on
+# say what goes on, as a chip and a hint
 # ---
 # ret: the parts
 fun state_describe() []any do
     if quit_is_asked do
-        ret [look.part("ctrl+d again ends the turn and leaves", look.color.warn)]
+        ret [look.chip("leave?", look.color.warn), look.dim("  ctrl+d ends the turn")]
     end
     if question.asked != nil and question.is_focused do
-        ret [look.part("waiting for you", look.color.warn), look.dim("  ↑↓ enter, tab writes")]
+        ret [look.chip("your turn", look.color.warn), look.dim("  ↑↓ enter, tab writes")]
     end
     if question.asked != nil do
-        ret [look.part("waiting for you", look.color.warn), look.dim("  tab answers")]
+        ret [look.chip("your turn", look.color.warn), look.dim("  tab answers")]
     end
     if turn_is_running do
-        ret [look.part(turn_describe(), look.color.accent), look.dim("  {duration_write(time.now() - turn_started)}  esc stops")]
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {duration_write(time.now() - turn_started)}  esc stops")]
     end
-    ret []
+    ret [look.chip("ready"), look.dim("  " + folder_name())]
 end
 
-# lay out the row at the bottom: what goes on, and how far the conversation is scrolled
+# lay out the band at the bottom: what goes on, and the model or how far something is
+# scrolled
 # ---
-# columns: how wide it is
-# ret:     the row
-fun status_lay(columns: int) any do
-    var left: []any = [look.MARGIN]
-    for p in state_describe() do
-        left.push(p)
+# rows:      receives the row
+# columns:   how wide the screen is
+# draft_cut: which part of the draft is in sight, "" when all of it is
+fun status_lay(rows: []any, columns: int, draft_cut: str) do
+    var right: any = look.dim(model_name)
+    if model_tokens != nil do
+        right = look.dim("{model_name}  {model_tokens / 1000:.1}k tokens")
     end
-
-    var right: []any = [look.dim("/help")]
-    if scroll_back > 0 and scroll_unseen > 0 do
-        right = [look.part("{scroll_unseen} new rows below", look.color.accent)]
+    if draft_cut != "" do
+        right = look.part(draft_cut, look.color.accent)
+    end
+    or scroll_back > 0 and scroll_unseen > 0 do
+        right = look.part("{scroll_unseen} new rows below", look.color.accent)
     end
     or scroll_back > 0 do
-        right = [look.dim("scrolled back")]
+        right = look.dim("scrolled back")
     end
-    ret look.row_split(left, right, columns)
+    look.band_lay(rows, [look.row_split(state_describe(), [right], look.band_room(columns))], columns, look.color.panel)
 end
 
 # name the project
@@ -490,49 +493,38 @@ fun folder_name() str do
     ret parts[parts.len]
 end
 
-# lay out the draft on its panel, with the model below it
+# lay out the draft on its band
 # ---
 # rows:      receives the rows
-# columns:   how wide the panel is
+# columns:   how wide the screen is
 # most:      how many lines of the draft there is room for
 # is_padded: whether there is room for free rows too
-# ret:       { x, y }, the cursor's place in the rows from 0
+# ret:       { x, y, cut }, the cursor's place in the rows from 0, and which part of the draft
+#            is in sight, "" when all of it is
 fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
-    var room: int = look.panel_room(columns)
+    var room: int = look.band_room(columns)
     var laid: any = editor.draft_lay(room)
     var lines: []any = laid.lines as []any
     var y: int = laid.y as int
     var above: int = math.max(y - most + 1, 0) as int
     var last: int = math.min(above + most, lines.len) as int
 
-    var place: any = { x: (laid.x as int) + look.MARGIN.len, y: rows.len + y - above }
+    var place: any = { x: (laid.x as int) + look.MARGIN.len, y: rows.len + y - above, cut: "" }
+    if is_padded do
+        place.y = place.y + 1
+    end
+    if last - above < lines.len do
+        place.cut = "lines {above + 1}-{last} of {lines.len}"
+    end
+
     var inner: []any = []
     for i in (above + 1)..last do
         inner.push(lines[i])
     end
     if editor.draft == "" do
-        inner = [[look.dim(plain.line_cut("ask for something, or / for commands", room))]]
+        inner = [[look.dim(plain.line_cut("say what to do, /help lists the rest", room))]]
     end
-    if is_padded do
-        place.y = place.y + 1
-        inner.push("")
-    end
-
-    # the model and the folder, or how much of the draft is out of sight
-    var model: str = model_name
-    if model_tokens != nil do
-        model = "{model_name}  {model_tokens / 1000:.1}k tokens"
-    end
-    var is_cut: bool = last - above < lines.len
-    var right: any = look.dim(folder_name())
-    if is_cut do
-        right = look.part("lines {above + 1}-{last} of {lines.len}", look.color.accent)
-    end
-    if is_padded or is_cut do
-        var left: str = plain.line_cut(model, math.max(room - look.row_width([right]) - 2, 4) as int)
-        inner.push(look.row_split([look.dim(left)], [right], room))
-    end
-    look.panel_lay(rows, inner, columns, look.color.inset, look.color.accent, is_padded)
+    look.band_lay(rows, inner, columns, look.color.inset, is_padded)
     ret place
 end
 
@@ -561,29 +553,21 @@ fun notice_lay(rows: []any, columns: int) do
             if i == 1 do
                 fg = look.color.accent
             end
-            offered.push([look.part("/{command.name:<12}", fg), look.dim(" " + plain.line_cut(command.about, look.panel_room(columns) - 14))])
+            offered.push([look.part("/{command.name:<12}", fg), look.dim(" " + plain.line_cut(command.about, look.band_room(columns) - 14))])
         end
     end
     if offered.len > 0 do
-        look.panel_lay(rows, offered, columns, look.color.panel, "", false)
+        look.band_lay(rows, offered, columns, look.color.panel)
     end
 end
 
-# lay out what a session starts with, in the middle of the screen
+# lay out what a session starts with
 # ---
-# columns: how wide a row may be
-# room:    how many rows there are for it
+# columns: how wide the screen is
 # ret:     the rows
-fun welcome_lay(columns: int, room: int) []any do
-    var rows: []any = []
-    for _ in 1..(math.max((room - 3) // 2, 0) as int) do
-        rows.push("")
-    end
-    var folder: str = plain.line_cut(session.folder(), columns)
-    rows.push([text.repeat(" ", (columns - 4) // 2), look.part("slab", look.color.accent, true)])
-    rows.push("")
-    rows.push([text.repeat(" ", (columns - terminal.width(folder)) // 2), look.dim(folder)])
-    ret rows
+fun welcome_lay(columns: int) []any do
+    var folder: str = plain.line_cut(session.folder(), math.max(look.band_room(columns) - 8, 8) as int)
+    ret ["", [look.MARGIN, look.chip("slab", look.color.accent), look.dim("  " + folder)]]
 end
 
 # lay out the part of the conversation that is in sight
@@ -604,7 +588,7 @@ fun conversation_lay(columns: int, room: int) []any do
 
     var rows: []any = []
     if transcript.blocks.len == 0 do
-        rows = welcome_lay(columns, room)
+        rows = welcome_lay(columns)
     end
     or do
         rows = transcript.row_slice(count - scroll_back - room + 1, count - scroll_back)
@@ -617,45 +601,23 @@ fun conversation_lay(columns: int, room: int) []any do
     ret rows
 end
 
-# show rows with the page around them
+# show rows on the page
 # ---
-# rows:   the rows
-# gutter: how many columns stay free at the left
-# x:      the cursor's column in the rows, or -1 to hide it
-# y:      the cursor's row
-fun screen_show(rows: []any, gutter: int, x: int = -1, y: int = -1) do
-    var shown: []any = []
-    for row in rows do
-        var parts: []any = [text.repeat(" ", gutter)]
-        if row is str do
-            parts.push(row)
-        end
-        or do
-            for p in row as []any do
-                parts.push(p)
-            end
-        end
-        shown.push(parts)
-    end
-    if x >= 0 do
-        x = x + gutter
-    end
-    terminal.draw(shown, x, y, { fg: look.color.text, bg: look.color.page })
+# rows: the rows
+# x:    the cursor's column, or -1 to hide it
+# y:    the cursor's row
+fun screen_show(rows: []any, x: int = -1, y: int = -1) do
+    terminal.draw(rows, x, y, { fg: look.color.text, bg: look.color.page })
 end
 
 # draw the whole screen
 fun screen_draw() do
     if screen_width < 20 or screen_height < 8 do
-        screen_show(["slab needs", "more room"], 0)
+        screen_show(["slab needs", "more room"])
         ret
     end
 
     # free space is the first thing a small window goes without
-    var gutter: int = 0
-    if screen_width >= 60 do
-        gutter = 2
-    end
-    var columns: int = screen_width - gutter * 2
     var is_padded: bool = screen_height >= 20
 
     # a question takes the place of an empty draft
@@ -663,43 +625,42 @@ fun screen_draw() do
     var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft != ""
     if question.asked != nil do
         var most: int = math.max(screen_height * 2 // 3, math.min(screen_height - 5, 14)) as int
-        question.question_lay(under, columns, most)
-        if is_writing do
-            under.push("")
-        end
+        question.question_lay(under, screen_width, most)
     end
 
     # the draft gives way before anything else does: the status and a line of the
     # conversation are always there
     var place: any = nil
+    var draft_cut: str = ""
     if is_writing do
-        notice_lay(under, columns)
-        var taken: int = 3
+        notice_lay(under, screen_width)
+        var taken: int = 2
         if is_padded do
-            taken = 7
+            taken = 4
         end
         var lines: int = math.clamp(screen_height - under.len - taken, 1, DRAFT_LINES) as int
-        place = draft_lay(under, columns, lines, is_padded)
+        place = draft_lay(under, screen_width, lines, is_padded)
+        draft_cut = place.cut
     end
 
     # a question that does not fit could hide what it is about, so it is not shown in part
-    if under.len + 1 > screen_height do
-        screen_show(["slab has a question that needs", "a larger window. esc stops"], gutter)
+    var room: int = screen_height - under.len - 1
+    if room < 0 do
+        screen_show(["slab has a question that needs", "a larger window. esc stops"])
         ret
     end
 
     # the status says how far the conversation is scrolled, so it comes after it
-    var room: int = screen_height - under.len - 1
-    var rows: []any = conversation_lay(columns, room)
+    var rows: []any = conversation_lay(screen_width, room)
     for row in under do
         rows.push(row)
     end
-    rows.push(status_lay(columns))
+    status_lay(rows, screen_width, draft_cut)
     if place == nil or (question.asked != nil and question.is_focused) do
-        screen_show(rows, gutter)
+        screen_show(rows)
         ret
     end
-    screen_show(rows, gutter, place.x as int, (place.y as int) + room)
+    screen_show(rows, place.x as int, (place.y as int) + room)
 end
 
 role.provide("ask", screen_ask)

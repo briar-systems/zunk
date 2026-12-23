@@ -19,10 +19,6 @@ var LINES_SHOWN: int = 6
 var LIVE_BYTES: int = 4000
 var LIVE_LINES: int = 4
 
-# what stands before a call of each tool, and before one of any other
-var TOOL_ICONS: any = { shell: "$", read: "→", list: "→", write: "←", edit: "←" }
-var TOOL_ICON: str = "+"
-
 # tools whose result is only counted, since it is on disk to look at, and what is counted
 var TOOL_COUNTS: any = { read: "lines", list: "entries" }
 
@@ -417,29 +413,28 @@ fun result_describe(b: block) str do
     ret said
 end
 
-# lay out a call: a line, or a panel when there is something to show below the line
+# lay out a call: a chip with the tool, what the call is about, and a well for what it wrote
+# or changed
 # ---
 # rows:    receives the rows
 # b:       the call
-# columns: how wide a row may be
+# columns: how wide the screen is
 fun call_lay(rows: []any, b: block, columns: int) do
-    var room: int = look.panel_room(columns)
-    var fg: str = look.color.muted
+    var shade: str = ""
     if b.result == nil do
-        fg = look.color.warn
+        shade = look.color.warn
     end
     or not b.result.ok do
-        fg = look.color.bad
+        shade = look.color.bad
     end
+    # names of up to five letters line up with each other
+    var chip: any = look.chip("{b.text:<5}", shade)
+    var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
 
-    # a command is known by its $, and every other tool is named
-    var icon: str = TOOL_ICONS[b.text] or TOOL_ICON
-    var name: str = b.text + " "
     var command: str = ""
     var more: str = ""
     if b.input is rec and b.input.command is str do
         command = b.input.command
-        name = ""
         var lines: int = text.split(command, "\n").len
         if lines > 1 do
             more = "  +{lines - 1} lines, ctrl+o"
@@ -448,58 +443,44 @@ fun call_lay(rows: []any, b: block, columns: int) do
 
     # a title that does not fit is cut with a sign, and shown in full with everything else
     var about: str = input_describe(b.input)
-    var title: str = plain.line_cut(about, math.max(room - name.len - more.len - 2, 8) as int)
-    var inner: []any = [[look.part(icon + " ", fg), look.part(name), look.part(title), look.dim(more)]]
+    var title: str = plain.line_cut(about, math.max(room - more.len, 8) as int)
     if is_expanded and command != "" and (more != "" or title != about) do
-        inner = []
-        for i, row in terminal.wrap(plain.hidden_reveal(command), room - 2) do
-            var start: any = "  "
+        for i, line in terminal.wrap(plain.hidden_reveal(command), room) do
             if i == 1 do
-                start = look.part(icon + " ", fg)
+                rows.push([look.MARGIN, chip, "  ", line])
             end
-            inner.push([start, look.part(row)])
+            or do
+                rows.push([look.MARGIN + text.repeat(" ", terminal.width(chip.text) + 2) + line])
+            end
         end
+    end
+    or do
+        rows.push([look.MARGIN, chip, "  ", title, look.dim(more)])
     end
 
     # a short result fits on the line of the title
-    var line: []any = [look.MARGIN, look.part(icon + " ", fg), look.part(name + title), look.dim(more)]
     var said: str = result_describe(b)
-    if inner.len == 1 and said != "" and look.row_width(line) + terminal.width(said) + 2 <= columns do
-        line.push(look.dim("  " + said))
-        rows.push(line)
+    if rows.len == 1 and said != "" and terminal.width(title + more + said) + 2 <= room do
+        (rows[1] as []any).push(look.dim("  " + said))
         ret
     end
-
-    var body: []any = call_lay_body(b, room)
-    if inner.len == 1 and body.len == 0 do
-        rows.push(line)
-        ret
-    end
-    if body.len > 0 do
-        inner.push("")
-    end
-    for row in body do
-        inner.push(row)
-    end
-    look.panel_lay(rows, inner, columns, look.color.panel)
+    look.well_lay(rows, call_lay_body(b, look.well_room(columns)), columns, look.color.panel)
 end
 
-# lay out something slab says: a line, or a panel when there is more below it
+# lay out something slab says, with a well for more below it
 # ---
 # rows:    receives the rows
 # b:       the block
-# columns: how wide a row may be
+# columns: how wide the screen is
 # fg:      its color
 fun saying_lay(rows: []any, b: block, columns: int, fg: str) do
+    line_append(rows, b.text, columns - look.MARGIN.len, look.MARGIN, fg)
     if b.detail == "" do
-        line_append(rows, b.text, columns, look.MARGIN, fg)
         ret
     end
     var inner: []any = []
-    line_append(inner, b.text, look.panel_room(columns), "", fg)
-    inner.push("")
-    line_append(inner, text.trim(b.detail), look.panel_room(columns), "", look.color.muted, "start")
-    look.panel_lay(rows, inner, columns, look.color.panel)
+    line_append(inner, text.trim(b.detail), look.well_room(columns), "", look.color.muted, "start")
+    look.well_lay(rows, inner, columns, look.color.panel)
 end
 
 # whether a block is a call that takes a single line
@@ -518,7 +499,7 @@ end
 fun block_lay(b: block, columns: int) []any do
     var rows: []any = []
     if b.kind == "user" do
-        look.panel_lay(rows, terminal.wrap(b.text, look.panel_room(columns)), columns, look.color.panel, look.color.accent)
+        look.band_lay(rows, terminal.wrap(b.text, look.band_room(columns)), columns, look.color.person)
     end
     or b.kind == "answer" do
         rows = markdown.markdown_lay(b.text, columns)
