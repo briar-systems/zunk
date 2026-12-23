@@ -1,0 +1,307 @@
+# telling a person what an extension is and what it may do, before and after it runs
+
+use slab.core.core.Core;
+use slab.core.core.core_find_instance;
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_find;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.bundle.bundle_open;
+use slab.core.ext.instance.instance_check;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.manifest.manifest_drop;
+use slab.core.ext.manifest.manifest_read;
+use slab.core.ext.manifest.manifest_resolve_grants;
+use slab.core.ext.setting.SETTING_FROM_PROJECT;
+use slab.core.ext.setting.setting_list_set;
+use slab.core.grant.Grant;
+use slab.project.config.config.Config;
+use slab.project.config.config.ConfigSources;
+use slab.project.config.config.ExtensionConfig;
+use slab.project.config.config.config_find_extension;
+use slab.project.config.config.config_read_sources;
+use slab.project.ext.builtin.BUILTIN_COUNT;
+use slab.project.ext.builtin.BUILTIN_NAMES;
+use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.builtin.builtin_open;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# read the config with an entry for every extension there is, the carried ones first
+# ---
+# sources: where the config is from
+# held:    the project's file has to be approved
+# out:     receives the config, released with config_drop whatever is returned
+# why:     receives the reason on failure, appended
+# ret:     whether it is valid
+pub fun extension_read_config(sources: *ConfigSources, held: bool, out: *Config, why: *Bytes) bool {
+    if (!config_read_sources(out, sources, held, why)) { ret false; }
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        config_find_extension(out, BUILTIN_NAMES[i]);
+        i = i + 1;
+    }
+    ret true;
+}
+
+# read an extension's files, carried or from its folder
+# ---
+# extension: what the config says about it
+# out:       receives the bundle, released with bundle_drop
+# why:       receives why there are none
+# ret:       whether there are any
+pub fun extension_open_files(extension: *ExtensionConfig, out: *Bundle, why: *Bytes) bool {
+    if (extension.dir != nil) { ret bundle_open(extension.dir, out, why); }
+    if (!builtin_exists(extension.name)) {
+        bytes_append_str(why, "slab carries no extension of this name, and no folder is given for it");
+        ret false;
+    }
+    @out = builtin_open(extension.name);
+    ret true;
+}
+
+# whether a person approved the files of an extension, which carried ones do not need
+# ---
+# files: the files
+# ret:   whether they may run
+pub fun extension_is_approved(files: *Bundle) bool {
+    if (files.dir == nil) { ret true; }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(files, ?hash);
+    ret approval_exists(bytes_str(?hash));
+}
+
+# read an extension's manifest with its settings applied, so the scopes of its grants are the ones
+# that will count
+# ---
+# files:     the extension's files
+# extension: what the config says about it, or nil
+# root:      the workspace's folder
+# out:       receives the manifest, released with manifest_drop whatever is returned
+# why:       receives what is wrong with it
+# ret:       whether it is valid
+pub fun extension_read_manifest(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Manifest, why: *Bytes) bool {
+    val file: *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
+    if (!manifest_read(file.text, file.len, out, why)) { ret false; }
+
+    var i: usize = 0;
+    for (extension != nil && i < extension.settings.len) {
+        setting_list_set(?out.settings, extension.settings.data[i].name, extension.settings.data[i].json, extension.settings.data[i].origin);
+        i = i + 1;
+    }
+    manifest_resolve_grants(out, root);
+    ret true;
+}
+
+# describe an extension's files: what they say they are, what they ask for and how large they are
+# ---
+# files:     the files
+# extension: what the config says about the extension, or nil
+# root:      the workspace's folder
+# out:       receives version, about, hash, grants, settings and files as members of an open json object. name
+#            is one too when the config does not know the extension
+# why:       receives what is wrong with its manifest
+# ret:       whether the manifest is valid
+pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
+    var manifest: Manifest;
+    fin { manifest_drop(?manifest); }
+    if (!extension_read_manifest(files, extension, root, ?manifest, why)) { ret false; }
+
+    if (extension == nil) {
+        json_write_key(out, "name");
+        json_write_string(out, manifest.name);
+    }
+    json_write_key(out, "version");
+    json_write_string(out, manifest.version);
+    json_write_key(out, "about");
+    json_write_string(out, manifest.about);
+
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(files, ?hash);
+    json_write_key(out, "hash");
+    json_write_string(out, bytes_str(?hash));
+
+    json_write_key(out, "grants");
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < manifest.grants.len) {
+        val grant: *Grant = ?manifest.grants.data[i];
+        i = i + 1;
+        if (grant.scopes.len == 0) { cnt; }
+
+        json_write_open(out, '{');
+        json_write_key(out, "kind");
+        json_write_string(out, grant.kind.name);
+        json_write_key(out, "about");
+        json_write_string(out, grant.kind.about);
+        json_write_key(out, "scopes");
+        json_write_open(out, '[');
+        var k: usize = 0;
+        for (k < grant.scopes.len) {
+            json_write_string(out, grant.scopes.data[k]);
+            k = k + 1;
+        }
+        json_write_close(out, ']');
+        json_write_close(out, '}');
+    }
+    json_write_close(out, ']');
+
+    json_write_key(out, "settings");
+    json_write_open(out, '[');
+    i = 0;
+    for (i < manifest.settings.len) {
+        json_write_string(out, manifest.settings.data[i].name);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+
+    json_write_key(out, "files");
+    json_write_open(out, '[');
+    i = 0;
+    for (i < files.files.len) {
+        json_write_open(out, '{');
+        json_write_key(out, "path");
+        json_write_string(out, files.files.data[i].path);
+        json_write_key(out, "size");
+        json_write_int(out, files.files.data[i].len::i64);
+        json_write_close(out, '}');
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+    ret true;
+}
+
+# write what keeps an extension's program from running, as far as that shows without running it
+# ---
+# core:  the core, whose modules it can import
+# files: its files
+# out:   receives problem as a member of an open json object, "" when it compiles
+pub fun extension_write_problem(core: *Core, files: *Bundle, out: *Bytes) {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    instance_check(files, core.modules, core.count, ?why);
+    json_write_key(out, "problem");
+    json_write_string(out, bytes_str(?why));
+}
+
+# write what is in an extension's files
+# ---
+# files: the files
+# out:   receives a json array of { path, text }, appended
+pub fun extension_write_texts(files: *Bundle, out: *Bytes) {
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < files.files.len) {
+        json_write_open(out, '{');
+        json_write_key(out, "path");
+        json_write_string(out, files.files.data[i].path);
+        json_write_key(out, "text");
+        json_write_string_n(out, files.files.data[i].text, files.files.data[i].len);
+        json_write_close(out, '}');
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+}
+
+# write every extension there is
+# ---
+# core:   the core, which knows what runs
+# config: the config from extension_read_config
+# out:    receives the json array slab.extension.list gives, appended
+pub fun extension_write_list(core: *Core, config: *Config, out: *Bytes) {
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < config.all.len) {
+        extension_write(core, ?config.all.data[i], out);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+}
+
+# write a text, or null
+# ---
+# out: receives it, appended
+# key: the name of the member it is
+# s:   the text, or nil
+fun extension_write_text(out: *Bytes, key: str, s: str) {
+    json_write_key(out, key);
+    if (s == nil) { json_write_raw(out, "null"); }
+    or            { json_write_string(out, s); }
+}
+
+# write an extension with the state it is in
+# ---
+# core:      the core
+# extension: what the config says about it
+# out:       receives a json object, appended
+fun extension_write(core: *Core, extension: *ExtensionConfig, out: *Bytes) {
+    val is_running: bool  = core_find_instance(core, extension.name) != nil;
+    var why:        Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    json_write_open(out, '{');
+    extension_write_text(out, "name", extension.name);
+    extension_write_text(out, "folder", extension.dir);
+    extension_write_text(out, "from", extension.from);
+    json_write_key(out, "by_project");
+    json_write_bool(out, extension.dir != nil && extension.origin == SETTING_FROM_PROJECT);
+    json_write_key(out, "carried");
+    json_write_bool(out, builtin_exists(extension.name));
+    json_write_key(out, "running");
+    json_write_bool(out, is_running);
+
+    # what is there now, which may be other files than the ones that run
+    var files:       Bundle;
+    var is_there:    bool = extension_open_files(extension, ?files, ?why);
+    var is_approved: bool = true;
+    if (is_there) {
+        is_approved = extension_is_approved(?files);
+        is_there    = extension_write_files(?files, extension, core.workspace, out, ?why);
+        if (is_there && !is_approved) { extension_write_problem(core, ?files, out); }
+        bundle_drop(?files);
+    }
+
+    # the reason it did not start, unless what is wrong now says it already
+    if (why.len == 0 && !is_running) {
+        var i: usize = 0;
+        for (i < core.failures.len) {
+            if (str_equals(core.failures.data[i].name, extension.name)) { bytes_append_str(?why, core.failures.data[i].why); }
+            i = i + 1;
+        }
+    }
+
+    var state: str = "running";
+    if (extension.off) { state = "off"; }
+    or (!is_there)     { state = "broken"; }
+    or (!is_approved)  { state = "new"; }
+    or (is_running)    { state = "running"; }
+    or (why.len > 0)   { state = "broken"; }
+    or                 { state = "later"; }
+    json_write_key(out, "state");
+    json_write_string(out, state);
+    json_write_key(out, "why");
+    json_write_string(out, bytes_str(?why));
+    json_write_close(out, '}');
+}

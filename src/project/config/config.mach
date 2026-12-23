@@ -3,6 +3,7 @@
 #     [ext]
 #     undo = false          # leave out a carried extension
 #     mine = "./mine"       # add one from a folder, relative to this file
+#     late = { path = "./late", on = false }    # keep one from a folder, and leave it out
 #
 #     [role]
 #     loop = "mine"         # choose between two extensions that provide a role
@@ -65,11 +66,15 @@ use toml.value;
 # ---
 # name:     its name
 # dir:      the folder it is in, or nil for a carried one
+# from:     the git repository it was copied from, or nil
+# origin:   whose file says where it is
 # off:      it is left out
 # settings: the settings it is given
 pub rec ExtensionConfig {
     name:     str;
     dir:      str;
+    from:     str;
+    origin:   SettingOrigin;
     off:      bool;
     settings: Vector[Setting];
 }
@@ -101,7 +106,7 @@ pub fun config_find_extension(config: *Config, name: str) *ExtensionConfig {
         if (str_equals(config.all.data[i].name, name)) { ret ?config.all.data[i]; }
         i = i + 1;
     }
-    vector_push[ExtensionConfig](?config.all, ExtensionConfig{name: text_copy(name), dir: nil, off: false, settings: vector_make[Setting]()});
+    vector_push[ExtensionConfig](?config.all, ExtensionConfig{name: text_copy(name), dir: nil, from: nil, off: false, settings: vector_make[Setting]()});
     ret ?config.all.data[config.all.len - 1];
 }
 
@@ -161,7 +166,7 @@ pub fun config_read_text(config: *Config, text: *Bytes, file: str, origin: Setti
     val dir: str = path_resolve(file, "..");
     fin { text_drop(dir); }
     val extensions: opt[*value.Table] = lookup.get_table(t, "ext");
-    if (sel extensions.some && !config_take_extensions(config, extensions.some, dir, why)) { ret false; }
+    if (sel extensions.some && !config_take_extensions(config, extensions.some, dir, origin, why)) { ret false; }
 
     val choices: opt[*value.Table] = lookup.get_table(t, "role");
     if (sel choices.some) { config_take_choices(config, choices.some); }
@@ -174,11 +179,12 @@ pub fun config_read_text(config: *Config, text: *Bytes, file: str, origin: Setti
 # ---
 # person:  the path of the person's slab.toml, or nil
 # project: the path of the project's
-# run:     settings from the command line, each as ext.key=value
+# run:     settings from the command line, each as ext.key=value. they belong to whoever read
+#          the command line, since one that is changed is forgotten for good
 pub rec ConfigSources {
     person:  str;
     project: str;
-    run:     Vector[str];
+    run:     *Vector[str];
 }
 
 # read the person's config, then the project's, then the command line's settings
@@ -207,12 +213,6 @@ pub fun config_read_sources(config: *Config, sources: *ConfigSources, held: bool
 pub fun config_sources_drop(sources: *ConfigSources) {
     text_drop(sources.person);
     text_drop(sources.project);
-    var i: usize = 0;
-    for (i < sources.run.len) {
-        text_drop(sources.run.data[i]);
-        i = i + 1;
-    }
-    vector_drop[str](?sources.run);
 }
 
 # whether a config file's text is approved
@@ -231,9 +231,10 @@ pub fun config_is_approved(text: *Bytes) bool {
 # config: the config
 # t:      the table
 # dir:    the folder its paths are relative to
+# origin: whose file it is in
 # why:    receives the reason on failure, appended
 # ret:    whether every value is a bool or a folder
-fun config_take_extensions(config: *Config, t: *value.Table, dir: str, why: *Bytes) bool {
+fun config_take_extensions(config: *Config, t: *value.Table, dir: str, origin: SettingOrigin, why: *Bytes) bool {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val name: opt[str]          = lookup.table_key(t, i);
@@ -245,16 +246,34 @@ fun config_take_extensions(config: *Config, t: *value.Table, dir: str, why: *Byt
         val v:         *value.Value     = held.some;
         val extension: *ExtensionConfig = config_find_extension(config, name.some);
 
+        # the folder may be all that is said, or one of several things
+        var folder: str  = nil;
+        var from:   str  = nil;
+        var is_off: bool = false;
+        if (v.tag == value.TYPE_STRING) { folder = v.data.string; }
+        if (v.tag == value.TYPE_TABLE) {
+            val path: opt[str]  = lookup.get_str(?v.data.table, "path");
+            val git:  opt[str]  = lookup.get_str(?v.data.table, "from");
+            val on:   opt[bool] = lookup.get_bool(?v.data.table, "on");
+            if (sel path.some) { folder = path.some; }
+            if (sel git.some)  { from = git.some; }
+            if (sel on.some)   { is_off = !on.some; }
+        }
+
         if (v.tag == value.TYPE_BOOL) { extension.off = !v.data.boolean; }
-        or (v.tag == value.TYPE_STRING) {
+        or (folder != nil) {
             text_drop(extension.dir);
-            extension.dir = path_resolve_written(dir, v.data.string);
-            extension.off = false;
+            text_drop(extension.from);
+            extension.dir  = path_resolve_written(dir, folder);
+            extension.from = nil;
+            if (from != nil) { extension.from = text_copy(from); }
+            extension.off    = is_off;
+            extension.origin = origin;
         }
         or {
             bytes_append_str(why, "[ext] ");
             bytes_append_str(why, name.some);
-            bytes_append_str(why, " must be true, false or the folder it is in");
+            bytes_append_str(why, " must be true, false, the folder it is in, or { path, on }");
             ret false;
         }
     }
@@ -353,6 +372,7 @@ pub fun config_drop(config: *Config) {
     for (i < config.all.len) {
         text_drop(config.all.data[i].name);
         text_drop(config.all.data[i].dir);
+        text_drop(config.all.data[i].from);
         setting_list_drop(?config.all.data[i].settings);
         i = i + 1;
     }

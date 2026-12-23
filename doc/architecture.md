@@ -10,9 +10,11 @@ src/core/      what no extension can replace
   grant.mach   what an extension may do outside slab
   core.mach    opens a session, loads extensions, delivers entries
 src/api/       the modules extensions import, one folder each
-src/project/   slab.toml, the workspace, the carried extensions, putting it all together
+src/project/   the workspace, and putting it all together
+  config/      slab.toml: reading it, and changing it for a person
+  ext/         the carried extensions, and finding, adding and switching any
 src/cli/       the commands
-src/util/      memory, json, paths, clocks
+src/util/      memory, json, paths, clocks, running programs
 src/test/      whole sessions with a scripted model
 ext/           the extensions slab carries
 example/       extensions to start from
@@ -49,10 +51,12 @@ An extension provides a role by name, and others call the name.
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
-| `panel.*` | a page of the panel at the side of the terminal | `context`, and `terminal` has two of its own |
+| `panel.*` | a page of the panel at the side of the terminal | `context`, `extensions`, and `terminal` has two of its own |
 | `choice.*` | tells which values a setting can have | `openai`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
+
+`role.list` names everyone who provides a role, and which of them slab.toml chose.
 
 A call that would make extensions wait for each other in a circle is refused.
 
@@ -63,6 +67,16 @@ The core has the settings, so whatever shows them stays replaceable. A manifest 
 A change goes through the core: it is checked against the manifest, kept, applied, and written to the journal. A grant that takes its scope from a setting is worked out again, so an api at another address can be reached without a restart. Whoever changes settings needs a `setting` grant, since that can widen what others may do. Of the carried extensions only the terminal has it.
 
 `src/project` keeps a change in the slab.toml that sets it now, or in yours. It changes only that value in the text, reads the result back, and leaves the file alone if anything is not as it should be.
+
+## Changing what runs
+
+Which extensions there are is in slab.toml, and which files a person approved is beside it, by hash. `slab.extension` lists, adds, switches, approves and removes them, for whoever has an `extension` grant, which of the carried ones is only `extensions`. The core passes this on to the store that `src/project` gives it, so it still knows nothing of files.
+
+Extensions are not swapped while they run. The core is closed once no turn runs, and a new one is opened on the same session, whose journal has everything that matters. What is not in there, such as a half written message, an extension keeps with `session.keep` when it hears a `reopen` entry, and gets back with `session.kept`.
+
+An extension is found by looking at it first: its files are read, or cloned into a folder of slab's own, and shown with their hash. Only that hash can be added. slab deletes no extension's files. A copy it made and replaces or forgets stays there as `name.old`, or `name.old2` and so on.
+
+One that should run and cannot may have been there to refuse something. On the terminal slab starts without it, so it can be put right there, but the core refuses every tool call until then. `slab run` does not start.
 
 ## Grants
 

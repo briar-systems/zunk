@@ -22,6 +22,9 @@ var page_name: str = "settings"
 var page: menu.menu = menu.menu{}
 var items_told: any = {}
 
+# the id of the item to mark once the page has it, or nil
+var mark_wanted: any = nil
+
 # the rows as last laid out, for a click on them
 var rows_shown: []any = []
 
@@ -66,11 +69,55 @@ fun panel_open(name: str) do
     is_open = true
     is_focused = true
     page_name = name
+    mark_wanted = nil
     layer.layer_close_all()
     if name != "settings" and name != "help" do
         role.send("panel." + name, {})
     end
     page = menu.menu_make(page_items())
+end
+
+# say what is shown, to show it again after slab opened the session anew
+# ---
+# ret: { name, id, is_focused }: the page and its marked item, or nil when the panel is closed
+fun panel_keep() any do
+    if not is_open do
+        ret nil
+    end
+    ret { name: page_name, id: (page.find() or {}).id, is_focused: is_focused }
+end
+
+# show again what was shown
+# ---
+# kept: what panel_keep gave
+fun panel_restore(kept: any) do
+    panel_open(kept.name)
+    is_focused = kept.is_focused
+    mark_wanted = kept.id
+    page_load()
+end
+
+# mark the item that is wanted, once the page has it. a search could hide it, and so could a menu
+# that is open, but whoever writes something is left alone
+fun mark_find() do
+    if mark_wanted == nil do
+        ret
+    end
+    for one in layer.layers do
+        if one.item.kind != "menu" do
+            ret
+        end
+    end
+    for i, one in page.items do
+        if one.id == mark_wanted do
+            layer.layer_close_all()
+            page.search("")
+            page.marked = i
+            page.is_following = true
+            mark_wanted = nil
+            ret
+        end
+    end
 end
 
 # close the panel
@@ -97,6 +144,7 @@ end
 # take the items of the page again, after something changed
 fun page_load() do
     page.set(page_items())
+    mark_find()
     if layer.layers.len == 0 do
         ret
     end
@@ -121,6 +169,11 @@ fun items_bind(name: str, items: []any) do
         var id: any = one.id
         if one.kind == "menu" do
             items_bind(name, one.items as []any)
+        end
+        or one.kind == "view" and one.is_loaded == false do
+            one.load = fun() do
+                role.send("panel." + name, { id: id, open: true })
+            end
         end
         or one.kind == "action" do
             one.act = fun() do
@@ -148,7 +201,10 @@ fun page_take(told: any) do
     items_bind(told.name, items)
     items_told[told.name] = items
     if is_open and told.name == page_name do
+        # what was marked before slab opened the session again goes before what the page suggests
+        mark_wanted = mark_wanted or told.mark
         page_load()
+        mark_wanted = nil
     end
 end
 

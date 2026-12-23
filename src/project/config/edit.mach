@@ -234,13 +234,10 @@ fun edit_write_value(out: *Bytes, v: *JsonValue) bool {
     for (i < json_value_count(v)) {
         if (i > 0) { bytes_append_str(out, ", "); }
         if (is_table) {
-            var key:  Bytes = vector_make[u8]();
-            var said: Bytes = vector_make[u8]();
+            var key: Bytes = vector_make[u8]();
             json_value_append_key(v, i, ?key);
-            json_write_string(?said, bytes_str(?key));
-            bytes_append(out, said.data, said.len);
+            edit_write_name(out, bytes_str(?key));
             vector_drop[u8](?key);
-            vector_drop[u8](?said);
             bytes_append_str(out, " = ");
         }
         if (!edit_write_value(out, json_value_at(v, i))) { ret false; }
@@ -251,41 +248,48 @@ fun edit_write_value(out: *Bytes, v: *JsonValue) bool {
     ret true;
 }
 
-# the heading an extension's settings are under
+# write a name, in quotes unless it is one toml takes without them
 # ---
-# extension: the extension's name
-# ret:       the heading without its brackets, released with vector_drop
-fun edit_make_heading(extension: str) Bytes {
-    var heading: Bytes = vector_make[u8]();
-    bytes_append_str(?heading, "setting.");
-    bytes_append_str(?heading, extension);
-    ret heading;
+# out:  receives the name, appended
+# name: the name
+fun edit_write_name(out: *Bytes, name: str) {
+    var i: usize = 0;
+    for (name[i] != 0) {
+        val c: u8 = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
+            var quoted: Bytes = vector_make[u8]();
+            json_write_string(?quoted, name);
+            bytes_append(out, quoted.data, quoted.len);
+            vector_drop[u8](?quoted);
+            ret;
+        }
+        i = i + 1;
+    }
+    bytes_append_str(out, name);
 }
 
-# give a setting a value, or change the one it has
+# give a name a value, or change the one it has
 # ---
-# text:      the text, changed in place
-# extension: the extension it belongs to
-# name:      the setting's name
-# json:      the value as json text
-# ret:       whether toml can say the value. the text is unchanged when it cannot
-pub fun edit_set_setting(text: *Bytes, extension: str, name: str, json: str) bool {
+# text:    the text, changed in place
+# heading: the heading it is under, without its brackets
+# name:    the name
+# json:    the value as json text
+# ret:     whether toml can say the value. the text is unchanged when it cannot
+pub fun edit_set(text: *Bytes, heading: str, name: str, json: str) bool {
     var doc: JsonDoc;
     if (!json_doc_parse(json, str_len(json), ?doc)) { ret false; }
     fin { json_doc_drop(?doc); }
 
-    var value:   Bytes = vector_make[u8]();
-    var heading: Bytes = edit_make_heading(extension);
-    var out:     Bytes = vector_make[u8]();
+    var value: Bytes = vector_make[u8]();
+    var out:   Bytes = vector_make[u8]();
     fin {
         vector_drop[u8](?value);
-        vector_drop[u8](?heading);
         vector_drop[u8](?out);
     }
     if (!edit_write_value(?value, json_doc_root(?doc))) { ret false; }
 
     # change only the value, so a comment after it stays
-    val place: EditPlace = edit_find(text, bytes_str(?heading), name);
+    val place: EditPlace = edit_find(text, heading, name);
     if (place.has_setting) {
         bytes_append(?out, text.data, place.value);
         bytes_append(?out, value.data, value.len);
@@ -300,10 +304,10 @@ pub fun edit_set_setting(text: *Bytes, extension: str, name: str, json: str) boo
         if (!place.has_section) {
             if (at > 0) { bytes_append_byte(?out, '\n'); }
             bytes_append_byte(?out, '[');
-            bytes_append(?out, heading.data, heading.len);
+            bytes_append_str(?out, heading);
             bytes_append_str(?out, "]\n");
         }
-        bytes_append_str(?out, name);
+        edit_write_name(?out, name);
         bytes_append_str(?out, " = ");
         bytes_append(?out, value.data, value.len);
         bytes_append_byte(?out, '\n');
@@ -331,16 +335,14 @@ fun edit_is_blank(text: *Bytes, from: usize, to: usize) bool {
     ret true;
 }
 
-# remove a setting, and its heading when nothing else is under it. nothing changes when it is
-# not there
+# remove a name with its value, and its heading when nothing else is under it. nothing changes
+# when it is not there
 # ---
-# text:      the text, changed in place
-# extension: the extension it belongs to
-# name:      the setting's name
-pub fun edit_remove_setting(text: *Bytes, extension: str, name: str) {
-    var heading: Bytes = edit_make_heading(extension);
-    fin { vector_drop[u8](?heading); }
-    val place: EditPlace = edit_find(text, bytes_str(?heading), name);
+# text:    the text, changed in place
+# heading: the heading it is under, without its brackets
+# name:    the name
+pub fun edit_remove(text: *Bytes, heading: str, name: str) {
+    val place: EditPlace = edit_find(text, heading, name);
     if (!place.has_setting) { ret; }
     vector_remove[u8](text, place.line, place.next - place.line);
 
@@ -356,38 +358,43 @@ pub fun edit_remove_setting(text: *Bytes, extension: str, name: str) {
     vector_remove[u8](text, from, end - from);
 }
 
-test edit_set_setting__keeps_the_rest_as_it_was {
+test edit_set__keeps_the_rest_as_it_was {
     if (!memory_test_init()) { ret 1; }
     var text: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?text); }
     bytes_append_str(?text, "# mine\n[ext]\nundo = false\n\n[setting.check]\nlist = [ # why\n  \"a]\",\n]\ncommand = \"make # test\"   # slow\n\n[role]\nloop = \"x\"");
 
-    if (!edit_set_setting(?text, "check", "command", "\"ninja\""))                            { ret 2; }
+    if (!edit_set(?text, "setting.check", "command", "\"ninja\""))                            { ret 2; }
     if (!str_contains(bytes_str(?text), "command = \"ninja\"   # slow\n\n[role]"))            { ret 3; }
-    if (!edit_set_setting(?text, "check", "seconds", "5"))                                    { ret 4; }
+    if (!edit_set(?text, "setting.check", "seconds", "5"))                                    { ret 4; }
     if (!str_contains(bytes_str(?text), "# slow\nseconds = 5\n\n[role]\nloop = \"x\""))       { ret 5; }
-    if (!edit_set_setting(?text, "check", "list", "[\"b\",{\"c\":true}]"))                    { ret 6; }
-    if (!str_contains(bytes_str(?text), "\nlist = [\"b\", {\"c\" = true}]\ncommand"))         { ret 7; }
-    if (!edit_set_setting(?text, "openai", "model", "\"m\""))                                 { ret 8; }
+    if (!edit_set(?text, "setting.check", "list", "[\"b\",{\"c\":true}]"))                    { ret 6; }
+    if (!str_contains(bytes_str(?text), "\nlist = [\"b\", {c = true}]\ncommand"))             { ret 7; }
+    if (!edit_set(?text, "setting.openai", "model", "\"m\""))                                 { ret 8; }
     if (!str_contains(bytes_str(?text), "loop = \"x\"\n\n[setting.openai]\nmodel = \"m\"\n")) { ret 9; }
-    if (edit_set_setting(?text, "openai", "model", "null"))                                   { ret 10; }
+
+    # a name with a dot in it is one name only in quotes
+    if (!edit_set(?text, "role", "tool.x", "\"y\"") || !str_contains(bytes_str(?text), "loop = \"x\"\n\"tool.x\" = \"y\"\n")) { ret 11; }
+    if (!edit_set(?text, "role", "tool.x", "\"z\"") || !str_contains(bytes_str(?text), "\"tool.x\" = \"z\"\n"))               { ret 12; }
+
+    if (edit_set(?text, "setting.openai", "model", "null")) { ret 10; }
 }
 
-test edit_remove_setting__takes_every_line_of_it {
+test edit_remove__takes_every_line_of_it {
     if (!memory_test_init()) { ret 1; }
     var text: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?text); }
     bytes_append_str(?text, "[setting.x]\na = \"\"\"\nb = 1\n\"\"\"\nb = 2\n");
-    edit_remove_setting(?text, "x", "a");
+    edit_remove(?text, "setting.x", "a");
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n")) { ret 2; }
-    edit_remove_setting(?text, "y", "b");
+    edit_remove(?text, "setting.y", "b");
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n")) { ret 3; }
 
     # a heading goes with the last setting under it, unless a comment is left
     bytes_append_str(?text, "\n[setting.y]\nc = 1\n\n[setting.z]\n# why\nd = 1\n");
-    edit_remove_setting(?text, "y", "c");
-    edit_remove_setting(?text, "z", "d");
+    edit_remove(?text, "setting.y", "c");
+    edit_remove(?text, "setting.z", "d");
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n\n[setting.z]\n# why\n")) { ret 4; }
-    edit_remove_setting(?text, "x", "b");
+    edit_remove(?text, "setting.x", "b");
     if (!str_equals(bytes_str(?text), "[setting.z]\n# why\n")) { ret 5; }
 }

@@ -1,0 +1,307 @@
+# looking at an extension that is not here yet, in a folder or a git repository
+#
+# it happens on a thread of its own, as a repository can take a while. nothing that is found runs:
+# its files are read, and a person decides then.
+
+use slab.core.core.CORE_NAME;
+use slab.core.core.Core;
+use slab.core.core.core_tell;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.bundle.bundle_open;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.manifest.manifest_drop;
+use slab.project.ext.describe.extension_read_manifest;
+use slab.project.ext.describe.extension_write_files;
+use slab.project.ext.describe.extension_write_problem;
+use slab.util.clock.clock_wall;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_is_inside;
+use slab.util.path.path_resolve;
+use slab.util.path.path_resolve_written;
+use slab.util.process.PROCESS_EXITED;
+use slab.util.process.ProcessCommand;
+use slab.util.process.ProcessEnd;
+use slab.util.process.process_run;
+use fs: std.filesystem;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_contains;
+use std.types.string.str_last_index_char;
+use std.types.string.str_starts_with;
+use std.types.view.View;
+
+# how long getting a repository may take
+val FETCH_LIMIT_MS: i64 = 300000;
+
+# an extension that is looked at
+# ---
+# core:    the core to tell what was found
+# worker:  the thread that looks
+# started: the thread was started and not joined yet
+# busy:    nonzero while it looks
+# stop:    nonzero once it should end
+# from:    where the person said it is
+# base:    the folder extensions are kept in, which repositories are copied into
+# lock:    guards the rest
+# name:    the name of the one found, or nil while there is none
+# hash:    the hash of its files, or nil
+# dir:     the folder it is in now, or nil
+# copy:    the folder its repository was copied into, or nil when it was in a folder already
+pub rec Fetch {
+    core:    *Core;
+    worker:  thread.Thread;
+    started: bool;
+    busy:    i64;
+    stop:    i64;
+    from:    str;
+    base:    str;
+    lock:    mutex.Mutex;
+    name:    str;
+    hash:    str;
+    dir:     str;
+    copy:    str;
+}
+
+# make a fetch that has not looked at anything
+# ---
+# ret: the fetch, released with fetch_drop. it must not move while it looks
+pub fun fetch_make() Fetch {
+    ret Fetch{lock: mutex.make()};
+}
+
+# forget what was found, with the copy that was made of it
+# ---
+# fetch: the fetch, whose thread is not running. the caller holds the lock or is the only one
+pub fun fetch_forget(fetch: *Fetch) {
+    if (fetch.copy != nil) { val gone: err[fs.FsError] = fs.remove_all(memory_allocator, fetch.copy); }
+    text_drop(fetch.name);
+    text_drop(fetch.hash);
+    text_drop(fetch.dir);
+    text_drop(fetch.copy);
+    fetch.name = nil;
+    fetch.hash = nil;
+    fetch.dir  = nil;
+    fetch.copy = nil;
+}
+
+# end a fetch and release it
+# ---
+# fetch: the fetch
+pub fun fetch_drop(fetch: *Fetch) {
+    atomic.store(?fetch.stop, 1);
+    if (fetch.started) { val joined: thread.Operation = thread.join(?fetch.worker); }
+    fetch.started = false;
+    fetch_forget(fetch);
+    text_drop(fetch.from);
+    text_drop(fetch.base);
+    fetch.from = nil;
+    fetch.base = nil;
+}
+
+# start to look at an extension. what is found is told as an extension entry
+# ---
+# fetch: the fetch
+# core:  the core to tell
+# from:  a folder or the address of a git repository, with #folder at its end for a folder in it
+# base:  the folder extensions are kept in
+# why:   receives why it could not start
+# ret:   whether it looks now
+pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Bytes) bool {
+    if (atomic.load(?fetch.busy) != 0) {
+        bytes_append_str(why, "slab still looks at ");
+        bytes_append_str(why, fetch.from);
+        ret false;
+    }
+    if (fetch.started) { val joined: thread.Operation = thread.join(?fetch.worker); }
+    fetch.started = false;
+
+    mutex.lock(?fetch.lock);
+    fetch_forget(fetch);
+    mutex.unlock(?fetch.lock);
+    text_drop(fetch.from);
+    text_drop(fetch.base);
+    fetch.core = core;
+    fetch.from = text_copy(from);
+    fetch.base = text_copy(base);
+
+    atomic.store(?fetch.busy, 1);
+    val began: thread.Operation = thread.spawn_with(fetch_run, fetch::*u8, ?fetch.worker);
+    if (sel began.err) {
+        atomic.store(?fetch.busy, 0);
+        bytes_append_str(why, "this host gave no thread");
+        ret false;
+    }
+    fetch.started = true;
+    ret true;
+}
+
+# whether a text is the address of a git repository
+# ---
+# from: the text
+# ret:  whether it is. anything else is a folder
+pub fun fetch_is_repository(from: str) bool {
+    ret str_contains(from, "://") || str_starts_with(from, "git@");
+}
+
+# look at an extension, on the fetch's thread
+# ---
+# arg: the fetch
+fun fetch_run(arg: *u8) {
+    val fetch: *Fetch = arg::*Fetch;
+    var out:   Bytes  = vector_make[u8]();
+    var why:   Bytes  = vector_make[u8]();
+    fin {
+        vector_drop[u8](?out);
+        vector_drop[u8](?why);
+    }
+
+    json_write_open(?out, '{');
+    json_write_key(?out, "from");
+    json_write_string(?out, fetch.from);
+
+    mutex.lock(?fetch.lock);
+    val found: bool = fetch_find_folder(fetch, ?why) && fetch_read(fetch, ?out, ?why);
+    if (!found) { fetch_forget(fetch); }
+    mutex.unlock(?fetch.lock);
+
+    json_write_key(?out, "found");
+    json_write_bool(?out, found);
+    json_write_key(?out, "why");
+    json_write_string(?out, bytes_str(?why));
+    json_write_close(?out, '}');
+
+    # whoever hears of it may look at another one right away
+    atomic.store(?fetch.busy, 0);
+    if (atomic.load(?fetch.stop) == 0) { core_tell(fetch.core, CORE_NAME, "extension", bytes_str(?out)); }
+}
+
+# find the folder an extension is in, which a repository is copied into first
+# ---
+# fetch: the fetch, whose dir and copy are set
+# why:   receives why there is none
+# ret:   whether there may be one
+fun fetch_find_folder(fetch: *Fetch, why: *Bytes) bool {
+    if (!fetch_is_repository(fetch.from)) {
+        fetch.dir = path_resolve_written(fetch.core.workspace, fetch.from);
+        ret true;
+    }
+
+    # the address ends where the folder in the repository begins
+    val cut: opt[usize] = str_last_index_char(fetch.from, '#');
+    var url: str        = nil;
+    var sub: str        = ".";
+    if (sel cut.some) {
+        url = text_copy_n(fetch.from, cut.some);
+        sub = ?fetch.from[cut.some + 1];
+    }
+    or { url = text_copy(fetch.from); }
+    fin { text_drop(url); }
+
+    # a name of its own, since an earlier copy may not have gone away
+    var name: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?name); }
+    bytes_append_str(?name, ".new-");
+    bytes_append_int(?name, clock_wall());
+    fetch.copy = path_resolve(fetch.base, bytes_str(?name));
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, fetch.base, 0o700);
+    if (sel made.err) {
+        bytes_append_str(why, fetch.base);
+        bytes_append_str(why, " cannot be made");
+        ret false;
+    }
+
+    if (!fetch_clone(fetch, url, why)) { ret false; }
+    fetch.dir = path_resolve(fetch.copy, sub);
+    if (path_is_inside(fetch.copy, fetch.dir)) { ret true; }
+    bytes_append_str(why, sub);
+    bytes_append_str(why, " is not a folder of the repository");
+    ret false;
+}
+
+# copy a repository
+# ---
+# fetch: the fetch, with the folder to copy it into
+# url:   its address
+# why:   receives why it could not be
+# ret:   whether it was copied
+fun fetch_clone(fetch: *Fetch, url: str, why: *Bytes) bool {
+    # nobody is there to be asked for a password
+    var args: [12]str = [12]str{"git", "-c", "credential.interactive=false", "clone", "--quiet", "--depth", "1", "--", url, fetch.copy, nil, nil};
+    var code: i64     = 0;
+    var said: Bytes   = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+
+    val how: ProcessEnd = process_run(ProcessCommand.args{?args[0]}, fetch.base, nil, FETCH_LIMIT_MS, ?fetch.stop, ?code, ?said, fetch_on_output, nil);
+    if (how == PROCESS_EXITED && code == 0) { ret true; }
+
+    for (said.len > 0 && said.data[said.len - 1] <= ' ') { said.len = said.len - 1; }
+    bytes_append_str(why, "git could not get it");
+    if (said.len > 0) {
+        bytes_append_str(why, ": ");
+        bytes_append(why, said.data, said.len);
+    }
+    ret false;
+}
+
+# take what git writes while it runs, which only matters once it failed
+# ---
+# context: nothing
+# text:    what it wrote
+fun fetch_on_output(context: ptr, text: View) {}
+
+# read the extension in the folder that was found
+# ---
+# fetch: the fetch, whose name and hash are set
+# out:   receives what it is, as members of an open json object
+# why:   receives why it is none
+# ret:   whether there is one
+fun fetch_read(fetch: *Fetch, out: *Bytes, why: *Bytes) bool {
+    var files: Bundle;
+    if (!bundle_open(fetch.dir, ?files, why)) { ret false; }
+    fin { bundle_drop(?files); }
+
+    var manifest: Manifest;
+    fin { manifest_drop(?manifest); }
+    if (!extension_read_manifest(?files, nil, fetch.core.workspace, ?manifest, why)) { ret false; }
+    fetch.name = text_copy(manifest.name);
+
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(?files, ?hash);
+    fetch.hash = text_copy(bytes_str(?hash));
+    if (!extension_write_files(?files, nil, fetch.core.workspace, out, why)) { ret false; }
+    extension_write_problem(fetch.core, ?files, out);
+    ret true;
+}
+
+test fetch_is_repository__tells_an_address_from_a_folder {
+    if (!fetch_is_repository("https://github.com/a/b"))      { ret 1; }
+    if (!fetch_is_repository("git@github.com:a/b.git#deep")) { ret 2; }
+    if (fetch_is_repository("~/my/ext"))                     { ret 3; }
+    if (fetch_is_repository("C:/my/ext"))                    { ret 4; }
+}

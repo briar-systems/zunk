@@ -53,6 +53,9 @@ var turn_is_stopping: bool = false
 # ctrl+d was pressed while a turn runs, and leaves when it is pressed again
 var quit_is_asked: bool = false
 
+# what was kept from before slab opened the session again, or nil
+var kept: any = nil
+
 # messages to send once the turn has ended
 var messages_queued: []str = []
 
@@ -102,7 +105,7 @@ end
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
     var farewell: str = ""
-    if transcript.blocks.len > 0 do
+    if transcript.blocks.len > 1 do
         farewell = "slab -c goes on with this conversation"
         var answer: str = text.trim(transcript.answer_find_last())
         if answer != "" do
@@ -451,9 +454,6 @@ end
 # y:      the row, from 0
 # clicks: how often it was clicked, 2 for a word and 3 for a line
 fun talk_press(x: int, y: int, clicks: int) do
-    if transcript.blocks.len == 0 do
-        ret
-    end
     var row: int = view_first + y
     var rows: []any = transcript.row_slice(row, row)
     talk_span = select.span_make(row, x)
@@ -699,6 +699,27 @@ fun wheel_take(event: any) do
     screen_scroll(rows)
 end
 
+# keep what is not in the journal, since slab opens the session again
+fun screen_keep() do
+    var said: str = text.join(messages_queued, "\n")
+    if said != "" and editor.draft.said != "" do
+        said = said + "\n"
+    end
+    session.keep({ draft: said + editor.draft.said, panel: panel.panel_keep() })
+end
+
+# show again what was kept
+fun screen_restore() do
+    if kept == nil do
+        ret
+    end
+    editor.draft.set(kept.draft)
+    if kept.panel != nil do
+        panel.panel_restore(kept.panel)
+    end
+    kept = nil
+end
+
 # take a terminal event
 # ---
 # event: the event
@@ -708,6 +729,8 @@ fun event_take(event: any) do
         talk_span = nil
         screen_width = event.width as int
         screen_height = event.height as int
+        # nothing can be called before the first event
+        screen_restore()
     end
     or event.kind == "key" do
         key_take(event)
@@ -752,18 +775,26 @@ fun setting_take(extension: str) do
     end
 end
 
+# note which model answered, for the status
+# ---
+# entry: a journal entry
+fun model_take(entry: any) do
+    if entry.kind != "message" or entry.data.role != "assistant" do
+        ret
+    end
+    model_name = entry.data.model or model_name
+    if entry.data.usage != nil do
+        model_tokens = entry.data.usage.input
+    end
+end
+
 # take a journal entry
 # ---
 # entry: the entry
 fun entry_take(entry: any) do
     transcript.entry_take(entry)
-    if entry.kind == "message" and entry.data.role == "assistant" do
-        model_name = entry.data.model or model_name
-        if entry.data.usage != nil do
-            model_tokens = entry.data.usage.input
-        end
-    end
-    or entry.kind == "turn.end" do
+    model_take(entry)
+    if entry.kind == "turn.end" do
         turn_finish(entry.data.ended == "done")
     end
     or entry.kind == "fault" and entry.data.extension == "loop" do
@@ -774,6 +805,9 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "choice" do
         layer.layer_take_offer(entry.data)
+    end
+    or entry.kind == "reopen" do
+        screen_keep()
     end
     or entry.kind == "panel" do
         panel.page_take(entry.data)
@@ -987,7 +1021,11 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
         inner.push(editor.draft.row_show(laid, i))
     end
     if editor.draft.said == "" do
-        inner = [[look.dim(plain.line_cut("say what to do", room))]]
+        var hint: str = "say what to do"
+        if panel.is_focused do
+            hint = "esc or a click to write here"
+        end
+        inner = [[look.dim(plain.line_cut(hint, room))]]
     end
     look.band_lay(rows, inner, columns, look.color.inset, is_padded)
     ret place
@@ -1028,15 +1066,6 @@ fun notice_lay(rows: []any, columns: int) do
     end
 end
 
-# lay out what a session starts with
-# ---
-# columns: how wide the screen is
-# ret:     the rows
-fun welcome_lay(columns: int) []any do
-    var folder: str = plain.line_cut(session.folder(), math.max(look.band_room(columns) - 8, 8) as int)
-    ret ["", [look.margin, look.chip("slab", look.color.accent), look.dim("  " + folder)]]
-end
-
 # lay out the part of the conversation that is in sight
 # ---
 # columns: how wide a row may be
@@ -1053,16 +1082,10 @@ fun conversation_lay(columns: int, room: int) []any do
     scroll_back = math.min(scroll_back, math.max(count - room, 0)) as int
     scroll_unseen = math.min(scroll_unseen, scroll_back) as int
 
-    var rows: []any = []
-    if transcript.blocks.len == 0 do
-        rows = welcome_lay(columns)
-    end
-    or do
-        view_first = math.max(count - scroll_back - room + 1, 1) as int
-        rows = transcript.row_slice(view_first, count - scroll_back)
-        if talk_span != nil do
-            talk_span.paint(rows, view_first)
-        end
+    view_first = math.max(count - scroll_back - room + 1, 1) as int
+    var rows: []any = transcript.row_slice(view_first, count - scroll_back)
+    if talk_span != nil do
+        talk_span.paint(rows, view_first)
     end
 
     # the draft is at the bottom from the start, so it never moves
@@ -1183,11 +1206,13 @@ role.provide("ask", screen_ask)
 journal.on("", screen_on_entry)
 panel.command_run = panel_run_command
 screen_load()
+kept = session.kept()
 terminal.open(screen_on_event)
 
 # a session that is continued is shown from its start
 for entry in journal.read(1) do
     transcript.entry_take(entry)
+    model_take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
         editor.history.push(entry.data.text)
         editor.history_at = editor.history.len + 1

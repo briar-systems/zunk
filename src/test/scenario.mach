@@ -3,11 +3,20 @@
 use slab.api.module.API_MODULES;
 use slab.api.module.API_MODULE_COUNT;
 use slab.core.core.Core;
+use slab.core.core.ExtensionApproval;
+use slab.core.core.ExtensionChange;
+use slab.core.core.ExtensionSwitch;
+use slab.core.core.Store;
 use slab.core.core.core_add_extension;
+use slab.core.core.core_change_extension;
 use slab.core.core.core_change_setting;
 use slab.core.core.core_close;
+use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
 use slab.core.core.core_start;
+use slab.core.ext.approval.approval_add;
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.approval.approval_test_keep;
 use slab.core.ext.bundle.BUNDLE_MAIN;
 use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
@@ -15,7 +24,9 @@ use slab.core.ext.bundle.BundleFile;
 use slab.core.ext.bundle.bundle_add;
 use slab.core.ext.bundle.bundle_drop;
 use slab.core.ext.bundle.bundle_find;
+use slab.core.ext.bundle.bundle_hash;
 use slab.core.ext.bundle.bundle_make;
+use slab.core.ext.bundle.bundle_open;
 use slab.core.ext.instance.Instance;
 use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
@@ -28,20 +39,31 @@ use slab.core.ext.setting.setting_list_drop;
 use slab.core.ext.setting.setting_list_set;
 use slab.core.grant.GRANT_NET;
 use slab.core.grant.grant_list_allows;
+use slab.core.journal.blob.blob_hash;
 use slab.core.journal.journal.JournalEntry;
 use slab.core.journal.journal.journal_get;
 use slab.core.journal.journal.journal_last_id;
+use slab.core.role.role.RoleChoice;
 use slab.core.role.role.role_call;
-use slab.project.builtin.BUILTIN_COUNT;
-use slab.project.builtin.BUILTIN_NAMES;
-use slab.project.builtin.builtin_open;
-use slab.project.config.ConfigSources;
+use slab.project.config.config.ConfigSources;
+use slab.project.ext.builtin.BUILTIN_COUNT;
+use slab.project.ext.builtin.BUILTIN_NAMES;
+use slab.project.ext.builtin.builtin_open;
+use slab.project.ext.manage.manage_copy_files;
 use slab.project.store.store_make;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
 use slab.util.memory.memory_test_init;
-use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
@@ -51,6 +73,7 @@ use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -215,6 +238,67 @@ fun scenario_said(scenario: *Scenario, part: str) bool {
     ret str_contains(bytes_str(?scenario.why), part);
 }
 
+# make a store whose files are all in the workspace
+# ---
+# scenario: the session
+# run:      the settings of the command line
+# ret:      the store
+#[testing]
+fun scenario_make_store(scenario: *Scenario, run: *Vector[str]) Store {
+    ret store_make(ConfigSources{person: path_resolve(scenario.root, "person/slab.toml"), project: path_resolve(scenario.root, "slab.toml"), run: run});
+}
+
+# whether the store lists an extension in a state
+# ---
+# scenario: the session, with a store
+# name:     the extension
+# state:    the state
+# ret:      whether it does
+#[testing]
+fun scenario_state_is(scenario: *Scenario, name: str, state: str) bool {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    if (!scenario.core.store.extension_list(scenario.core.store.context, ?scenario.core, ?out, ?scenario.why)) { ret false; }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(out.data, out.len, ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+    var i: usize = 0;
+    for (i < json_value_count(json_doc_root(?doc))) {
+        val one:   *JsonValue = json_value_at(json_doc_root(?doc), i);
+        val named: str        = json_value_copy_text(json_value_get(one, "name"));
+        val held:  str        = json_value_copy_text(json_value_get(one, "state"));
+        fin {
+            text_drop(named);
+            text_drop(held);
+        }
+        if (str_equals(named, name)) { ret str_equals(held, state); }
+        i = i + 1;
+    }
+    ret str_equals(state, "none");
+}
+
+# look at an extension and wait until that is over
+# ---
+# scenario: the session, with a store
+# from:     where it is
+# ret:      whether one was found
+#[testing]
+fun scenario_look(scenario: *Scenario, from: str) bool {
+    if (!scenario.core.store.extension_look(scenario.core.store.context, ?scenario.core, from, ?scenario.why)) { ret false; }
+    var tries: usize = 0;
+    for (tries < 2000) {
+        var out: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?out); }
+        scenario.why.len = 0;
+        if (scenario.core.store.extension_files(scenario.core.store.context, "", ?out, ?scenario.why)) { ret true; }
+        if (!scenario_said(scenario, "still looks"))                                                   { ret false; }
+        os.sleep(5000000);
+        tries = tries + 1;
+    }
+    ret false;
+}
+
 # whether a file of the workspace holds exactly a text
 # ---
 # scenario: the session
@@ -341,7 +425,7 @@ test context__follows_its_template_and_the_model {
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"AGENTS.md\",\"text\":\"be {model}\"}}]},{},{\"calls\":[{\"id\":\"2\",\"name\":\"shell\",\"input\":{\"command\":\"echo hi\"}}]}]")) { ret 1; }
     fin { scenario_close(?s); }
     if (!core_start(?s.core))                                                                  { ret 2; }
-    if (!core_change_setting(?s.core, "context", "mine", "[]", ?s.why))                        { ret 3; }
+    if (!core_change_setting(?s.core, "context", "own_notes", "[]", ?s.why))                   { ret 3; }
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                       { ret 4; }
     if (!scenario_call(?s, "context", "null") || !scenario_said(?s, "The project folder is ")) { ret 5; }
 
@@ -408,10 +492,11 @@ test setting__is_kept_in_the_file_of_the_person {
     if (!scenario_open_turns(?s, "\"ask\"", "[]")) { ret 1; }
     fin { scenario_close(?s); }
 
-    var sources: ConfigSources = ConfigSources{person: path_resolve(s.root, "person/slab.toml"), project: path_resolve(s.root, "slab.toml"), run: vector_make[str]()};
-    vector_push[str](?sources.run, text_copy("loop.tries=0"));
-    vector_push[str](?sources.run, text_copy("loop.steps=2"));
-    s.core.store = store_make(sources);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    vector_push[str](?run, "loop.tries=0");
+    vector_push[str](?run, "loop.steps=2");
+    s.core.store = scenario_make_store(?s, ?run);
     if (!core_start(?s.core)) { ret 2; }
 
     # the change counts more than the command line, which still has its say on the rest
@@ -446,4 +531,123 @@ test setting__default_is_one_it_can_have {
         }
         i = i + 1;
     }
+}
+
+test extension__is_added_switched_and_removed {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    val folder:   str = path_resolve(s.root, "mine");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+        text_drop(folder);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    s.core.store = scenario_make_store(?s, ?run);
+
+    # nothing runs that was not looked at
+    if (core_change_extension(?s.core, ExtensionChange.add{"x"}, ?s.why)) { ret 2; }
+    if (scenario_look(?s, "mine"))                                        { ret 3; }
+    if (!manage_copy_files("undo", folder, ?s.why))                       { ret 4; }
+    if (!scenario_look(?s, "mine"))                                       { ret 5; }
+
+    var files: Bundle;
+    var hash:  Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    if (!bundle_open(folder, ?files, ?s.why)) { ret 6; }
+    bundle_hash(?files, ?hash);
+    bundle_drop(?files);
+
+    # the hash is of what was looked at, and only that
+    if (core_change_extension(?s.core, ExtensionChange.add{"x"}, ?s.why))               { ret 7; }
+    if (approval_exists(bytes_str(?hash)))                                              { ret 8; }
+    if (!core_change_extension(?s.core, ExtensionChange.add{bytes_str(?hash)}, ?s.why)) { ret 9; }
+    if (!approval_exists(bytes_str(?hash)))                                             { ret 10; }
+    if (!scenario_state_is(?s, "undo", "later"))                                        { ret 11; }
+
+    # off and on again, with its folder kept
+    if (!core_change_extension(?s.core, ExtensionChange.switch{ExtensionSwitch{name: "undo", is_on: false}}, ?s.why)) { ret 12; }
+    if (!scenario_state_is(?s, "undo", "off"))                                                                        { ret 13; }
+    if (!core_change_extension(?s.core, ExtensionChange.switch{ExtensionSwitch{name: "undo", is_on: true}}, ?s.why))  { ret 14; }
+    if (!scenario_state_is(?s, "undo", "later"))                                                                      { ret 15; }
+
+    # changed files wait for another approval
+    val more:  str             = path_resolve(folder, "more.mevl");
+    val wrote: err[fs.FsError] = fs.write_bytes(more, "", 0, 0o600);
+    text_drop(more);
+    if (!scenario_state_is(?s, "undo", "new"))                                                                                    { ret 16; }
+    if (core_change_extension(?s.core, ExtensionChange.approve{ExtensionApproval{name: "undo", hash: bytes_str(?hash)}}, ?s.why)) { ret 17; }
+
+    # what is left is the carried one
+    if (!core_change_extension(?s.core, ExtensionChange.remove{"undo"}, ?s.why)) { ret 18; }
+    if (!scenario_file_is(?s, "person/slab.toml", ""))                           { ret 19; }
+    if (core_change_extension(?s.core, ExtensionChange.remove{"undo"}, ?s.why))  { ret 20; }
+
+    # a copy of it is kept where slab keeps them, and its folder stays when it is forgotten
+    if (!core_change_extension(?s.core, ExtensionChange.copy{"undo"}, ?s.why))     { ret 21; }
+    if (!scenario_file_is(?s, "person/slab.toml", "[ext]\nundo = \"ext/undo\"\n")) { ret 22; }
+    if (!scenario_state_is(?s, "undo", "later"))                                   { ret 23; }
+    if (!core_change_extension(?s.core, ExtensionChange.remove{"undo"}, ?s.why))   { ret 24; }
+    if (scenario_file_is(?s, "person/ext/undo.old/main.mevl", nil))                { ret 25; }
+}
+
+test extension__is_forgotten_with_its_settings {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    s.core.store = scenario_make_store(?s, ?run);
+
+    val file:  str             = path_resolve(s.root, "slab.toml");
+    val text:  str             = "[ext]\nundo = false\n\n[setting.gone]\nurl = \"x\"\n";
+    val wrote: err[fs.FsError] = fs.write_bytes(file, text, str_len(text), 0o600);
+    text_drop(file);
+
+    # a project's file counts once it is approved
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    if (scenario_state_is(?s, "gone", "broken")) { ret 2; }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    blob_hash(text, str_len(text), ?hash);
+    if (!approval_add(bytes_str(?hash), "slab.toml")) { ret 3; }
+    if (!scenario_state_is(?s, "gone", "broken"))     { ret 4; }
+
+    # it stays approved, since the person made the change
+    if (!core_change_extension(?s.core, ExtensionChange.remove{"gone"}, ?s.why)) { ret 5; }
+    if (!scenario_file_is(?s, "slab.toml", "[ext]\nundo = false\n"))             { ret 6; }
+    if (!scenario_state_is(?s, "gone", "none"))                                  { ret 7; }
+    if (!scenario_state_is(?s, "undo", "off"))                                   { ret 8; }
+}
+
+test extension__is_chosen_for_a_role {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    s.core.store = scenario_make_store(?s, ?run);
+
+    if (!core_change_extension(?s.core, ExtensionChange.choose{RoleChoice{role: "tool.x", name: "mine"}}, ?s.why)) { ret 2; }
+    if (!scenario_file_is(?s, "person/slab.toml", "[role]\n\"tool.x\" = \"mine\"\n"))                              { ret 3; }
+    if (!core_change_extension(?s.core, ExtensionChange.choose{RoleChoice{role: "tool.x", name: nil}}, ?s.why))    { ret 4; }
+    if (!scenario_file_is(?s, "person/slab.toml", ""))                                                             { ret 5; }
+}
+
+test extension__that_cannot_run_keeps_tools_from_running {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"done it\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+
+    core_note_failure(?s.core, "guard", "it has no main.mevl");
+    if (!core_start(?s.core))                                 { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))      { ret 3; }
+    if (!scenario_file_is(?s, "a.txt", nil))                  { ret 4; }
+    if (!scenario_has_entry(?s, "message", "which is guard")) { ret 5; }
 }

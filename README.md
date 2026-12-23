@@ -2,7 +2,7 @@
 
 A small agent harness made of replaceable extensions.
 
-slab carries nine extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo and the terminal. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
+slab carries ten extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
 
 The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
 
@@ -33,7 +33,9 @@ On the terminal, tab opens a panel at the side with every setting and what it is
 
 Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
 
-The context page shows what the model is told: the system prompt as it is sent, which instruction files were looked for and which are used, and every tool. The prompt is one template, nothing is added to it unseen, and each part can be changed or put back. A model can have a prompt, a limit and tools of its own, by its name or a part of it as `qwen*`. Instructions of your own go into `~/.config/slab/AGENTS.md`, and those of a project into its `AGENTS.md` or `CLAUDE.md`.
+The context page shows what the model is told: the system prompt and the tools as they are sent, which instruction files were looked for and which are used, and every tool. The prompt is one template, nothing is added to it unseen, and each part can be changed or put back. A model can have a prompt, a limit and tools of its own, by its name or a part of it as `qwen*`. Instructions of your own go into `~/.config/slab/AGENTS.md`, and those of a project into its `AGENTS.md` or `CLAUDE.md`.
+
+The extensions page lists everything slab is made of, and what each part may do, answers to, can be set to and has in its files. Add one there from a folder or the address of a git repository, with `#folder` at its end for one that is not at the top. You see what it asks for and what the compiler says against it, and can read its files, before it runs. Files that are replaced or removed are kept beside it. One can be turned off, removed, copied out to be changed, or chosen over another for a role. The conversation goes on after each change. An extension that cannot run does not keep slab from starting on the terminal, but no tool runs until it is put right or turned off.
 
 slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
@@ -78,7 +80,7 @@ role.provide("loop", turn_take)
 atomic = "./example/atomic"
 ```
 
-To change one slab carries, take it out and edit it:
+To change one slab carries, copy it out on the extensions page, or to a folder of your choice, and edit it:
 
 ```sh
 slab eject loop my/loop
