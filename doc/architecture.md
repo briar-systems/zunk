@@ -1,0 +1,68 @@
+# Architecture
+
+## The parts
+
+```
+src/core/      what no extension can replace
+  journal/     the session's events, and file contents by hash
+  ext/         an extension's files, manifest, settings, approval and vm
+  role/        mailboxes and the calls between extensions
+  grant.mach   what an extension may do outside slab
+  core.mach    opens a session, loads extensions, delivers entries
+src/api/       the modules extensions import, one folder each
+src/project/   slab.toml, the workspace, the carried extensions, putting it all together
+src/cli/       the commands
+src/util/      memory, json, paths, clocks
+src/test/      whole sessions with a scripted model
+ext/           the extensions slab carries
+example/       extensions to start from
+```
+
+Each layer only uses the ones above it in this list, and `util`: `cli` uses `project`, `project` and `api` use `core`, and `core` knows nothing of models, prompts, tools or screens.
+
+## The journal
+
+A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as one line of json each. It is the only state that matters. What the model is shown, what the screen draws, what undo restores and what `slab -c` continues from are all derived from it.
+
+An entry is on disk before anyone hears of it. After a crash, a last line that was cut short is dropped and the session goes on from the entry before.
+
+Changes to files are journaled before they are made, with the hash of what the file held before and after. The contents are stored under `.slab/blob`. That is what makes a turn a transaction: undo has everything it needs even when slab died halfway through a write.
+
+## Extensions
+
+Each extension has its own vm, its own thread and a mailbox. It handles one message at a time. Values pass between extensions as json text, so there is no shared memory, and anything that can be passed can also be stored and replayed.
+
+What an extension opened while it handled a message, such as a connection, is closed when the message is done.
+
+## Roles
+
+An extension provides a role by name, and others call the name.
+
+| Role | Does | Provided by |
+|---|---|---|
+| `loop` | takes one turn | `loop` |
+| `context` | builds what the model is shown | `context` |
+| `model` | answers it | `openai` |
+| `tool.*` | a tool the model can call | `files`, `shell` |
+| `gate.*` | may refuse a tool call | `approve` |
+| `check.*` | may refuse the end of a turn | `check` |
+| `ask` | puts a question to the person | `terminal` |
+| `command.*` | a command, as `slab undo` and `/undo` | `undo` |
+
+An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
+
+A call that would make extensions wait for each other in a circle is refused.
+
+## Grants
+
+Every function that reaches outside slab checks a grant, then writes a journal entry, then acts. The grants come from the manifest, so they are known before the extension's code runs. Paths are compared after their links are followed.
+
+Gates are asked by the core and not by the loop. A replaced loop therefore cannot skip approval.
+
+`.slab` and `slab.toml` can be written by no extension at all, since one that could would be held to nothing.
+
+## Threads
+
+The main thread owns the terminal. Extensions run on their own threads and only leave frames for it to draw. A model that hangs, a tool that loops and a screen that draws slowly do not hold each other up.
+
+Stopping has two steps. The first makes whatever an extension waits for fail with `stopped`, so it can clean up. The second interrupts its program.
