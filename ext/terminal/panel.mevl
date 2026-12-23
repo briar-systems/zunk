@@ -18,6 +18,9 @@ use std.text
 # how many values are offered at once below a field
 var OPTIONS_SHOWN: int = 8
 
+# how wide the names on the left of a table are
+var LABEL_COLUMNS: int = 12
+
 # the panel is open, and has the keyboard
 var is_open: bool = false
 var is_focused: bool = false
@@ -521,6 +524,26 @@ fun row_add(rows: []any, row: any, columns: int, shade: str, act: any = nil) do
     row_acts.push(act)
 end
 
+# say what an empty field is for
+# ---
+# ret: the text to show in it
+fun field_describe() str do
+    var one: any = items[marked]
+    if field_is_strict() do
+        ret "type to search"
+    end
+    if one.is_offered do
+        ret "type to search, or write your own"
+    end
+    if one.kind == "list" do
+        ret "one, two, three"
+    end
+    if one.kind == "table" do
+        ret "\{\"name\": \"value\"\}"
+    end
+    ret "type a value"
+end
+
 # lay out the field and the values offered for it
 # ---
 # rows:    receives the rows
@@ -533,8 +556,8 @@ fun field_lay(rows: []any, columns: int) any do
     var place: any = { x: (laid.x as int) + look.MARGIN.len + 1, y: rows.len + (laid.y as int) }
     for i, line in laid.lines as []any do
         var shown: any = look.part(" " + line)
-        if field.said == "" and options != nil and options.len > 0 do
-            shown = look.dim(" type to search")
+        if field.said == "" do
+            shown = look.dim(" " + field_describe())
         end
         row_add(rows, look.row_shade([shown], room, look.color.page), columns, look.color.inset, { line: i })
     end
@@ -568,30 +591,44 @@ fun field_lay(rows: []any, columns: int) any do
     ret place
 end
 
-# lay out an item that cannot be changed
+# lay out a title, with what it is about beside it, or below when that is too long
 # ---
 # rows:    receives the rows
-# one:     the item, a title or a fact
+# one:     the item
 # columns: how wide the panel is
-fun fact_lay(rows: []any, one: any, columns: int) do
+fun title_lay(rows: []any, one: any, columns: int) do
     var room: int = look.band_room(columns)
-    if one.kind == "title" do
-        var about: str = plain.line_cut(one.about or "", math.max(room - terminal.width(one.label) - 2, 4) as int)
-        row_add(rows, "", columns, look.color.panel)
-        row_add(rows, [look.part(one.label, look.color.accent, true), look.dim("  " + about)], columns, look.color.panel)
+    var about: str = one.about or ""
+    row_add(rows, "", columns, look.color.panel)
+    if terminal.width(one.label) + terminal.width(about) + 2 <= room do
+        row_add(rows, [look.part(one.label, "", true), look.dim("  " + about)], columns, look.color.panel)
         ret
     end
-    var label: str = one.label
+    row_add(rows, [look.part(one.label, "", true)], columns, look.color.panel)
+    for line in terminal.wrap(about, room) do
+        row_add(rows, [look.dim(line)], columns, look.color.panel)
+    end
+end
+
+# lay out an item as a name with a text beside it, as facts and actions are
+# ---
+# rows:    receives the rows
+# label:   the name, or ""
+# said:    the text
+# columns: how wide the panel is
+# shade:   the shade it is on
+# act:     what a click on it means, or nil
+fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str, act: any) do
     var wide: int = 0
     if label != "" do
-        label = "{label:<12}"
-        wide = terminal.width(label)
+        wide = math.max(terminal.width(label) + 1, LABEL_COLUMNS) as int
+        label = label + text.repeat(" ", wide - terminal.width(label))
     end
-    for i, line in terminal.wrap("{one.value}", math.max(room - wide, 8) as int) do
+    for i, line in terminal.wrap(said, math.max(look.band_room(columns) - wide, 8) as int) do
         if i > 1 do
             label = text.repeat(" ", wide)
         end
-        row_add(rows, [look.part(label), look.dim(line)], columns, look.color.panel)
+        row_add(rows, [look.part(label, "", shade == look.color.inset), look.dim(line)], columns, shade, act)
     end
 end
 
@@ -603,8 +640,12 @@ end
 # ret:     what field_lay gives while it is written, or nil
 fun item_lay(rows: []any, at: int, columns: int) any do
     var one: any = items[at]
-    if not item.item_is_active(one) do
-        fact_lay(rows, one, columns)
+    if one.kind == "title" do
+        title_lay(rows, one, columns)
+        ret nil
+    end
+    if one.kind == "fact" do
+        pair_lay(rows, one.label or "", "{one.value}", columns, look.color.panel, nil)
         ret nil
     end
 
@@ -614,15 +655,21 @@ fun item_lay(rows: []any, at: int, columns: int) any do
     if is_marked do
         shade = look.color.inset
     end
+    if one.kind == "action" do
+        pair_lay(rows, one.label, one.about or "", columns, shade, { item: at })
+        ret nil
+    end
 
-    # a value somebody chose stands out from the ones that came with slab
-    var said: str = plain.line_cut(item.value_describe(one), math.max(room - terminal.width(one.label) - 2, 6) as int)
+    # values keep to the right, so a long one does not look like the text beside a title. one
+    # that somebody chose stands out from the ones that came with slab
+    var whole: str = item.value_describe(one)
+    var said: str = plain.line_cut(whole, math.max(room - math.max(terminal.width(one.label) + 4, LABEL_COLUMNS + 4), 6) as int)
+    if is_marked and is_editing and said != whole do
+        said = ""
+    end
     var value: any = look.dim(said)
     if one.is_changed do
         value = look.part(said, look.color.accent)
-    end
-    if one.kind == "action" and not is_marked do
-        value = look.dim(plain.line_cut(one.about, math.max(room - terminal.width(one.label) - 2, 6) as int))
     end
     row_add(rows, look.row_split([look.part(one.label, "", is_marked)], [value], room), columns, shade, { item: at })
     if not is_marked do
@@ -649,20 +696,31 @@ fun item_lay(rows: []any, at: int, columns: int) any do
     ret place
 end
 
-# say what the keys do now
+# say what the keys do now, leaving out what there is no room for
 # ---
-# ret: the hint
-fun hint_describe() str do
-    if is_editing do
-        ret "enter keeps it, esc does not"
+# columns: how wide it may be
+# ret:     the hint
+fun hint_describe(columns: int) str do
+    var hints: []str = ["enter edits", "type to find", "esc closes"]
+    if is_editing and field.said.len >= field.columns do
+        hints = ["enter keeps", "alt+enter new line", "esc drops it"]
     end
-    if filter != "" do
-        ret "enter changes, esc ends the search"
+    or is_editing do
+        hints = ["enter keeps it", "esc drops it"]
     end
-    if page_name == "help" do
-        ret "enter runs a command, type to search"
+    or filter != "" do
+        hints = ["enter edits", "esc ends the search"]
     end
-    ret "enter changes, type to search, esc closes"
+    or page_name == "help" do
+        hints = ["enter runs it", "type to find", "esc closes"]
+    end
+
+    # the first and the last matter most
+    var said: str = text.join(hints, ", ")
+    if terminal.width(said) > columns do
+        said = "{hints[1]}, {hints[hints.len]}"
+    end
+    ret plain.line_cut(said, columns)
 end
 
 # lay out the row with the pages
@@ -753,11 +811,16 @@ fun panel_lay(columns: int, height: int) any do
     end
 
     var more: str = ""
+    var room_hint: int = look.band_room(columns)
     if top_last > 1 do
-        more = "{100 * (top - 1) // (top_last - 1)}%"
+        more = "↓ more"
+        if top == top_last do
+            more = "↑ more"
+        end
+        room_hint = room_hint - 8
     end
     row_add(rows, "", columns, look.color.panel)
-    row_add(rows, look.row_split([look.dim(plain.line_cut(hint_describe(), look.band_room(columns) - 6))], [look.dim(more)], look.band_room(columns)), columns, look.color.panel)
+    row_add(rows, look.row_split([look.dim(hint_describe(room_hint))], [look.dim(more)], look.band_room(columns)), columns, look.color.panel)
 
     var laid: any = { rows: rows, x: -1, y: -1 }
     if place != nil and place.y + 1 >= top and place.y + 1 < top + room do

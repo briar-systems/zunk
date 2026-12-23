@@ -259,51 +259,66 @@ fun textbox.key_take(key: any) bool do
     ret true
 end
 
-# lay the text out
+# lay the text out, broken between words where possible
 # ---
 # columns: how wide a line may be, one column of it left free for the cursor
 # ret:     { lines, starts, x, y }: the rows, how many bytes come before each, and the
 #          cursor's column and row from 0
 fun textbox.lay(columns: int) any do
     this.columns = columns
-    var lines: []str = [""]
+    var lines: []str = []
     var starts: []int = [0]
+    var word: int = 0
     var used: int = 0
-    var x: int = 0
-    var y: int = 0
 
     var at: int = 0
     for at < this.said.len do
         var size: int = plain.character_size(this.said, at + 1)
         var character: str = this.said[(at + 1)..(at + size)]
-
-        # a character that does not fit starts the next line, and the cursor before it too
         var wide: int = terminal.width(character)
-        if character != "\n" and used + wide >= columns do
-            lines.push("")
-            starts.push(at)
+        if character == "\n" do
+            lines.push(this.said[(starts[starts.len] + 1)..at])
+            starts.push(at + size)
+            word = at + size
             used = 0
-        end
-        if at == this.cursor do
-            x = used
-            y = lines.len - 1
         end
 
-        if character == "\n" do
-            lines.push("")
-            starts.push(at + size)
-            used = 0
-        end
-        or do
-            lines[lines.len] = lines[lines.len] + character
+        # spaces never start a row, so they may go past the end of one
+        or character == " " do
+            word = at + size
             used = used + wide
+        end
+        or used + wide < columns do
+            used = used + wide
+        end
+
+        # the word goes to the next row, or is cut when it is longer than one
+        or do
+            var from: int = at
+            if word > starts[starts.len] do
+                from = word
+            end
+            lines.push(this.said[(starts[starts.len] + 1)..from])
+            starts.push(from)
+            used = terminal.width(this.said[(from + 1)..(at + size)])
         end
         at = at + size
     end
+    lines.push(this.said[(starts[starts.len] + 1)..])
 
-    if this.cursor == this.said.len do
-        x = used
-        y = lines.len - 1
+    # spaces past the end are not shown
+    for i, line in lines do
+        for terminal.width(line) >= columns do
+            line = line[..(line.len - 1)]
+        end
+        lines[i] = line
     end
-    ret { lines: lines, starts: starts, x: x, y: y }
+
+    # a place between two rows belongs to the second
+    var y: int = 1
+    for y < starts.len and starts[y + 1] <= this.cursor do
+        y = y + 1
+    end
+    var before: int = terminal.width(this.said[(starts[y] + 1)..this.cursor])
+    ret { lines: lines, starts: starts, x: math.min(before, columns - 1), y: y - 1 }
 end
