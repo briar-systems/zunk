@@ -13,6 +13,7 @@
 - A page with what the model is told: the system prompt as sent, the instruction files that were looked for, and the tools. The prompt is a template, can differ per model, and each tool can be turned off or described differently.
 - A page with every extension: its state, what it may do, the roles it answers, its settings and its files. One is added from a folder or a git repository, approved, turned on and off, copied out, removed, and chosen for a role, without leaving the conversation. `slab.extension` is the same for any extension.
 - An extension that cannot run no longer keeps slab from starting on the terminal. No tool runs until it is put right.
+- Tools to find files by name and to search them for a regular expression, on every system and without a shell. They follow `.gitignore`, and what they pass over and how much they give are settings. `slab.file` has both for any extension.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
 - A grant can take its scopes from a setting that is a list, and `~` is the home folder.

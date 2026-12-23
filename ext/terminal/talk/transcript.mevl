@@ -22,7 +22,7 @@ var lines_live: int = session.setting("live")
 var LIVE_BYTES: int = 4000
 
 # tools whose result is only counted, since it is on disk to look at, and what is counted
-var TOOL_COUNTS: any = { read: "lines", list: "entries" }
+var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 
 # a piece of the conversation
 # ---
@@ -291,7 +291,7 @@ end
 # say what a call is about on one line
 # ---
 # input: the call's input
-# ret:   its path or the first line of its command, or else all of it as json
+# ret:   the first line of its command, or what it looks for and where, or else all of it as json
 fun input_describe(input: any) str do
     if not (input is rec) do
         ret ""
@@ -299,10 +299,16 @@ fun input_describe(input: any) str do
     if input.command is str do
         ret plain.hidden_reveal(text.split(input.command, "\n")[1])
     end
-    if input.path is str do
-        ret plain.hidden_reveal(path_shorten(input.path))
+    var said: []str = []
+    for part in [input.pattern, input.name, input.path] do
+        if part is str do
+            said.push(path_shorten(part))
+        end
     end
-    ret plain.hidden_reveal(json.write(input))
+    if said.len == 0 do
+        ret plain.hidden_reveal(json.write(input))
+    end
+    ret plain.hidden_reveal(text.join(said, "  "))
 end
 
 # drop the newline at the end of a text, which would show as an empty row
@@ -390,6 +396,15 @@ fun failure_lay(said: str, columns: int) []any do
     ret rows
 end
 
+# whether only the lines of a result are counted, which says nothing about a single one
+# ---
+# b:    the call
+# said: its result
+# ret:  whether they are
+fun result_is_counted(b: block, said: str) bool do
+    ret TOOL_COUNTS[b.text] != nil and not is_expanded and text.find(said, "\n") != 0
+end
+
 # lay out what a call has to show below its title
 # ---
 # b:       the call
@@ -418,7 +433,7 @@ fun call_lay_body(b: block, columns: int) []any do
         ret change_lay(b, columns)
     end
 
-    if said == "" or (TOOL_COUNTS[b.text] != nil and not is_expanded) do
+    if said == "" or result_is_counted(b, said) do
         ret rows
     end
     line_append(rows, said, columns, "", look.color.muted, "end")
@@ -435,7 +450,7 @@ fun result_describe(b: block) str do
     end
     var said: str = path_shorten(text.trim(b.result.text))
     var lines: int = text.split(said, "\n").len
-    if TOOL_COUNTS[b.text] != nil and not is_expanded do
+    if result_is_counted(b, said) do
         ret "{lines} {TOOL_COUNTS[b.text]}"
     end
     if lines > 1 do
