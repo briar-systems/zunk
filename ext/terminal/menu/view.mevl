@@ -2,18 +2,19 @@
 
 use draw.look
 use draw.plain
+use draw.select
 use input.key
 use menu.layer
 use menu.menu
-use slab.terminal
 use std.math
 
 # begin
 # ---
 # on:  the layer
-# ret: its state, { top, last }
+# ret: its state, { top, last, page, lines, span }: the first line that is shown, how far that can
+#      go, how many are, all of them as last laid out, and what is selected
 fun view_open(on: layer.layer) any do
-    ret { top: 1, last: 1, page: 1 }
+    ret { top: 1, last: 1, page: 1, lines: [], span: nil }
 end
 
 # scroll
@@ -56,6 +57,49 @@ fun view_key_take(on: layer.layer, event: any) bool do
     ret true
 end
 
+# take the mouse
+# ---
+# on:     the layer
+# x:      the column, from 0
+# y:      the row, from 0. moved out of the rows it scrolls them
+# clicks: how often it was clicked, 0 when it is moved with its button held
+fun view_drag(on: layer.layer, x: int, y: int, clicks: int) do
+    var lines: []any = on.state.lines
+    if clicks == 0 and y < 0 do
+        view_scroll(on, -1)
+    end
+    or clicks == 0 and y >= on.state.page do
+        view_scroll(on, 1)
+    end
+    var row: int = math.clamp(on.state.top + math.clamp(y, 0, on.state.page - 1), 1, lines.len) as int
+    var column: int = math.max(x - look.margin.len - 1, 0) as int
+    if clicks == 0 and on.state.span != nil do
+        on.state.span.to_row = row
+        on.state.span.to_column = column
+        ret
+    end
+    on.state.span = select.span_make(row, column)
+    if clicks == 2 do
+        on.state.span = select.word_find(lines[row], row, column)
+    end
+    or clicks >= 3 do
+        on.state.span.column = 0
+        on.state.span.to_column = look.row_width(lines[row])
+    end
+end
+
+# read what is selected
+# ---
+# on:  the layer
+# ret: the text, "" when nothing is
+fun view_read(on: layer.layer) str do
+    if on.state.span == nil do
+        ret ""
+    end
+    var held: select.span = on.state.span
+    ret held.read((on.state.lines as []any)[(math.min(held.row, held.to_row) as int)..(math.max(held.row, held.to_row) as int)])
+end
+
 # lay it out
 # ---
 # on:      the layer
@@ -65,7 +109,11 @@ end
 fun view_lay(on: layer.layer, columns: int, room: int) any do
     var shade: str = look.color.inset
     var wide: int = look.band_room(columns)
-    var lines: []any = terminal.wrap(plain.hidden_reveal(on.item.value or ""), wide - 2)
+    var lines: []any = look.text_lay(plain.hidden_reveal(on.item.value or ""), wide - 2)
+    if lines.len != (on.state.lines as []any).len do
+        on.state.span = nil
+    end
+    on.state.lines = lines
     var shown: int = math.clamp(lines.len, 1, math.max(room - 1, 1)) as int
     on.state.page = shown
     on.state.last = lines.len - shown + 1
@@ -73,8 +121,12 @@ fun view_lay(on: layer.layer, columns: int, room: int) any do
 
     var top: int = on.state.top
     var rows: []any = []
-    for i in top..(top + shown - 1) do
-        menu.row_add(rows, look.row_shade([look.part(" " + lines[i])], wide, look.color.page), columns, shade)
+    var seen: []any = lines[top..(top + shown - 1)]
+    if on.state.span != nil do
+        (on.state.span as select.span).paint(seen, top)
+    end
+    for line in seen do
+        menu.row_add(rows, look.row_shade(look.row_join([look.quiet(" ")], line), wide, look.color.page), columns, shade)
     end
     if shown < lines.len do
         menu.row_add(rows, [look.dim("lines {top} to {top + shown - 1} of {lines.len}")], columns, shade)

@@ -1,0 +1,200 @@
+# the system's clipboard
+#
+# a copy goes to the terminal, which keeps it for the machine the person sits at, over ssh too.
+# not every terminal does, so it goes to the host's own clipboard program as well. a terminal
+# does not let a program read the clipboard, so that is asked of the host's program alone, and
+# without one a paste is what was copied last.
+
+use slab.api.process.runner.PROCESS_EXITED;
+use slab.api.process.runner.ProcessCommand;
+use slab.api.process.runner.process_run;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.stream;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+use std.types.view.View;
+
+# the digits of base64
+val CLIPBOARD_DIGITS: [64]u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+# how long a program may take
+val CLIPBOARD_MS: i64 = 3000;
+
+# the most arguments a program is given, with its name and the nil at their end
+val CLIPBOARD_ARG_MAX: usize = 6;
+
+# a program that holds the clipboard
+# ---
+# copy:  how it is run to keep what it reads
+# paste: how it is run to write what it kept
+rec ClipboardProgram {
+    copy:  [CLIPBOARD_ARG_MAX]str;
+    paste: [CLIPBOARD_ARG_MAX]str;
+}
+
+# the programs of the host, the first that is installed is used
+$if ($mach.build.sys == $mach.sys.windows) {
+    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
+    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+        ClipboardProgram{
+            copy:  [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Set-Clipboard ([Console]::In.ReadToEnd())", nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))", nil, nil}
+        }
+    };
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
+    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"pbcopy", nil, nil, nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"pbpaste", nil, nil, nil, nil, nil}}
+    };
+}
+$or {
+    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 3;
+    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"wl-copy", nil, nil, nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"wl-paste", "--no-newline", nil, nil, nil, nil}},
+        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", "-o", nil, nil}},
+        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--input", nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--output", nil, nil, nil}}
+    };
+}
+
+# what was copied last, for a host without a program
+# ---
+# lock: guards the text
+# text: the text
+rec ClipboardState {
+    lock: mutex.Mutex;
+    text: Bytes;
+}
+
+# the one clipboard
+var clipboard_state: ClipboardState;
+
+# write the sequence that has a terminal keep a text
+# ---
+# text: the text
+# out:  receives the sequence, appended
+pub fun clipboard_write_sequence(text: View, out: *Bytes) {
+    bytes_append_str(out, "\x1b]52;c;");
+    var i: usize = 0;
+    for (i < text.len) {
+        # three bytes make four digits, and what is missing at the end is filled up
+        val left: usize = text.len - i;
+        var bits: u32   = text.data[i]::u32 << 16;
+        if (left > 1) { bits = bits | (text.data[i + 1]::u32 << 8); }
+        if (left > 2) { bits = bits | text.data[i + 2]::u32; }
+
+        bytes_append_byte(out, CLIPBOARD_DIGITS[(bits >> 18) & 63]);
+        bytes_append_byte(out, CLIPBOARD_DIGITS[(bits >> 12) & 63]);
+        if (left > 1) { bytes_append_byte(out, CLIPBOARD_DIGITS[(bits >> 6) & 63]); }
+        or            { bytes_append_byte(out, '='); }
+        if (left > 2) { bytes_append_byte(out, CLIPBOARD_DIGITS[bits & 63]); }
+        or            { bytes_append_byte(out, '='); }
+        i = i + 3;
+    }
+    bytes_append_byte(out, 0x07);
+}
+
+# take no notice of what a program writes while it runs, for process_run
+# ---
+# context: unused
+# piece:   unused
+fun clipboard_ignore(context: ptr, piece: View) {}
+
+# run a clipboard program
+# ---
+# args:  the program and its arguments, ended by nil
+# input: the path of the file it reads, or nil
+# out:   receives what it writes, appended
+# ret:   whether it is installed and did what it should
+fun clipboard_run(args: *str, input: str, out: *Bytes) bool {
+    var none: i64 = 0;
+    var code: i64 = 0;
+    ret process_run(ProcessCommand.args{args}, ".", input, CLIPBOARD_MS, ?none, ?code, out, clipboard_ignore, nil) == PROCESS_EXITED && code == 0;
+}
+
+# keep a text. the terminal's part of it is up to whoever has the terminal
+# ---
+# text: the text
+pub fun clipboard_copy(text: View) {
+    mutex.lock(?clipboard_state.lock);
+    if (clipboard_state.text.data == nil) { clipboard_state.text = vector_make[u8](); }
+    clipboard_state.text.len = 0;
+    bytes_append(?clipboard_state.text, text.data, text.len);
+    mutex.unlock(?clipboard_state.lock);
+
+    # a program reads it from a file, so nobody has to feed it while it runs
+    var kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-copy");
+    if (sel kept.err) { ret; }
+    fin { fs.temp_close_and_remove(?kept.ok); }
+    var i: usize = 0;
+    for (i < text.len) {
+        val put: res[usize, io_error.Error] = stream.write(kept.ok.file, ?text.data[i], text.len - i);
+        if (sel put.err) { ret; }
+        i = i + put.ok;
+    }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    i = 0;
+    for (i < CLIPBOARD_PROGRAM_COUNT) {
+        if (clipboard_run(?CLIPBOARD_PROGRAMS[i].copy[0], kept.ok.path, ?said)) { ret; }
+        i = i + 1;
+    }
+}
+
+# read the clipboard
+# ---
+# out: receives its text, or what was copied last when the host cannot tell, appended
+pub fun clipboard_paste(out: *Bytes) {
+    val before: usize = out.len;
+    var i:      usize = 0;
+    for (i < CLIPBOARD_PROGRAM_COUNT) {
+        if (clipboard_run(?CLIPBOARD_PROGRAMS[i].paste[0], nil, out)) { ret; }
+        out.len = before;
+        i       = i + 1;
+    }
+
+    mutex.lock(?clipboard_state.lock);
+    if (clipboard_state.text.data != nil) { bytes_append(out, clipboard_state.text.data, clipboard_state.text.len); }
+    mutex.unlock(?clipboard_state.lock);
+}
+
+# check the sequence of a text
+# ---
+# text: the text
+# n:    how long it is
+# want: the digits it should have
+# ret:  whether it has them
+#[testing]
+fun clipboard_test(text: str, n: usize, want: str) bool {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    clipboard_write_sequence(View{data: text, len: n}, ?out);
+    out.len = out.len - 1;
+    bytes_append_byte(?out, 0);
+    ret str_equals(?out.data[7], want);
+}
+
+test clipboard_write_sequence__is_base64 {
+    if (!memory_test_init())                      { ret 1; }
+    if (!clipboard_test("Man", 3, "TWFu"))        { ret 2; }
+    if (!clipboard_test("Ma", 2, "TWE="))         { ret 3; }
+    if (!clipboard_test("M", 1, "TQ=="))          { ret 4; }
+    if (!clipboard_test("light ", 6, "bGlnaHQg")) { ret 5; }
+}

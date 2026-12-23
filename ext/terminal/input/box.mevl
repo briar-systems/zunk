@@ -1,20 +1,27 @@
-# a box to write in, as the draft and the fields of the panel are
+# a box to write in, as the draft and the fields of the menus are
 #
 # the cursor is the number of bytes before it, so it is always between two characters.
 
+use draw.look
 use draw.plain
 use slab.terminal
 use std.math
 use std.text
 
+# the keys that move the cursor
+var MOVES: any = { left: true, right: true, up: true, down: true, home: true, end: true }
+
 # what is written and where
 # ---
 # said:    the text
 # cursor:  how many bytes of it come before the cursor
+# anchor:  how many come before where a selection was begun, -1 when none was. what is selected
+#          is what lies between the two
 # columns: how wide a row is, as last laid out
 def textbox as {
     said:    str
     cursor:  int
+    anchor:  int = -1
     columns: int = 80
 }
 
@@ -32,12 +39,52 @@ end
 fun textbox.set(text_: str) do
     this.said = text_
     this.cursor = text_.len
+    this.anchor = -1
 end
 
-# insert at the cursor
+# whether some of the text is selected
+# ---
+# ret: whether it is
+fun textbox.is_selected() bool do
+    ret this.anchor >= 0 and this.anchor != this.cursor
+end
+
+# find what is selected
+# ---
+# ret: { from, to }, how many bytes come before it and before its end
+fun textbox.selection_find() any do
+    if not this.is_selected() do
+        ret { from: this.cursor, to: this.cursor }
+    end
+    ret { from: math.min(this.anchor, this.cursor), to: math.max(this.anchor, this.cursor) }
+end
+
+# read what is selected
+# ---
+# ret: the text, "" when nothing is
+fun textbox.selection_read() str do
+    var held: any = this.selection_find()
+    ret this.said[(held.from + 1)..held.to]
+end
+
+# take what is selected out of the text
+# ---
+# ret: whether anything was
+fun textbox.selection_remove() bool do
+    if not this.is_selected() do
+        ret false
+    end
+    var held: any = this.selection_find()
+    this.remove(held.from as int, held.to as int)
+    ret true
+end
+
+# insert at the cursor, in the place of what is selected
 # ---
 # piece: what to insert
 fun textbox.insert(piece: str) do
+    this.selection_remove()
+    this.anchor = -1
     this.said = this.said[..this.cursor] + piece + this.said[(this.cursor + 1)..]
     this.cursor = this.cursor + piece.len
 end
@@ -49,6 +96,7 @@ end
 fun textbox.remove(from: int, to: int) do
     this.said = this.said[..from] + this.said[(to + 1)..]
     this.cursor = from
+    this.anchor = -1
 end
 
 # whether a byte is inside a character and not its first
@@ -170,7 +218,9 @@ fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
         ret true
     end
     if name == "backspace" or (name == "w" and ctrl) do
-        this.remove(this.word_start(), this.cursor)
+        if not this.selection_remove() do
+            this.remove(this.word_start(), this.cursor)
+        end
         ret true
     end
     if not ctrl do
@@ -178,7 +228,8 @@ fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
     end
 
     if name == "a" do
-        this.cursor = this.line_start(this.cursor)
+        this.anchor = 0
+        this.cursor = this.said.len
     end
     or name == "e" do
         this.cursor = this.line_end(this.cursor)
@@ -222,10 +273,34 @@ fun textbox.key_take(key: any) bool do
         this.insert("\n")
         ret true
     end
+
+    # shift selects up to where the cursor goes. without it, an arrow leaves the selection at
+    # the end it points to
+    if MOVES[name] do
+        var held: any = this.selection_find()
+        var was_selected: bool = this.is_selected()
+        if key.shift and this.anchor < 0 do
+            this.anchor = this.cursor
+        end
+        or not key.shift do
+            this.anchor = -1
+        end
+        if was_selected and not key.shift and not key.ctrl and name == "left" do
+            this.cursor = held.from
+            ret true
+        end
+        if was_selected and not key.shift and not key.ctrl and name == "right" do
+            this.cursor = held.to
+            ret true
+        end
+    end
     if key.ctrl or key.alt do
         ret this.key_take_shortcut(name, key.ctrl)
     end
 
+    if (name == "backspace" or name == "delete") and this.selection_remove() do
+        ret true
+    end
     if name == "backspace" do
         this.remove(this.character_start(), this.cursor)
     end
@@ -321,4 +396,52 @@ fun textbox.lay(columns: int) any do
     end
     var before: int = terminal.width(this.said[(starts[y] + 1)..this.cursor])
     ret { lines: lines, starts: starts, x: math.min(before, columns - 1), y: y - 1 }
+end
+
+# take a press of the mouse: put the cursor there, or select a word or a line
+# ---
+# row:    the row as last laid out, from 1. one that is not there is the first or the last
+# column: the column, from 0
+# clicks: how often it was clicked, 2 for a word and 3 for a line
+fun textbox.press(row: int, column: int, clicks: int) do
+    this.drag(row, column)
+    this.anchor = this.cursor
+    if clicks == 2 do
+        for this.cursor > 0 and not character_is_space(this.said[this.cursor]) do
+            this.cursor = this.cursor - 1
+        end
+        this.anchor = this.cursor
+        this.cursor = this.word_end()
+    end
+    or clicks >= 3 do
+        this.anchor = this.line_start(this.cursor)
+        this.cursor = this.line_end(this.cursor)
+    end
+end
+
+# take a move of the mouse with its button held: select up to there
+# ---
+# row:    the row as last laid out, from 1
+# column: the column, from 0
+fun textbox.drag(row: int, column: int) do
+    var laid: any = this.lay(this.columns)
+    var last: int = (laid.lines as []any).len
+    this.cursor_set_row(laid, math.clamp(row, 1, last) as int, math.max(column, 0) as int)
+end
+
+# show a row of the text, with what of it is selected
+# ---
+# laid: the text as lay gives it
+# row:  the row, from 1
+# ret:  its parts
+fun textbox.row_show(laid: any, row: int) []any do
+    var line: str = laid.lines[row]
+    var from: int = laid.starts[row]
+    var held: any = this.selection_find()
+    var first: int = math.clamp(held.from - from, 0, line.len) as int
+    var last: int = math.clamp(held.to - from, 0, line.len) as int
+    if first >= last do
+        ret [look.part(line)]
+    end
+    ret [look.part(line[..first]), look.part(line[(first + 1)..last], "", false, look.color.select), look.part(line[(last + 1)..])]
 end

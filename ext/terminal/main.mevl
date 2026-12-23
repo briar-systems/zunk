@@ -5,6 +5,7 @@
 
 use draw.look
 use draw.plain
+use draw.select
 use input.command
 use input.key
 use menu.layer
@@ -76,6 +77,17 @@ var view_offered: int = -1
 
 # the bar as last drawn
 var bar_row: []any = []
+
+# what is selected in the conversation, or nil
+var talk_span: select.span = nil
+
+# what a move of the mouse calls while its button is held, with the column and the row, and
+# whether it was moved since it was pressed
+var drag: fun(int, int) = nil
+var drag_is_moved: bool = false
+
+# something to say in the status until the next key
+var notice: str = ""
 
 # find the commands to offer below the draft
 # ---
@@ -287,6 +299,7 @@ fun key_take_global(event: any) bool do
         key_take_interrupt()
     end
     or key.key_does(event, "expand") do
+        talk_span = nil
         transcript.block_toggle_all()
     end
     or key.key_does(event, "settings") do
@@ -317,6 +330,11 @@ end
 # ---
 # event: the key event
 fun key_take(event: any) do
+    notice = ""
+    if key_take_clipboard(event) do
+        ret
+    end
+
     # what is on top goes first, so esc closes it before it stops a turn. ctrl+c and ctrl+d
     # work everywhere
     var is_way_out: bool = key.key_does(event, "cancel") or key.key_does(event, "leave")
@@ -387,18 +405,20 @@ end
 
 # take a click below the conversation
 # ---
-# x: the column, from 0
-# y: the row, from 0 at the end of the conversation
-fun click_take_under(x: int, y: int) do
+# x:      the column, from 0
+# y:      the row, from 0 at the end of the conversation
+# clicks: how often it was clicked
+fun click_take_under(x: int, y: int, clicks: int) do
     if y == view_height_under() do
         panel.panel_open(panel.page_name)
         ret
     end
     if view_draft >= 0 and y >= view_draft - 1 do
         question.is_focused = false
-        var laid: any = editor.draft.lay(editor.draft.columns)
-        var row: int = math.clamp(y - view_draft + view_draft_above + 1, 1, (laid.lines as []any).len) as int
-        editor.draft.cursor_set_row(laid, row, math.max(x - look.margin.len, 0) as int)
+        editor.draft.press(y - view_draft + view_draft_above + 1, x - look.margin.len, clicks)
+        drag = fun(to_x: int, to_y: int) do
+            editor.draft.drag(to_y - view_rows - view_draft + view_draft_above + 1, to_x - look.margin.len)
+        end
         ret
     end
 
@@ -425,22 +445,75 @@ fun view_height_under() int do
     ret view_height() - view_rows - 1
 end
 
-# take something the mouse did, which counts where it was pressed
+# take a click on the conversation, or begin to select there
 # ---
-# event: the mouse event
-fun mouse_take(event: any) do
-    if event.act != "press" or event.button != "left" do
+# x:      the column, from 0
+# y:      the row, from 0
+# clicks: how often it was clicked, 2 for a word and 3 for a line
+fun talk_press(x: int, y: int, clicks: int) do
+    if transcript.blocks.len == 0 do
         ret
     end
-    var x: int = event.x as int
-    var y: int = event.y as int
+    var row: int = view_first + y
+    var rows: []any = transcript.row_slice(row, row)
+    talk_span = select.span_make(row, x)
+    if clicks == 2 do
+        talk_span = select.word_find(rows[1], row, x)
+    end
+    or clicks >= 3 do
+        talk_span.column = 0
+        talk_span.to_column = look.row_width(rows[1])
+    end
+
+    # moved out of the conversation, it scrolls
+    drag = fun(to_x: int, to_y: int) do
+        if to_y <= 0 do
+            screen_scroll(-1)
+        end
+        or to_y >= view_rows do
+            screen_scroll(1)
+        end
+        talk_span.to_row = view_first + (math.clamp(to_y, 0, view_rows - 1) as int)
+        talk_span.to_column = math.clamp(to_x, 0, view_columns) as int
+    end
+end
+
+# take the end of a press: what was only clicked in the conversation is shown in full, or cut
+# again
+fun mouse_release() do
+    var was_moved: bool = drag_is_moved
+    var was_held: bool = drag != nil
+    drag = nil
+    drag_is_moved = false
+    if talk_span != nil and talk_span.is_empty() do
+        var row: int = talk_span.row
+        talk_span = nil
+        if not was_moved do
+            transcript.block_toggle_at(row)
+        end
+    end
+    if was_held and session.setting("autocopy") and selection_read() != "" do
+        selection_copy()
+    end
+end
+
+# take a press of the mouse
+# ---
+# x:      the column, from 0
+# y:      the row, from 0
+# clicks: how often it was clicked
+fun mouse_press(x: int, y: int, clicks: int) do
+    notice = ""
+    talk_span = nil
     if y >= view_height() do
         look.row_click(bar_row, x)
         ret
     end
     quit_is_asked = false
     if layer.layers.len > 0 do
-        modal.modal_click(x, y)
+        if modal.modal_press(x, y, clicks) do
+            drag = modal.modal_drag
+        end
         ret
     end
     if panel_is_at(x, y) do
@@ -455,11 +528,106 @@ fun mouse_take(event: any) do
         ret
     end
     if y >= view_rows do
-        click_take_under(x, y - view_rows)
+        click_take_under(x, y - view_rows, clicks)
     end
-    or transcript.blocks.len > 0 do
-        transcript.block_toggle_at(view_first + y)
+    or do
+        talk_press(x, y, clicks)
     end
+end
+
+# take something the mouse did
+# ---
+# event: the mouse event
+fun mouse_take(event: any) do
+    var x: int = event.x as int
+    var y: int = event.y as int
+    if event.act == "press" and event.button == "left" do
+        drag_is_moved = false
+        drag = nil
+        mouse_press(x, y, event.clicks as int)
+    end
+    or event.act == "move" and drag != nil do
+        drag_is_moved = true
+        drag(x, y)
+    end
+    or event.act == "release" do
+        mouse_release()
+    end
+end
+
+# read what is selected, wherever that is
+# ---
+# ret: the text, "" when nothing is
+fun selection_read() str do
+    if layer.layers.len > 0 do
+        ret modal.modal_read()
+    end
+    if editor.draft.is_selected() do
+        ret editor.draft.selection_read()
+    end
+    if talk_span == nil or talk_span.is_empty() do
+        ret ""
+    end
+    var from: int = math.min(talk_span.row, talk_span.to_row) as int
+    var to: int = math.max(talk_span.row, talk_span.to_row) as int
+    ret talk_span.read(transcript.row_slice(from, to))
+end
+
+# drop the selection
+# ---
+# is_cut: take out what was selected too, where it can be changed
+fun selection_drop(is_cut: bool) do
+    if layer.layers.len > 0 do
+        modal.modal_deselect(is_cut)
+        ret
+    end
+    if is_cut do
+        editor.draft.selection_remove()
+    end
+    editor.draft.anchor = -1
+    talk_span = nil
+end
+
+# put what is selected on the clipboard, and say so
+fun selection_copy() do
+    var said: str = selection_read()
+    terminal.copy(said)
+    var lines: int = text.split(said, "\n").len
+    notice = "copied {lines} lines"
+    if lines == 1 do
+        notice = "copied {terminal.width(said)} characters"
+    end
+end
+
+# take a key that has to do with the clipboard
+# ---
+# event: the key event
+# ret:   whether it was one
+fun key_take_clipboard(event: any) bool do
+    if key.key_does(event, "paste") do
+        paste_take(terminal.paste())
+        ret true
+    end
+    if selection_read() == "" do
+        ret false
+    end
+    if key.key_does(event, "copy") do
+        selection_copy()
+        selection_drop(false)
+    end
+    or key.key_does(event, "cut") do
+        selection_copy()
+        selection_drop(true)
+    end
+    or key.key_name(event) == "escape" do
+        selection_drop(false)
+    end
+    or do
+        # anything else is not about the conversation
+        talk_span = nil
+        ret false
+    end
+    ret true
 end
 
 # say how many rows there are above the bar, which the first thing to go in a small window
@@ -525,6 +693,8 @@ end
 # event: the event
 fun event_take(event: any) do
     if event.kind == "size" do
+        # the rows are others after it
+        talk_span = nil
         screen_width = event.width as int
         screen_height = event.height as int
     end
@@ -553,7 +723,7 @@ fun screen_load() do
     # the terminal selects text by itself while nobody listens to the mouse
     var track: str = "off"
     if session.setting("mouse") do
-        track = "press"
+        track = "drag"
     end
     terminal.mouse(track)
 end
@@ -700,6 +870,12 @@ end
 # ---
 # ret: a name in key.BARS
 fun place_describe() str do
+    if selection_read() != "" do
+        if talk_span != nil or (layer.layers.len > 0 and modal.modal_place() == "view") do
+            ret "selected"
+        end
+        ret "written"
+    end
     if layer.layers.len > 0 do
         ret modal.modal_place()
     end
@@ -732,7 +908,10 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     if model_tokens != nil do
         right = look.dim("{model_name}  {model_tokens / 1000:.1}k tokens")
     end
-    if draft_cut != "" do
+    if notice != "" do
+        right = look.part(notice, look.color.accent)
+    end
+    or draft_cut != "" do
         right = look.part(draft_cut, look.color.accent)
     end
     or scroll_back > 0 and scroll_unseen > 0 do
@@ -781,7 +960,7 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
 
     var inner: []any = []
     for i in (above + 1)..last do
-        inner.push(lines[i])
+        inner.push(editor.draft.row_show(laid, i))
     end
     if editor.draft.said == "" do
         inner = [[look.dim(plain.line_cut("say what to do", room))]]
@@ -857,6 +1036,9 @@ fun conversation_lay(columns: int, room: int) []any do
     or do
         view_first = math.max(count - scroll_back - room + 1, 1) as int
         rows = transcript.row_slice(view_first, count - scroll_back)
+        if talk_span != nil do
+            talk_span.paint(rows, view_first)
+        end
     end
 
     # the draft is at the bottom from the start, so it never moves
