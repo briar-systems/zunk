@@ -1,0 +1,200 @@
+# lists of files to pass over, written as in a .gitignore
+#
+# a line is a glob. without a / it is for a name in any folder, and with one for a path from the
+# folder the list belongs to. a / at its end means folders only, a ! at its start takes back what
+# an earlier line said, and the last line that fits decides.
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.regex.Regex;
+use slab.util.regex.regex_drop;
+use slab.util.regex.regex_make;
+use slab.util.regex.regex_matches;
+use slab.util.regex.regex_write_glob;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# a line of a list
+# ---
+# plain:     the name it is for, when it has nothing to work out, else nil
+# regex:     what it matches otherwise
+# base:      how much of a path is the folder the list belongs to, with the / after it
+# is_path:   it is for a path and not for a name
+# is_folder: it is for folders only
+# is_not:    it takes back what an earlier line said
+rec IgnoreRule {
+    plain:     str;
+    regex:     Regex;
+    base:      usize;
+    is_path:   bool;
+    is_folder: bool;
+    is_not:    bool;
+}
+
+# a list of files, or several after each other
+pub def IgnoreList: Vector[IgnoreRule];
+
+# whether a glob is only a name or a path
+# ---
+# glob: the glob
+# ret:  whether nothing in it stands for something else
+fun glob_is_plain(glob: str) bool {
+    var i: usize = 0;
+    for (glob[i] != 0) {
+        val c: u8 = glob[i];
+        if (c == '*' || c == '?' || c == '[' || c == '{' || c == '\\') { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# make a list with nothing in it
+# ---
+# ret: the list, released with ignore_list_drop
+pub fun ignore_list_make() IgnoreList {
+    ret vector_make[IgnoreRule]();
+}
+
+# add a line to a list
+# ---
+# list: the list
+# line: the line
+# n:    its length
+# base: how much of a path is the folder the line is for, with the / after it
+# why:  receives why it cannot be used, appended
+# ret:  whether it can. one that is empty or a comment is, and adds nothing
+pub fun ignore_list_add(list: *IgnoreList, line: *u8, n: usize, base: usize, why: *Bytes) bool {
+    var from: usize = 0;
+    var to:   usize = n;
+    for (to > 0 && (line[to - 1] == ' ' || line[to - 1] == 9 || line[to - 1] == 13)) { to = to - 1; }
+    if (to == 0 || line[0] == '#') { ret true; }
+
+    var rule: IgnoreRule = IgnoreRule{base: base};
+    if (line[0] == '!') {
+        rule.is_not = true;
+        from        = 1;
+    }
+    if (to > from && line[to - 1] == '/') {
+        rule.is_folder = true;
+        to             = to - 1;
+    }
+
+    # a / anywhere but at the end ties it to the folder
+    var i: usize = from;
+    for (i < to) {
+        if (line[i] == '/') { rule.is_path = true; }
+        i = i + 1;
+    }
+    if (from < to && line[from] == '/') { from = from + 1; }
+    if (from == to)                     { ret true; }
+
+    val glob: str = text_copy_n(?line[from], to - from);
+    if (glob_is_plain(glob)) { rule.plain = glob; }
+    or {
+        var pattern: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?pattern); }
+        regex_write_glob(glob, ?pattern);
+        text_drop(glob);
+        if (!regex_make(bytes_str(?pattern), false, ?rule.regex, why)) { ret false; }
+    }
+    vector_push[IgnoreRule](list, rule);
+    ret true;
+}
+
+# add every line of a text, passing over those that cannot be used
+# ---
+# list: the list
+# text: the text
+# base: as in ignore_list_add
+pub fun ignore_list_add_all(list: *IgnoreList, text: View, base: usize) {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    var from: usize = 0;
+    for (from < text.len) {
+        var to: usize = from;
+        for (to < text.len && text.data[to] != 10) { to = to + 1; }
+        ignore_list_add(list, ?text.data[from], to - from, base, ?said);
+        from = to + 1;
+    }
+}
+
+# drop the last lines of a list
+# ---
+# list: the list
+# len:  how many stay
+pub fun ignore_list_cut(list: *IgnoreList, len: usize) {
+    for (list.len > len) {
+        list.len = list.len - 1;
+        val rule: *IgnoreRule = ?list.data[list.len];
+        if (rule.plain != nil) { text_drop(rule.plain); }
+        or                     { regex_drop(?rule.regex); }
+    }
+}
+
+# release a list
+# ---
+# list: the list
+pub fun ignore_list_drop(list: *IgnoreList) {
+    ignore_list_cut(list, 0);
+    vector_drop[IgnoreRule](list);
+}
+
+# whether a list has a file
+# ---
+# list:      the list
+# file:      the file's path, with / between its parts, beginning with the folder of every line
+# is_folder: it is a folder
+# ret:       whether the last line that fits says so
+pub fun ignore_list_has(list: *IgnoreList, file: str, is_folder: bool) bool {
+    val len:  usize = str_len(file);
+    var name: usize = len;
+    for (name > 0 && file[name - 1] != '/') { name = name - 1; }
+
+    var i: usize = list.len;
+    for (i > 0) {
+        i = i - 1;
+        val rule: *IgnoreRule = ?list.data[i];
+        if (rule.is_folder && !is_folder) { cnt; }
+        var at: usize = name;
+        if (rule.is_path) { at = rule.base; }
+
+        var fits: bool = false;
+        if (rule.plain != nil) { fits = str_equals(rule.plain, ?file[at]); }
+        or                     { fits = regex_matches(?rule.regex, View{data: ?file[at], len: len - at}); }
+        if (fits)              { ret !rule.is_not; }
+    }
+    ret false;
+}
+
+test ignore_list_has__follows_the_last_line_that_fits {
+    if (!memory_test_init()) { ret 1; }
+    var list: IgnoreList = ignore_list_make();
+    fin { ignore_list_drop(?list); }
+    val text: str = "# made\nout/\n*.log\n!keep.log\n/dep\ndoc/*.txt\r\n\\#x\n[bad\n";
+    ignore_list_add_all(?list, View{data: text, len: str_len(text)}, 2);
+
+    if (!ignore_list_has(?list, "a/out", true))         { ret 2; }
+    if (ignore_list_has(?list, "a/out", false))         { ret 3; }
+    if (!ignore_list_has(?list, "a/b/out", true))       { ret 4; }
+    if (!ignore_list_has(?list, "a/b/x.log", false))    { ret 5; }
+    if (ignore_list_has(?list, "a/b/keep.log", false))  { ret 6; }
+    if (!ignore_list_has(?list, "a/dep", true))         { ret 7; }
+    if (ignore_list_has(?list, "a/b/dep", true))        { ret 8; }
+    if (!ignore_list_has(?list, "a/doc/x.txt", false))  { ret 9; }
+    if (ignore_list_has(?list, "a/doc/b/x.txt", false)) { ret 10; }
+    if (!ignore_list_has(?list, "a/#x", false))         { ret 11; }
+    if (list.len != 6)                                  { ret 12; }
+}

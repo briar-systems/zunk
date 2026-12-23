@@ -37,6 +37,8 @@ The context page shows what the model is told: the system prompt and the tools a
 
 The extensions page lists everything slab is made of, and what each part may do, answers to, can be set to and has in its files. Add one there from a folder or the address of a git repository, with `#folder` at its end for one that is not at the top. You see what it asks for and what the compiler says against it, and can read its files, before it runs. Files that are replaced or removed are kept beside it. One can be turned off, removed, copied out to be changed, or chosen over another for a role. The conversation goes on after each change. An extension that cannot run does not keep slab from starting on the terminal, but no tool runs until it is put right or turned off.
 
+The model finds files by name and searches them with tools of slab's own, which work the same on every system and need no shell. They pass over what the project's `.gitignore` files name, and a list of your own. That and how much they give back are settings of `files`.
+
 slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
 ```toml

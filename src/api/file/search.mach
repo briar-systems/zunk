@@ -1,0 +1,420 @@
+# going through folders for slab.file: finding files by name and lines by what they say
+#
+# a walk goes through a folder in the order of the names, which makes its result the same every
+# time. it does not follow links, so it stays where it was allowed to look and always ends, and
+# it passes over whatever the extension has no read grant for without a word.
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_has_grant;
+use slab.api.call.call_is_granted;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.core.grant.GRANT_READ;
+use slab.core.role.role.ROLE_STOPPED;
+use slab.util.ignore.IgnoreList;
+use slab.util.ignore.ignore_list_add;
+use slab.util.ignore.ignore_list_add_all;
+use slab.util.ignore.ignore_list_cut;
+use slab.util.ignore.ignore_list_drop;
+use slab.util.ignore.ignore_list_has;
+use slab.util.ignore.ignore_list_make;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.path.path_is_inside;
+use slab.util.path.path_relative;
+use slab.util.path.path_resolve;
+use slab.util.regex.Regex;
+use slab.util.regex.regex_drop;
+use slab.util.regex.regex_make;
+use slab.util.regex.regex_matches;
+use std.collections.sort;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.sync.atomic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# where a folder says what git passes over
+val SEARCH_IGNORE_FILE: str = ".gitignore";
+# how deep a walk goes
+val SEARCH_DEPTH_MAX: usize = 200;
+# how much of a file is looked at to tell whether it is text
+val SEARCH_TEXT_PROBE: usize = 8000;
+
+# what is done with each file of a walk
+# ---
+# walk: the walk
+# real: the file's real path
+# name: its path as it is shown
+def SearchVisitor: fun(*SearchWalk, str, str);
+
+# a way through a folder
+# ---
+# call:    the native call
+# host:    the extension that makes it
+# skip:    what is passed over, the lists of the folders on the way included
+# only:    what a file has to be in, when it says anything
+# is_git:  .gitignore files are followed
+# most:    how many results are enough
+# count:   how many there are
+# is_more: there would be more
+# has_end: the walk is over, for whatever reason
+# visit:   what is done with each file
+# found:   receives the results
+# regex:   what a line has to match, for a search
+# width:   how much of a line is given
+# size:    how big a file is searched
+# passed:  how many bigger ones there were
+rec SearchWalk {
+    call:    *vm.Call;
+    host:    *ExtensionHost;
+    skip:    IgnoreList;
+    only:    IgnoreList;
+    is_git:  bool;
+    most:    i64;
+    count:   i64;
+    is_more: bool;
+    has_end: bool;
+    visit:   SearchVisitor;
+    found:   vm.Value;
+    regex:   Regex;
+    width:   usize;
+    size:    i64;
+    passed:  i64;
+}
+
+# a file or folder of the folder a walk is in
+# ---
+# name:      its name, borrowed from the listing
+# is_folder: it is a folder
+# is_link:   it leads somewhere else
+rec SearchItem {
+    name:      str;
+    is_folder: bool;
+    is_link:   bool;
+}
+
+# the order of two items
+# ---
+# a:   the one
+# b:   the other
+# ret: below 0 when a comes first
+fun search_compare(a: *SearchItem, b: *SearchItem) i64 {
+    ret str_compare(a.name, b.name);
+}
+
+# read the .gitignore of a folder
+# ---
+# walk:   the walk
+# folder: the folder's real path
+fun search_read_ignore(walk: *SearchWalk, folder: str) {
+    val file: str = path_resolve(folder, SEARCH_IGNORE_FILE);
+    fin { text_drop(file); }
+    if (!walk.is_git || !call_has_grant(walk.call, GRANT_READ, file)) { ret; }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.err) { ret; }
+    fin { vector_drop[u8](?got.ok); }
+
+    # its lines are for paths from this folder on
+    val name: str = path_relative(walk.host.core.workspace, file);
+    ignore_list_add_all(?walk.skip, View{data: got.ok.data, len: got.ok.len}, str_len(name) - str_len(SEARCH_IGNORE_FILE));
+    text_drop(name);
+}
+
+# read the .gitignore of every folder from the project folder down to one
+# ---
+# walk:   the walk
+# folder: the folder's real path, whose own is not read
+fun search_read_ignores_above(walk: *SearchWalk, folder: str) {
+    val base: str = walk.host.core.workspace;
+    if (str_equals(folder, base) || !path_is_inside(base, folder)) { ret; }
+    val above: str = path_resolve(folder, "..");
+    search_read_ignores_above(walk, above);
+    search_read_ignore(walk, above);
+    text_drop(above);
+}
+
+# go through a folder
+# ---
+# walk:   the walk
+# folder: the folder's real path
+# depth:  how many folders it is in
+# ret:    false when it could not be read
+fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
+    var got: res[Vector[fs.Entry], fs.FsError] = fs.read_dir_entries(memory_allocator, folder);
+    if (sel got.err) { ret false; }
+    fin { fs.entries_dnit(?got.ok); }
+
+    var items: Vector[SearchItem] = vector_make[SearchItem]();
+    fin { vector_drop[SearchItem](?items); }
+    var i: usize = 0;
+    for (i < got.ok.len) {
+        val entry: *fs.Entry = ?got.ok.data[i];
+        i = i + 1;
+        if (sel entry.listed.name) {
+            val name: str     = entry.listed.name;
+            val kind: fs.Kind = search_find_kind(folder, name, entry);
+            if (kind != fs.KIND_OTHER) { vector_push[SearchItem](?items, SearchItem{name: name, is_folder: kind == fs.KIND_DIR, is_link: kind == fs.KIND_SYMLINK}); }
+        }
+    }
+    sort.sort_by[SearchItem](items.data, items.len, search_compare);
+
+    # what this folder passes over counts only in it
+    val rules: usize = walk.skip.len;
+    search_read_ignore(walk, folder);
+    var k: usize = 0;
+    for (k < items.len && !walk.has_end) {
+        search_walk_item(walk, folder, ?items.data[k], depth);
+        k = k + 1;
+    }
+    ignore_list_cut(?walk.skip, rules);
+    ret true;
+}
+
+# what an entry of a folder is
+# ---
+# folder: the folder's real path
+# name:   the entry's name
+# entry:  the entry
+# ret:    its kind, asked for when the listing does not say
+fun search_find_kind(folder: str, name: str, entry: *fs.Entry) fs.Kind {
+    if (sel entry.kind.some) { ret entry.kind.some; }
+    val real: str                              = path_resolve(folder, name);
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(real);
+    text_drop(real);
+    if (sel seen.err) { ret fs.KIND_OTHER; }
+    ret seen.ok.kind;
+}
+
+# look at a file, or go into a folder
+# ---
+# walk:   the walk
+# folder: the real path of the folder it is in
+# item:   the file or folder
+# depth:  how many folders it is in
+fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: usize) {
+    if (atomic.load(?walk.host.instance.mailbox.stop) != 0) {
+        walk.has_end = true;
+        vm.fail(walk.call, ROLE_STOPPED);
+        ret;
+    }
+
+    val real: str = path_resolve(folder, item.name);
+    fin { text_drop(real); }
+    val name: str = path_relative(walk.host.core.workspace, real);
+    fin { text_drop(name); }
+    if (ignore_list_has(?walk.skip, name, item.is_folder) || !call_has_grant(walk.call, GRANT_READ, real)) { ret; }
+
+    if (item.is_folder) {
+        if (depth < SEARCH_DEPTH_MAX) { search_walk_folder(walk, real, depth + 1); }
+        ret;
+    }
+    if (walk.only.len > 0 && !ignore_list_has(?walk.only, name, false)) { ret; }
+    if (item.is_link && walk.visit == search_visit_lines)               { ret; }
+    walk.visit(walk, real, name);
+}
+
+# count a result
+# ---
+# walk: the walk
+# ret:  whether there is still room for it. the walk ends when there is not
+fun search_count(walk: *SearchWalk) bool {
+    if (walk.count >= walk.most) {
+        walk.is_more = true;
+        walk.has_end = true;
+        ret false;
+    }
+    walk.count = walk.count + 1;
+    ret true;
+}
+
+# keep the name of a file
+# ---
+# walk: the walk
+# real: the file's real path
+# name: its path as it is shown
+fun search_visit_name(walk: *SearchWalk, real: str, name: str) {
+    if (search_count(walk)) { vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name)); }
+}
+
+# keep the lines of a file that match
+# ---
+# walk: the walk
+# real: the file's real path
+# name: its path as it is shown
+fun search_visit_lines(walk: *SearchWalk, real: str, name: str) {
+    val about: res[fs.Metadata, io_error.Error] = fs.metadata_link(real);
+    if (sel about.err)                 { ret; }
+    if (about.ok.kind != fs.KIND_FILE) { ret; }
+    if (about.ok.size::i64 > walk.size) {
+        walk.passed = walk.passed + 1;
+        ret;
+    }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, real);
+    if (sel got.err) { ret; }
+    fin { vector_drop[u8](?got.ok); }
+
+    # what has a 0 in it is no text
+    val text: *u8   = got.ok.data;
+    val len:  usize = got.ok.len;
+    var i:    usize = 0;
+    for (i < len && i < SEARCH_TEXT_PROBE) {
+        if (text[i] == 0) { ret; }
+        i = i + 1;
+    }
+
+    var line: i64   = 0;
+    var from: usize = 0;
+    for (from < len && !walk.has_end) {
+        var to: usize = from;
+        for (to < len && text[to] != 10) { to = to + 1; }
+        var said: View = View{data: ?text[from], len: to - from};
+        if (said.len > 0 && said.data[said.len - 1] == 13) { said.len = said.len - 1; }
+        line = line + 1;
+        from = to + 1;
+        if (!regex_matches(?walk.regex, said) || !search_count(walk)) { cnt; }
+
+        # a long line is cut where a character ends
+        val is_cut: bool = said.len > walk.width;
+        if (is_cut) {
+            said.len = walk.width;
+            for (said.len > 0 && (said.data[said.len] & 0xC0) == 0x80) { said.len = said.len - 1; }
+        }
+        val one: vm.Value = vm.record(walk.call.vm);
+        vm.put(walk.call.vm, one, "file", value_from_str(walk.call.vm, name));
+        vm.put(walk.call.vm, one, "line", vm.int(walk.call.vm, line));
+        vm.put(walk.call.vm, one, "text", value_from_text(walk.call.vm, said.data, said.len));
+        vm.put(walk.call.vm, one, "is_cut", vm.bool(is_cut));
+        vm.push(walk.call.vm, walk.found, one);
+    }
+}
+
+# read a number of the options
+# ---
+# call:    the native call
+# options: the options
+# name:    the number's name
+# none:    what it is when it is left out
+# ret:     the number
+fun search_read_number(call: *vm.Call, options: vm.Value, name: str, none: i64) i64 {
+    val given: vm.Value = vm.at(call.vm, options, name);
+    if (vm.is_nil(given)) { ret none; }
+    ret vm.as_num(given)::i64;
+}
+
+# make the walk that a call asks for and take it
+# ---
+# call:    the native call
+# real:    the real path of the folder, or of a single file
+# options: the options, as file.mevl documents them
+# walk:    the walk, with what is special about it filled in
+# ret:     whether it was taken. the call failed when not
+fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk) bool {
+    walk.call   = call;
+    walk.host   = vm.host(call);
+    walk.found  = vm.array(call.vm);
+    walk.most   = search_read_number(call, options, "most", 1000);
+    walk.is_git = vm.as_bool(vm.at(call.vm, options, "git"));
+    walk.skip   = ignore_list_make();
+    walk.only   = ignore_list_make();
+    fin {
+        ignore_list_drop(?walk.skip);
+        ignore_list_drop(?walk.only);
+    }
+    if (!call_is_granted(call, GRANT_READ, real)) { ret false; }
+
+    # the paths of a pattern are from the folder that is searched
+    val name: str = path_relative(walk.host.core.workspace, real);
+    fin { text_drop(name); }
+    var base: usize = str_len(name) + 1;
+    if (str_equals(name, ".")) { base = 0; }
+
+    var why:  Bytes    = vector_make[u8]();
+    val only: View     = vm.as_str(vm.at(call.vm, options, "name"));
+    var ok:   bool     = ignore_list_add(?walk.only, only.data, only.len, base, ?why);
+    val skip: vm.Value = vm.at(call.vm, options, "skip");
+    var i:    u64      = 0;
+    for (ok && i < vm.len(skip)) {
+        val one: View = vm.as_str(vm.item(call.vm, skip, i));
+        ok = ignore_list_add(?walk.skip, one.data, one.len, 0, ?why);
+        i  = i + 1;
+    }
+    if (!ok) {
+        call_fail(call, ?why);
+        ret false;
+    }
+
+    # a single file is taken even if it would be passed over
+    val about: res[fs.Metadata, io_error.Error] = fs.metadata(real);
+    if (sel about.ok && about.ok.kind == fs.KIND_FILE) { walk.visit(walk, real, name); }
+    or {
+        search_read_ignores_above(walk, real);
+        if (!search_walk_folder(walk, real, 0)) {
+            bytes_append_str(?why, name);
+            bytes_append_str(?why, " is not a file or folder that can be read");
+            call_fail(call, ?why);
+            ret false;
+        }
+    }
+    vector_drop[u8](?why);
+    ret !call.failed;
+}
+
+# slab.file.find
+# ---
+# call: the native call
+# real: the real path of the folder
+# ret:  { files, more }
+pub fun search_find(call: *vm.Call, real: str) vm.Value {
+    var walk: SearchWalk = SearchWalk{visit: search_visit_name};
+    if (!search_walk(call, real, vm.arg(call, 1), ?walk)) { ret vm.NIL; }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "files", walk.found);
+    vm.put(call.vm, gave, "more", vm.bool(walk.is_more));
+    ret gave;
+}
+
+# slab.file.search
+# ---
+# call: the native call
+# real: the real path of the folder or file
+# ret:  { lines, more, passed }
+pub fun search_lines(call: *vm.Call, real: str) vm.Value {
+    val pattern: str = call_copy_text(call, 1);
+    fin { text_drop(pattern); }
+    val options: vm.Value   = vm.arg(call, 2);
+    var walk:    SearchWalk = SearchWalk{visit: search_visit_lines};
+    walk.width = search_read_number(call, options, "width", 300)::usize;
+    walk.size  = search_read_number(call, options, "size", 4000000);
+
+    var why: Bytes = vector_make[u8]();
+    if (!regex_make(pattern, vm.as_bool(vm.at(call.vm, options, "any_case")), ?walk.regex, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    fin { regex_drop(?walk.regex); }
+    if (!search_walk(call, real, options, ?walk)) { ret vm.NIL; }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "lines", walk.found);
+    vm.put(call.vm, gave, "more", vm.bool(walk.is_more));
+    vm.put(call.vm, gave, "passed", vm.int(call.vm, walk.passed));
+    ret gave;
+}

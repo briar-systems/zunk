@@ -45,6 +45,73 @@ fun folder_list(input: any) any do
     ret text.join(names, "\n")
 end
 
+# what file.find and file.search are told on every call
+# ---
+# name: which files, or nil
+# most: the setting with how many results there are at most
+# ret:  the options
+fun search_options(name: any, most: str) rec do
+    ret {
+        name: name,
+        skip: session.setting("skip"),
+        git: session.setting("ignored"),
+        most: session.setting(most)
+    }
+end
+
+# tool.find
+# ---
+# input: { name, path }
+# ret:   the paths of the files, one on each line
+fun file_find(input: any) any do
+    var got: rec = file.find(input.path or ".", search_options(input.name, "files"))
+    if got.files.len == 0 do
+        ret "[no file]"
+    end
+    var said: str = text.join(got.files, "\n")
+    if got.more do
+        said = said + "\n[there are more than these {got.files.len}. ask for less]"
+    end
+    ret said
+end
+
+# tool.search
+# ---
+# input: { pattern, path, name, any_case }
+# ret:   the lines that match, each file's under its path
+fun file_search(input: any) any do
+    var options: rec = search_options(input.name, "matches")
+    options.any_case = input.any_case
+    options.width = session.setting("width")
+    options.size = session.setting("size") * 1000
+    var got: rec = file.search(input.path or ".", input.pattern, options)
+
+    var said: []str = []
+    var last: any = nil
+    for one in got.lines do
+        if one.file != last do
+            said.push(one.file)
+            last = one.file
+        end
+        var end_mark: str = ""
+        if one.is_cut do
+            end_mark = "..."
+        end
+        said.push("{one.line}: {one.text}{end_mark}")
+    end
+
+    if got.lines.len == 0 do
+        said.push("[no line matches]")
+    end
+    if got.more do
+        said.push("[there are more than these {got.lines.len} lines. ask for less]")
+    end
+    if got.passed > 0 do
+        said.push("[{got.passed} files were too big to be searched]")
+    end
+    ret text.join(said, "\n")
+end
+
 # tool.write
 # ---
 # input: { path, text }
@@ -91,6 +158,9 @@ end
 # the schema of a path
 var PATH_SCHEMA: rec = { type: "string", description: "a path from the project folder" }
 
+# the schema of the files to look at
+var NAME_SCHEMA: rec = { type: "string", description: "which files, as *.ts for a name in any folder, or src/**/*.\{ts,tsx} for a path from the folder that is looked in. every file when left out" }
+
 role.provide("tool.read", file_read, {
     about: "Read a text file.",
     input: input_schema({
@@ -102,6 +172,22 @@ role.provide("tool.read", file_read, {
 role.provide("tool.list", folder_list, {
     about: "List what a folder holds. Folders end in /.",
     input: input_schema({ path: PATH_SCHEMA }, [])
+})
+role.provide("tool.find", file_find, {
+    about: "Find files by name, in a folder and all folders in it. Gives their paths.",
+    input: input_schema({
+        name: NAME_SCHEMA,
+        path: { type: "string", description: "the folder to look in, the project folder when left out" }
+    }, [])
+})
+role.provide("tool.search", file_search, {
+    about: "Search the text of files for a regular expression, line by line. Gives each line that matches with its number, under the path of its file.",
+    input: input_schema({
+        pattern: { type: "string", description: "a regular expression without lookaround or backreferences, as fun \\w+_open\\(" },
+        path: { type: "string", description: "a folder or a single file, the project folder when left out" },
+        name: NAME_SCHEMA,
+        any_case: { type: "boolean", description: "whether letters match in either case" }
+    }, ["pattern"])
 })
 role.provide("tool.write", file_write, {
     about: "Write a whole file, new or in place of what it held. To change part of a file use edit.",

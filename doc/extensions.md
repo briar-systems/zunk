@@ -132,7 +132,7 @@ Grants are everything the extension may do outside slab:
 | `slab.session` | its own settings, the project folder, sleeping, leaving, and keeping something over a reopen |
 | `slab.setting` | the settings of every extension, to show and change |
 | `slab.extension` | the extensions there are, to show, add and change |
-| `slab.file` | files, with every change journaled |
+| `slab.file` | files, with every change journaled, finding them by name and searching in them |
 | `slab.process` | programs and shell commands |
 | `slab.http` | requests, streams and server sent events |
 | `slab.terminal` | the screen, the keyboard, the mouse, the clipboard, and any color or background |

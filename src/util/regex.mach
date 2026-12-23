@@ -1,0 +1,921 @@
+# regular expressions that only tell whether a text matches
+#
+# a pattern becomes steps that are followed all at once, so the time a match takes grows with the
+# text and the pattern and never explodes, whoever wrote the pattern. what cannot be done that
+# way, as looking ahead or referring back, is refused with a reason.
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# the most steps a pattern may become
+val REGEX_STEPS_MAX: usize = 20000;
+# how deep groups may nest
+val REGEX_DEPTH_MAX: usize = 100;
+# how often something may be repeated by number
+val REGEX_REPEAT_MAX: usize = 1000;
+# no upper end of a repeat
+val REGEX_NO_END: usize = REGEX_REPEAT_MAX + 1;
+
+# a set of bytes, a bit for each
+# ---
+# bits: the bits, byte n being bit n % 64 of word n / 64
+rec ByteSet {
+    bits: [4]u64;
+}
+
+# what a node of a parsed pattern is
+def NodeKind: u8;
+val NODE_EMPTY:  NodeKind = 0;  # nothing
+val NODE_SET:    NodeKind = 1;  # one byte of a set
+val NODE_BOTH:   NodeKind = 2;  # a, then b
+val NODE_EITHER: NodeKind = 3;  # a or b
+val NODE_REPEAT: NodeKind = 4;  # a, from least to most times
+val NODE_ASSERT: NodeKind = 5;  # a place, step being its kind
+
+# a node of a parsed pattern
+# ---
+# kind:  what it is
+# a:     the node inside, or the first one
+# b:     the second one
+# least: how often a repeat has to be there
+# most:  how often it may be, REGEX_NO_END for any number of times
+# step:  the step of an assertion
+# set:   the bytes of a set
+rec RegexNode {
+    kind:  NodeKind;
+    a:     usize;
+    b:     usize;
+    least: usize;
+    most:  usize;
+    step:  StepKind;
+    set:   ByteSet;
+}
+
+# what a step does
+def StepKind: u8;
+val STEP_SET:      StepKind = 0;  # takes a byte of its set and goes on
+val STEP_SPLIT:    StepKind = 1;  # goes on at a and at b
+val STEP_JUMP:     StepKind = 2;  # goes on at a
+val STEP_START:    StepKind = 3;  # goes on at the start of the text
+val STEP_END:      StepKind = 4;  # goes on at its end
+val STEP_EDGE:     StepKind = 5;  # goes on where a word starts or ends
+val STEP_NOT_EDGE: StepKind = 6;  # goes on anywhere else
+val STEP_MATCHED:  StepKind = 7;  # the pattern has matched
+
+# a step
+# ---
+# kind: what it does
+# a:    where it goes on, for a split and a jump
+# b:    the other place, for a split
+# set:  the bytes it takes
+rec RegexStep {
+    kind: StepKind;
+    a:    usize;
+    b:    usize;
+    set:  ByteSet;
+}
+
+# a pattern that can be matched. one thread can use it at a time
+# ---
+# steps:  its steps, from the first
+# first:  the bytes a match can begin with
+# is_any: a match can begin anywhere, even at the end
+# now:    the steps that wait for the next byte
+# next:   those that wait for the one after it
+# todo:   steps still to be followed
+# seen:   for each step the round it was last followed in
+# round:  the number of the round
+pub rec Regex {
+    steps:  Vector[RegexStep];
+    first:  ByteSet;
+    is_any: bool;
+    now:    Vector[usize];
+    next:   Vector[usize];
+    todo:   Vector[usize];
+    seen:   Vector[u64];
+    round:  u64;
+}
+
+# reads a pattern
+# ---
+# text:   the pattern
+# len:    its length
+# at:     where it is read
+# depth:  how many groups are open
+# is_any: letters match in either case
+# nodes:  what was read
+# why:    receives why it is no pattern
+rec RegexReader {
+    text:   *u8;
+    len:    usize;
+    at:     usize;
+    depth:  usize;
+    is_any: bool;
+    nodes:  Vector[RegexNode];
+    why:    *Bytes;
+}
+
+# put a byte into a set
+# ---
+# set: the set
+# c:   the byte
+fun byte_set_add(set: *ByteSet, c: u8) {
+    set.bits[(c >> 6)::usize] = set.bits[(c >> 6)::usize] | (1u64 << (c & 63)::u64);
+}
+
+# put a range of bytes into a set
+# ---
+# set:  the set
+# from: the first
+# to:   the last
+fun byte_set_add_range(set: *ByteSet, from: u8, to: u8) {
+    var c: usize = from::usize;
+    for (c <= to::usize) {
+        byte_set_add(set, c::u8);
+        c = c + 1;
+    }
+}
+
+# whether a byte is in a set
+# ---
+# set: the set
+# c:   the byte
+# ret: whether it is
+fun byte_set_has(set: *ByteSet, c: u8) bool {
+    ret ((set.bits[(c >> 6)::usize] >> (c & 63)::u64) & 1) != 0;
+}
+
+# put every byte that is not in a set into another
+# ---
+# set: the other set
+# out: the one without them
+fun byte_set_add_others(set: *ByteSet, out: *ByteSet) {
+    var i: usize = 0;
+    for (i < 4) {
+        out.bits[i] = out.bits[i] | ~set.bits[i];
+        i           = i + 1;
+    }
+}
+
+# whether a byte is part of a word
+# ---
+# c:   the byte
+# ret: whether it is a letter, a digit or _
+fun byte_is_word(c: u8) bool {
+    ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+# give a letter's other case to a set that has one of them
+# ---
+# set: the set
+fun byte_set_fold(set: *ByteSet) {
+    var c: u8 = 'a';
+    for (c <= 'z') {
+        if (byte_set_has(set, c) || byte_set_has(set, c - 32)) {
+            byte_set_add(set, c);
+            byte_set_add(set, c - 32);
+        }
+        c = c + 1;
+    }
+}
+
+# put what \d, \w or \s stands for into a set
+# ---
+# set:  the set
+# name: the letter, as a capital for anything else
+# ret:  whether it is one of these
+fun byte_set_add_class(set: *ByteSet, name: u8) bool {
+    var class: ByteSet;
+    val small: u8 = name | 32;
+    if (small == 'd') { byte_set_add_range(?class, '0', '9'); }
+    or (small == 'w') {
+        byte_set_add_range(?class, '0', '9');
+        byte_set_add_range(?class, 'a', 'z');
+        byte_set_add_range(?class, 'A', 'Z');
+        byte_set_add(?class, '_');
+    }
+    or (small == 's') {
+        byte_set_add(?class, ' ');
+        byte_set_add_range(?class, 9, 13);
+    }
+    or { ret false; }
+
+    if (name != small) {
+        byte_set_add_others(?class, set);
+        ret true;
+    }
+    var i: usize = 0;
+    for (i < 4) {
+        set.bits[i] = set.bits[i] | class.bits[i];
+        i           = i + 1;
+    }
+    ret true;
+}
+
+# the byte an escape stands for
+# ---
+# c:   what follows the backslash
+# out: receives the byte
+# ret: whether it stands for one
+fun regex_escape(c: u8, out: *u8) bool {
+    @out = c;
+    if (c == 'n')                    { @out = 10; }
+    or (c == 't')                    { @out = 9; }
+    or (c == 'r')                    { @out = 13; }
+    or (c == 'f')                    { @out = 12; }
+    or (c == 'v')                    { @out = 11; }
+    or (c == '0')                    { @out = 0; }
+    or (byte_is_word(c) && c != '_') { ret false; }
+    ret true;
+}
+
+# add a node
+# ---
+# r:    the reader
+# node: the node
+# ret:  its place
+fun regex_add(r: *RegexReader, node: RegexNode) usize {
+    vector_push[RegexNode](?r.nodes, node);
+    ret r.nodes.len - 1;
+}
+
+# say why a pattern is refused
+# ---
+# r:    the reader
+# said: the reason
+# ret:  false
+fun regex_refuse(r: *RegexReader, said: str) bool {
+    if (r.why.len == 0) { bytes_append_str(r.why, said); }
+    ret false;
+}
+
+# make a node of a character that is not in a set, which can take several bytes
+# ---
+# r:   the reader
+# not: the bytes it cannot be
+# ret: its place
+fun regex_add_other(r: *RegexReader, not: *ByteSet) usize {
+    var first: ByteSet;
+    byte_set_add_others(not, ?first);
+
+    # the bytes after the first one of a character belong to it
+    var rest: ByteSet;
+    byte_set_add_range(?rest, 0x80, 0xBF);
+    first.bits[2] = 0;
+    val a: usize = regex_add(r, RegexNode{kind: NODE_SET, set: first});
+    val b: usize = regex_add(r, RegexNode{kind: NODE_SET, set: rest});
+    val c: usize = regex_add(r, RegexNode{kind: NODE_REPEAT, a: b, least: 0, most: REGEX_NO_END});
+    ret regex_add(r, RegexNode{kind: NODE_BOTH, a: a, b: c});
+}
+
+# read one of several patterns with | between them, up to the end or a )
+# ---
+# r:   the reader
+# out: receives the node
+# ret: whether it is one
+fun regex_read_either(r: *RegexReader, out: *usize) bool {
+    if (!regex_read_all(r, out)) { ret false; }
+    for (r.at < r.len && r.text[r.at] == '|') {
+        r.at = r.at + 1;
+        var other: usize = 0;
+        if (!regex_read_all(r, ?other)) { ret false; }
+        @out = regex_add(r, RegexNode{kind: NODE_EITHER, a: @out, b: other});
+    }
+    ret true;
+}
+
+# read what follows each other
+# ---
+# r:   the reader
+# out: receives the node
+# ret: whether it is one
+fun regex_read_all(r: *RegexReader, out: *usize) bool {
+    @out = regex_add(r, RegexNode{kind: NODE_EMPTY});
+    for (r.at < r.len && r.text[r.at] != '|' && r.text[r.at] != ')') {
+        var one: usize = 0;
+        if (!regex_read_one(r, ?one) || !regex_read_repeat(r, ?one)) { ret false; }
+        @out = regex_add(r, RegexNode{kind: NODE_BOTH, a: @out, b: one});
+    }
+    ret true;
+}
+
+# read how often what was just read may be there
+# ---
+# r:    the reader
+# node: what was read, replaced by its repeat
+# ret:  whether it can be repeated like this
+fun regex_read_repeat(r: *RegexReader, node: *usize) bool {
+    for (r.at < r.len) {
+        val c:     u8    = r.text[r.at];
+        var least: usize = 0;
+        var most:  usize = REGEX_NO_END;
+        if (c == '*') {}
+        or (c == '+') { least = 1; }
+        or (c == '?') { most = 1; }
+        or (c == '{') {
+            # a brace that is no count is itself
+            var end: usize = r.at + 1;
+            if (!regex_read_count(r, ?end, ?least, ?most))                       { ret true; }
+            if (least > REGEX_REPEAT_MAX || most > REGEX_NO_END || least > most) { ret regex_refuse(r, "a repeat goes from few to many, and to 1000 at most"); }
+            r.at = end - 1;
+        }
+        or { ret true; }
+        r.at = r.at + 1;
+
+        # how much of it is taken makes no difference to whether it matches
+        if (r.at < r.len && r.text[r.at] == '?') { r.at = r.at + 1; }
+        @node = regex_add(r, RegexNode{kind: NODE_REPEAT, a: @node, least: least, most: most});
+    }
+    ret true;
+}
+
+# read a count as {2}, {2,} or {2,5}
+# ---
+# r:     the reader
+# at:    where the count starts, moved behind the }
+# least: receives the lower end
+# most:  receives the upper one
+# ret:   whether there is one
+fun regex_read_count(r: *RegexReader, at: *usize, least: *usize, most: *usize) bool {
+    if (!regex_read_number(r, at, least)) { ret false; }
+    @most = @least;
+    if (@at < r.len && r.text[@at] == ',') {
+        @at = @at + 1;
+        if (!regex_read_number(r, at, most)) { @most = REGEX_NO_END; }
+        or (@most == REGEX_NO_END)           { @most = REGEX_NO_END + 1; }
+    }
+    if (@at >= r.len || r.text[@at] != '}') { ret false; }
+    @at = @at + 1;
+    ret true;
+}
+
+# read a number
+# ---
+# r:   the reader
+# at:  where it starts, moved behind it
+# out: receives the number, never far above what a repeat may be
+# ret: whether there is one
+fun regex_read_number(r: *RegexReader, at: *usize, out: *usize) bool {
+    val from: usize = @at;
+    @out = 0;
+    for (@at < r.len && r.text[@at] >= '0' && r.text[@at] <= '9') {
+        if (@out <= REGEX_REPEAT_MAX) { @out = @out * 10 + (r.text[@at] - '0')::usize; }
+        @at = @at + 1;
+    }
+    ret @at > from;
+}
+
+# read a character, a set, a place or a group
+# ---
+# r:   the reader, before its end
+# out: receives the node
+# ret: whether it is one
+fun regex_read_one(r: *RegexReader, out: *usize) bool {
+    val c: u8 = r.text[r.at];
+    r.at = r.at + 1;
+    if (c == '(')                         { ret regex_read_group(r, out); }
+    if (c == '[')                         { ret regex_read_set(r, out); }
+    if (c == '*' || c == '+' || c == '?') { ret regex_refuse(r, "there is nothing before a *, + or ? to repeat"); }
+    if (c == '^' || c == '$') {
+        var step: StepKind = STEP_START;
+        if (c == '$') { step = STEP_END; }
+        @out = regex_add(r, RegexNode{kind: NODE_ASSERT, step: step});
+        ret true;
+    }
+
+    var set: ByteSet;
+    if (c == '.') {
+        byte_set_add(?set, 10);
+        @out = regex_add_other(r, ?set);
+        ret true;
+    }
+    if (c == '\\') { ret regex_read_escape(r, out); }
+
+    # a character of several bytes is repeated as a whole
+    byte_set_add(?set, c);
+    if (r.is_any) { byte_set_fold(?set); }
+    @out = regex_add(r, RegexNode{kind: NODE_SET, set: set});
+    for (c >= 0xC0 && r.at < r.len && r.text[r.at] >= 0x80 && r.text[r.at] < 0xC0) {
+        var more: ByteSet;
+        byte_set_add(?more, r.text[r.at]);
+        r.at = r.at + 1;
+        val b: usize = regex_add(r, RegexNode{kind: NODE_SET, set: more});
+        @out = regex_add(r, RegexNode{kind: NODE_BOTH, a: @out, b: b});
+    }
+    ret true;
+}
+
+# read what follows a backslash
+# ---
+# r:   the reader
+# out: receives the node
+# ret: whether it stands for something
+fun regex_read_escape(r: *RegexReader, out: *usize) bool {
+    if (r.at == r.len) { ret regex_refuse(r, "there is nothing after the last \\"); }
+    val c: u8 = r.text[r.at];
+    r.at = r.at + 1;
+    if (c == 'b' || c == 'B') {
+        var step: StepKind = STEP_EDGE;
+        if (c == 'B') { step = STEP_NOT_EDGE; }
+        @out = regex_add(r, RegexNode{kind: NODE_ASSERT, step: step});
+        ret true;
+    }
+
+    # a capital stands for any other character
+    var set: ByteSet;
+    if (c == 'D' || c == 'W' || c == 'S') {
+        byte_set_add_class(?set, c | 32);
+        @out = regex_add_other(r, ?set);
+        ret true;
+    }
+    if (!byte_set_add_class(?set, c)) {
+        var is: u8 = 0;
+        if (!regex_escape(c, ?is)) { ret regex_refuse(r, "only \\d \\w \\s \\b, their capitals and \\n \\t \\r \\f \\v \\0 are known after a \\"); }
+        byte_set_add(?set, is);
+    }
+    @out = regex_add(r, RegexNode{kind: NODE_SET, set: set});
+    ret true;
+}
+
+# read a group, behind its (
+# ---
+# r:   the reader
+# out: receives the node
+# ret: whether it is one
+fun regex_read_group(r: *RegexReader, out: *usize) bool {
+    # it makes no difference whether a group is remembered
+    if (r.at < r.len && r.text[r.at] == '?') {
+        if (r.at + 1 >= r.len || r.text[r.at + 1] != ':') { ret regex_refuse(r, "of the groups that start with (? only (?: is known, and (?i) at the start"); }
+        r.at = r.at + 2;
+    }
+
+    if (r.depth == REGEX_DEPTH_MAX) { ret regex_refuse(r, "its groups are too deep"); }
+    r.depth = r.depth + 1;
+    if (!regex_read_either(r, out))           { ret false; }
+    if (r.at == r.len || r.text[r.at] != ')') { ret regex_refuse(r, "a ( has no )"); }
+    r.at    = r.at + 1;
+    r.depth = r.depth - 1;
+    ret true;
+}
+
+# read a set of characters, behind its [
+# ---
+# r:   the reader
+# out: receives the node
+# ret: whether it is one
+fun regex_read_set(r: *RegexReader, out: *usize) bool {
+    var set:    ByteSet;
+    val is_not: bool = r.at < r.len && r.text[r.at] == '^';
+    if (is_not) { r.at = r.at + 1; }
+
+    # a ] right at the start is one of the characters
+    var from: usize = r.at;
+    for {
+        if (r.at >= r.len)                       { ret regex_refuse(r, "a [ has no ]"); }
+        if (r.text[r.at] == ']' && r.at != from) { brk; }
+
+        var low:      u8   = 0;
+        var is_class: bool = false;
+        if (!regex_read_member(r, ?set, ?low, ?is_class)) { ret false; }
+        if (is_class)                                     { cnt; }
+
+        # a - is a range unless it is the last one
+        var high: u8 = low;
+        if (r.at + 1 < r.len && r.text[r.at] == '-' && r.text[r.at + 1] != ']') {
+            r.at = r.at + 1;
+            if (!regex_read_member(r, ?set, ?high, ?is_class)) { ret false; }
+            if (is_class || high < low)                        { ret regex_refuse(r, "a range in a [ ] goes from a lower character to a higher one"); }
+        }
+        byte_set_add_range(?set, low, high);
+    }
+    r.at = r.at + 1;
+    if (r.is_any) { byte_set_fold(?set); }
+
+    if (is_not) { @out = regex_add_other(r, ?set); }
+    or          { @out = regex_add(r, RegexNode{kind: NODE_SET, set: set}); }
+    ret true;
+}
+
+# read one character of a set
+# ---
+# r:        the reader, before its end
+# set:      receives what \d, \w or \s stands for
+# out:      receives the character, unless it was one of these
+# is_class: receives whether it was
+# ret:      whether it can be in a set
+fun regex_read_member(r: *RegexReader, set: *ByteSet, out: *u8, is_class: *bool) bool {
+    val c: u8 = r.text[r.at];
+    r.at      = r.at + 1;
+    @out      = c;
+    @is_class = false;
+    if (c >= 0x80)     { ret regex_refuse(r, "a [ ] can only have plain letters in it. write (ä|ö) instead"); }
+    if (c != '\\')     { ret true; }
+    if (r.at == r.len) { ret regex_refuse(r, "a [ has no ]"); }
+
+    val escaped: u8 = r.text[r.at];
+    r.at      = r.at + 1;
+    @is_class = byte_set_add_class(set, escaped);
+    if (@is_class || regex_escape(escaped, out)) { ret true; }
+    ret regex_refuse(r, "only \\d \\w \\s and \\n \\t \\r \\f \\v \\0 are known after a \\ in a [ ]");
+}
+
+# add a step
+# ---
+# regex: the pattern
+# step:  the step
+# ret:   its place, which counts on once there are too many
+fun regex_push(regex: *Regex, step: RegexStep) usize {
+    if (regex.steps.len < REGEX_STEPS_MAX) { vector_push[RegexStep](?regex.steps, step); }
+    ret regex.steps.len - 1;
+}
+
+# turn a node into steps
+# ---
+# regex: receives the steps, appended
+# nodes: the nodes
+# at:    the node
+fun regex_emit(regex: *Regex, nodes: *Vector[RegexNode], at: usize) {
+    val node: *RegexNode = ?nodes.data[at];
+    if (regex.steps.len >= REGEX_STEPS_MAX) { ret; }
+
+    if (node.kind == NODE_SET)    { regex_push(regex, RegexStep{kind: STEP_SET, set: node.set}); }
+    or (node.kind == NODE_ASSERT) { regex_push(regex, RegexStep{kind: node.step}); }
+    or (node.kind == NODE_BOTH) {
+        regex_emit(regex, nodes, node.a);
+        regex_emit(regex, nodes, node.b);
+    }
+    or (node.kind == NODE_EITHER) {
+        val split: usize = regex_push(regex, RegexStep{kind: STEP_SPLIT});
+        regex.steps.data[split].a = regex.steps.len;
+        regex_emit(regex, nodes, node.a);
+        val jump: usize = regex_push(regex, RegexStep{kind: STEP_JUMP});
+        regex.steps.data[split].b = regex.steps.len;
+        regex_emit(regex, nodes, node.b);
+        regex.steps.data[jump].a = regex.steps.len;
+    }
+    or (node.kind == NODE_REPEAT) { regex_emit_repeat(regex, nodes, node); }
+}
+
+# turn a repeat into steps
+# ---
+# regex: receives the steps, appended
+# nodes: the nodes
+# node:  the repeat
+fun regex_emit_repeat(regex: *Regex, nodes: *Vector[RegexNode], node: *RegexNode) {
+    var i: usize = 0;
+    for (i < node.least) {
+        # one that adds no step matches nothing, or there is no more room
+        val before: usize = regex.steps.len;
+        regex_emit(regex, nodes, node.a);
+        if (regex.steps.len == before) { ret; }
+        i = i + 1;
+    }
+
+    # any number of times is a way back to the start
+    if (node.most == REGEX_NO_END) {
+        val loop: usize = regex_push(regex, RegexStep{kind: STEP_SPLIT});
+        regex.steps.data[loop].a = regex.steps.len;
+        regex_emit(regex, nodes, node.a);
+        regex_push(regex, RegexStep{kind: STEP_JUMP, a: loop});
+        regex.steps.data[loop].b = regex.steps.len;
+        ret;
+    }
+
+    # each one that may be there can be left out, which goes on behind it
+    for (i < node.most) {
+        val split: usize = regex_push(regex, RegexStep{kind: STEP_SPLIT});
+        regex.steps.data[split].a = regex.steps.len;
+        regex_emit(regex, nodes, node.a);
+        regex.steps.data[split].b = regex.steps.len;
+        i                         = i + 1;
+    }
+}
+
+# make a pattern
+# ---
+# text:   the pattern
+# is_any: letters match in either case
+# out:    receives it, released with regex_drop when there is one
+# why:    receives why it is none, appended
+# ret:    whether it is one
+pub fun regex_make(text: str, is_any: bool, out: *Regex, why: *Bytes) bool {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    var r: RegexReader = RegexReader{text: text, len: str_len(text), at: 0, depth: 0, is_any: is_any, nodes: vector_make[RegexNode](), why: ?said};
+    fin { vector_drop[RegexNode](?r.nodes); }
+    if (r.len >= 4 && text[0] == '(' && text[1] == '?' && text[2] == 'i' && text[3] == ')') {
+        r.is_any = true;
+        r.at     = 4;
+    }
+
+    var root: usize = 0;
+    var ok:   bool  = regex_read_either(?r, ?root);
+    if (ok && r.at < r.len) { ok = regex_refuse(?r, "a ) has no ("); }
+
+    @out = Regex{steps: vector_make[RegexStep](), now: vector_make[usize](), next: vector_make[usize](), todo: vector_make[usize](), seen: vector_make[u64]()};
+    if (ok) {
+        regex_emit(out, ?r.nodes, root);
+        if (out.steps.len >= REGEX_STEPS_MAX - 1) { ok = regex_refuse(?r, "it repeats too much"); }
+        regex_push(out, RegexStep{kind: STEP_MATCHED});
+    }
+    if (!ok) {
+        regex_drop(out);
+        bytes_append_str(why, "the pattern ");
+        bytes_append_str(why, text);
+        bytes_append_str(why, " cannot be used: ");
+        var i: usize = 0;
+        for (i < said.len) {
+            bytes_append_byte(why, said.data[i]);
+            i = i + 1;
+        }
+        ret false;
+    }
+
+    var i: usize = 0;
+    for (i < out.steps.len) {
+        vector_push[u64](?out.seen, 0);
+        i = i + 1;
+    }
+    regex_find_first(out);
+    ret true;
+}
+
+# find out what a match can begin with, so most places in a text need no look
+# ---
+# regex: the pattern
+fun regex_find_first(regex: *Regex) {
+    regex.round = regex.round + 1;
+    vector_push[usize](?regex.todo, 0);
+    for (regex.todo.len > 0) {
+        regex.todo.len = regex.todo.len - 1;
+        val at: usize = regex.todo.data[regex.todo.len];
+        if (regex.seen.data[at] == regex.round) { cnt; }
+        regex.seen.data[at] = regex.round;
+
+        val step: *RegexStep = ?regex.steps.data[at];
+        if (step.kind == STEP_MATCHED) { regex.is_any = true; }
+        or (step.kind == STEP_SET) {
+            var i: usize = 0;
+            for (i < 4) {
+                regex.first.bits[i] = regex.first.bits[i] | step.set.bits[i];
+                i                   = i + 1;
+            }
+        }
+        or (step.kind == STEP_JUMP) { vector_push[usize](?regex.todo, step.a); }
+        or (step.kind == STEP_SPLIT) {
+            vector_push[usize](?regex.todo, step.a);
+            vector_push[usize](?regex.todo, step.b);
+        }
+        or { vector_push[usize](?regex.todo, at + 1); }
+    }
+}
+
+# release a pattern
+# ---
+# regex: the pattern
+pub fun regex_drop(regex: *Regex) {
+    vector_drop[RegexStep](?regex.steps);
+    vector_drop[usize](?regex.now);
+    vector_drop[usize](?regex.next);
+    vector_drop[usize](?regex.todo);
+    vector_drop[u64](?regex.seen);
+}
+
+# follow a step up to the ones that take a byte
+# ---
+# regex: the pattern
+# to:    receives the steps that take a byte
+# from:  the step
+# text:  the text
+# at:    the place in it
+# ret:   whether the pattern has matched
+fun regex_follow(regex: *Regex, to: *Vector[usize], from: usize, text: View, at: usize) bool {
+    vector_push[usize](?regex.todo, from);
+    for (regex.todo.len > 0) {
+        regex.todo.len = regex.todo.len - 1;
+        val n: usize = regex.todo.data[regex.todo.len];
+        if (regex.seen.data[n] == regex.round) { cnt; }
+        regex.seen.data[n] = regex.round;
+
+        val step: *RegexStep = ?regex.steps.data[n];
+        if (step.kind == STEP_SET) { vector_push[usize](to, n); }
+        or (step.kind == STEP_MATCHED) {
+            regex.todo.len = 0;
+            ret true;
+        }
+        or (step.kind == STEP_JUMP) { vector_push[usize](?regex.todo, step.a); }
+        or (step.kind == STEP_SPLIT) {
+            vector_push[usize](?regex.todo, step.a);
+            vector_push[usize](?regex.todo, step.b);
+        }
+        or (regex_is_at(step.kind, text, at)) { vector_push[usize](?regex.todo, n + 1); }
+    }
+    ret false;
+}
+
+# whether a place in a text is what a step asks for
+# ---
+# kind: the step's kind
+# text: the text
+# at:   the place
+# ret:  whether it is
+fun regex_is_at(kind: StepKind, text: View, at: usize) bool {
+    if (kind == STEP_START) { ret at == 0; }
+    if (kind == STEP_END)   { ret at == text.len; }
+    val before:  bool = at > 0 && byte_is_word(text.data[at - 1]);
+    val after:   bool = at < text.len && byte_is_word(text.data[at]);
+    val is_edge: bool = before != after;
+    ret is_edge == (kind == STEP_EDGE);
+}
+
+# whether a pattern matches somewhere in a text
+# ---
+# regex: the pattern
+# text:  the text
+# ret:   whether it does
+pub fun regex_matches(regex: *Regex, text: View) bool {
+    regex.now.len = 0;
+    var at: usize = 0;
+    for {
+        # nothing is under way, so go to where a match can begin
+        if (regex.now.len == 0 && !regex.is_any) {
+            for (at < text.len && !byte_set_has(?regex.first, text.data[at])) { at = at + 1; }
+            if (at == text.len) { ret false; }
+        }
+
+        # a match can begin at every place, beside those under way
+        if (at == 0 || regex.now.len == 0)                { regex.round = regex.round + 1; }
+        if (regex_follow(regex, ?regex.now, 0, text, at)) { ret true; }
+        if (at == text.len)                               { ret false; }
+
+        val c: u8 = text.data[at];
+        at             = at + 1;
+        regex.next.len = 0;
+        regex.round    = regex.round + 1;
+        var i: usize = 0;
+        for (i < regex.now.len) {
+            val n: usize = regex.now.data[i];
+            i = i + 1;
+            if (byte_set_has(?regex.steps.data[n].set, c) && regex_follow(regex, ?regex.next, n + 1, text, at)) { ret true; }
+        }
+        val spare: Vector[usize] = regex.now;
+        regex.now  = regex.next;
+        regex.next = spare;
+    }
+    ret false;
+}
+
+# write a glob, as **/*.{ts,tsx}, as the pattern that matches the whole of the same texts
+# ---
+# glob: the glob. * is anything but /, ** anything, ? one character but /, and { , } one of several
+# out:  receives the pattern, appended
+pub fun regex_write_glob(glob: str, out: *Bytes) {
+    var depth: usize = 0;
+    var i:     usize = 0;
+    bytes_append_byte(out, '^');
+    for (glob[i] != 0) {
+        val c: u8 = glob[i];
+        i = i + 1;
+        if (c == '*' && glob[i] == '*') {
+            i = i + 1;
+            # **/ is any number of folders, none too
+            if (glob[i] == '/') {
+                i = i + 1;
+                bytes_append_str(out, "(.*/)?");
+            }
+            or { bytes_append_str(out, ".*"); }
+        }
+        or (c == '*') { bytes_append_str(out, "[^/]*"); }
+        or (c == '?') { bytes_append_str(out, "[^/]"); }
+        or (c == '{') {
+            depth = depth + 1;
+            bytes_append_str(out, "(");
+        }
+        or (c == '}' && depth > 0) {
+            depth = depth - 1;
+            bytes_append_str(out, ")");
+        }
+        or (c == ',' && depth > 0) { bytes_append_str(out, "|"); }
+        or (c == '[') {
+            # a set is written the same way, but for a ! at its start
+            bytes_append_byte(out, '[');
+            if (glob[i] == '!') {
+                i = i + 1;
+                bytes_append_byte(out, '^');
+            }
+        }
+        or (c == '\\' && glob[i] != 0) {
+            if (!byte_is_word(glob[i])) { bytes_append_byte(out, '\\'); }
+            bytes_append_byte(out, glob[i]);
+            i = i + 1;
+        }
+        or {
+            if (c == '.' || c == '+' || c == '(' || c == ')' || c == '|' || c == '^' || c == '$' || c == '}' || c == '\\') { bytes_append_byte(out, '\\'); }
+            bytes_append_byte(out, c);
+        }
+    }
+    bytes_append_byte(out, '$');
+}
+
+# whether a text matches a pattern, for the tests
+# ---
+# pattern: the pattern
+# text:    the text
+# ret:     1 or 0, or 2 when it is no pattern
+#[testing]
+fun regex_try(pattern: str, text: str) u8 {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    var regex: Regex;
+    if (!regex_make(pattern, false, ?regex, ?why)) { ret 2; }
+    fin { regex_drop(?regex); }
+    ret regex_matches(?regex, View{data: text, len: str_len(text)})::u8;
+}
+
+# whether a text matches a glob, for the tests
+# ---
+# glob: the glob
+# text: the text
+# ret:  as regex_try
+#[testing]
+fun regex_try_glob(glob: str, text: str) u8 {
+    var pattern: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?pattern); }
+    regex_write_glob(glob, ?pattern);
+    ret regex_try(bytes_str(?pattern), text);
+}
+
+test regex_matches__finds_it_anywhere {
+    if (!memory_test_init())                                       { ret 1; }
+    if (regex_try("fun \\w+_make\\(", "pub fun regex_make(") != 1) { ret 2; }
+    if (regex_try("^fun", "pub fun") != 0)                         { ret 3; }
+    if (regex_try("a|b+c$", "xxbbc") != 1)                         { ret 4; }
+    if (regex_try("^(ab|c)*$", "abcab") != 1)                      { ret 5; }
+    if (regex_try("^(ab|c)*$", "abcb") != 0)                       { ret 6; }
+    if (regex_try("\\bcat\\b", "concat cat") != 1)                 { ret 7; }
+    if (regex_try("\\bcat\\b", "concat") != 0)                     { ret 8; }
+    if (regex_try("^a{2,3}$", "aaa") != 1)                         { ret 9; }
+    if (regex_try("^a{2,3}$", "aaaa") != 0)                        { ret 10; }
+    if (regex_try("x{y", "x{y") != 1)                              { ret 11; }
+    if (regex_try("^[^a-c\\d]+$", "xyz") != 1)                     { ret 12; }
+    if (regex_try("^[^a-c\\d]+$", "xy1") != 0)                     { ret 13; }
+    if (regex_try("^[]-]+$", "]-]") != 1)                          { ret 14; }
+    if (regex_try("(?i)HeLLo", "say hello") != 1)                  { ret 15; }
+    if (regex_try("", "") != 1)                                    { ret 16; }
+    if (regex_try("$", "abc") != 1)                                { ret 17; }
+    if (regex_try("aab", "aaab") != 1)                             { ret 18; }
+}
+
+test regex_matches__takes_a_character_as_one {
+    if (!memory_test_init())             { ret 1; }
+    if (regex_try("^.$", "ä") != 1)      { ret 2; }
+    if (regex_try("^ä+$", "äää") != 1)   { ret 3; }
+    if (regex_try("^[^x]b$", "€b") != 1) { ret 4; }
+    if (regex_try("^\\W$", "ä") != 1)    { ret 5; }
+}
+
+test regex_matches__does_not_explode {
+    if (!memory_test_init())                                                        { ret 1; }
+    if (regex_try("^(a+)+$", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") != 0) { ret 2; }
+    if (regex_try("^(a*)*$", "aaaa") != 1)                                          { ret 3; }
+}
+
+test regex_make__refuses_what_it_cannot_do {
+    if (!memory_test_init())                                 { ret 1; }
+    if (regex_try("(a", "a") != 2)                           { ret 2; }
+    if (regex_try("a)", "a") != 2)                           { ret 3; }
+    if (regex_try("[a", "a") != 2)                           { ret 4; }
+    if (regex_try("*a", "a") != 2)                           { ret 5; }
+    if (regex_try("(?=a)", "a") != 2)                        { ret 6; }
+    if (regex_try("(a)\\1", "aa") != 2)                      { ret 7; }
+    if (regex_try("a\\", "a") != 2)                          { ret 8; }
+    if (regex_try("((a{999}){999}){9}", "a") != 2)           { ret 9; }
+    if (regex_try("a{5,2}", "a") != 2)                       { ret 10; }
+    if (regex_try("((((){999}){999}){999}){999}", "a") != 1) { ret 11; }
+}
+
+test regex_write_glob__matches_paths {
+    if (!memory_test_init())                                    { ret 1; }
+    if (regex_try_glob("*.mach", "main.mach") != 1)             { ret 2; }
+    if (regex_try_glob("*.mach", "a/main.mach") != 0)           { ret 3; }
+    if (regex_try_glob("src/**/*.mach", "src/main.mach") != 1)  { ret 4; }
+    if (regex_try_glob("src/**/*.mach", "src/a/b/c.mach") != 1) { ret 5; }
+    if (regex_try_glob("*.{ts,tsx}", "x.tsx") != 1)             { ret 6; }
+    if (regex_try_glob("*.{ts,tsx}", "xxts") != 0)              { ret 7; }
+    if (regex_try_glob("[!a]?.c", "bb.c") != 1)                 { ret 8; }
+    if (regex_try_glob("a+b(1).txt", "a+b(1).txt") != 1)        { ret 9; }
+}
