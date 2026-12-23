@@ -106,6 +106,30 @@ fun modal_place() str do
     ret place
 end
 
+# ask before what was written is lost. it is asked once, and a key other than esc takes the
+# question back
+# ---
+# ret: whether it is, and the box has to stay
+fun modal_ask() bool do
+    var on: layer.layer = layer.layer_find()
+    if on.asked or EDITORS[on.item.kind].open != write.write_open or not write.write_is_pending(on) do
+        ret false
+    end
+    on.problem = "what you wrote is not kept yet. {key.key_show(key.keys.keep)} keeps it, and esc drops it"
+    ret true
+end
+
+# say what the keys do with the marked item of a box that has a menu in it
+# ---
+# ret: what menu.able_find says, or nil when the box has none
+fun modal_able() any do
+    var on: layer.layer = layer.layer_find()
+    if editor_find(on).place != "menu" do
+        ret nil
+    end
+    ret (on.state.menu as menu.menu).able_find()
+end
+
 # take a key
 # ---
 # event: the key event
@@ -116,9 +140,14 @@ fun modal_key_take(event: any) do
     # a search inside ends before its box closes
     var is_searching: bool = editor.place == "menu" and on.state.menu.filter != ""
     if key.key_name(event) == "escape" and not is_searching do
+        if modal_ask() do
+            on.asked = true
+            ret
+        end
         layer.layer_close()
         ret
     end
+    on.asked = false
     if key.key_does(event, "reset") and editor.place != "menu" and editor.field(on) == nil and on.item.reset != nil do
         layer.layer_close()
         on.item.reset()
@@ -161,7 +190,9 @@ end
 fun modal_press(x: int, y: int, clicks: int) bool do
     var row: int = y - box_y + 1
     if row < 1 or row > box_rows.len or x < box_x or x >= box_x + look.row_width(box_rows[1]) do
-        layer.layer_close()
+        if not modal_ask() do
+            layer.layer_close()
+        end
         ret false
     end
     if look.row_click(box_rows[row], x - box_x) and modal_place() != "palette" do
@@ -237,6 +268,18 @@ fun title_describe(columns: int) []any do
     ret [look.dim(path), look.part(name, "", true)]
 end
 
+# add the row with the box's title
+# ---
+# rows:  receives the row
+# more:  in which direction there is more to see, or ""
+# close: what closes the box
+# wide:  how wide the box is
+fun title_add(rows: []any, more: str, close: any, wide: int) do
+    var room: int = look.band_room(wide)
+    var right: []any = [look.dim(more), close]
+    menu.row_add(rows, look.row_split(title_describe(room - look.row_width(right) - 2), right, room), wide, look.color.inset)
+end
+
 # draw the box over the screen
 # ---
 # rows:    the rows of the screen, which receive the box
@@ -256,9 +299,12 @@ fun modal_draw(rows: []any, columns: int) any do
     end
     var close: any = look.dim(" ×")
     close.act = fun(_: int) do
-        layer.layer_close()
+        if not modal_ask() do
+            layer.layer_close()
+        end
     end
-    menu.row_add(head, look.row_split(title_describe(look.band_room(wide) - 4), [close], look.band_room(wide)), wide, shade)
+    var title: int = head.len + 1
+    title_add(head, "", close, wide)
     if most >= 10 do
         if (on.item.about or "") != "" do
             menu.text_add(head, on.item.about, wide, shade)
@@ -280,6 +326,13 @@ fun modal_draw(rows: []any, columns: int) any do
     end
 
     var laid: any = editor.lay(on, wide, math.max(most - head.len - foot.len, 1) as int)
+
+    # what the box cannot show is known now
+    if editor.place == "menu" do
+        var row: []any = []
+        title_add(row, on.state.menu.more_describe(), close, wide)
+        head[title] = row[1]
+    end
     box_rows = head
     box_above = head.len
     for row in laid.rows as []any do

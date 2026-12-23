@@ -26,12 +26,19 @@ use std.text
 # how wide the names on the left of a table are
 var LABEL_COLUMNS: int = 12
 
+# the kinds that hold a lot, which is not put back before that was confirmed
+var RESET_ASKED: any = { list: true, table: true, prose: true, any: true }
+
+# the kinds whose value has one before and after it
+var STEPPED: any = { switch: true, choice: true, number: true }
+
 # the items and where somebody is in them
 # ---
 # items:        the items
 # marked:       the item that is marked, 0 for none
 # problem:      why the last change of that one was refused
-# asked:        an action that has to be confirmed was chosen
+# asked:        what has to be confirmed: "enter" for an action, "reset" for putting back a value
+#               with a lot in it, or ""
 # filter:       what the items are searched for
 # top:          the first row that is shown
 # top_last:     how far that can go
@@ -40,7 +47,7 @@ def menu as {
     items:        []any
     marked:       int
     problem:      str
-    asked:        bool
+    asked:        str
     filter:       str
     top:          int = 1
     top_last:     int = 1
@@ -127,7 +134,7 @@ end
 # step: 1 for the next one, -1 for the one before
 fun menu.move(step: int) do
     this.problem = ""
-    this.asked = false
+    this.asked = ""
     var at: int = this.marked + step
     for at >= 1 and at <= this.items.len do
         if item_is_active(this.items[at]) and this.shows(at) do
@@ -180,7 +187,7 @@ end
 # ret: whether it was done
 fun menu.attempt(act: fun()) bool do
     this.problem = ""
-    this.asked = false
+    this.asked = ""
     var failure: err = try do
         act()
     end
@@ -236,8 +243,8 @@ fun menu.enter() do
         ret
     end
 
-    if one.confirm != nil and not this.asked do
-        this.asked = true
+    if one.confirm != nil and this.asked != "enter" do
+        this.asked = "enter"
         ret
     end
     this.attempt(one.act)
@@ -246,9 +253,36 @@ end
 # put the marked item back, or take it out of the list it is in
 fun menu.restore() do
     var one: any = this.find()
-    if one != nil and one.reset != nil do
-        this.attempt(one.reset)
+    if one == nil or one.reset == nil do
+        ret
     end
+    if RESET_ASKED[one.kind] and not one.is_entry and this.asked != "reset" do
+        this.asked = "reset"
+        ret
+    end
+    this.attempt(one.reset)
+end
+
+# say what the keys do with the marked item
+# ---
+# ret: { enter, step, reset }: what enter is called, "" when it does nothing, and whether the
+#      other two do something
+fun menu.able_find() any do
+    var one: any = this.find()
+    if one == nil do
+        ret { enter: "", step: false, reset: false }
+    end
+    var enter: str = "open"
+    if one.kind == "action" do
+        enter = "do it"
+    end
+    or one.kind == "switch" do
+        enter = "turn on"
+        if one.value do
+            enter = "turn off"
+        end
+    end
+    ret { enter: enter, step: one.apply != nil and STEPPED[one.kind] == true, reset: one.reset != nil }
 end
 
 # take a key
@@ -309,7 +343,7 @@ fun menu.click(at: int) do
         ret
     end
     this.problem = ""
-    this.asked = false
+    this.asked = ""
     this.marked = at
 end
 
@@ -402,7 +436,7 @@ fun menu.value_lay(one: any, columns: int, is_marked: bool) []any do
     # what somebody chose stands out from what came with slab
     var fg: str = look.color.muted
     if one.is_changed do
-        fg = look.color.accent
+        fg = look.color.text
     end
     if one.fg != nil do
         fg = look.color[one.fg]
@@ -415,7 +449,7 @@ fun menu.value_lay(one: any, columns: int, is_marked: bool) []any do
     end
 
     var shown: any = look.part(plain.line_cut(said, columns - 4), fg)
-    if not is_marked or one.apply == nil or (one.kind != "number" and one.kind != "switch" and one.kind != "choice") do
+    if not is_marked or one.apply == nil or not STEPPED[one.kind] do
         ret [shown]
     end
     var before: any = look.part("‹ ", "", true)
@@ -472,11 +506,8 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
 
     var room: int = look.band_room(columns)
     var is_marked: bool = at == this.marked
-    if is_marked and shade == look.color.inset do
-        shade = look.color.person
-    end
-    or is_marked do
-        shade = look.color.inset
+    if is_marked do
+        shade = look.color.marked
     end
     var act: fun(int) = fun(_: int) do
         this.click(at)
@@ -509,7 +540,10 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
     if (one.note or "") != "" do
         text_add(rows, one.note, columns, shade, act)
     end
-    if this.asked do
+    if this.asked == "reset" do
+        text_add(rows, "this puts back all of it. {key.key_show(key.keys.reset)} again does it", columns, shade, act, look.color.warn)
+    end
+    if this.asked == "enter" do
         text_add(rows, one.confirm + " enter does it", columns, shade, act, look.color.warn)
     end
     if this.problem != "" do
