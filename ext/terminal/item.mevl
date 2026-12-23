@@ -1,0 +1,110 @@
+# the values a person can change in the panel: how each kind is shown, written and read
+#
+# an item is a plain record, since extensions send them too:
+# { kind, id, label, value, about, choices }, kind being choice, switch, number, text, list,
+# table, action, title or fact.
+
+use slab.json
+use std.parse
+use std.text
+
+# whether an item can be marked and acted on
+# ---
+# item: the item
+# ret:  whether it can, which titles and facts cannot
+fun item_is_active(item: any) bool do
+    ret item.kind != "title" and item.kind != "fact"
+end
+
+# whether a list has only texts in it, and can be written with commas
+# ---
+# all: the list
+# ret: whether it has
+fun list_is_plain(all: []any) bool do
+    for one in all do
+        if not (one is str) or text.find(one, ",") != 0 do
+            ret false
+        end
+    end
+    ret true
+end
+
+# show an item's value on one line
+# ---
+# item: the item
+# ret:  the text, "" when there is nothing
+fun value_describe(item: any) str do
+    if item.kind == "action" or item.value == nil do
+        ret ""
+    end
+    if item.kind == "switch" and item.value do
+        ret "on"
+    end
+    if item.kind == "switch" do
+        ret "off"
+    end
+    if item.kind == "table" and json.write(item.value) == "\{\}" do
+        ret "none"
+    end
+
+    var said: str = text.trim(text.replace(value_write(item), "\n", " "))
+    if said == "" do
+        ret "none"
+    end
+    ret said
+end
+
+# write an item's value the way a person edits it
+# ---
+# item: the item
+# ret:  the text, which value_read takes back
+fun value_write(item: any) str do
+    if item.kind == "list" and list_is_plain(item.value as []any) do
+        ret text.join(item.value as []any, ", ")
+    end
+    if item.value is str do
+        ret item.value
+    end
+    ret json.write(item.value)
+end
+
+# read a value a person wrote
+# ---
+# item: the item it is for
+# said: what they wrote
+# ret:  the value. fails when it is none of the item's kind
+fun value_read(item: any, said: str) any do
+    if item.kind == "number" do
+        var number: num = parse.num(text.trim(said))
+        if number == nil do
+            fail "{item.label} must be a number"
+        end
+        ret number
+    end
+
+    var written: str = text.trim(said)
+    if item.kind == "table" or (item.kind == "list" and text.starts(written, "[")) do
+        if written == "" do
+            ret {}
+        end
+        var value: any = nil
+        var failure: err = try do
+            value = json.parse(written)
+        end
+        if failure != nil do
+            fail "{item.label} must be json, as \{\"name\": \"value\"\}"
+        end
+        ret value
+    end
+
+    if item.kind == "list" do
+        var all: []any = []
+        for one in text.split(said, ",") do
+            if text.trim(one) != "" do
+                all.push(text.trim(one))
+            end
+        end
+        ret all
+    end
+    ret said
+end

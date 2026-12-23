@@ -4,11 +4,13 @@ use loom.core.buffer;
 use loom.core.cell;
 use columns: loom.core.width;
 use mevl.vm;
+use slab.api.call.call_copy_text;
 use slab.api.call.call_is_granted;
 use slab.api.terminal.screen.color_find;
 use slab.api.terminal.screen.screen_begin_frame;
 use slab.api.terminal.screen.screen_end_frame;
 use slab.api.terminal.screen.screen_open;
+use slab.api.terminal.screen.screen_track_mouse;
 use slab.core.core.ExtensionHost;
 use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.instance_add_hook;
@@ -19,6 +21,7 @@ use slab.core.role.mailbox.mailbox_post;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
+use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use std.text.utf8;
@@ -60,8 +63,20 @@ fun terminal_api_open(call: *vm.Call) vm.Value {
     if (call.failed || !call_is_granted(call, GRANT_TERMINAL, "the screen")) { ret vm.NIL; }
 
     terminal_api_listener = TerminalListener{instance: host.instance, hook: instance_add_hook(host.instance, f)};
-    if (!screen_open(terminal_api_on_event, nil, vm.as_bool(vm.arg(call, 1)))) { ret vm.fail(call, "another extension has the terminal"); }
+    if (!screen_open(terminal_api_on_event, nil)) { ret vm.fail(call, "another extension has the terminal"); }
     ret vm.NIL;
+}
+
+# slab.terminal.mouse
+# ---
+# call: the native call
+# ret:  nil. the call fails for a word that is no choice
+fun terminal_api_mouse(call: *vm.Call) vm.Value {
+    val track: str = call_copy_text(call, 0);
+    fin { text_drop(track); }
+    if (call.failed || !call_is_granted(call, GRANT_TERMINAL, "the screen")) { ret vm.NIL; }
+    if (screen_track_mouse(track))                                           { ret vm.NIL; }
+    ret vm.fail(call, "the mouse is off, press, drag or motion");
 }
 
 # read one flag of a styled part
@@ -246,6 +261,7 @@ fun terminal_api_wrap(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun terminal_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.terminal.open", terminal_api_open);
+    vm.native(program, "slab.terminal.mouse", terminal_api_mouse);
     vm.native(program, "slab.terminal.draw", terminal_api_draw);
     vm.native(program, "slab.terminal.width", terminal_api_width);
     vm.native(program, "slab.terminal.wrap", terminal_api_wrap);

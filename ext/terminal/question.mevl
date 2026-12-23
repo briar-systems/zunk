@@ -24,8 +24,13 @@ var is_focused: bool = false
 var is_armed: bool = false
 var pressed_at: num = 0
 
-# the choice that is marked, 0 for none
+# the choice that is marked, 0 for none, and which one each row at the question's end is
 var marked: int = 0
+var choice_rows: []int = []
+
+# how many rows the question takes, and how many of them are above the choices
+var rows_used: int = 0
+var rows_above: int = 0
 
 # the first line of the value that is shown, and how far that can go
 var top: int = 1
@@ -61,9 +66,51 @@ fun question_scroll(rows: int) bool do
     ret true
 end
 
-# move the keyboard between the question and the draft
-fun question_toggle_focus() do
-    is_focused = not is_focused
+# give the question the keyboard. its keys count again once nothing was pressed for a moment
+fun question_focus() do
+    is_focused = true
+    is_armed = false
+    pressed_at = time.clock()
+end
+
+# whether what a person does now can be meant for the question, which it cannot while they are
+# still busy with something else
+# ---
+# ret: whether it can
+fun question_is_armed() bool do
+    if not is_armed do
+        is_armed = time.clock() - pressed_at >= GUARD_SECONDS
+        pressed_at = time.clock()
+    end
+    ret is_armed
+end
+
+# find the choice on a row of the question
+# ---
+# row: the row, from 0
+# ret: the choice, from 1, or 0 when there is none
+fun question_find_choice(row: int) int do
+    var at: int = row - rows_above + 1
+    if at < 1 or at > choice_rows.len do
+        ret 0
+    end
+    ret choice_rows[at]
+end
+
+# take a click on a choice: the first marks it, and one on the marked choice makes it
+# ---
+# at:  the choice, from 1
+# ret: the id of the choice that was made, or ""
+fun question_take_click(at: int) str do
+    if not question_is_armed() do
+        ret ""
+    end
+    if is_focused and marked == at do
+        ret (asked.choices as []any)[at].id
+    end
+    is_focused = true
+    marked = at
+    ret ""
 end
 
 # take a key
@@ -73,7 +120,12 @@ end
 fun question_take_key(key: any) str do
     var name: str = key.key
     if name == "tab" do
-        question_toggle_focus()
+        if is_focused do
+            is_focused = false
+        end
+        or do
+            question_focus()
+        end
         ret ""
     end
     if not is_focused do
@@ -87,13 +139,8 @@ fun question_take_key(key: any) str do
     end
 
     # somebody still pressing keys has not seen the question yet
-    if not is_armed do
-        var paused: num = time.clock() - pressed_at
-        pressed_at = time.clock()
-        if paused < GUARD_SECONDS do
-            ret ""
-        end
-        is_armed = true
+    if not question_is_armed() do
+        ret ""
     end
 
     var choices: []any = asked.choices as []any
@@ -116,6 +163,7 @@ end
 # columns: how wide a row may be
 # ret:     the rows, that of the marked choice on a shade of its own
 fun choice_lay(columns: int) []any do
+    choice_rows = []
     var rows: []any = []
     for i, choice in asked.choices as []any do
         for line in terminal.wrap(choice.text, columns - 2) do
@@ -124,6 +172,7 @@ fun choice_lay(columns: int) []any do
                 row = look.row_shade([look.part(" " + line, look.color.page, true)], columns, look.color.warn)
             end
             rows.push(row)
+            choice_rows.push(i)
         end
     end
     ret rows
@@ -203,5 +252,12 @@ fun question_lay(rows: []any, columns: int, height: int) do
     for row in well do
         rows.push(look.row_shade(row, columns, shade))
     end
+
+    # the free row above the choices comes with their band
+    rows_above = rows.len
+    if is_padded do
+        rows_above = rows_above + 1
+    end
     look.band_lay(rows, choices, columns, shade, is_padded)
+    rows_used = rows.len
 end

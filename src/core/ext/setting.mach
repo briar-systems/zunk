@@ -4,10 +4,18 @@
 # the command line overrides slab.toml.
 
 use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
 use slab.util.json.json_doc_drop;
 use slab.util.json.json_doc_parse;
 use slab.util.json.json_doc_root;
 use slab.util.json.json_value_append_text;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_is_array;
+use slab.util.json.json_value_is_bool;
+use slab.util.json.json_value_is_null;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_value_is_string;
 use slab.util.json.json_write_bool;
 use slab.util.json.json_write_close;
 use slab.util.json.json_write_float;
@@ -16,8 +24,11 @@ use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
 use slab.util.json.json_write_raw;
 use slab.util.json.json_write_string;
+use slab.util.json.json_write_value;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
+use slab.util.memory.memory_test_init;
 use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
@@ -25,20 +36,46 @@ use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 use toml.lookup;
 use toml.value;
 
+# where a setting's value is from
+pub def SettingOrigin: u8;
+# the manifest
+pub val SETTING_FROM_DEFAULT: SettingOrigin = 0;
+# the person's own slab.toml
+pub val SETTING_FROM_PERSON: SettingOrigin = 1;
+# the project's slab.toml
+pub val SETTING_FROM_PROJECT: SettingOrigin = 2;
+# the command line, or a change nothing could keep
+pub val SETTING_FROM_RUN: SettingOrigin = 3;
+
+# what each origin is called in slab.setting
+pub val SETTING_ORIGIN_NAMES: [4]str = [4]str{"default", "person", "project", "run"};
+
 # one setting
 # ---
-# name: its name
-# json: its value as json text
+# name:    its name
+# json:    its value as json text
+# origin:  where the value is from
+# base:    its default as json text, or nil outside a manifest
+# about:   what it is for, or nil outside a manifest
+# choices: the values it can have as a json array, or nil when it takes any
 pub rec Setting {
-    name: str;
-    json: str;
+    name:    str;
+    json:    str;
+    origin:  SettingOrigin;
+    base:    str;
+    about:   str;
+    choices: str;
 }
 
 # write a toml value as json. a date has no json form and is written as null
@@ -81,24 +118,40 @@ pub fun setting_write_toml(out: *Bytes, v: *value.Value) {
 
 # give a setting a value, replacing the one it has
 # ---
-# all:  the settings
-# name: the setting's name, copied
-# text: the value as json text, copied
-pub fun setting_list_set(all: *Vector[Setting], name: str, text: str) {
+# all:    the settings
+# name:   the setting's name, copied
+# text:   the value as json text, copied
+# origin: where the value is from
+pub fun setting_list_set(all: *Vector[Setting], name: str, text: str, origin: SettingOrigin) {
     val had: *Setting = setting_list_find(all, name);
     if (had != nil) {
+        val json: str = text_copy(text);
         text_drop(had.json);
-        had.json = text_copy(text);
+        had.json   = json;
+        had.origin = origin;
         ret;
     }
-    vector_push[Setting](all, Setting{name: text_copy(name), json: text_copy(text)});
+    vector_push[Setting](all, Setting{name: text_copy(name), json: text_copy(text), origin: origin});
+}
+
+# copy a toml value as json text
+# ---
+# v:   the toml value
+# ret: the text, released with text_drop
+fun setting_copy_toml(v: *value.Value) str {
+    var text: Bytes = vector_make[u8]();
+    setting_write_toml(?text, v);
+    val json: str = text_copy(bytes_str(?text));
+    vector_drop[u8](?text);
+    ret json;
 }
 
 # set every value of a toml table
 # ---
-# all: the settings
-# t:   the table
-pub fun setting_list_take_table(all: *Vector[Setting], t: *value.Table) {
+# all:    the settings
+# t:      the table
+# origin: where the values are from
+pub fun setting_list_take_table(all: *Vector[Setting], t: *value.Table, origin: SettingOrigin) {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val k:   opt[str]          = lookup.table_key(t, i);
@@ -107,11 +160,129 @@ pub fun setting_list_take_table(all: *Vector[Setting], t: *value.Table) {
         if (sel k.none)   { cnt; }
         if (sel one.none) { cnt; }
 
-        var text: Bytes = vector_make[u8]();
-        setting_write_toml(?text, one.some);
-        setting_list_set(all, k.some, bytes_str(?text));
-        vector_drop[u8](?text);
+        val json: str = setting_copy_toml(one.some);
+        setting_list_set(all, k.some, json, origin);
+        text_drop(json);
     }
+}
+
+# take in the settings a manifest declares, each a table with default, about and choices
+# ---
+# all: receives the settings
+# t:   the manifest's [setting] table
+# why: receives the reason on failure, appended
+# ret: whether every one has a default and says what it is for
+pub fun setting_list_declare(all: *Vector[Setting], t: *value.Table, why: *Bytes) bool {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val k:   opt[str]          = lookup.table_key(t, i);
+        val one: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel k.none)                             { cnt; }
+        if (sel one.none)                           { cnt; }
+        if (setting_declare(all, k.some, one.some)) { cnt; }
+
+        bytes_append_str(why, "[setting.");
+        bytes_append_str(why, k.some);
+        bytes_append_str(why, "] needs a default, and an about that says what it is for");
+        ret false;
+    }
+    ret true;
+}
+
+# take in one declared setting
+# ---
+# all:  receives the setting
+# name: its name
+# v:    what the manifest says about it
+# ret:  whether that is a table with a default and an about
+fun setting_declare(all: *Vector[Setting], name: str, v: *value.Value) bool {
+    if (v.tag != value.TYPE_TABLE) { ret false; }
+    val t:     *value.Table      = ?v.data.table;
+    val base:  opt[*value.Value] = lookup.get(t, "default");
+    val about: opt[str]          = lookup.get_str(t, "about");
+    if (sel base.none)  { ret false; }
+    if (sel about.none) { ret false; }
+
+    var setting: Setting           = Setting{name: text_copy(name), json: setting_copy_toml(base.some), base: setting_copy_toml(base.some), about: text_copy(about.some)};
+    val choices: opt[*value.Value] = lookup.get(t, "choices");
+    if (sel choices.some) { setting.choices = setting_copy_toml(choices.some); }
+    vector_push[Setting](all, setting);
+    ret true;
+}
+
+# the kind of values a declared setting takes, which its default tells
+# ---
+# setting: the setting
+# ret:     choice, switch, number, list, table or text
+pub fun setting_kind(setting: *Setting) str {
+    if (setting.choices != nil)                           { ret "choice"; }
+    if (setting.base[0] == 't' || setting.base[0] == 'f') { ret "switch"; }
+    if (setting.base[0] == '"')                           { ret "text"; }
+    if (setting.base[0] == '[')                           { ret "list"; }
+    if (setting.base[0] == '{')                           { ret "table"; }
+    ret "number";
+}
+
+# whether a declared setting can have a value
+# ---
+# setting: the setting
+# json:    the value as json text
+# why:     receives what it has to be instead, appended
+# ret:     whether it can
+pub fun setting_accepts(setting: *Setting, json: str, why: *Bytes) bool {
+    var ok:   bool = false;
+    val kind: str  = setting_kind(setting);
+
+    var doc: JsonDoc;
+    if (json_doc_parse(json, str_len(json), ?doc)) {
+        val v: *JsonValue = json_doc_root(?doc);
+        if (str_equals(kind, "choice")) { ok = setting_choice_exists(setting, json); }
+        or (str_equals(kind, "switch")) { ok = json_value_is_bool(v); }
+        or (str_equals(kind, "text"))   { ok = json_value_is_string(v); }
+        or (str_equals(kind, "list"))   { ok = json_value_is_array(v); }
+        or (str_equals(kind, "table"))  { ok = json_value_is_object(v); }
+        or (!json_value_is_null(v)) {
+            # what is left is a number, if it is nothing else
+            ok = !json_value_is_bool(v) && !json_value_is_string(v) && !json_value_is_array(v) && !json_value_is_object(v);
+        }
+        json_doc_drop(?doc);
+    }
+    if (ok) { ret true; }
+
+    bytes_append_str(why, setting.name);
+    if (str_equals(kind, "choice")) {
+        bytes_append_str(why, " must be one of ");
+        bytes_append_str(why, setting.choices);
+        ret false;
+    }
+    bytes_append_str(why, " must be a ");
+    bytes_append_str(why, kind);
+    bytes_append_str(why, ", as ");
+    bytes_append_str(why, setting.base);
+    ret false;
+}
+
+# whether a value is one of a setting's choices
+# ---
+# setting: the setting, which has choices
+# json:    the value as json text, written as slab writes it
+# ret:     whether it is
+fun setting_choice_exists(setting: *Setting, json: str) bool {
+    var doc: JsonDoc;
+    if (!json_doc_parse(setting.choices, str_len(setting.choices), ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+
+    var one: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?one); }
+    var i: usize = 0;
+    for (i < json_value_count(json_doc_root(?doc))) {
+        one.len = 0;
+        json_write_value(?one, json_value_at(json_doc_root(?doc), i));
+        if (str_equals(bytes_str(?one), json)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
 }
 
 # look up a setting
@@ -156,7 +327,27 @@ pub fun setting_list_drop(all: *Vector[Setting]) {
     for (i < all.len) {
         text_drop(all.data[i].name);
         text_drop(all.data[i].json);
+        text_drop(all.data[i].base);
+        text_drop(all.data[i].about);
+        text_drop(all.data[i].choices);
         i = i + 1;
     }
     vector_drop[Setting](all);
+}
+
+test setting_accepts__goes_by_the_default_and_the_choices {
+    if (!memory_test_init()) { ret 1; }
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    var number: Setting = Setting{name: "n", base: "5"};
+    if (!setting_accepts(?number, "0.5", ?why))  { ret 2; }
+    if (setting_accepts(?number, "\"5\"", ?why)) { ret 3; }
+    if (setting_accepts(?number, "null", ?why))  { ret 4; }
+    var choice: Setting = Setting{name: "c", base: "\"a\"", choices: "[\"a\",\"b\"]"};
+    if (!setting_accepts(?choice, "\"b\"", ?why)) { ret 5; }
+    if (setting_accepts(?choice, "\"c\"", ?why))  { ret 6; }
+    var table: Setting = Setting{name: "t", base: "{}"};
+    if (!setting_accepts(?table, "{\"x\":1}", ?why)) { ret 7; }
+    if (setting_accepts(?table, "[]", ?why))         { ret 8; }
 }

@@ -48,10 +48,20 @@ An extension provides a role by name, and others call the name.
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
+| `panel.*` | a page of the panel at the side of the terminal | none, `terminal` has two of its own |
+| `choice.*` | tells which values a setting can have | `openai` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
 
 A call that would make extensions wait for each other in a circle is refused.
+
+## Settings
+
+The core has the settings, so whatever shows them stays replaceable. A manifest declares each one with a default, what it is for and the values it can have. Your slab.toml overrides the default, the project's overrides yours, and the command line overrides both.
+
+A change goes through the core: it is checked against the manifest, kept, applied, and written to the journal. A grant that takes its scope from a setting is worked out again, so an api at another address can be reached without a restart. Whoever changes settings needs a `setting` grant, since that can widen what others may do. Of the carried extensions only the terminal has it.
+
+`src/project` keeps a change in the slab.toml that sets it now, or in yours. It changes only that value in the text, reads the result back, and leaves the file alone if anything is not as it should be.
 
 ## Grants
 
