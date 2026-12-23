@@ -11,13 +11,18 @@ use std.text
 
 # do one call the model asked for
 # ---
-# call: the call, { id, name, input }
-# ret:  { ok, text }, what the model is told of it
-fun tool_call(call: any) any do
+# call:  the call, { id, name, input }
+# tools: the tools it was offered. it gets no other, so one that is turned off is off
+# ret:   { ok, text }, what the model is told of it
+fun tool_call(call: any, tools: []any) any do
     if call.input == nil do
         ret { ok: false, text: "the input of this call was not valid json" }
     end
-    if role.list("tool." + call.name).len == 0 do
+    var is_offered: bool = false
+    for tool in tools do
+        is_offered = is_offered or tool.name == call.name
+    end
+    if not is_offered do
         ret { ok: false, text: "there is no tool named {call.name}" }
     end
 
@@ -58,7 +63,8 @@ end
 fun turn_run(turn: int) str do
     var tries: int = 0
     for _ in 1..(session.setting("steps") as int) do
-        var answer: any = role.call("model", role.call("context"))
+        var shown: any = role.call("context")
+        var answer: any = role.call("model", shown)
         journal.append("message", {
             role: "assistant",
             text: answer.text,
@@ -69,7 +75,7 @@ fun turn_run(turn: int) str do
 
         var calls: []any = answer.calls as []any
         for call in calls do
-            var result: any = tool_call(call)
+            var result: any = tool_call(call, shown.tools as []any)
             journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, ok: result.ok })
         end
         if calls.len > 0 do

@@ -1,0 +1,117 @@
+# the page that shows what the model is told, and where that comes from
+#
+# what can be changed on it are the settings, which the panel changes in the place they are at.
+
+use slab.journal
+use slab.json
+
+# works out what there is to show, as context_find in main.mevl. nil until the page was opened
+var context_find: fun() any = nil
+
+# show the page, and from now on again whenever a setting changes
+# ---
+# find: what works out what there is to show
+fun page_open(find: fun() any) do
+    context_find = find
+    page_tell()
+end
+
+# say how long a text is
+# ---
+# said: the text
+# ret:  the size
+fun size_describe(said: str) str do
+    ret "{said.len} characters"
+end
+
+# list the instruction files that were looked for
+# ---
+# items: receives an item for each
+# notes: the files, as note_list in main.mevl gives them
+fun note_items(items: []any, notes: []any) do
+    var first: str = ""
+    for note in notes do
+        if note.text == nil do
+            items.push({ kind: "fact", id: "note." + note.path, label: note.path, value: "missing" })
+            cnt
+        end
+
+        var item: any = { kind: "view", id: "note." + note.path, label: note.path, about: "the model is told what it says", sum: size_describe(note.text), is_changed: true, value: note.text }
+        if not note.is_used do
+            item.sum = "not used"
+            item.about = "{first} comes before it"
+            item.is_changed = false
+        end
+        or do
+            first = note.path
+        end
+        items.push(item)
+    end
+end
+
+# make the item of a tool
+# ---
+# tool: the tool, as tool_list in main.mevl gives it
+# ret:  the item
+fun tool_item(tool: any) any do
+    var sum: str = "on"
+    if not tool.is_on do
+        sum = "off"
+    end
+    ret {
+        kind: "menu", id: "tool." + tool.name, label: tool.name, value: sum, is_changed: tool.is_changed, about: "from the extension {tool.by}",
+        items: [
+            { kind: "setting", setting: "context.tools", at: [tool.name, "on"] },
+            { kind: "setting", setting: "context.tools", at: [tool.name, "about"], base: tool.given },
+            { kind: "view", id: "input", label: "input", about: "what the model can say to it, as a json schema", value: json.write(tool.input) }
+        ]
+    }
+end
+
+# tell what is on the page, if it was ever opened
+fun page_tell() do
+    if context_find == nil do
+        ret
+    end
+    var found: any = context_find()
+    var system: str = found.system
+
+    var about: str = "what {found.model.name} is told"
+    if found.model.name == "" do
+        about = "what the model is told"
+    end
+    var items: []any = [
+        { kind: "title", label: "context", about: about },
+        { kind: "view", id: "sent", label: "as it is sent", about: "the system prompt with everything filled in", sum: size_describe(system), value: system },
+        { kind: "setting", setting: "context.system", label: "system prompt" },
+        { kind: "setting", setting: "context.models", label: "for a model" }
+    ]
+    if found.rule.pattern != "" do
+        items.push({ kind: "fact", id: "rule", label: "", value: "what is set for {found.rule.pattern} counts now" })
+    end
+    or found.model.why != nil do
+        items.push({ kind: "fact", id: "rule", label: "", value: "which model is asked is not known: {found.model.why}" })
+    end
+
+    items.push({ kind: "title", label: "instructions", about: "files the prompt has in the place of \{notes}" })
+    note_items(items, found.notes as []any)
+    items.push({ kind: "setting", setting: "context.notes", label: "in a project" })
+    items.push({ kind: "setting", setting: "context.every", label: "use every one" })
+    items.push({ kind: "setting", setting: "context.mine", label: "my own" })
+    items.push({ kind: "setting", setting: "context.heading", label: "line before one" })
+
+    items.push({ kind: "title", label: "tools", about: "what the model can do" })
+    for tool in found.tools as []any do
+        items.push(tool_item(tool))
+    end
+
+    items.push({ kind: "title", label: "conversation", about: "how much of it is sent" })
+    var shown: str = "all of it"
+    if found.first > 1 do
+        shown = "the first {found.first - 1} turns are left out"
+    end
+    items.push({ kind: "fact", id: "shown", label: "sent now", value: shown })
+    items.push({ kind: "setting", setting: "context.limit" })
+    items.push({ kind: "setting", setting: "context.cut", label: "what is said then" })
+    journal.tell("panel", { name: "context", items: items })
+end

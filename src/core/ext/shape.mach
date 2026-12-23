@@ -236,14 +236,26 @@ fun shape_write_fields(out: *Bytes, t: *value.Table, why: *Bytes) bool {
     ret true;
 }
 
-# write a value with the defaults of the fields it leaves out
+# write a value with the defaults of the fields it leaves out, also in the items of a list or
+# table
 # ---
 # out:   receives the json, appended
 # shape: the value's shape
 # v:     the value
 pub fun shape_write_filled(out: *Bytes, shape: *JsonValue, v: *JsonValue) {
     val fields: *JsonValue = json_value_get(shape, "fields");
-    if (!json_value_is_object(v) || fields == nil) {
+    val item:   *JsonValue = json_value_get(shape, "item");
+    var i:      usize      = 0;
+    if (json_value_is_array(v) && item != nil) {
+        json_write_open(out, '[');
+        for (i < json_value_count(v)) {
+            shape_write_filled(out, item, json_value_at(v, i));
+            i = i + 1;
+        }
+        json_write_close(out, ']');
+        ret;
+    }
+    if (!json_value_is_object(v) || (fields == nil && item == nil)) {
         json_write_value(out, v);
         ret;
     }
@@ -251,12 +263,13 @@ pub fun shape_write_filled(out: *Bytes, shape: *JsonValue, v: *JsonValue) {
     var key: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?key); }
     json_write_open(out, '{');
-    var i: usize = 0;
     for (i < json_value_count(v)) {
         key.len = 0;
         json_value_append_key(v, i, ?key);
         json_write_key(out, bytes_str(?key));
-        shape_write_filled(out, json_value_get(fields, bytes_str(?key)), json_value_at(v, i));
+        var of: *JsonValue = json_value_get(fields, bytes_str(?key));
+        if (of == nil) { of = item; }
+        shape_write_filled(out, of, json_value_at(v, i));
         i = i + 1;
     }
 
@@ -522,4 +535,15 @@ test shape_write_filled__adds_only_what_is_left_out {
     }
     shape_write_filled(?out, json_doc_root(?shape), json_doc_root(?v));
     if (!str_equals(bytes_str(?out), "{\"b\":\"mine\",\"a\":\"x\"}")) { ret 4; }
+
+    # the items of a table are filled too
+    var table: JsonDoc;
+    var held:  JsonDoc;
+    val each:  str = "{\"kind\":\"table\",\"item\":{\"kind\":\"table\",\"fields\":{\"on\":{\"kind\":\"switch\",\"default\":true}}}}";
+    val some:  str = "{\"x\":{},\"y\":{\"on\":false}}";
+    if (!json_doc_parse(each, str_len(each), ?table)) { ret 5; }
+    if (!json_doc_parse(some, str_len(some), ?held))  { ret 6; }
+    out.len = 0;
+    shape_write_filled(?out, json_doc_root(?table), json_doc_root(?held));
+    if (!str_equals(bytes_str(?out), "{\"x\":{\"on\":true},\"y\":{\"on\":false}}")) { ret 7; }
 }

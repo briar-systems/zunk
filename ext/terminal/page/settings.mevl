@@ -3,6 +3,7 @@
 use menu.value
 use slab.role
 use slab.setting
+use std.text
 
 # say where a setting's value is from
 # ---
@@ -51,6 +52,98 @@ fun setting_item(extension: str, one: any) any do
         item.offer = item.id
     end
     ret item
+end
+
+# make an item of a value inside a setting that is a table
+# ---
+# item: the setting's item
+# at:   the names that lead to the value
+# base: what counts until somebody changes it, or nil for what the setting says
+# ret:  the item
+fun inner_item(item: any, at: []any, base: any) any do
+    var shape: any = item
+    for name in at do
+        shape = (shape.fields or {})[name] or shape.item or { kind: "any" }
+    end
+    var inner: any = {}
+    for name, said in shape do
+        inner[name] = said
+    end
+    inner.id = item.id + "." + text.join(at, ".")
+    inner.label = at[at.len]
+
+    if base == nil do
+        base = shape.default
+    end
+    var held: any = value.path_find(item.value, at)
+    inner.value = held
+    if held == nil do
+        inner.value = base
+    end
+    inner.apply = fun(wanted: any) do
+        item.apply(value.path_change(item.value, at, wanted))
+    end
+    if held != nil do
+        inner.is_changed = true
+        inner.note = "changed" + value.default_describe(shape, base)
+        inner.reset = fun() do
+            var left: any = value.path_change(item.value, at, nil)
+            if left == nil do
+                item.reset()
+                ret
+            end
+            item.apply(left)
+        end
+    end
+    ret inner
+end
+
+# put the settings in the places where an extension's page names them
+# ---
+# items: the page's items, { kind, setting, at, base, label, about } for a setting, whose name
+#        has its extension before a dot
+# ret:   the items, with those that are no setting as they are
+fun setting_place(items: []any) []any do
+    var known: any = {}
+    for extension in setting.list() do
+        for one in extension.settings as []any do
+            known["{extension.name}.{one.name}"] = { extension: extension.name, setting: one }
+        end
+    end
+    ret setting_place_known(items, known)
+end
+
+# setting_place with the settings at hand
+# ---
+# items: the page's items
+# known: each setting by its name, { extension, setting }
+# ret:   the items
+fun setting_place_known(items: []any, known: any) []any do
+    var placed: []any = []
+    for one in items do
+        if one.kind == "menu" do
+            placed.push(value.table_with(one, "items", setting_place_known(one.items as []any, known)))
+            cnt
+        end
+        if one.kind != "setting" do
+            placed.push(one)
+            cnt
+        end
+
+        var found: any = known[one.setting]
+        if found == nil do
+            placed.push({ kind: "fact", label: one.setting, value: "there is no such setting" })
+            cnt
+        end
+        var item: any = setting_item(found.extension, found.setting)
+        if one.at != nil do
+            item = inner_item(item, one.at as []any, one.base)
+        end
+        item.label = one.label or item.label
+        item.about = one.about or item.about
+        placed.push(item)
+    end
+    ret placed
 end
 
 # list the settings, under a title for each extension that has any

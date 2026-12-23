@@ -59,6 +59,23 @@ pub fun path_resolve(base: str, said: str) str {
     ret clean.ok;
 }
 
+# make a path a person wrote absolute and clean, where ~ is their home folder
+# ---
+# base: the directory a relative path starts at
+# said: the path as it was written
+# ret:  the path, released with text_drop
+pub fun path_resolve_written(base: str, said: str) str {
+    if (said[0] != '~' || (said[1] != 0 && said[1] != '/')) { ret path_resolve(base, said); }
+
+    # without a home folder it is a name like any other
+    val got: res[OwnedString, env.DirError] = env.home_dir(memory_allocator);
+    if (sel got.err) { ret path_resolve(base, said); }
+    var home: OwnedString = got.ok;
+    fin { owned_dnit(?home); }
+    if (said[1] == 0 || said[2] == 0) { ret path_resolve(home.data, "."); }
+    ret path_resolve(home.data, ?said[2]);
+}
+
 # follow every link on an absolute path. parts that do not exist yet are kept as written, so a
 # file about to be created has a real path too
 # ---
@@ -231,6 +248,16 @@ test path_is_inside__stops_at_a_whole_name {
     if (!path_is_inside("/", "/a"))        { ret 4; }
     if (path_touches("/a/b", "/a/bc"))     { ret 5; }
     if (!path_touches("/a/b", "/a/b/c"))   { ret 6; }
+}
+
+test path_resolve_written__knows_the_home_folder {
+    if (!memory_test_init()) { ret 1; }
+    val got: res[OwnedString, env.DirError] = env.home_dir(memory_allocator);
+    if (sel got.err)                                                                    { ret 77; }
+    if (!str_equals(path_resolve_written("/a", "~/b"), path_resolve(got.ok.data, "b"))) { ret 2; }
+    if (!str_equals(path_resolve_written("/a", "~"), path_resolve(got.ok.data, ".")))   { ret 3; }
+    if (!str_equals(path_resolve_written("/a", "~b"), path_resolve("/a", "~b")))        { ret 4; }
+    if (!str_equals(path_resolve_written("/a", "./~"), path_resolve("/a", "./~")))      { ret 5; }
 }
 
 test path_relative__is_written_from_the_directory {
