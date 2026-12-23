@@ -39,6 +39,7 @@ use slab.util.process.PROCESS_EXITED;
 use slab.util.process.ProcessCommand;
 use slab.util.process.ProcessEnd;
 use slab.util.process.process_run;
+use std.collections.vector.Vector;
 use fs: std.filesystem;
 use std.sync.atomic;
 use std.sync.mutex;
@@ -48,15 +49,22 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_contains;
 use std.types.string.str_last_index_char;
+use std.types.string.str_len;
 use std.types.string.str_starts_with;
 use std.types.view.View;
 
 # how long getting a repository may take
 val FETCH_LIMIT_MS: i64 = 300000;
+
+# what the name of a copied repository's folder starts with, before when it was made
+val FETCH_COPY_PREFIX: str = ".new-";
+# how long such a copy may still be looked at, in milliseconds
+val FETCH_COPY_LIFE_MS: i64 = 86400000;
 
 # an extension that is looked at
 # ---
@@ -127,7 +135,8 @@ pub fun fetch_drop(fetch: *Fetch) {
 # ---
 # fetch: the fetch
 # core:  the core to tell
-# from:  a folder or the address of a git repository, with #folder at its end for a folder in it
+# from:  a folder or the address of a git repository, with #folder at its end for a folder in it. ""
+#        only forgets what was found last
 # base:  the folder extensions are kept in
 # why:   receives why it could not start
 # ret:   whether it looks now
@@ -148,6 +157,8 @@ pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Byte
     fetch.core = core;
     fetch.from = text_copy(from);
     fetch.base = text_copy(base);
+    fetch_sweep(base);
+    if (from[0] == 0) { ret true; }
 
     atomic.store(?fetch.busy, 1);
     val began: thread.Operation = thread.spawn_with(fetch_run, fetch::*u8, ?fetch.worker);
@@ -158,6 +169,52 @@ pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Byte
     }
     fetch.started = true;
     ret true;
+}
+
+# remove copies that were left behind when slab was ended from outside. newer ones may belong to
+# another slab that is running
+# ---
+# base: the folder extensions are kept in
+fun fetch_sweep(base: str) {
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, base);
+    if (sel got.err) { ret; }
+    fin { fs.listed_dnit(?got.ok); }
+
+    var i: usize = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+        if (!sel item.name)                                 { cnt; }
+        if (!str_starts_with(item.name, FETCH_COPY_PREFIX)) { cnt; }
+
+        val dir: str = path_resolve(base, item.name);
+        if (fetch_is_left(item.name, clock_wall())) { val gone: err[fs.FsError] = fs.remove_all(memory_allocator, dir); }
+        text_drop(dir);
+    }
+}
+
+# whether a copy is so old that nobody looks at it any more
+# ---
+# name: the name of its folder, which ends in when it was made
+# now:  the time, in milliseconds
+# ret:  whether it is
+fun fetch_is_left(name: str, now: i64) bool {
+    var made: i64   = 0;
+    var i:    usize = str_len(FETCH_COPY_PREFIX);
+    if (name[i] == 0) { ret false; }
+    for (name[i] != 0) {
+        if (name[i] < '0' || name[i] > '9' || made > now) { ret false; }
+        made = made * 10 + (name[i] - '0')::i64;
+        i    = i + 1;
+    }
+    ret now - made > FETCH_COPY_LIFE_MS;
+}
+
+test fetch_is_left__knows_its_own_old_copies {
+    if (!fetch_is_left(".new-1000", FETCH_COPY_LIFE_MS + 1001)) { ret 1; }
+    if (fetch_is_left(".new-1000", FETCH_COPY_LIFE_MS))         { ret 2; }
+    if (fetch_is_left(".new-", FETCH_COPY_LIFE_MS * 2))         { ret 3; }
+    if (fetch_is_left(".new-1x", FETCH_COPY_LIFE_MS * 2))       { ret 4; }
 }
 
 # whether a text is the address of a git repository
@@ -225,7 +282,7 @@ fun fetch_find_folder(fetch: *Fetch, why: *Bytes) bool {
     # a name of its own, since an earlier copy may not have gone away
     var name: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?name); }
-    bytes_append_str(?name, ".new-");
+    bytes_append_str(?name, FETCH_COPY_PREFIX);
     bytes_append_int(?name, clock_wall());
     fetch.copy = path_resolve(fetch.base, bytes_str(?name));
     val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, fetch.base, 0o700);
