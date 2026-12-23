@@ -61,11 +61,53 @@ net = ["$url"]
 env = ["$key"]
 ```
 
-Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings panel shows. `choices` lists the values it can have when only some make sense. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
+Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings panel shows. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
 
 A person can change a setting while slab runs. Call `session.setting` when you need the value, and not once at the start, and the change counts at once. When you have to act on it, listen for the `setting` entry.
 
-Which values make sense is sometimes only known while slab runs, as with the models an api has. Provide the role `choice.weather.city` for the setting `city`, and answer by telling a `choice` entry with the values. A person can pick one of them or write another.
+Which values make sense is sometimes only known while slab runs, as with the models an api has. Provide the role `choice.weather.city` for the setting `city`, and answer by telling a `choice` entry with the values. A person can pick one of them or write another. For a list the values are what can be in it, and for a table what its names can be.
+
+### What a setting can be
+
+The more a setting says about its values, the better the editor a person gets for it, and the less has to be checked by hand, since slab refuses every value that does not fit.
+
+| Says | For | Means |
+|---|---|---|
+| `kind` | any | what the values are, when the default does not tell |
+| `choices` | any | the only values there are |
+| `min`, `max`, `step`, `unit` | `number` | how far it goes, how it is stepped through, and what it counts |
+| `item` | `list`, `table` | what each item of a list is, or each value of a table whose names are not known ahead |
+| `fields` | `table` | what the value of each known name is |
+| `key` | `table` | what the other names are, as `"a model"` |
+
+| Kind | A value is | A person gets |
+|---|---|---|
+| `switch` | true or false | on and off |
+| `choice` | one of `choices` | the choices beside each other, or a list to search |
+| `number` | a number | arrows to step through it, and a field |
+| `text` | a line of text | a field, with the values of its `choice` role to pick from |
+| `prose` | a text of any length | a box for many lines |
+| `path` | a file or folder | a field |
+| `color` | `#rrggbb`, or a name as `red` | a color picker |
+| `key` | a key, as `ctrl+o` | the key they press |
+| `list` | a list | its items, to add, change, move and remove, or all the values it can have, on or off |
+| `table` | a table | its names, each with an editor of its own |
+| `any` | whatever json can say | a box for json |
+
+`item` and every one of the `fields` say the same things again, as deep as you like:
+
+```toml
+[setting.cities]
+about   = "what to call each city, and in what color"
+default = {}
+key     = "a city"
+
+[setting.cities.item.fields]
+name  = { kind = "text", about = "what to call it" }
+color = { kind = "color", default = "#ff00ff", about = "its color on the map" }
+```
+
+`session.setting("cities")` has the default of a field wherever the person left it out. A default of the whole table is replaced as soon as they change any of it, so put what each name starts with into its field.
 
 Grants are everything the extension may do outside slab:
 
@@ -159,16 +201,20 @@ end
 role.provide("panel.bell", page_tell, { title: "bell" })
 ```
 
-It is sent `{}` when the page opens, and `{ id, value }` when a person changes an item. It tells its items after that, and at any other time they change. The screen does not wait for it.
+It is sent `{}` when the page opens, `{ id, value }` when a person changes an item, `{ id, reset: true }` when they put one back that said `is_changed`, and `{ id }` for an action. It tells its items after that, and at any other time they change. The screen does not wait for it.
 
-| Item | Value |
+An item has an `id` nothing else on the page has, a `label` and an `about`, and one of these kinds:
+
+| Item | Is |
 |---|---|
-| `title` | none. `label` and `about` head what follows |
-| `fact` | text to read |
-| `switch` | a bool |
-| `choice` | one of its `choices` |
-| `text`, `number`, `list`, `table` | what it says, which a person writes |
-| `action` | none. it is sent when a person picks it |
+| `title` | a heading over what follows |
+| `fact` | something to know, its `value` |
+| `view` | a long text to read, its `value`, opened on its own |
+| `action` | something to do. `confirm` is asked before it is done |
+| `menu` | more `items`, opened on their own, with a `value` to sum them up |
+| any kind a setting can have | a `value` to change, with all a setting says about its values |
+
+`note` says more about the value, and `is_fixed` keeps it from being changed.
 
 ## Replacing a carried one
 

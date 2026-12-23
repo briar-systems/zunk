@@ -1,0 +1,224 @@
+# the panel at the side: pages of items to look at and change
+#
+# settings and help are pages of the screen's own. every role that starts with panel. is one
+# more. it is sent {} when its page opens, and { id, value } when a person acts on an item, and
+# it tells what is on its page as a panel entry { name, items }, as often as that changes.
+
+use draw.look
+use input.key
+use menu.layer
+use menu.menu
+use menu.value
+use page.help
+use page.settings
+use slab.role
+
+# the panel is open, and has the keyboard
+var is_open: bool = false
+var is_focused: bool = false
+
+# the page that is shown, its menu, and the items each extension told last
+var page_name: str = "settings"
+var page: menu.menu = menu.menu{}
+var items_told: any = {}
+
+# the rows as last laid out, for a click on them
+var rows_shown: []any = []
+
+# what runs a command that was chosen, which the screen sets
+var command_run: fun(str) = nil
+
+# list the pages
+# ---
+# ret: the pages, each { name, title }
+fun page_list() []any do
+    var pages: []any = [{ name: "settings", title: "settings" }]
+    for provided in role.list("panel.") do
+        var name: str = provided.name
+        pages.push({ name: name[7..], title: (provided.about or {}).title or name[7..] })
+    end
+    pages.push({ name: "help", title: "help" })
+    ret pages
+end
+
+# get the items of a page as they are now
+# ---
+# ret: the items
+fun page_items() []any do
+    if page_name == "settings" do
+        ret settings.setting_items()
+    end
+    if page_name == "help" do
+        ret help.help_items(command_run)
+    end
+    ret items_told[page_name] or [{ kind: "fact", label: "", value: "nothing here yet" }]
+end
+
+# open the panel on a page
+# ---
+# name: the page's name
+fun panel_open(name: str) do
+    is_open = true
+    is_focused = true
+    page_name = name
+    layer.layer_close_all()
+    if name != "settings" and name != "help" do
+        role.send("panel." + name, {})
+    end
+    page = menu.menu_make(page_items())
+end
+
+# close the panel
+fun panel_close() do
+    is_open = false
+    is_focused = false
+    layer.layer_close_all()
+end
+
+# go to the next page
+# ---
+# step: 1 for the next one, -1 for the one before
+fun page_turn(step: int) do
+    var pages: []any = page_list()
+    var at: int = 1
+    for i, one in pages do
+        if one.name == page_name do
+            at = i
+        end
+    end
+    panel_open(pages[(at - 1 + step + pages.len) % pages.len + 1].name)
+end
+
+# take the items of the page again, after something changed
+fun page_load() do
+    page.set(page_items())
+    if layer.layers.len == 0 do
+        ret
+    end
+
+    # the open item is one of these too
+    var id: any = layer.layers[1].item.id
+    for one in page.items do
+        if one.id == id do
+            layer.layer_replace(id, one)
+            ret
+        end
+    end
+    layer.layer_replace(id, nil)
+end
+
+# give the items an extension told what the menu needs to change them
+# ---
+# name:  the page
+# items: the items, which items inside of them are changed too
+fun items_bind(name: str, items: []any) do
+    for one in items do
+        var id: any = one.id
+        if one.kind == "menu" do
+            items_bind(name, one.items as []any)
+        end
+        or one.kind == "action" do
+            one.act = fun() do
+                role.send("panel." + name, { id: id })
+            end
+        end
+        or value.value_exists(one) and not one.is_fixed do
+            one.apply = fun(wanted: any) do
+                role.send("panel." + name, { id: id, value: wanted })
+            end
+            if one.is_changed do
+                one.reset = fun() do
+                    role.send("panel." + name, { id: id, reset: true })
+                end
+            end
+        end
+    end
+end
+
+# take in the items an extension told for its page
+# ---
+# told: the panel entry's payload
+fun page_take(told: any) do
+    var items: []any = told.items
+    items_bind(told.name, items)
+    items_told[told.name] = items
+    if is_open and told.name == page_name do
+        page_load()
+    end
+end
+
+# take a key
+# ---
+# event: the key event
+# ret:   whether it was used
+fun panel_key_take(event: any) bool do
+    if page.key_take(event, true) do
+        ret true
+    end
+    var name: str = key.key_name(event)
+    if name == "escape" do
+        panel_close()
+    end
+    or name == "shift+tab" do
+        page_turn(-1)
+    end
+    or name == "tab" do
+        page_turn(1)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# take a click
+# ---
+# x: the column in the panel, from 0
+# y: the row, from 0
+fun panel_click(x: int, y: int) do
+    is_focused = true
+    if y < rows_shown.len do
+        look.row_click(rows_shown[y + 1], x)
+    end
+end
+
+# lay out the row with the pages
+# ---
+# rows:    receives the row
+# columns: how wide the panel is
+fun page_lay(rows: []any, columns: int) do
+    var row: []any = []
+    for one in page_list() do
+        var name: any = look.dim(" {one.title} ")
+        if one.name == page_name do
+            name = look.chip(one.title, look.color.accent)
+        end
+        name.act = fun(_: int) do
+            panel_open(one.name)
+        end
+        row.push(name)
+    end
+    menu.row_add(rows, row, columns, look.color.panel)
+end
+
+# lay the panel out
+# ---
+# columns: how wide it is
+# height:  how many rows it has
+# ret:     exactly that many rows
+fun panel_lay(columns: int, height: int) []any do
+    var shade: str = look.color.panel
+    var rows: []any = []
+    menu.row_add(rows, "", columns, shade)
+    page_lay(rows, columns)
+    menu.row_add(rows, "", columns, shade)
+    for row in page.lay(columns, height - rows.len - 1, shade) do
+        rows.push(row)
+    end
+    for rows.len < height - 1 do
+        menu.row_add(rows, "", columns, shade)
+    end
+    menu.row_add(rows, look.row_split([], [look.dim(page.more_describe())], look.band_room(columns)), columns, shade)
+    rows_shown = rows
+    ret rows
+end

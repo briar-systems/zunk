@@ -1,0 +1,228 @@
+# values by their shape: how each kind is shown, stepped through, written and read
+#
+# an item of a menu is a plain record, since extensions send them too. one with a value is a
+# shape as slab.setting describes it, { kind, about, default, choices, min, max, step, unit,
+# key, item, fields }, with { id, label, value } and what menu.mevl adds.
+
+use input.key
+use slab.json
+use std.math
+use std.parse
+use std.text
+
+# the kinds of items that have a value
+var KINDS: any = {
+    switch: true, choice: true, number: true, text: true, prose: true, color: true, path: true,
+    key: true, list: true, table: true, any: true
+}
+
+# whether an item has a value to change
+# ---
+# one: the item
+# ret: whether it has
+fun value_exists(one: any) bool do
+    ret KINDS[one.kind] == true
+end
+
+# show a value on one line
+# ---
+# shape: its shape
+# value: the value, or nil when there is none
+# ret:   the text
+fun value_describe(shape: any, value: any) str do
+    if value == nil do
+        ret "not set"
+    end
+    if shape.kind == "switch" and value do
+        ret "on"
+    end
+    if shape.kind == "switch" do
+        ret "off"
+    end
+    if shape.kind == "key" do
+        ret key.key_show(value)
+    end
+    if shape.kind == "number" and shape.unit != nil do
+        ret "{value} {shape.unit}"
+    end
+
+    # a list is shown by its items, and a table by its names
+    if value is []any do
+        var all: []any = []
+        for one in value as []any do
+            all.push(value_describe(shape.item or {}, one))
+        end
+        ret described_or_none(text.join(all, ", "))
+    end
+    if value is rec do
+        var names: []any = []
+        for name, _ in value as rec do
+            names.push(name)
+        end
+        if names.len == 0 and shape.fields != nil do
+            ret "nothing changed"
+        end
+        ret described_or_none(text.join(names, ", "))
+    end
+    ret described_or_none(text.trim(text.replace("{value}", "\n", " ")))
+end
+
+# say what a value is until somebody changes it, to come after who did
+# ---
+# shape: its shape
+# base:  its default, or nil when it has none
+# ret:   the text, "" when that would be too much to read
+fun default_describe(shape: any, base: any) str do
+    var said: str = value_describe(shape, base)
+    if base == nil or shape.kind == "table" or said.len > 40 do
+        ret ""
+    end
+    ret ". the default is {said}"
+end
+
+# say so when a value has nothing to show
+# ---
+# said: what it shows
+# ret:  that, or none
+fun described_or_none(said: str) str do
+    if said == "" do
+        ret "none"
+    end
+    ret said
+end
+
+# make a value for a shape that has none yet
+# ---
+# shape: the shape
+# ret:   its default, or the least it can be
+fun value_make(shape: any) any do
+    if shape.default != nil do
+        ret shape.default
+    end
+    if shape.kind == "switch" do
+        ret false
+    end
+    if shape.kind == "choice" do
+        ret (shape.choices as []any)[1]
+    end
+    if shape.kind == "number" do
+        ret shape.min or 0
+    end
+    if shape.kind == "list" do
+        var nothing: []any = []
+        ret nothing
+    end
+    if shape.kind == "table" or shape.kind == "any" do
+        ret {}
+    end
+    ret ""
+end
+
+# find the value before or after one, for the kinds that have an order
+# ---
+# shape: the shape
+# value: the value now
+# step:  1 for the next one, -1 for the one before
+# ret:   the value, or nil when there is none
+fun value_step(shape: any, value: any, step: int) any do
+    if shape.kind == "switch" do
+        ret not value
+    end
+    if shape.kind == "choice" do
+        var choices: []any = shape.choices
+        for i, choice in choices do
+            if choice == value do
+                ret choices[(i - 1 + step + choices.len) % choices.len + 1]
+            end
+        end
+        ret choices[1]
+    end
+    if shape.kind != "number" do
+        ret nil
+    end
+
+    # adding fractions leaves crumbs behind, which rounding takes away
+    var next: num = math.round(((value or 0) + step * (shape.step or 1)) * 1000000) / 1000000
+    if shape.min != nil do
+        next = math.max(next, shape.min)
+    end
+    if shape.max != nil do
+        next = math.min(next, shape.max)
+    end
+    if next == value do
+        ret nil
+    end
+    ret next
+end
+
+# write a value the way a person edits it
+# ---
+# shape: its shape
+# value: the value
+# ret:   the text, which value_read takes back
+fun value_write(shape: any, value: any) str do
+    if value == nil do
+        ret ""
+    end
+    if value is str and shape.kind != "any" do
+        ret value
+    end
+    ret json.write(value)
+end
+
+# read a value a person wrote
+# ---
+# shape: the shape it has to have
+# said:  what they wrote
+# ret:   the value. fails when it is none
+fun value_read(shape: any, said: str) any do
+    if shape.kind == "number" do
+        var number: num = parse.num(text.trim(said))
+        if number == nil do
+            fail "write a number"
+        end
+        ret number
+    end
+    if shape.kind != "any" do
+        ret said
+    end
+
+    var value: any = nil
+    var failure: err = try do
+        value = json.parse(said)
+    end
+    if failure != nil do
+        fail "write it as json, a text in quotes"
+    end
+    ret value
+end
+
+# copy a table without one of its names
+# ---
+# all:  the table
+# name: the name
+# ret:  the copy
+fun table_without(all: any, name: str) any do
+    var copy: any = {}
+    for k, v in all or {} do
+        if k != name do
+            copy[k] = v
+        end
+    end
+    ret copy
+end
+
+# copy a table with a value for one of its names, in the place it has
+# ---
+# all:   the table
+# name:  the name
+# value: its value
+# ret:   the copy
+fun table_with(all: any, name: str, value: any) any do
+    var copy: any = {}
+    for k, v in all or {} do
+        copy[k] = v
+    end
+    copy[name] = value
+    ret copy
+end

@@ -1,0 +1,213 @@
+# picking a color: a field of every hue and how light it is, a slider for how full it is, and
+# its code to write
+
+use draw.look
+use draw.rgb
+use input.key
+use menu.layer
+use menu.menu
+use std.math
+use std.text
+
+# how many rows the field has, from the lightest to the darkest
+var FIELD_ROWS: int = 9
+
+# begin
+# ---
+# on:  the layer
+# ret: its state, { hue, full, light, code, part }: the color by hue, what was written of its
+#      code since it was last picked, and which of field and slider the arrows move
+fun palette_open(on: layer.layer) any do
+    var shade: any = rgb.hue_find(rgb.rgb_read(on.item.value or "") or { r: 255, g: 0, b: 255 })
+    ret { hue: shade.hue, full: shade.full, light: shade.light, code: "", part: "field", is_picked: false }
+end
+
+# the color as it is picked now
+# ---
+# on:  the layer
+# ret: it as #rrggbb, or the item's value while nothing was picked
+fun palette_find(on: layer.layer) str do
+    var state: any = on.state
+    if not state.is_picked do
+        ret on.item.value or "#ff00ff"
+    end
+    ret rgb.rgb_write(rgb.hue_make(state.hue, state.full, state.light))
+end
+
+# pick a color by hue
+# ---
+# on:    the layer
+# hue:   from 0 to 360
+# full:  from 0 to 1
+# light: from 0 to 1
+fun palette_pick(on: layer.layer, hue: num, full: num, light: num) do
+    on.state.hue = (hue + 360) % 360
+    on.state.full = math.clamp(full, 0, 1)
+    on.state.light = math.clamp(light, 0, 1)
+    on.state.code = ""
+    on.state.is_picked = true
+    on.problem = ""
+end
+
+# take in a character of the color's code
+# ---
+# on:   the layer
+# code: the code so far, without #
+fun palette_write(on: layer.layer, code: str) do
+    on.state.code = code
+    var shade: any = rgb.rgb_read("#" + code)
+    if shade != nil do
+        var picked: any = rgb.hue_find(shade)
+        palette_pick(on, picked.hue, picked.full, picked.light)
+    end
+end
+
+# keep the color
+# ---
+# on: the layer
+fun palette_keep(on: layer.layer) do
+    if on.state.code != "" do
+        on.problem = "a color has six digits, as ff00ff"
+        ret
+    end
+    layer.layer_keep(on, palette_find(on))
+end
+
+# take a key
+# ---
+# on:    the layer
+# event: the key event
+# ret:   whether it was used
+fun palette_key_take(on: layer.layer, event: any) bool do
+    var state: any = on.state
+    var name: str = key.key_name(event)
+    if name == "enter" do
+        palette_keep(on)
+        ret true
+    end
+    if name == "tab" do
+        if state.part == "field" do
+            state.part = "full"
+        end
+        or do
+            state.part = "field"
+        end
+        ret true
+    end
+    if name == "backspace" do
+        var code: str = state.code
+        if code == "" do
+            code = palette_find(on)[2..]
+        end
+        palette_write(on, code[..(code.len - 1)])
+        ret true
+    end
+    if event.text != nil and event.text.len == 1 and text.find("0123456789abcdef", text.lower(event.text)) != 0 and state.code.len < 6 do
+        palette_write(on, state.code + text.lower(event.text))
+        ret true
+    end
+    if event.text == "#" do
+        ret true
+    end
+
+    var x: int = 0
+    var y: int = 0
+    if name == "left" do
+        x = -1
+    end
+    or name == "right" do
+        x = 1
+    end
+    or name == "up" do
+        y = 1
+    end
+    or name == "down" do
+        y = -1
+    end
+    or do
+        ret false
+    end
+    if state.part == "full" do
+        palette_pick(on, state.hue, state.full + (x + y) * 0.05, state.light)
+        ret true
+    end
+    palette_pick(on, state.hue + x * 7.5, state.full, state.light + y * 0.05)
+    ret true
+end
+
+# lay it out
+# ---
+# on:      the layer
+# columns: how wide it is
+# room:    the most rows it can have
+# ret:     { rows, x, y }, without a cursor
+fun palette_lay(on: layer.layer, columns: int, room: int) any do
+    var state: any = on.state
+    var shade: str = look.color.inset
+    var wide: int = math.min(look.band_room(columns), 48) as int
+    var rows: []any = []
+
+    # the field goes from light to dark and leaves out plain white and black, which are the
+    # same for every hue
+    var lines: int = math.clamp(room - 7, 3, FIELD_ROWS) as int
+    var column: int = math.clamp(math.round(state.hue / 360 * wide) + 1, 1, wide) as int
+    var line: int = math.clamp(math.round((1 - state.light) * (lines + 1)), 1, lines) as int
+    for y in 1..lines do
+        var row: []any = []
+        for x in 1..wide do
+            var here: str = rgb.rgb_write(rgb.hue_make((x - 1) / wide * 360, state.full, 1 - y / (lines + 1)))
+            var sign: str = " "
+            if x == column and y == line do
+                sign = "◆"
+            end
+            row.push(look.part(sign, rgb.rgb_contrast(here), true, here))
+        end
+        for x, p in row do
+            p.act = fun(_: int) do
+                state.part = "field"
+                palette_pick(on, (x - 1) / wide * 360, state.full, 1 - y / (lines + 1))
+            end
+        end
+        menu.row_add(rows, row, columns, shade)
+    end
+    menu.row_add(rows, "", columns, shade)
+
+    # the slider, from gray to the full color
+    var slider: []any = []
+    var name: any = look.dim("full  ")
+    if state.part == "full" do
+        name = look.part("full  ", look.color.accent, true)
+    end
+    slider.push(name)
+    var long: int = wide - 6
+    var at: int = math.round(state.full * (long - 1)) as int
+    for x in 0..(long - 1) do
+        var here: str = rgb.rgb_write(rgb.hue_make(state.hue, x / (long - 1), state.light))
+        var sign: str = " "
+        if x == at do
+            sign = "◆"
+        end
+        var p: any = look.part(sign, rgb.rgb_contrast(here), true, here)
+        p.act = fun(_: int) do
+            state.part = "full"
+            palette_pick(on, state.hue, x / (long - 1), state.light)
+        end
+        slider.push(p)
+    end
+    menu.row_add(rows, slider, columns, shade)
+    menu.row_add(rows, "", columns, shade)
+
+    # the color as it was, as it would be, and how text looks with it
+    var picked: str = palette_find(on)
+    var code: str = picked
+    if state.code != "" do
+        code = "#" + state.code + text.repeat("_", (6 - state.code.len) as int)
+    end
+    var before: str = on.item.value or look.color.page
+    menu.row_add(rows, [
+        look.part("      ", "", false, before), look.part("      ", "", false, picked), look.part("  " + code, "", true),
+        "   ", look.part(" text on it ", rgb.rgb_contrast(picked), false, picked), " ", look.part(" as text ", picked, false, look.color.page)
+    ], columns, shade)
+    menu.row_add(rows, [look.dim("before now")], columns, shade)
+    ret { rows: rows, x: -1, y: -1 }
+end

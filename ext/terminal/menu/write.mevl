@@ -1,0 +1,137 @@
+# writing a value: a text on one line or on many, a path, a number, or anything as json
+
+use draw.look
+use input.box
+use input.key
+use menu.layer
+use menu.menu
+use menu.value
+use std.math
+
+# whether a kind can have several lines, where enter starts a new one
+# ---
+# kind: the kind
+# ret:  whether it can
+fun write_is_long(kind: str) bool do
+    ret kind == "prose" or kind == "any"
+end
+
+# begin
+# ---
+# on:  the layer
+# ret: its state, { field, top }
+fun write_open(on: layer.layer) any do
+    var field: box.textbox = box.textbox{}
+    field.set(value.value_write(on.item, on.item.value))
+    ret { field: field, top: 0 }
+end
+
+# keep what is written
+# ---
+# on: the layer
+fun write_keep(on: layer.layer) do
+    var field: box.textbox = on.state.field
+    var read: any = nil
+    var failure: err = try do
+        read = value.value_read(on.item, field.said)
+    end
+    if failure != nil do
+        on.problem = failure.message
+        ret
+    end
+    layer.layer_keep(on, read)
+end
+
+# take a key
+# ---
+# on:    the layer
+# event: the key event
+# ret:   whether it was used
+fun write_key_take(on: layer.layer, event: any) bool do
+    var name: str = key.key_name(event)
+    var field: box.textbox = on.state.field
+    if key.key_does(event, "keep") or (name == "enter" and not write_is_long(on.item.kind)) do
+        write_keep(on)
+        ret true
+    end
+
+    # up is more, as on a wheel
+    if on.item.kind == "number" and (name == "up" or name == "down") do
+        var step: int = 1
+        if name == "down" do
+            step = -1
+        end
+        var next: any = nil
+        var failure: err = try do
+            next = value.value_step(on.item, value.value_read(on.item, field.said), step)
+        end
+        if next != nil do
+            field.set("{next}")
+            on.problem = ""
+        end
+        ret true
+    end
+    on.problem = ""
+    ret field.key_take(event)
+end
+
+# say what a value may be
+# ---
+# one: the item
+# ret: the hint, or ""
+fun write_describe(one: any) str do
+    if one.kind != "number" do
+        ret ""
+    end
+    var unit: str = one.unit or ""
+    if one.min != nil and one.max != nil do
+        ret "{one.min} to {one.max} {unit}"
+    end
+    if one.min != nil do
+        ret "{one.min} {unit} or more"
+    end
+    ret unit
+end
+
+# lay it out
+# ---
+# on:      the layer
+# columns: how wide it is
+# room:    the most rows it can have
+# ret:     { rows, x, y }, the cursor's place in them from 0
+fun write_lay(on: layer.layer, columns: int, room: int) any do
+    var shade: str = look.color.inset
+    var wide: int = look.band_room(columns)
+    var field: box.textbox = on.state.field
+    var laid: any = field.lay(wide - 2)
+    var lines: []any = laid.lines
+
+    # a long text gets all the room there is, so there is something to write in
+    var hint: str = write_describe(on.item)
+    var most: int = math.max(room - 2, 1) as int
+    var shown: int = math.min(lines.len, most) as int
+    if write_is_long(on.item.kind) do
+        shown = math.clamp(lines.len + 1, math.min(6, most), most) as int
+    end
+    var top: int = math.clamp(on.state.top, laid.y - shown + 1, laid.y) as int
+    top = math.clamp(top, 0, math.max(lines.len - shown, 0)) as int
+    on.state.top = top
+
+    var rows: []any = []
+    for i in (top + 1)..(top + shown) do
+        var line: str = ""
+        if i <= lines.len do
+            line = lines[i]
+        end
+        menu.row_add(rows, look.row_shade([look.part(" " + line)], wide, look.color.page), columns, shade, fun(x: int) do
+            field.cursor_set_row(field.lay(field.columns), math.min(i, lines.len) as int, math.max(x - 1, 0) as int)
+        end)
+    end
+    if shown < lines.len do
+        hint = "lines {top + 1} to {top + shown} of {lines.len}"
+    end
+    if hint != "" do
+        menu.row_add(rows, [look.dim(hint)], columns, shade)
+    end
+    ret { rows: rows, x: laid.x + look.margin.len + 1, y: laid.y - top }
+end

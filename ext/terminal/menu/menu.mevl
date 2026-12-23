@@ -1,0 +1,585 @@
+# a menu: items below each other, one of them marked
+#
+# every list a person can act on is one, a page of the panel as well as what a table has in it.
+# an item is a value as value.mevl has it, or one of
+#
+#     title    what the items below it are about: label, about
+#     fact     something to know: label, value
+#     action   something to do: label, about, act, and confirm, asked before it is done
+#     view     a text to read, opened on its own: label, about, value
+#     menu     more items, opened on their own: label, about, value, items
+#
+# besides { id, label, about, value } an item can have note, more about its value, is_changed
+# when somebody chose it, apply(wanted) and reset() to change it, and offer, the setting whose
+# choice role knows its values.
+
+use draw.look
+use draw.plain
+use draw.rgb
+use input.key
+use menu.layer
+use menu.value
+use slab.terminal
+use std.math
+use std.text
+
+# how wide the names on the left of a table are
+var LABEL_COLUMNS: int = 12
+
+# the items and where somebody is in them
+# ---
+# items:        the items
+# marked:       the item that is marked, 0 for none
+# problem:      why the last change of that one was refused
+# asked:        an action that has to be confirmed was chosen
+# filter:       what the items are searched for
+# top:          the first row that is shown
+# top_last:     how far that can go
+# is_following: whether the marked item stays in sight
+def menu as {
+    items:        []any
+    marked:       int
+    problem:      str
+    asked:        bool
+    filter:       str
+    top:          int = 1
+    top_last:     int = 1
+    is_following: bool = true
+}
+
+# make a menu with its first item marked
+# ---
+# items: the items
+# ret:   the menu
+fun menu_make(items: []any) menu do
+    var made: menu = menu{ items: items }
+    made.move(1)
+    ret made
+end
+
+# whether an item can be marked and acted on
+# ---
+# one: the item
+# ret: whether it can, which titles and facts cannot
+fun item_is_active(one: any) bool do
+    ret one.kind != "title" and one.kind != "fact"
+end
+
+# put other items in, and keep the mark on the one it was on
+# ---
+# items: the items
+fun menu.set(items: []any) do
+    var id: any = nil
+    if this.marked > 0 do
+        id = this.items[this.marked].id
+    end
+    this.items = items
+    for i, one in items do
+        if id != nil and one.id == id do
+            this.marked = i
+            ret
+        end
+    end
+    this.marked = math.min(this.marked, items.len) as int
+    if this.marked == 0 or not item_is_active(items[this.marked]) do
+        this.marked = 0
+        this.move(1)
+    end
+end
+
+# find the marked item
+# ---
+# ret: the item, or nil
+fun menu.find() any do
+    if this.marked == 0 do
+        ret nil
+    end
+    ret this.items[this.marked]
+end
+
+# whether an item is shown, which one that does not match the search is not
+# ---
+# at:  its place in the items
+# ret: whether it is
+fun menu.shows(at: int) bool do
+    if this.filter == "" do
+        ret true
+    end
+    var one: any = this.items[at]
+
+    # a title stays when something below it does
+    if one.kind == "title" do
+        for i in (at + 1)..this.items.len do
+            if this.items[i].kind == "title" do
+                ret false
+            end
+            if this.shows(i) do
+                ret true
+            end
+        end
+        ret false
+    end
+    ret text.find(text.lower("{one.group or ""} {one.label or ""} {one.about or one.value or ""}"), text.lower(this.filter)) != 0
+end
+
+# mark another item, or scroll when there is none further on
+# ---
+# step: 1 for the next one, -1 for the one before
+fun menu.move(step: int) do
+    this.problem = ""
+    this.asked = false
+    var at: int = this.marked + step
+    for at >= 1 and at <= this.items.len do
+        if item_is_active(this.items[at]) and this.shows(at) do
+            this.marked = at
+            this.is_following = true
+            ret
+        end
+        at = at + step
+    end
+    this.scroll(step)
+end
+
+# search the items, and mark the one that is meant most likely: the one of that name, or else the
+# first whose name starts with what is sought, or has it in there, or else the first that is shown
+# ---
+# sought: what for, "" for all of them
+fun menu.search(sought: str) do
+    this.filter = sought
+    this.marked = 0
+    this.top = 1
+    this.move(1)
+    if sought == "" do
+        ret
+    end
+
+    var best: int = 0
+    for i, one in this.items do
+        var at: int = text.find(text.lower(one.label or ""), text.lower(sought)) * 2
+        if at == 2 and (one.label as str).len == sought.len do
+            at = 1
+        end
+        if item_is_active(one) and at != 0 and (best == 0 or at < best) do
+            best = at
+            this.marked = i
+        end
+    end
+end
+
+# scroll the items
+# ---
+# rows: by how much, negative for up
+fun menu.scroll(rows: int) do
+    this.is_following = false
+    this.top = math.clamp(this.top + rows, 1, this.top_last) as int
+end
+
+# do something with the marked item, and note why it was refused
+# ---
+# act: what to do
+# ret: whether it was done
+fun menu.attempt(act: fun()) bool do
+    this.problem = ""
+    this.asked = false
+    var failure: err = try do
+        act()
+    end
+    if failure != nil do
+        this.problem = failure.message
+        ret false
+    end
+    ret true
+end
+
+# give the marked item a value
+# ---
+# wanted: the value
+fun menu.apply(wanted: any) do
+    var one: any = this.find()
+    if one.apply == nil do
+        this.problem = "it cannot be changed"
+        ret
+    end
+    this.attempt(fun() do
+        one.apply(wanted)
+    end)
+end
+
+# change the marked item to the value before or after the one it has
+# ---
+# step: 1 for the next one, -1 for the one before
+fun menu.step(step: int) do
+    var one: any = this.find()
+    if one == nil or not value.value_exists(one) do
+        ret
+    end
+    var next: any = value.value_step(one, one.value, step)
+    if next != nil do
+        this.apply(next)
+    end
+end
+
+# act on the marked item: turn a switch, do an action, or open anything else
+fun menu.enter() do
+    var one: any = this.find()
+    if one == nil do
+        ret
+    end
+    this.is_following = true
+    if one.kind == "switch" do
+        this.step(1)
+        ret
+    end
+    if one.kind != "action" do
+        this.problem = ""
+        layer.layer_open(one)
+        ret
+    end
+
+    if one.confirm != nil and not this.asked do
+        this.asked = true
+        ret
+    end
+    this.attempt(one.act)
+end
+
+# put the marked item back, or take it out of the list it is in
+fun menu.restore() do
+    var one: any = this.find()
+    if one != nil and one.reset != nil do
+        this.attempt(one.reset)
+    end
+end
+
+# take a key
+# ---
+# event:       the key event
+# is_searched: whether letters search the items
+# ret:         whether the key was used
+fun menu.key_take(event: any, is_searched: bool) bool do
+    var name: str = key.key_name(event)
+    if name == "up" do
+        this.move(-1)
+    end
+    or name == "down" do
+        this.move(1)
+    end
+    or name == "left" do
+        this.step(-1)
+    end
+    or name == "right" do
+        this.step(1)
+    end
+    or name == "enter" do
+        this.enter()
+    end
+    or key.key_does(event, "reset") do
+        this.restore()
+    end
+    or key.key_does(event, "back") do
+        this.scroll(-10)
+    end
+    or key.key_does(event, "forward") do
+        this.scroll(10)
+    end
+    or not is_searched do
+        ret false
+    end
+    or name == "backspace" and this.filter != "" do
+        this.search(this.filter[..(this.filter.len - plain.character_last(this.filter))])
+    end
+    or name == "escape" and this.filter != "" do
+        this.search("")
+    end
+    or event.text != nil and not event.ctrl and not event.alt and (event.text != " " or this.filter != "") do
+        this.search(this.filter + event.text)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# take a click on an item: the first marks it, and one on the marked item acts on it
+# ---
+# at: its place in the items
+fun menu.click(at: int) do
+    if this.marked == at do
+        this.enter()
+        ret
+    end
+    this.problem = ""
+    this.asked = false
+    this.marked = at
+end
+
+# add a row
+# ---
+# rows:    receives the row
+# row:     its parts, from the margin on
+# columns: how wide the menu is
+# shade:   its shade
+# act:     what a click on it calls, or nil
+fun row_add(rows: []any, row: any, columns: int, shade: str, act: any = nil) do
+    rows.push(look.row_act(look.row_shade(look.row_join([look.margin], row), columns, shade), act))
+end
+
+# add a text that matters less, on as many rows as it takes
+# ---
+# rows:    receives the rows
+# said:    the text
+# columns: how wide the menu is
+# shade:   its shade
+# act:     what a click on it calls, or nil
+# fg:      its color, "" for that of what matters less
+fun text_add(rows: []any, said: str, columns: int, shade: str, act: any = nil, fg: str = "") do
+    if fg == "" do
+        fg = look.color.muted
+    end
+    for line in terminal.wrap(said, look.band_room(columns)) do
+        row_add(rows, [look.part(line, fg)], columns, shade, act)
+    end
+end
+
+# lay out a title, with what it is about beside it, or below when that is too long
+# ---
+# rows:    receives the rows
+# one:     the item
+# columns: how wide the menu is
+# shade:   its shade
+fun title_lay(rows: []any, one: any, columns: int, shade: str) do
+    var about: str = one.about or ""
+    if rows.len > 0 do
+        row_add(rows, "", columns, shade)
+    end
+    if terminal.width(one.label) + terminal.width(about) + 2 <= look.band_room(columns) do
+        row_add(rows, [look.part(one.label, "", true), look.dim("  " + about)], columns, shade)
+        ret
+    end
+    row_add(rows, [look.part(one.label, "", true)], columns, shade)
+    text_add(rows, about, columns, shade)
+end
+
+# lay out a name with a text beside it
+# ---
+# rows:    receives the rows
+# label:   the name, or ""
+# said:    the text
+# columns: how wide the menu is
+# shade:   its shade
+fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str) do
+    var wide: int = 0
+    if label != "" do
+        wide = math.max(terminal.width(label) + 2, LABEL_COLUMNS) as int
+        label = label + text.repeat(" ", wide - terminal.width(label))
+    end
+    for i, line in terminal.wrap(said, math.max(look.band_room(columns) - wide, 8) as int) do
+        if i > 1 do
+            label = text.repeat(" ", wide)
+        end
+        row_add(rows, [look.part(label), look.dim(line)], columns, shade)
+    end
+end
+
+# lay out an item's value for the right end of its row
+# ---
+# one:       the item
+# columns:   how wide it may be
+# is_marked: whether the item is, and so has something to click on
+# ret:       the parts
+fun menu.value_lay(one: any, columns: int, is_marked: bool) []any do
+    if one.kind == "action" do
+        ret []
+    end
+    var said: str = ""
+    if value.value_exists(one) and not one.is_entry do
+        said = value.value_describe(one, one.value)
+    end
+    or one.kind == "menu" and one.value != nil do
+        said = "{one.value}"
+    end
+
+    # what somebody chose stands out from what came with slab
+    var fg: str = look.color.muted
+    if one.is_changed do
+        fg = look.color.accent
+    end
+    if one.fg != nil do
+        fg = look.color[one.fg]
+    end
+    if one.kind == "view" or one.kind == "menu" do
+        ret [look.part(plain.line_cut(said, columns - 2), fg), look.dim(" ›")]
+    end
+    if one.kind == "color" and one.value != nil do
+        ret [look.part("    ", "", false, one.value), look.part("  " + plain.line_cut(said, columns - 6), fg)]
+    end
+
+    var shown: any = look.part(plain.line_cut(said, columns - 4), fg)
+    if not is_marked or one.apply == nil or (one.kind != "number" and one.kind != "switch" and one.kind != "choice") do
+        ret [shown]
+    end
+    var before: any = look.part("‹ ", "", true)
+    before.act = fun(_: int) do
+        this.step(-1)
+    end
+    var after: any = look.part(" ›", "", true)
+    after.act = fun(_: int) do
+        this.step(1)
+    end
+    ret [before, shown, after]
+end
+
+# lay out the choices of the marked item beside each other
+# ---
+# one:     the item
+# columns: how much room there is
+# ret:     the row, or nil when they do not fit
+fun menu.choices_lay(one: any, columns: int) any do
+    var row: []any = []
+    for choice in one.choices as []any do
+        var chip: any = look.part(" {choice} ", "", false, look.color.panel)
+        if choice == one.value do
+            chip = look.chip("{choice}", look.color.accent)
+        end
+        chip.act = fun(_: int) do
+            this.apply(choice)
+        end
+        row.push(chip)
+        row.push(" ")
+    end
+    if look.row_width(row) - 1 > columns do
+        ret nil
+    end
+    ret row
+end
+
+# lay out an item
+# ---
+# rows:    receives the rows
+# at:      its place in the items
+# columns: how wide the menu is
+# shade:   its shade
+fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
+    var one: any = this.items[at]
+    if one.kind == "title" do
+        title_lay(rows, one, columns, shade)
+        ret
+    end
+    if one.kind == "fact" do
+        pair_lay(rows, one.label or "", "{one.value}", columns, shade)
+        ret
+    end
+
+    var room: int = look.band_room(columns)
+    var is_marked: bool = at == this.marked
+    if is_marked and shade == look.color.inset do
+        shade = look.color.person
+    end
+    or is_marked do
+        shade = look.color.inset
+    end
+    var act: fun(int) = fun(_: int) do
+        this.click(at)
+    end
+
+    # an action says what it does right away, as it has no value to show
+    if one.kind == "action" and not is_marked and (one.about or "") != "" do
+        var name: str = one.label + text.repeat(" ", math.max(LABEL_COLUMNS - terminal.width(one.label), 2) as int)
+        row_add(rows, [look.part(name), look.dim(plain.line_cut(one.about, room - terminal.width(name)))], columns, shade, act)
+        ret
+    end
+
+    # values keep to the right, so a long one does not look like the text beside a title
+    var label: str = plain.line_cut(one.label, room)
+    var left: int = math.max(room - math.max(terminal.width(label) + 3, LABEL_COLUMNS), 6) as int
+    row_add(rows, look.row_split([look.part(label, "", is_marked)], this.value_lay(one, left, is_marked), room), columns, shade, act)
+    if not is_marked do
+        ret
+    end
+
+    if one.kind == "choice" and one.apply != nil do
+        var choices: any = this.choices_lay(one, room)
+        if choices != nil do
+            row_add(rows, choices, columns, shade, act)
+        end
+    end
+    if (one.about or "") != "" do
+        text_add(rows, one.about, columns, shade, act)
+    end
+    if (one.note or "") != "" do
+        text_add(rows, one.note, columns, shade, act)
+    end
+    if this.asked do
+        text_add(rows, one.confirm + " enter does it", columns, shade, act, look.color.warn)
+    end
+    if this.problem != "" do
+        text_add(rows, this.problem, columns, shade, nil, look.color.bad)
+    end
+end
+
+# lay the menu out
+# ---
+# columns: how wide it is
+# room:    the most rows it can have
+# shade:   its shade
+# ret:     the rows
+fun menu.lay(columns: int, room: int, shade: str) []any do
+    var rows: []any = []
+    if this.filter != "" do
+        row_add(rows, [look.dim("search  "), look.part(this.filter, look.color.accent)], columns, shade)
+        row_add(rows, "", columns, shade)
+        room = math.max(room - rows.len, 1) as int
+    end
+
+    var body: []any = []
+    var from: int = 1
+    var to: int = 1
+    for i in 1..this.items.len do
+        if this.shows(i) do
+            var before: int = body.len
+            this.item_lay(body, i, columns, shade)
+            if i == this.marked do
+                from = before + 1
+                to = body.len
+            end
+        end
+    end
+    if body.len == 0 do
+        var said: str = "nothing here"
+        if this.filter != "" do
+            said = "nothing matches"
+        end
+        row_add(body, [look.dim(said)], columns, shade)
+    end
+
+    this.top_last = math.max(body.len - room + 1, 1) as int
+    if this.is_following do
+        this.top = math.max(this.top, to - room + 1) as int
+        this.top = math.min(this.top, from) as int
+        # a title right above the first item comes along
+        if from <= 3 and to <= room do
+            this.top = 1
+        end
+    end
+    this.top = math.clamp(this.top, 1, this.top_last) as int
+    for row in body[this.top..(this.top + room - 1)] do
+        rows.push(row)
+    end
+    ret rows
+end
+
+# say in which direction there is more to see
+# ---
+# ret: the hint, "" when all of it is in sight
+fun menu.more_describe() str do
+    if this.top_last == 1 do
+        ret ""
+    end
+    if this.top == this.top_last do
+        ret "↑ more"
+    end
+    if this.top == 1 do
+        ret "↓ more"
+    end
+    ret "↑↓ more"
+end

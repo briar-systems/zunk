@@ -1,0 +1,177 @@
+# picking one of several values: a choice, a switch, or a text somebody knows good values for
+#
+# what is written searches the values. where others are allowed too, it can be taken as it is.
+
+use draw.look
+use draw.plain
+use input.box
+use input.key
+use menu.layer
+use menu.menu
+use slab.terminal
+use std.math
+use std.text
+
+# from how many values on there is a field to search them
+var SEARCHED_FROM: int = 8
+
+# begin
+# ---
+# on:  the layer
+# ret: its state, { field, marked }
+fun option_open(on: layer.layer) any do
+    ret { field: box.textbox{}, marked: 0 }
+end
+
+# whether a value that nobody offered can be written
+# ---
+# one: the item
+# ret: whether it can
+fun option_is_free(one: any) bool do
+    ret one.kind != "choice" and one.kind != "switch"
+end
+
+# list what can be picked now
+# ---
+# on:  the layer
+# ret: the options, each { value, label }
+fun option_list(on: layer.layer) []any do
+    var one: any = on.item
+    var all: []any = one.choices or one.offered or []
+    if one.kind == "switch" do
+        all = [true, false]
+    end
+
+    var sought: str = on.state.field.said
+    var found: []any = []
+    var is_exact: bool = false
+    for value in all do
+        var label: str = "{value}"
+        if one.kind == "switch" and value do
+            label = "on"
+        end
+        or one.kind == "switch" do
+            label = "off"
+        end
+        if sought == "" or text.find(text.lower(label), text.lower(sought)) != 0 do
+            found.push({ value: value, label: label })
+        end
+        is_exact = is_exact or label == sought
+    end
+    if option_is_free(one) and sought != "" and not is_exact do
+        found.push({ value: sought, label: "use “{sought}”" })
+    end
+    ret found
+end
+
+# find the marked option, which is the value of now until another one is marked
+# ---
+# on:    the layer
+# found: the options
+# ret:   its place, 0 when there is none
+fun option_find(on: layer.layer, found: []any) int do
+    if on.state.marked > 0 do
+        ret math.min(on.state.marked, found.len) as int
+    end
+    for i, option in found do
+        if option.value == on.item.value do
+            ret i
+        end
+    end
+    ret math.min(1, found.len) as int
+end
+
+# take a key
+# ---
+# on:    the layer
+# event: the key event
+# ret:   whether it was used
+fun option_key_take(on: layer.layer, event: any) bool do
+    var name: str = key.key_name(event)
+    var found: []any = option_list(on)
+    var at: int = option_find(on, found)
+    if name == "enter" do
+        if at > 0 do
+            layer.layer_keep(on, found[at].value)
+        end
+        ret true
+    end
+    if (name == "up" or name == "down") and found.len > 0 do
+        var step: int = 1
+        if name == "up" do
+            step = -1
+        end
+        on.state.marked = math.clamp(at + step, 1, found.len)
+        ret true
+    end
+
+    var field: box.textbox = on.state.field
+    var before: str = field.said
+    var is_used: bool = field.key_take(event)
+    if field.said != before do
+        on.state.marked = math.min(1, option_list(on).len)
+        on.problem = ""
+    end
+    ret is_used
+end
+
+# lay it out
+# ---
+# on:      the layer
+# columns: how wide it is
+# room:    the most rows it can have
+# ret:     { rows, x, y }, the cursor's place in them from 0, x being -1 for none
+fun option_lay(on: layer.layer, columns: int, room: int) any do
+    var one: any = on.item
+    var shade: str = look.color.inset
+    var wide: int = look.band_room(columns)
+    var field: box.textbox = on.state.field
+    var laid: any = { rows: [], x: -1, y: -1 }
+    var rows: []any = laid.rows
+    var known: []any = one.choices or one.offered or []
+    if option_is_free(one) or known.len >= SEARCHED_FROM or field.said != "" do
+        var written: any = field.lay(wide - 2)
+        var shown: any = look.part(" " + (written.lines as []any)[(written.y as int) + 1])
+        if field.said == "" do
+            shown = look.dim(" type to search")
+            if option_is_free(one) do
+                shown = look.dim(" type to search, or write your own")
+            end
+        end
+        menu.row_add(rows, look.row_shade([shown], wide, look.color.page), columns, shade)
+        menu.row_add(rows, "", columns, shade)
+        laid.x = (written.x as int) + look.margin.len + 1
+        laid.y = 0
+    end
+
+    if one.offer != nil and one.offered == nil do
+        menu.row_add(rows, [look.dim(" asking what there is")], columns, shade)
+    end
+    if (one.offered_why or "") != "" do
+        menu.text_add(rows, one.offered_why, columns, shade, nil, look.color.warn)
+    end
+
+    # keep the marked one in sight
+    var found: []any = option_list(on)
+    var at: int = option_find(on, found)
+    var most: int = math.max(room - rows.len - 1, 1) as int
+    var first: int = math.clamp(at - most // 2, 1, math.max(found.len - most + 1, 1)) as int
+    for i in first..(math.min(first + most - 1, found.len) as int) do
+        var option: any = found[i]
+        var sign: str = "  "
+        if option.value == one.value do
+            sign = "• "
+        end
+        var row: []any = [look.part(" " + sign + plain.line_cut(option.label, wide - 4))]
+        if i == at do
+            row = look.row_shade([look.part(row[1].text, look.color.page, true)], wide, look.color.accent)
+        end
+        menu.row_add(rows, row, columns, shade, fun(_: int) do
+            layer.layer_keep(on, option.value)
+        end)
+    end
+    if found.len > most do
+        menu.row_add(rows, [look.dim("   {found.len} in all")], columns, shade)
+    end
+    ret laid
+end
