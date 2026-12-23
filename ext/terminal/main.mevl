@@ -5,6 +5,7 @@
 
 use editor
 use look
+use plain
 use question
 use slab.journal
 use slab.role
@@ -18,6 +19,9 @@ use transcript
 
 # how many lines of the draft are shown at once
 var DRAFT_LINES: int = 8
+
+# how many queued messages are shown at once
+var QUEUED_SHOWN: int = 3
 
 # how many commands are offered at once
 var COMMANDS_OFFERED: int = 6
@@ -37,8 +41,11 @@ var turn_is_running: bool = false
 var turn_started: num = 0
 var turn_is_stopping: bool = false
 
-# a message to send once the turn has ended, or ""
-var message_queued: str = ""
+# ctrl+d was pressed while a turn runs, and leaves when it is pressed again
+var quit_is_asked: bool = false
+
+# messages to send once the turn has ended
+var messages_queued: []str = []
 
 # the model that answered last, and how many tokens it was shown
 var model_name: str = ""
@@ -88,7 +95,8 @@ fun help_show() do
     var help: str = "enter         send, or answer a question\n"
     help = help + "alt+enter     new line\n"
     help = help + "esc           stop the turn\n"
-    help = help + "up, down      move, and from the first and last line go through sent messages\n"
+    help = help + "tab           go between a question and what you write, or finish a command\n"
+    help = help + "up, down      move, and from the first and last row go through sent messages\n"
     help = help + "ctrl+left     go back a word, ctrl+right forward\n"
     help = help + "page up       scroll back, page down forward\n"
     help = help + "ctrl+o        show long output in full, or cut it again\n"
@@ -99,7 +107,7 @@ fun help_show() do
     transcript.block_add("note", help)
 end
 
-# leave, with the last answer and the way back left on the terminal
+# leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
     var farewell: str = ""
     if transcript.blocks.len > 0 do
@@ -108,6 +116,9 @@ fun screen_quit() do
         if answer != "" do
             farewell = answer + "\n\n" + farewell
         end
+    end
+    if messages_queued.len > 0 do
+        farewell = farewell + "\nnot sent: " + text.join(messages_queued, "\n")
     end
     session.quit(farewell)
 end
@@ -137,8 +148,9 @@ end
 fun turn_finish(is_done: bool) do
     turn_is_running = false
     question.question_close()
-    var message: str = message_queued
-    message_queued = ""
+    quit_is_asked = false
+    var message: str = text.join(messages_queued, "\n")
+    messages_queued = []
     if message == "" do
         ret
     end
@@ -209,10 +221,7 @@ fun draft_send() do
         turn_send(message)
         ret
     end
-    if message_queued != "" do
-        message = message_queued + "\n" + message
-    end
-    message_queued = message
+    messages_queued.push(message)
 end
 
 # scroll the question when it is too long to show, or else the conversation
@@ -225,6 +234,7 @@ fun screen_scroll(rows: int) do
     if scroll_back == 0 do
         scroll_unseen = 0
     end
+    # what is above the first row is taken back when the conversation is laid out
     scroll_back = math.max(scroll_back - rows, 0) as int
 end
 
@@ -241,17 +251,29 @@ fun key_take_interrupt() do
     end
 end
 
+# do what ctrl+d does: leave, but ask for it twice while a turn runs, since leaving ends it
+fun key_take_quit() do
+    if turn_is_running and not quit_is_asked do
+        quit_is_asked = true
+        ret
+    end
+    screen_quit()
+end
+
 # take a key that works whatever is on the screen
 # ---
 # key: the key event
 # ret: whether it was one
 fun key_take_global(key: any) bool do
     var name: str = key.key
+    if key.ctrl and name == "d" and editor.draft == "" do
+        key_take_quit()
+        ret true
+    end
+    quit_is_asked = false
+
     if key.ctrl and name == "c" do
         key_take_interrupt()
-    end
-    or key.ctrl and name == "d" and editor.draft == "" do
-        screen_quit()
     end
     or key.ctrl and name == "o" do
         transcript.block_toggle_expanded()
@@ -279,10 +301,10 @@ fun key_take(key: any) do
         ret
     end
 
-    # a question takes the arrows and enter, and every other key still goes to the draft
+    # while the question has the keyboard, the draft gets what the question does not use
     if question.asked != nil do
         var id: any = question.asked.id
-        var choice: str = question.question_take_key(key.key)
+        var choice: str = question.question_take_key(key)
         if choice != nil do
             if choice != "" do
                 question.question_close()
@@ -318,6 +340,7 @@ fun event_take(event: any) do
         key_take(event)
     end
     or event.kind == "paste" do
+        question.is_focused = false
         editor.draft_insert(text.replace(text.replace(event.text, "\r\n", "\n"), "\r", "\n"))
     end
     or event.kind == "wheel" and event.up do
@@ -386,20 +409,9 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
-    question.question_open(q)
+    question.question_open(q, editor.draft == "")
     screen_draw()
     ret nil
-end
-
-# a line across the screen
-# ---
-# label: a text in it, or ""
-# ret:   the row
-fun rule_lay(label: str = "") any do
-    if label == "" do
-        ret [look.dim(text.repeat("─", screen_width))]
-    end
-    ret [look.dim("── {label} " + text.repeat("─", math.max(screen_width - terminal.width(label) - 4, 0) as int))]
 end
 
 # write a time
@@ -431,104 +443,157 @@ fun turn_describe() str do
     ret "thinking"
 end
 
-# lay out the status row: what goes on at the left, the model at the right
+# say what goes on
 # ---
-# ret: the row
-fun status_lay() any do
-    var row: []any = []
+# ret: the parts
+fun state_describe() []any do
+    if quit_is_asked do
+        ret [look.part("ctrl+d again ends the turn and leaves", look.color.warn)]
+    end
+    if question.asked != nil and question.is_focused do
+        ret [look.part("waiting for you", look.color.warn), look.dim("  ↑↓ enter, tab writes")]
+    end
     if question.asked != nil do
-        row = [look.part("  waiting for you", look.COLOR_WARN), look.dim("  up and down choose, enter answers, esc stops")]
+        ret [look.part("waiting for you", look.color.warn), look.dim("  tab answers")]
     end
-    or scroll_back > 0 and scroll_unseen > 0 do
-        row = [look.part("  {scroll_unseen} new rows below", look.COLOR_ACCENT), look.dim("  page down")]
+    if turn_is_running do
+        ret [look.part(turn_describe(), look.color.accent), look.dim("  {duration_write(time.now() - turn_started)}  esc stops")]
     end
-    or scroll_back > 0 do
-        row = [look.dim("  scrolled back, page down returns")]
-    end
-    or turn_is_running do
-        row = [look.part("  " + turn_describe(), look.COLOR_ACCENT), look.dim("  {duration_write(time.now() - turn_started)}  esc stops")]
-    end
-    or do
-        row = [look.dim("  /help")]
-    end
-
-    var right: str = model_name
-    if model_tokens != nil do
-        right = "{model_name}  {model_tokens / 1000:.1}k tokens"
-    end
-    var used: int = 0
-    for p in row do
-        used = used + terminal.width(p.text)
-    end
-    var gap: int = screen_width - used - terminal.width(right) - 2
-    if gap >= 2 do
-        row.push(text.repeat(" ", gap))
-        row.push(look.dim(right))
-    end
-    ret row
+    ret []
 end
 
-# lay out the draft between its rules, which say how much of it is out of sight
+# lay out the row at the bottom: what goes on, and how far the conversation is scrolled
 # ---
-# rows: receives the rows
-# ret:  { x, y }, the cursor's place in the rows from 0
-fun draft_lay(rows: []any) any do
-    var laid: any = editor.draft_lay(screen_width - 2)
+# columns: how wide it is
+# ret:     the row
+fun status_lay(columns: int) any do
+    var left: []any = [look.MARGIN]
+    for p in state_describe() do
+        left.push(p)
+    end
+
+    var right: []any = [look.dim("/help")]
+    if scroll_back > 0 and scroll_unseen > 0 do
+        right = [look.part("{scroll_unseen} new rows below", look.color.accent)]
+    end
+    or scroll_back > 0 do
+        right = [look.dim("scrolled back")]
+    end
+    ret look.row_split(left, right, columns)
+end
+
+# name the project
+# ---
+# ret: the last part of its folder's path
+fun folder_name() str do
+    var parts: []str = text.split(text.replace(session.folder(), "\\", "/"), "/")
+    ret parts[parts.len]
+end
+
+# lay out the draft on its panel, with the model below it
+# ---
+# rows:      receives the rows
+# columns:   how wide the panel is
+# most:      how many lines of the draft there is room for
+# is_padded: whether there is room for free rows too
+# ret:       { x, y }, the cursor's place in the rows from 0
+fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
+    var room: int = look.panel_room(columns)
+    var laid: any = editor.draft_lay(room)
     var lines: []any = laid.lines as []any
     var y: int = laid.y as int
-    var above: int = math.max(y - DRAFT_LINES + 1, 0) as int
-    var last: int = math.min(above + DRAFT_LINES, lines.len) as int
+    var above: int = math.max(y - most + 1, 0) as int
+    var last: int = math.min(above + most, lines.len) as int
 
-    var label: str = ""
-    if above > 0 do
-        label = "{above} more lines above"
-    end
-    rows.push(rule_lay(label))
-
-    var place: any = { x: (laid.x as int) + 2, y: rows.len + y - above }
+    var place: any = { x: (laid.x as int) + look.MARGIN.len, y: rows.len + y - above }
+    var inner: []any = []
     for i in (above + 1)..last do
-        var mark: str = "  "
-        if i == 1 do
-            mark = "> "
-        end
-        rows.push([look.part(mark, look.COLOR_ACCENT, true), lines[i]])
+        inner.push(lines[i])
+    end
+    if editor.draft == "" do
+        inner = [[look.dim(plain.line_cut("ask for something, or / for commands", room))]]
+    end
+    if is_padded do
+        place.y = place.y + 1
+        inner.push("")
     end
 
-    label = ""
-    if last < lines.len do
-        label = "{lines.len - last} more lines below"
+    # the model and the folder, or how much of the draft is out of sight
+    var model: str = model_name
+    if model_tokens != nil do
+        model = "{model_name}  {model_tokens / 1000:.1}k tokens"
     end
-    rows.push(rule_lay(label))
+    var is_cut: bool = last - above < lines.len
+    var right: any = look.dim(folder_name())
+    if is_cut do
+        right = look.part("lines {above + 1}-{last} of {lines.len}", look.color.accent)
+    end
+    if is_padded or is_cut do
+        var left: str = plain.line_cut(model, math.max(room - look.row_width([right]) - 2, 4) as int)
+        inner.push(look.row_split([look.dim(left)], [right], room))
+    end
+    look.panel_lay(rows, inner, columns, look.color.inset, look.color.accent, is_padded)
     ret place
 end
 
-# lay out what is above the draft: a question, a queued message, commands to choose from
+# lay out what waits above the draft: queued messages, and commands to choose from
 # ---
-# rows: receives the rows
-fun notice_lay(rows: []any) do
-    if question.asked != nil do
-        rows.push(rule_lay())
-        for row in question.question_lay(screen_width, screen_height // 2) do
-            rows.push(row)
+# rows:    receives the rows
+# columns: how wide a row may be
+fun notice_lay(rows: []any, columns: int) do
+    for i, message in messages_queued do
+        if i <= QUEUED_SHOWN do
+            rows.push([look.part(look.MARGIN + "next  ", look.color.accent), look.dim(plain.line_cut(text.replace(message, "\n", " "), columns - 10))])
         end
     end
-    if message_queued != "" do
-        rows.push([look.dim("  next: " + terminal.wrap(message_queued, math.max(screen_width - 12, 1) as int)[1])])
+    if messages_queued.len > QUEUED_SHOWN do
+        rows.push([look.dim(look.MARGIN + "and {messages_queued.len - QUEUED_SHOWN} more")])
     end
+    if messages_queued.len > 0 do
+        rows.push("")
+    end
+
+    # the first command is the one tab takes
+    var offered: []any = []
     for i, command in command_offer() do
         if i <= COMMANDS_OFFERED do
-            rows.push([look.part("  /{command.name:<12}", look.COLOR_ACCENT), look.dim(" {command.about}")])
+            var fg: str = ""
+            if i == 1 do
+                fg = look.color.accent
+            end
+            offered.push([look.part("/{command.name:<12}", fg), look.dim(" " + plain.line_cut(command.about, look.panel_room(columns) - 14))])
         end
     end
+    if offered.len > 0 do
+        look.panel_lay(rows, offered, columns, look.color.panel, "", false)
+    end
+end
+
+# lay out what a session starts with, in the middle of the screen
+# ---
+# columns: how wide a row may be
+# room:    how many rows there are for it
+# ret:     the rows
+fun welcome_lay(columns: int, room: int) []any do
+    var rows: []any = []
+    for _ in 1..(math.max((room - 3) // 2, 0) as int) do
+        rows.push("")
+    end
+    var folder: str = plain.line_cut(session.folder(), columns)
+    rows.push([text.repeat(" ", (columns - 4) // 2), look.part("slab", look.color.accent, true)])
+    rows.push("")
+    rows.push([text.repeat(" ", (columns - terminal.width(folder)) // 2), look.dim(folder)])
+    ret rows
 end
 
 # lay out the part of the conversation that is in sight
 # ---
-# room: how many rows there are for it
-# ret:  the rows, always as many as there is room for
-fun conversation_lay(room: int) []any do
+# columns: how wide a row may be
+# room:    how many rows there are for it
+# ret:     the rows, always as many as there is room for
+fun conversation_lay(columns: int, room: int) []any do
     # what is read stays in place while rows are added below it
-    var count: int = transcript.row_count(screen_width)
+    var count: int = transcript.row_count(columns)
     if scroll_back > 0 and count > scroll_rows do
         scroll_back = scroll_back + count - scroll_rows
         scroll_unseen = scroll_unseen + count - scroll_rows
@@ -537,9 +602,12 @@ fun conversation_lay(room: int) []any do
     scroll_back = math.min(scroll_back, math.max(count - room, 0)) as int
     scroll_unseen = math.min(scroll_unseen, scroll_back) as int
 
-    var rows: []any = transcript.row_slice(count - scroll_back - room + 1, count - scroll_back)
-    if count == 0 do
-        rows = ["", [look.part("  slab", look.COLOR_ACCENT, true)], [look.dim("  " + session.folder())]]
+    var rows: []any = []
+    if transcript.blocks.len == 0 do
+        rows = welcome_lay(columns, room)
+    end
+    or do
+        rows = transcript.row_slice(count - scroll_back - room + 1, count - scroll_back)
     end
 
     # the draft is at the bottom from the start, so it never moves
@@ -549,24 +617,89 @@ fun conversation_lay(room: int) []any do
     ret rows
 end
 
+# show rows with the page around them
+# ---
+# rows:   the rows
+# gutter: how many columns stay free at the left
+# x:      the cursor's column in the rows, or -1 to hide it
+# y:      the cursor's row
+fun screen_show(rows: []any, gutter: int, x: int = -1, y: int = -1) do
+    var shown: []any = []
+    for row in rows do
+        var parts: []any = [text.repeat(" ", gutter)]
+        if row is str do
+            parts.push(row)
+        end
+        or do
+            for p in row as []any do
+                parts.push(p)
+            end
+        end
+        shown.push(parts)
+    end
+    if x >= 0 do
+        x = x + gutter
+    end
+    terminal.draw(shown, x, y, { fg: look.color.text, bg: look.color.page })
+end
+
 # draw the whole screen
 fun screen_draw() do
-    if screen_width < 10 or screen_height < 8 do
-        terminal.draw(["slab needs", "more room"])
+    if screen_width < 20 or screen_height < 8 do
+        screen_show(["slab needs", "more room"], 0)
         ret
     end
 
-    var under: []any = []
-    notice_lay(under)
-    var place: any = draft_lay(under)
-    under.push(status_lay())
+    # free space is the first thing a small window goes without
+    var gutter: int = 0
+    if screen_width >= 60 do
+        gutter = 2
+    end
+    var columns: int = screen_width - gutter * 2
+    var is_padded: bool = screen_height >= 20
 
-    var room: int = math.max(screen_height - under.len, 0) as int
-    var rows: []any = conversation_lay(room)
+    # a question takes the place of an empty draft
+    var under: []any = []
+    var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft != ""
+    if question.asked != nil do
+        var most: int = math.max(screen_height * 2 // 3, math.min(screen_height - 5, 14)) as int
+        question.question_lay(under, columns, most)
+        if is_writing do
+            under.push("")
+        end
+    end
+
+    # the draft gives way before anything else does: the status and a line of the
+    # conversation are always there
+    var place: any = nil
+    if is_writing do
+        notice_lay(under, columns)
+        var taken: int = 3
+        if is_padded do
+            taken = 7
+        end
+        var lines: int = math.clamp(screen_height - under.len - taken, 1, DRAFT_LINES) as int
+        place = draft_lay(under, columns, lines, is_padded)
+    end
+
+    # a question that does not fit could hide what it is about, so it is not shown in part
+    if under.len + 1 > screen_height do
+        screen_show(["slab has a question that needs", "a larger window. esc stops"], gutter)
+        ret
+    end
+
+    # the status says how far the conversation is scrolled, so it comes after it
+    var room: int = screen_height - under.len - 1
+    var rows: []any = conversation_lay(columns, room)
     for row in under do
         rows.push(row)
     end
-    terminal.draw(rows, place.x as int, (place.y as int) + room)
+    rows.push(status_lay(columns))
+    if place == nil or (question.asked != nil and question.is_focused) do
+        screen_show(rows, gutter)
+        ret
+    end
+    screen_show(rows, gutter, place.x as int, (place.y as int) + room)
 end
 
 role.provide("ask", screen_ask)

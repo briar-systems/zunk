@@ -76,7 +76,7 @@ Grants are everything the extension may do outside slab:
 | `slab.file` | files, with every change journaled |
 | `slab.process` | programs and shell commands |
 | `slab.http` | requests, streams and server sent events |
-| `slab.terminal` | the screen and the keyboard |
+| `slab.terminal` | the screen, the keyboard, and any color or background |
 | `slab.json` | json text |
 
 Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are there too. `std.file` is refused, since it would go around the grants and the journal. What `std.console.print` prints becomes a `print` entry, because the terminal belongs to one extension.
@@ -107,6 +107,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `turn.start`, `turn.end` | nothing, and what `loop` returns |
 | `message` | a message |
 | `message.part` | `{ text }`, told and not stored |
+| `process.part` | `{ text }`, the newest output of a running program, told and not stored |
 | `ask`, `answer` | a question and its answer |
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files }` |

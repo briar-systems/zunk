@@ -40,6 +40,10 @@ model = "qwen/qwen3-coder"
 
 [setting.check]
 command = "make test"          # a turn that changed something has to pass this
+
+[setting.terminal]
+theme = "light"                # or dark
+color = { accent = "#d98a4e" } # any of the theme's colors
 ```
 
 There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again.

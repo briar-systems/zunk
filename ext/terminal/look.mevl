@@ -1,26 +1,205 @@
-# colors, and the parts rows are made of
+# colors, and what rows are made of
+#
+# areas are told apart by their shade and not by lines around them: the page, a panel on it,
+# and an inset for what takes input. a bar at a panel's left edge says whose it is.
 
-# the terminal's own color, then one for each meaning
-var COLOR_PLAIN:  str = ""
-var COLOR_ACCENT: str = "cyan"
-var COLOR_GOOD:   str = "green"
-var COLOR_BAD:    str = "red"
-var COLOR_WARN:   str = "yellow"
+use slab.session
+use slab.terminal
+use std.text
+
+# what each color is for
+# ---
+# text:    what is read
+# muted:   what matters less
+# page:    the shade behind everything
+# panel:   the shade of a panel
+# inset:   the shade of what takes input
+# accent:  the person, and marks in an answer
+# good:    lines that were added
+# warn:    what waits for the person, or was stopped
+# bad:     what failed, and lines that were removed
+# added:   the shade behind added lines
+# removed: the shade behind removed lines
+def theme as {
+    text:    str
+    muted:   str
+    page:    str
+    panel:   str
+    inset:   str
+    accent:  str
+    good:    str
+    warn:    str
+    bad:     str
+    added:   str
+    removed: str
+}
+
+# the themes the setting can name
+var THEMES: any = {
+    dark: {
+        text: "#e4e4e7", muted: "#8b8b94", page: "#0c0c0e", panel: "#17171a", inset: "#212126",
+        accent: "#7cb7ff", good: "#86d992", warn: "#f0b45e", bad: "#f07f88",
+        added: "#15291c", removed: "#33191d"
+    },
+    light: {
+        text: "#1c1c20", muted: "#65656e", page: "#ffffff", panel: "#f3f3f5", inset: "#e8e8ec",
+        accent: "#1f5fc4", good: "#23713a", warn: "#955200", bad: "#c02c3c",
+        added: "#dcf2e1", removed: "#fbdfe2"
+    }
+}
+
+# how far text is from the left edge of a panel, and of the page next to it
+var MARGIN: str = "   "
+
+# the colors in use
+var color: theme = theme_make(session.setting("theme"), session.setting("color"))
+
+# make a theme
+# ---
+# name: one of THEMES, dark when there is none of that name
+# own:  a record of colors that replace the theme's
+# ret:  the theme
+fun theme_make(name: str, own: any) theme do
+    var colors: any = {}
+    for use_, value in THEMES[name] or THEMES.dark do
+        colors[use_] = (own or {})[use_] or value
+    end
+    ret theme{
+        text: colors.text, muted: colors.muted, page: colors.page, panel: colors.panel, inset: colors.inset,
+        accent: colors.accent, good: colors.good, warn: colors.warn, bad: colors.bad,
+        added: colors.added, removed: colors.removed
+    }
+end
 
 # a part of a row
 # ---
-# text: its text
-# fg:   its color
+# said: its text
+# fg:   its color, "" for that of text
 # bold: whether it is bold
+# bg:   its shade, "" for that of where it is
 # ret:  the part
-fun part(text: str, fg: str = "", bold: bool = false) any do
-    ret { text: text, fg: fg, bold: bold }
+fun part(said: str, fg: str = "", bold: bool = false, bg: str = "") any do
+    ret { text: said, fg: fg, bold: bold, bg: bg }
 end
 
 # a part that matters less than the rest
 # ---
-# text: its text
+# said: its text
 # ret:  the part
-fun dim(text: str) any do
-    ret { text: text, dim: true }
+fun dim(said: str) any do
+    ret part(said, color.muted)
+end
+
+# measure a row
+# ---
+# row: the row, a text or parts
+# ret: how many columns it takes
+fun row_width(row: any) int do
+    if row is str do
+        ret terminal.width(row)
+    end
+    var used: int = 0
+    for p in row as []any do
+        if p is str do
+            used = used + terminal.width(p)
+        end
+        or do
+            used = used + terminal.width(p.text)
+        end
+    end
+    ret used
+end
+
+# put a row on a shade, across the whole width
+# ---
+# row:     the row, a text or parts
+# columns: how wide it becomes
+# shade:   the shade. parts that have one of their own keep it
+# ret:     the row
+fun row_shade(row: any, columns: int, shade: str) []any do
+    var parts: []any = []
+    if row is str do
+        parts.push(part(row, "", false, shade))
+    end
+    or do
+        for p in row as []any do
+            if p is str do
+                parts.push(part(p, "", false, shade))
+            end
+            or p.bg != nil and p.bg != "" do
+                parts.push(p)
+            end
+            or do
+                parts.push(part(p.text, p.fg, p.bold, shade))
+            end
+        end
+    end
+    var rest: int = columns - row_width(row)
+    if rest > 0 do
+        parts.push(part(text.repeat(" ", rest), "", false, shade))
+    end
+    ret parts
+end
+
+# put a row side by side with another, as far apart as the width allows
+# ---
+# left:    the parts at the left
+# right:   the parts at the right, left out when there is no room
+# columns: how wide the row is
+# ret:     the row
+fun row_split(left: []any, right: []any, columns: int) []any do
+    var row: []any = []
+    for p in left do
+        row.push(p)
+    end
+    var gap: int = columns - row_width(left) - row_width(right)
+    if gap < 2 do
+        ret row
+    end
+    row.push(text.repeat(" ", gap))
+    for p in right do
+        row.push(p)
+    end
+    ret row
+end
+
+# add rows as a panel
+# ---
+# rows:      receives the panel
+# inner:     what is on it, no wider than panel_room says
+# columns:   how wide the panel is
+# shade:     its shade
+# bar:       the color of the bar at its left edge, "" for none
+# is_padded: leave a row free above and below
+fun panel_lay(rows: []any, inner: []any, columns: int, shade: str, bar: str = "", is_padded: bool = true) do
+    var edge: any = part(" ")
+    if bar != "" do
+        edge = part("┃", bar)
+    end
+    if is_padded do
+        rows.push(row_shade([edge], columns, shade))
+    end
+    for row in inner do
+        var parts: []any = [edge, "  "]
+        if row is str do
+            parts.push(row)
+        end
+        or do
+            for p in row as []any do
+                parts.push(p)
+            end
+        end
+        rows.push(row_shade(parts, columns, shade))
+    end
+    if is_padded do
+        rows.push(row_shade([edge], columns, shade))
+    end
+end
+
+# say how much fits on a panel
+# ---
+# columns: how wide the panel is
+# ret:     how wide a row on it may be
+fun panel_room(columns: int) int do
+    ret columns - 5
 end

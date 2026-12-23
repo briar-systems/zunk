@@ -2,9 +2,13 @@
 #
 # the cursor is the number of bytes before it, so it is always between two characters.
 
+use plain
 use slab.terminal
 use std.math
 use std.text
+
+# how wide a row of the box is, as last laid out
+var box_columns: int = 80
 
 # what is being written
 var draft: str = ""
@@ -147,15 +151,26 @@ fun line_end(from: int) int do
     ret at
 end
 
-# move the cursor to a column of a line, or to the line's end when it is shorter
+# move the cursor to a column of a row
 # ---
-# start:  how many bytes come before the line
-# column: how many bytes into it
-fun cursor_set_column(start: int, column: int) do
-    cursor = math.min(start + column, line_end(start)) as int
-    for byte_continues(cursor + 1) do
-        cursor = cursor - 1
+# laid:   the draft as draft_lay gives it
+# row:    the row, from 1
+# column: how many columns into it. a shorter row takes the cursor at its end
+fun cursor_set_row(laid: any, row: int, column: int) do
+    var starts: []int = laid.starts
+    var at: int = starts[row]
+    var used: int = 0
+    for at < draft.len and draft[at + 1] != "\n" do
+        var size: int = plain.character_size(draft, at + 1)
+        used = used + terminal.width(draft[(at + 1)..(at + size)])
+
+        # the end of a wrapped row is the start of the next one
+        if used > column or (row < starts.len and at + size >= starts[row + 1]) do
+            brk
+        end
+        at = at + size
     end
+    cursor = at
 end
 
 # show another message of the history
@@ -178,24 +193,25 @@ fun history_move(step: int) do
     draft_set(history[at])
 end
 
-# move up a line, or to an older message from the first line
+# move up a row, or to an older message from the first one
 fun cursor_move_up() do
-    var start: int = line_start(cursor)
-    if start == 0 do
+    var laid: any = draft_lay(box_columns)
+    if laid.y == 0 do
         history_move(-1)
         ret
     end
-    cursor_set_column(line_start(start - 1), cursor - start)
+    cursor_set_row(laid, laid.y as int, laid.x as int)
 end
 
-# move down a line, or to a newer message from the last line
+# move down a row, or to a newer message from the last one
 fun cursor_move_down() do
-    var end_: int = line_end(cursor)
-    if end_ == draft.len do
+    var laid: any = draft_lay(box_columns)
+    var row: int = (laid.y as int) + 1
+    if row == (laid.lines as []any).len do
         history_move(1)
         ret
     end
-    cursor_set_column(end_ + 1, cursor - line_start(cursor))
+    cursor_set_row(laid, row + 1, laid.x as int)
 end
 
 # do what a key held with ctrl or alt does
@@ -287,25 +303,26 @@ end
 # lay the draft out
 # ---
 # columns: how wide a line may be, one column of it left free for the cursor
-# ret:     { lines, x, y }, x and y being the cursor's column and line from 0
+# ret:     { lines, starts, x, y }: the rows, how many bytes come before each, and the
+#          cursor's column and row from 0
 fun draft_lay(columns: int) any do
+    box_columns = columns
     var lines: []str = [""]
+    var starts: []int = [0]
     var used: int = 0
     var x: int = 0
     var y: int = 0
 
     var at: int = 0
     for at < draft.len do
-        var size: int = 1
-        for byte_continues(at + size + 1) do
-            size = size + 1
-        end
+        var size: int = plain.character_size(draft, at + 1)
         var character: str = draft[(at + 1)..(at + size)]
 
         # a character that does not fit starts the next line, and the cursor before it too
         var wide: int = terminal.width(character)
         if character != "\n" and used + wide >= columns do
             lines.push("")
+            starts.push(at)
             used = 0
         end
         if at == cursor do
@@ -315,6 +332,7 @@ fun draft_lay(columns: int) any do
 
         if character == "\n" do
             lines.push("")
+            starts.push(at + size)
             used = 0
         end
         or do
@@ -328,5 +346,5 @@ fun draft_lay(columns: int) any do
         x = used
         y = lines.len - 1
     end
-    ret { lines: lines, x: x, y: y }
+    ret { lines: lines, starts: starts, x: x, y: y }
 end

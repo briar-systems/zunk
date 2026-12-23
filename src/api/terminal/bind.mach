@@ -76,6 +76,27 @@ fun terminal_api_style_flag(call: *vm.Call, part: vm.Value, name: str, attr: u8)
     ret 0;
 }
 
+# read a style
+# ---
+# call:   the native call
+# styled: a record with fg, bg and flags, all optional
+# base:   what it does not say comes from here
+# ret:    the style
+fun terminal_api_style(call: *vm.Call, styled: vm.Value, base: cell.Style) cell.Style {
+    var style: cell.Style = base;
+    if (!vm.is_record(styled)) { ret style; }
+
+    val fg: View = vm.as_str(vm.at(call.vm, styled, "fg"));
+    val bg: View = vm.as_str(vm.at(call.vm, styled, "bg"));
+    if (fg.len > 0) { style.fg = color_find(fg.data, fg.len); }
+    if (bg.len > 0) { style.bg = color_find(bg.data, bg.len); }
+
+    style.attrs = style.attrs | terminal_api_style_flag(call, styled, "bold", cell.BOLD) | terminal_api_style_flag(call, styled, "dim", cell.DIM)
+        | terminal_api_style_flag(call, styled, "italic", cell.ITALIC) | terminal_api_style_flag(call, styled, "underline", cell.UNDERLINE)
+        | terminal_api_style_flag(call, styled, "reverse", cell.REVERSE);
+    ret style;
+}
+
 # draw one part of a row
 # ---
 # call: the native call
@@ -83,23 +104,17 @@ fun terminal_api_style_flag(call: *vm.Call, part: vm.Value, name: str, attr: u8)
 # x:    the column it starts in
 # y:    the row
 # part: a string, or a record with text and its style
+# base: the style of the screen
 # ret:  the column after it
-fun terminal_api_draw_part(call: *vm.Call, b: *buffer.Buffer, x: i32, y: i32, part: vm.Value) i32 {
+fun terminal_api_draw_part(call: *vm.Call, b: *buffer.Buffer, x: i32, y: i32, part: vm.Value, base: cell.Style) i32 {
     if (vm.is_str(part)) {
         val plain: View = vm.as_str(part);
-        ret buffer.text_to(b, x, y, plain.data, plain.len, cell.Style{}, b.w);
+        ret buffer.text_to(b, x, y, plain.data, plain.len, base, b.w);
     }
     if (!vm.is_record(part)) { ret x; }
 
     val text: View = vm.as_str(vm.at(call.vm, part, "text"));
-    val fg:   View = vm.as_str(vm.at(call.vm, part, "fg"));
-    val bg:   View = vm.as_str(vm.at(call.vm, part, "bg"));
-
-    val attrs: u8 = terminal_api_style_flag(call, part, "bold", cell.BOLD) | terminal_api_style_flag(call, part, "dim", cell.DIM) | terminal_api_style_flag(call, part, "italic", cell.ITALIC)
-        | terminal_api_style_flag(call, part, "underline", cell.UNDERLINE) | terminal_api_style_flag(call, part, "reverse", cell.REVERSE);
-
-    val style: cell.Style = cell.style(color_find(fg.data, fg.len), color_find(bg.data, bg.len), attrs);
-    ret buffer.text_to(b, x, y, text.data, text.len, style, b.w);
+    ret buffer.text_to(b, x, y, text.data, text.len, terminal_api_style(call, part, base), b.w);
 }
 
 # slab.terminal.draw
@@ -112,7 +127,9 @@ fun terminal_api_draw(call: *vm.Call) vm.Value {
     val y:    i64      = vm.arg_int(call, 2);
     if (call.failed || !call_is_granted(call, GRANT_TERMINAL, "the screen")) { ret vm.NIL; }
 
-    val b: *buffer.Buffer = screen_begin_frame();
+    val base: cell.Style = terminal_api_style(call, vm.arg(call, 3), cell.Style{});
+
+    val b: *buffer.Buffer = screen_begin_frame(base);
     if (b == nil) { ret vm.NIL; }
 
     # a row is one part or an array of parts
@@ -123,11 +140,11 @@ fun terminal_api_draw(call: *vm.Call) vm.Value {
             var at: i32 = 0;
             var k:  u64 = 0;
             for (k < vm.len(row)) {
-                at = terminal_api_draw_part(call, b, at, i::i32, vm.item(call.vm, row, k));
+                at = terminal_api_draw_part(call, b, at, i::i32, vm.item(call.vm, row, k), base);
                 k  = k + 1;
             }
         }
-        or { terminal_api_draw_part(call, b, 0, i::i32, row); }
+        or { terminal_api_draw_part(call, b, 0, i::i32, row, base); }
         i = i + 1;
     }
 

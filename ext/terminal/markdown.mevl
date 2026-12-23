@@ -9,8 +9,9 @@ use std.math
 use std.parse
 use std.text
 
-# what every row starts with
-var MARGIN: str = "  "
+# the space between a table's columns, and how narrow one may get
+var CELL_GAP: int = 2
+var CELL_WIDTH_MIN: int = 8
 
 # find the end of a styled span
 # ---
@@ -57,18 +58,18 @@ fun line_split(line: str, bold: bool = false) []any do
             cnt
         end
 
-        parts.push(look.part(plain, look.COLOR_PLAIN, bold))
+        parts.push(look.part(plain, "", bold))
         plain = ""
         var inside: str = line[(at + mark.len)..(end_ - 1)]
         if mark == "`" do
-            parts.push(look.part(inside, look.COLOR_ACCENT, bold))
+            parts.push(look.part(inside, look.color.accent, bold))
         end
         or do
-            parts.push(look.part(inside, look.COLOR_PLAIN, true))
+            parts.push(look.part(inside, "", true))
         end
         at = end_ + mark.len
     end
-    parts.push(look.part(plain, look.COLOR_PLAIN, bold))
+    parts.push(look.part(plain, "", bold))
     ret parts
 end
 
@@ -175,6 +176,119 @@ fun cell_is_rule(cells: []str) bool do
     ret true
 end
 
+# read how a table's columns are aligned
+# ---
+# cells: the cells of the line under its head
+# ret:   left, right or center for each
+fun alignment_read(cells: []str) []str do
+    var alignments: []str = []
+    for cell in cells do
+        var alignment: str = "left"
+        if text.ends(cell, ":") and text.starts(cell, ":") do
+            alignment = "center"
+        end
+        or text.ends(cell, ":") do
+            alignment = "right"
+        end
+        alignments.push(alignment)
+    end
+    ret alignments
+end
+
+# narrow a table's widest columns until it fits
+# ---
+# widths: the width of each column, changed in place
+# room:   how many columns there are for all of them
+# ret:    whether it fits without making a column too narrow to read
+fun width_shrink(widths: []int, room: int) bool do
+    var total: int = 0
+    for wide in widths do
+        total = total + wide
+    end
+    for total > room do
+        var widest: int = 1
+        for i, wide in widths do
+            if wide > widths[widest] do
+                widest = i
+            end
+        end
+        if widths[widest] <= CELL_WIDTH_MIN do
+            ret false
+        end
+        widths[widest] = widths[widest] - 1
+        total = total - 1
+    end
+    ret true
+end
+
+# add a table's row, as many rows high as its highest cell
+# ---
+# rows:       receives the rows
+# cells:      the parts of each cell
+# widths:     the width of each column
+# alignments: how each column is aligned
+fun table_row_lay(rows: []any, cells: []any, widths: []int, alignments: []str) do
+    var wrapped: []any = []
+    var height: int = 1
+    for i, parts in cells do
+        var lines: []any = []
+        part_wrap(lines, parts as []any, widths[i], look.part(""), "")
+        wrapped.push(lines)
+        height = math.max(height, lines.len) as int
+    end
+
+    for y in 1..height do
+        var row: []any = [look.part(look.MARGIN)]
+        for i, lines in wrapped do
+            var parts: []any = []
+            if y <= (lines as []any).len do
+                parts = lines[y] as []any
+            end
+
+            # the space that is left goes before, after or around the text
+            var space: int = math.max(widths[i] - part_width(parts), 0) as int
+            var before: int = 0
+            if i <= alignments.len and alignments[i] == "right" do
+                before = space
+            end
+            or i <= alignments.len and alignments[i] == "center" do
+                before = space // 2
+            end
+            row.push(look.part(text.repeat(" ", before)))
+            for p in parts do
+                row.push(p)
+            end
+            row.push(look.part(text.repeat(" ", space - before + CELL_GAP)))
+        end
+        rows.push(row)
+    end
+end
+
+# add a table that is too wide for columns: each row as lines of a head and its value
+# ---
+# rows:    receives the rows
+# table:   the cells of each row, the head first
+# columns: how wide a row may be
+fun table_lay_narrow(rows: []any, table: []any, columns: int) do
+    var head: []any = table[1] as []any
+    for y in 2..table.len do
+        for i, parts in table[y] as []any do
+            var line: []any = []
+            if i <= head.len do
+                for p in head[i] as []any do
+                    line.push(p)
+                end
+                line.push(look.part(": "))
+            end
+            for p in parts as []any do
+                line.push(p)
+            end
+            part_wrap(rows, line, columns, look.part(look.MARGIN), look.MARGIN + "  ")
+        end
+        rows.push("")
+    end
+end
+
 # add a table as rows
 # ---
 # rows:    receives the rows
@@ -183,46 +297,36 @@ end
 fun table_lay(rows: []any, lines: []str, columns: int) do
     var table: []any = []
     var widths: []int = []
+    var alignments: []str = []
     for line in lines do
-        var cells: []str = cell_split(line)
-        if cell_is_rule(cells) do
+        var texts: []str = cell_split(line)
+        if cell_is_rule(texts) do
+            alignments = alignment_read(texts)
             cnt
         end
 
         # the first row is the head, and every column is as wide as its widest cell
-        var laid: []any = []
-        for i, cell in cells do
+        var cells: []any = []
+        for i, cell in texts do
             var parts: []any = line_split(cell, table.len == 0)
-            laid.push(parts)
+            cells.push(parts)
             if i > widths.len do
                 widths.push(0)
             end
             widths[i] = math.max(widths[i], part_width(parts)) as int
         end
-        table.push(laid)
+        table.push(cells)
     end
-
-    # one that is too wide to line up is shown as it was written
-    var total: int = MARGIN.len
-    for wide in widths do
-        total = total + wide + 2
-    end
-    if total > columns do
-        for line in lines do
-            part_wrap(rows, line_split(line), columns, look.part(MARGIN), MARGIN + "  ")
-        end
+    if table.len == 0 do
         ret
     end
 
-    for laid in table do
-        var row: []any = [look.part(MARGIN)]
-        for i, parts in laid as []any do
-            for p in parts as []any do
-                row.push(p)
-            end
-            row.push(look.part(text.repeat(" ", widths[i] - part_width(parts as []any) + 2)))
-        end
-        rows.push(row)
+    if table.len > 1 and not width_shrink(widths, columns - look.MARGIN.len - CELL_GAP * widths.len) do
+        table_lay_narrow(rows, table, columns)
+        ret
+    end
+    for cells in table do
+        table_row_lay(rows, cells as []any, widths, alignments)
     end
 end
 
@@ -258,22 +362,42 @@ fun line_lay(rows: []any, line: str, columns: int) do
     # a heading is one to six # and a space
     var space: int = text.find(inner, " ")
     if space > 1 and space <= 7 and inner[..(space - 1)] == text.repeat("#", space - 1) do
-        part_wrap(rows, line_split(inner[(space + 1)..], true), columns, look.part(MARGIN), MARGIN)
+        part_wrap(rows, line_split(inner[(space + 1)..], true), columns, look.part(look.MARGIN), look.MARGIN)
         ret
     end
     if text.starts(inner, "> ") do
-        part_wrap(rows, line_split(inner[3..]), columns, look.dim(MARGIN + "| "), MARGIN + "  ")
+        part_wrap(rows, line_split(inner[3..]), columns, look.dim(look.MARGIN + "┃ "), look.MARGIN + "  ")
         ret
     end
 
     # the rows of a list item line up after its marker
-    var indent: str = MARGIN + text.repeat(" ", math.max(text.find(line, inner[1]) - 1, 0) as int)
+    var indent: str = look.MARGIN + text.repeat(" ", math.max(text.find(line, inner[1]) - 1, 0) as int)
     var marker: str = item_marker(inner)
     var shown: str = marker
     if marker != "" and parse.int(marker[1]) == nil do
         shown = "- "
     end
-    part_wrap(rows, line_split(inner[(marker.len + 1)..]), columns, look.part(indent + shown, look.COLOR_ACCENT), indent + text.repeat(" ", marker.len))
+    part_wrap(rows, line_split(inner[(marker.len + 1)..]), columns, look.part(indent + shown, look.color.accent), indent + text.repeat(" ", marker.len))
+end
+
+# add lines of code as a panel of their own
+# ---
+# rows:    receives the rows
+# code:    the lines, none to add nothing
+# columns: how wide a row may be
+fun code_lay(rows: []any, code: []any, columns: int) do
+    if code.len == 0 do
+        ret
+    end
+    var panel: []any = []
+    look.panel_lay(panel, code, columns - look.MARGIN.len, look.color.panel)
+    for row in panel do
+        var parts: []any = [look.MARGIN]
+        for p in row as []any do
+            parts.push(p)
+        end
+        rows.push(parts)
+    end
 end
 
 # lay out a text
@@ -285,6 +409,7 @@ fun markdown_lay(source: str, columns: int) []any do
     var rows: []any = []
     var table: []str = []
     var is_code: bool = false
+    var code: []any = []
     for line in text.split(text.trim(source), "\n") do
         var inner: str = text.trim(line)
         if not is_code and text.starts(inner, "|") do
@@ -297,11 +422,13 @@ fun markdown_lay(source: str, columns: int) []any do
         end
 
         if text.starts(inner, "```") do
+            code_lay(rows, code, columns)
+            code = []
             is_code = not is_code
         end
         or is_code do
-            for piece in terminal.wrap(line, columns - 4) do
-                rows.push([look.part(MARGIN + "  " + piece, look.COLOR_ACCENT)])
+            for piece in terminal.wrap(line, look.panel_room(columns - look.MARGIN.len)) do
+                code.push(piece)
             end
         end
         or do
@@ -311,5 +438,6 @@ fun markdown_lay(source: str, columns: int) []any do
     if table.len > 0 do
         table_lay(rows, table, columns)
     end
+    code_lay(rows, code, columns)
     ret rows
 end

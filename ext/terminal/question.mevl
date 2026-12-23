@@ -1,23 +1,28 @@
 # a question the person has to answer, as approve asks it
 #
-# nothing is chosen at first, and only the arrows and enter answer. somebody who types while
-# the question appears therefore cannot agree to anything by accident, and what they type
-# still goes into the draft.
+# nobody may agree to anything by accident. nothing is chosen at first, only the arrows and
+# enter answer, and they do so only while the question has the keyboard. it has that from the
+# start when the draft is empty. somebody who is writing keeps it, and gives it with tab.
 
 use look
+use plain
 use slab.json
 use slab.terminal
 use std.math
 use std.time
 
-# how long after a question appears its keys start to count
+# how long nothing may be pressed before the question's keys count
 var GUARD_SECONDS: num = 0.6
 
 # the question, { id, tool, value, choices }, or nil
 var asked: any = nil
 
-# when it appeared
-var asked_at: num = 0
+# the question has the keyboard, and not the draft
+var is_focused: bool = false
+
+# whether its keys count yet, and when it appeared or a key was last pressed before that
+var is_armed: bool = false
+var pressed_at: num = 0
 
 # the choice that is marked, 0 for none
 var marked: int = 0
@@ -28,10 +33,13 @@ var top_last: int = 1
 
 # show a question
 # ---
-# q: the question
-fun question_open(q: any) do
+# q:     the question
+# focus: whether it has the keyboard from the start
+fun question_open(q: any, focus: bool) do
     asked = q
-    asked_at = time.clock()
+    is_focused = focus
+    is_armed = false
+    pressed_at = time.clock()
     marked = 0
     top = 1
 end
@@ -53,16 +61,39 @@ fun question_scroll(rows: int) bool do
     ret true
 end
 
+# move the keyboard between the question and the draft
+fun question_toggle_focus() do
+    is_focused = not is_focused
+end
+
 # take a key
 # ---
-# name: the key's name
-# ret:  the id of the choice that was made, "" when the key was used, or nil when it was not
-fun question_take_key(name: str) str do
-    if name != "up" and name != "down" and name != "enter" do
+# key: the key event
+# ret: the id of the choice that was made, "" when the key was used, or nil when it was not
+fun question_take_key(key: any) str do
+    var name: str = key.key
+    if name == "tab" do
+        question_toggle_focus()
+        ret ""
+    end
+    if not is_focused do
         ret nil
     end
-    if time.clock() - asked_at < GUARD_SECONDS do
-        ret ""
+
+    # writing takes the keyboard back
+    if (name != "up" and name != "down" and name != "enter") or key.alt or key.shift do
+        is_focused = false
+        ret nil
+    end
+
+    # somebody still pressing keys has not seen the question yet
+    if not is_armed do
+        var paused: num = time.clock() - pressed_at
+        pressed_at = time.clock()
+        if paused < GUARD_SECONDS do
+            ret ""
+        end
+        is_armed = true
     end
 
     var choices: []any = asked.choices as []any
@@ -80,14 +111,31 @@ fun question_take_key(name: str) str do
     ret ""
 end
 
+# lay out the choices
+# ---
+# columns: how wide a row may be
+# ret:     the rows, that of the marked choice on a shade of its own
+fun choice_lay(columns: int) []any do
+    var rows: []any = []
+    for i, choice in asked.choices as []any do
+        for line in terminal.wrap(choice.text, columns - 2) do
+            var row: any = [look.part(" " + line)]
+            if i == marked and is_focused do
+                row = look.row_shade([look.part(" " + line, look.color.page, true)], columns, look.color.warn)
+            end
+            rows.push(row)
+        end
+    end
+    ret rows
+end
+
 # lay out the question: what would run in full, or a part of it that says so, and the
 # choices
 # ---
+# rows:    receives the rows
 # columns: how wide a row may be
-# height:  how many rows there are for it
-# ret:     the rows
-fun question_lay(columns: int, height: int) []any do
-    var choices: []any = asked.choices as []any
+# height:  how many rows there are for it. it takes more when the choices need them
+fun question_lay(rows: []any, columns: int, height: int) do
     var value: str = ""
     if asked.value is rec and asked.value.command is str do
         value = asked.value.command
@@ -96,30 +144,47 @@ fun question_lay(columns: int, height: int) []any do
         value = json.write(asked.value)
     end
 
-    var lines: []any = terminal.wrap(value, columns - 4)
-    var room: int = math.max(height - choices.len - 3, 1) as int
-    if lines.len <= room do
-        room = lines.len
+    # characters a terminal would hide are spelled out, and pointed out
+    var shown: str = plain.hidden_reveal(value)
+    var title: any = [look.part("allow {asked.tool}?", look.color.warn, true)]
+    if shown != value do
+        title = [look.part("allow {asked.tool}? it has hidden characters", look.color.bad, true)]
     end
-    top_last = lines.len - room + 1
-    top = math.min(top, top_last) as int
-    var last: int = top + room - 1
 
-    var rows: []any = [[look.part("  allow {asked.tool}?", look.COLOR_WARN, true)]]
-    for i in top..last do
-        rows.push([look.part("    " + lines[i])])
+    # free rows go first when there is little room: four around the two panels, one between
+    var room: int = look.panel_room(columns)
+    var lines: []any = terminal.wrap(shown, room)
+    var choices: []any = choice_lay(room)
+    var is_padded: bool = height >= choices.len + 9
+    var left: int = height - choices.len - 1
+    if is_padded do
+        left = left - 5
+    end
+    left = math.max(left, 1) as int
+    if lines.len > left do
+        left = math.max(left - 1, 1) as int
+    end
+    or do
+        left = lines.len
+    end
+    top_last = lines.len - left + 1
+    top = math.min(top, top_last) as int
+
+    var inner: []any = [title]
+    if is_padded do
+        inner.push("")
+    end
+    for i in top..(top + left - 1) do
+        inner.push(lines[i])
     end
     if top_last > 1 do
-        rows.push([look.part("  lines {top} to {last} of {lines.len}, page up and page down show the rest", look.COLOR_WARN)])
+        inner.push([look.part("{top}-{top + left - 1} of {lines.len} lines, page up/down", look.color.warn)])
     end
 
-    for i, choice in choices do
-        if i == marked do
-            rows.push([look.part("  > {choice.text}", look.COLOR_ACCENT, true)])
-        end
-        or do
-            rows.push([look.part("    {choice.text}")])
-        end
+    var bar: str = look.color.muted
+    if is_focused do
+        bar = look.color.warn
     end
-    ret rows
+    look.panel_lay(rows, inner, columns, look.color.panel, bar, is_padded)
+    look.panel_lay(rows, choices, columns, look.color.inset, bar, is_padded)
 end
