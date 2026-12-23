@@ -1,0 +1,256 @@
+# absolute, clean paths with their links followed
+#
+# a grant is compared with where a path really leads, so a link inside the workspace that
+# points out of it counts as outside.
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.memory_refuse;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use A:  std.allocator;
+use fs: std.filesystem;
+use std.process.env;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.path;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# how many links one path may lead through before the rest is kept as written
+val PATH_LINK_MAX: usize = 40;
+
+# the directory the process runs in
+# ---
+# ret: the path, released with text_drop, or "." when the host does not say
+pub fun path_current() str {
+    val got: res[OwnedString, env.EnvError] = env.current_dir(memory_allocator);
+    if (sel got.err) { ret text_copy("."); }
+    var owned: OwnedString = got.ok;
+    val out:   str         = text_copy(owned.data);
+    owned_dnit(?owned);
+    ret out;
+}
+
+# make a path absolute and clean
+# ---
+# base: the directory a relative path starts at
+# said: the path as it was written
+# ret:  the path, released with text_drop
+pub fun path_resolve(base: str, said: str) str {
+    val joined: res[path.Path, A.Error] = path.resolve(memory_allocator, base, said);
+    if (sel joined.err) { memory_refuse(); }
+
+    val clean: res[path.Path, A.Error] = path.clean(memory_allocator, joined.ok);
+    if (sel clean.err) { memory_refuse(); }
+    text_drop(joined.ok);
+    ret clean.ok;
+}
+
+# follow every link on an absolute path. parts that do not exist yet are kept as written, so a
+# file about to be created has a real path too
+# ---
+# said: an absolute, clean path
+# ret:  the real path, released with text_drop
+pub fun path_follow_links(said: str) str {
+    ret path_follow_links_within(said, PATH_LINK_MAX);
+}
+
+# path_follow_links with a limit on the links still to follow
+# ---
+# said: an absolute, clean path
+# left: how many more links may be followed
+# ret:  the real path, released with text_drop
+fun path_follow_links_within(said: str, left: usize) str {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    var at: usize = 0;
+    for (said[at] != 0) {
+        # take the next part with its separator
+        val from: usize = at;
+        at = at + 1;
+        for (said[at] != 0 && !path.is_separator(said[at])) { at = at + 1; }
+        bytes_append(?out, ?said[from], at - from);
+
+        # see whether what was collected so far is a link
+        val now: str                  = bytes_str(?out);
+        val got: res[str, fs.FsError] = fs.resolve_link(memory_allocator, now);
+        if (sel got.err) { cnt; }
+        val moved: bool = !str_equals(got.ok, now);
+        if (!moved || left == 0) {
+            text_drop(got.ok);
+            cnt;
+        }
+
+        # it is one, so start over from its target with the rest of the path
+        var rest: Bytes = vector_make[u8]();
+        bytes_append_str(?rest, got.ok);
+        bytes_append_str(?rest, ?said[at]);
+        val clean: str = path_resolve("/", bytes_str(?rest));
+
+        val end: str = path_follow_links_within(clean, left - 1);
+        text_drop(got.ok);
+        text_drop(clean);
+        vector_drop[u8](?rest);
+        ret end;
+    }
+    ret text_copy(bytes_str(?out));
+}
+
+# whether a path is a directory or below it. grants use this comparison
+# ---
+# dir: the directory, absolute and clean
+# p:   the path, absolute and clean
+# ret: whether it is
+pub fun path_is_inside(dir: str, p: str) bool {
+    val n: usize = str_len(dir);
+    var i: usize = 0;
+    for (i < n) {
+        if (p[i] != dir[i]) { ret false; }
+        i = i + 1;
+    }
+
+    # the match has to end at a separator, so /a/bc is not inside /a/b
+    if (p[n] == 0)                              { ret true; }
+    if (n > 0 && path.is_separator(dir[n - 1])) { ret true; }
+    ret path.is_separator(p[n]);
+}
+
+# whether changing a path could change a directory or something below it. refusals use this
+# comparison, which ignores case where a file system may, as for .GIT and .git
+# ---
+# dir: the directory, absolute and clean
+# p:   the path, absolute and clean
+# ret: whether it could
+pub fun path_touches(dir: str, p: str) bool {
+    var i: usize = 0;
+    for (dir[i] != 0) {
+        if (!path_byte_matches(dir[i], p[i])) { ret false; }
+        i = i + 1;
+    }
+
+    if (p[i] == 0)                              { ret true; }
+    if (i > 0 && path.is_separator(dir[i - 1])) { ret true; }
+    ret path.is_separator(p[i]);
+}
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    # whether two bytes of a path name the same character to the file system
+    # ---
+    # a:   one byte
+    # b:   the other
+    # ret: whether they match
+    fun path_byte_matches(a: u8, b: u8) bool {
+        ret a == b;
+    }
+}
+$or {
+    # whether two bytes of a path name the same character to the file system
+    # ---
+    # a:   one byte
+    # b:   the other
+    # ret: whether they match
+    fun path_byte_matches(a: u8, b: u8) bool {
+        if (path.is_separator(a)) { ret path.is_separator(b); }
+        ret path_byte_lower(a) == path_byte_lower(b);
+    }
+
+    # the lowercase form of an ASCII letter
+    # ---
+    # c:   the byte
+    # ret: the letter in lowercase, or any other byte as it is
+    fun path_byte_lower(c: u8) u8 {
+        if (c >= 'A' && c <= 'Z') { ret c + 32; }
+        ret c;
+    }
+}
+
+# whether every part of a path is the name its file is stored under. windows also finds a file
+# by a short name such as GIT~1, by its name with trailing dots or spaces, and by one of its
+# streams
+# ---
+# p:   the path
+# ret: whether it is. always true on hosts without such aliases
+pub fun path_is_plain(p: str) bool {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        var i: usize = 0;
+        for (p[i] != 0) {
+            val last: bool = p[i + 1] == 0 || path.is_separator(p[i + 1]);
+
+            # a stream, a trailing dot or space, a short name
+            if (p[i] == ':' && i != 1)                             { ret false; }
+            if (last && (p[i] == '.' || p[i] == ' '))              { ret false; }
+            if (p[i] == '~' && p[i + 1] >= '0' && p[i + 1] <= '9') { ret false; }
+
+            i = i + 1;
+        }
+    }
+    ret true;
+}
+
+# write a path relative to a directory, with / between its parts on every host
+# ---
+# dir: the directory, absolute and clean
+# p:   the path, absolute and clean
+# ret: the text, released with text_drop. a path outside the directory stays absolute
+pub fun path_relative(dir: str, p: str) str {
+    var at: usize = 0;
+
+    # drop the directory and the separator after it
+    if (path_is_inside(dir, p)) {
+        at = str_len(dir);
+        if (p[at] == 0)               { ret text_copy("."); }
+        if (path.is_separator(p[at])) { at = at + 1; }
+    }
+
+    val out: str   = text_copy(?p[at]);
+    var i:   usize = 0;
+    for (out[i] != 0) {
+        if (path.is_separator(out[i])) { out[i] = '/'; }
+        i = i + 1;
+    }
+    ret out;
+}
+
+test path_is_inside__stops_at_a_whole_name {
+    if (!path_is_inside("/a/b", "/a/b"))   { ret 1; }
+    if (!path_is_inside("/a/b", "/a/b/c")) { ret 2; }
+    if (path_is_inside("/a/b", "/a/bc"))   { ret 3; }
+    if (!path_is_inside("/", "/a"))        { ret 4; }
+    if (path_touches("/a/b", "/a/bc"))     { ret 5; }
+    if (!path_touches("/a/b", "/a/b/c"))   { ret 6; }
+}
+
+test path_relative__is_written_from_the_directory {
+    if (!memory_test_init())                               { ret 1; }
+    if (!str_equals(path_relative("/a", "/a/b/c"), "b/c")) { ret 2; }
+    if (!str_equals(path_relative("/a", "/a"), "."))       { ret 3; }
+    if (!str_equals(path_relative("/a", "/b/c"), "/b/c"))  { ret 4; }
+}
+
+$if ($mach.build.sys != $mach.sys.linux) {
+    test touches__takes_no_notice_of_case {
+        if (!path_touches("/a/.git", "/A/.GIT/hooks")) { ret 1; }
+    }
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    test is_plain__refuses_other_names_of_a_file {
+        if (!path_is_plain("C:\\a\\b.txt"))   { ret 1; }
+        if (path_is_plain("C:\\a\\GIT~1"))    { ret 2; }
+        if (path_is_plain("C:\\a\\.git.\\b")) { ret 3; }
+        if (path_is_plain("C:\\a\\.git::x"))  { ret 4; }
+    }
+}

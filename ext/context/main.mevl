@@ -1,0 +1,177 @@
+# what the model is shown
+#
+# context returns { system, messages, tools }, built from the journal on every call, so it
+# always matches what happened. a message is { role, text, calls, call, name }, and the tools
+# are the roles that start with tool.
+
+use slab.file
+use slab.journal
+use slab.role
+use slab.session
+
+# a turn of the conversation
+# ---
+# id:       the id of its turn.start entry
+# messages: what was said in it
+# size:     about how many characters that is
+def turn as {
+    id:       int
+    messages: []any
+    size:     int
+}
+
+# the id of the last entry read. the journal only grows, so each call reads what is new
+var last_read: int = 0
+
+# every turn that was not undone
+var turns: []turn = []
+
+# how much of the model's window a message takes
+# ---
+# message: the message
+# ret:     about how many characters
+fun message_size(message: any) int do
+    ret "{message.text}{message.calls}".len
+end
+
+# forget a turn that was undone
+# ---
+# id: the turn's id
+fun turn_remove(id: int) do
+    var kept: []turn = []
+    for t in turns do
+        if t.id != id do
+            kept.push(t)
+        end
+    end
+    turns = kept
+end
+
+# read the journal's new entries into turns
+fun turn_read_new() do
+    for entry in journal.read(last_read + 1) do
+        last_read = entry.id as int
+
+        if entry.kind == "turn.start" do
+            turns.push(turn{ id: last_read })
+        end
+        or entry.kind == "message" and turns.len > 0 do
+            var last: turn = turns[turns.len]
+            last.messages.push(entry.data)
+            last.size = last.size + message_size(entry.data)
+        end
+        or entry.kind == "undo" do
+            turn_remove(entry.data.turn as int)
+        end
+    end
+end
+
+# answer calls that never got a result. a turn that was stopped, or was running when slab
+# died, has some, and no model api accepts a call without its result
+# ---
+# calls:    the calls, nil for each that was answered
+# messages: receives the answers
+fun message_close_calls(calls: []any, messages: []any) do
+    for call in calls do
+        if call != nil do
+            messages.push({ role: "tool", call: call.id, name: call.name, ok: false, text: "stopped before it was done" })
+        end
+    end
+end
+
+# add a turn's messages, with a result for every call
+# ---
+# t:        the turn
+# messages: receives them
+fun turn_append(t: turn, messages: []any) do
+    var open: []any = []
+    for message in t.messages do
+        # results follow their calls, so any other message ends the open ones
+        if message.role != "tool" do
+            message_close_calls(open, messages)
+            open = []
+        end
+        for i, call in open do
+            if call != nil and call.id == message.call do
+                open[i] = nil
+            end
+        end
+        messages.push(message)
+
+        if message.role == "assistant" do
+            for call in message.calls as []any do
+                open.push(call)
+            end
+        end
+    end
+    message_close_calls(open, messages)
+end
+
+# the project's own instructions
+# ---
+# ret: the first file of the notes setting that can be read, with a heading, or ""
+fun note_read() str do
+    for name in session.setting("notes") as []any do
+        var note: str = ""
+        var failure: err = try do
+            note = file.read(name)
+        end
+        if failure == nil do
+            ret "\n\nThe project's own instructions, from {name}:\n\n" + note
+        end
+    end
+    ret ""
+end
+
+# describe every tool to the model
+# ---
+# ret: the tools, each { name, about, input }
+fun tool_list() []any do
+    var tools: []any = []
+    for provided in role.list("tool.") do
+        var name: str = provided.name
+        tools.push({ name: name[6..], about: provided.about.about, input: provided.about.input })
+    end
+    ret tools
+end
+
+# find where the conversation has to start to fit the limit setting. the newest turn is
+# always kept, and no turn is ever cut in half
+# ---
+# ret: the index of the first turn to show, 0 when there are no turns
+fun turn_first_shown() int do
+    var room: int = session.setting("limit") as int
+    var first: int = turns.len
+    for back in 0..(turns.len - 1) do
+        var at: int = turns.len - back
+        room = room - turns[at].size
+        if room < 0 and back > 0 do
+            brk
+        end
+        first = at
+    end
+    ret first
+end
+
+# the context role
+# ---
+# ret: { system, messages, tools }
+fun context_build(_: any) any do
+    turn_read_new()
+
+    var first: int = turn_first_shown()
+    var messages: []any = []
+    for at in first..turns.len do
+        if at > 0 do
+            turn_append(turns[at], messages)
+        end
+    end
+
+    var system: str = "{session.setting("system")}\n\nThe project folder is {session.folder()}." + note_read()
+    if first > 1 do
+        system = system + "\n\nEarlier turns of this conversation were left out to save room."
+    end
+    ret { system: system, messages: messages, tools: tool_list() }
+end
+
+role.provide("context", context_build)

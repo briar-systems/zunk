@@ -1,0 +1,90 @@
+# the extensions and configs a person approved
+#
+# only what a person approved runs, and an approval is for the hash of the exact files. one
+# that changes, or asks for more, needs a new approval. approvals are stored in the person's
+# config folder and not in the workspace, where a repository could bring its own.
+
+use slab.core.journal.blob.BLOB_HASH_LENGTH;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.process.env;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+
+# the file approvals are stored in: one line each, a hash, a space and a name
+# ---
+# ret: the path, released with text_drop, or nil when the host has no config folder
+fun approval_path() str {
+    val got: res[OwnedString, env.DirError] = env.config_dir(memory_allocator);
+    if (sel got.err) { ret nil; }
+    var dir: OwnedString = got.ok;
+    val at:  str         = path_resolve(dir.data, "slab/approved");
+    owned_dnit(?dir);
+    ret at;
+}
+
+# whether a hash is approved
+# ---
+# hash: the hash in hex
+# ret:  whether it is
+pub fun approval_exists(hash: str) bool {
+    val at: str = approval_path();
+    if (at == nil) { ret false; }
+    fin { text_drop(at); }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, at);
+    if (sel got.err) { ret false; }
+    fin { vector_drop[u8](?got.ok); }
+
+    # compare the hash at the start of each line
+    var from: usize = 0;
+    for (from + BLOB_HASH_LENGTH < got.ok.len) {
+        var i: usize = 0;
+        for (i < BLOB_HASH_LENGTH && got.ok.data[from + i] == hash[i]) { i = i + 1; }
+        if (i == BLOB_HASH_LENGTH && got.ok.data[from + i] == ' ') { ret true; }
+
+        for (from < got.ok.len && got.ok.data[from] != '\n') { from = from + 1; }
+        from = from + 1;
+    }
+    ret false;
+}
+
+# approve a hash
+# ---
+# hash: the hash in hex
+# name: what it belongs to, for a person who reads the file
+# ret:  whether the approval is stored
+pub fun approval_add(hash: str, name: str) bool {
+    if (approval_exists(hash)) { ret true; }
+    val at: str = approval_path();
+    if (at == nil) { ret false; }
+    fin { text_drop(at); }
+
+    val up: str = path_resolve(at, "..");
+    fin { text_drop(up); }
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o700);
+
+    var line: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?line); }
+    bytes_append_str(?line, hash);
+    bytes_append_byte(?line, ' ');
+    bytes_append_str(?line, name);
+    bytes_append_byte(?line, '\n');
+
+    val wrote: err[fs.FsError] = fs.append_bytes(at, line.data, line.len, 0o600);
+    ret !sel wrote.err;
+}

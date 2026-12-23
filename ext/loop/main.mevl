@@ -1,0 +1,117 @@
+# the agent loop
+#
+# loop { text } takes one turn and returns { turn, ended, text, why }, where ended is "done",
+# "stopped" or "failed". everything goes into the journal as it happens: turn.start, a
+# message entry for each thing that is said, and turn.end.
+
+use slab.journal
+use slab.role
+use slab.session
+use std.text
+
+# do one call the model asked for
+# ---
+# call: the call, { id, name, input }
+# ret:  { ok, text }, what the model is told of it
+fun tool_call(call: any) any do
+    if call.input == nil do
+        ret { ok: false, text: "the input of this call was not valid json" }
+    end
+    if role.list("tool." + call.name).len == 0 do
+        ret { ok: false, text: "there is no tool named {call.name}" }
+    end
+
+    var result: any = nil
+    var failure: err = try do
+        result = role.call("tool." + call.name, call.input)
+    end
+    if failure == nil do
+        ret { ok: true, text: "{result}" }
+    end
+
+    # a stop ends the turn, so the model is not asked to respond to it
+    if failure.message == "stopped" do
+        fail failure
+    end
+    ret { ok: false, text: failure.message }
+end
+
+# ask every check role about the turn so far
+# ---
+# turn: the turn's id
+# ret:  what the checks object to, or "" when they all pass
+fun check_call_all(turn: int) str do
+    var problems: []str = []
+    for check in role.list("check.") do
+        var problem: any = role.call(check.name, { turn: turn })
+        if problem != nil do
+            problems.push("{problem}")
+        end
+    end
+    ret text.join(problems, "\n\n")
+end
+
+# ask the model and do what it calls for, until it calls for nothing and the checks pass
+# ---
+# turn: the turn's id
+# ret:  the model's last text
+fun turn_run(turn: int) str do
+    var tries: int = 0
+    for _ in 1..(session.setting("steps") as int) do
+        var answer: any = role.call("model", role.call("context"))
+        journal.append("message", {
+            role: "assistant",
+            text: answer.text,
+            calls: answer.calls,
+            usage: answer.usage,
+            model: answer.model
+        })
+
+        var calls: []any = answer.calls as []any
+        for call in calls do
+            var result: any = tool_call(call)
+            journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, ok: result.ok })
+        end
+        if calls.len > 0 do
+            cnt
+        end
+
+        # the model thinks it is done, and the checks decide whether it is
+        var problem: str = check_call_all(turn)
+        if problem == "" do
+            ret answer.text
+        end
+        if tries >= (session.setting("tries") as int) do
+            fail "the checks still fail after {tries} tries"
+        end
+        tries = tries + 1
+        journal.append("message", { role: "user", by: "check", text: problem })
+    end
+    fail "the turn took more than {session.setting("steps")} steps"
+end
+
+# the loop role: take one turn
+# ---
+# request: { text }, what the person asks
+# ret:     { turn, ended, text, why }
+fun turn_take(request: any) any do
+    var turn: int = journal.append("turn.start")
+    journal.append("message", { role: "user", text: request.text })
+
+    var result: any = { turn: turn, ended: "done", text: "" }
+    var failure: err = try do
+        result.text = turn_run(turn)
+    end
+    if failure != nil do
+        result.ended = "failed"
+        result.why = failure.message
+        if failure.message == "stopped" do
+            result.ended = "stopped"
+        end
+    end
+
+    journal.append("turn.end", result)
+    ret result
+end
+
+role.provide("loop", turn_take)

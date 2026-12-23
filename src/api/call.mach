@@ -1,0 +1,123 @@
+# helpers every module's native functions share
+#
+# a native function that reaches outside follows the same order: check the grant, journal the
+# effect, then act. the journal therefore names every effect, including one that failed.
+
+use mevl.vm;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_write;
+use slab.core.grant.grant_list_allows;
+use slab.core.journal.journal.journal_append;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.string.str;
+use std.types.view.View;
+
+# check that the calling extension has a grant. without one the call fails and a refused entry
+# is journaled
+# ---
+# call:    the native call
+# kind:    the kind of grant that is needed
+# subject: what it is needed for
+# ret:     whether it has the grant
+pub fun call_is_granted(call: *vm.Call, kind: str, subject: str) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (grant_list_allows(?host.instance.about.grants, kind, subject)) { ret true; }
+
+    var why: Bytes = vector_make[u8]();
+    bytes_append_str(?why, host.instance.about.name);
+    bytes_append_str(?why, " has no ");
+    bytes_append_str(?why, kind);
+    bytes_append_str(?why, " grant for ");
+    bytes_append_str(?why, subject);
+
+    var data: Bytes = effect_begin();
+    effect_add_text(?data, "grant", kind);
+    effect_add_text(?data, "subject", subject);
+    effect_record(call, "refused", ?data);
+    call_fail(call, ?why);
+    ret false;
+}
+
+# begin the payload of an effect entry
+# ---
+# ret: the payload, which effect_record finishes and releases
+pub fun effect_begin() Bytes {
+    var data: Bytes = vector_make[u8]();
+    json_write_open(?data, '{');
+    ret data;
+}
+
+# add a member to an effect's payload
+# ---
+# data: the payload
+# key:  the member's key
+# text: its value, nil written as null
+pub fun effect_add_text(data: *Bytes, key: str, text: str) {
+    json_write_key(data, key);
+    if (text == nil) { json_write_raw(data, "null"); }
+    or               { json_write_string(data, text); }
+}
+
+# journal an entry in the calling extension's name. the call fails when the journal cannot be
+# written
+# ---
+# call: the native call
+# kind: the entry's kind
+# data: the payload from effect_begin, released here
+# ret:  the entry's id, or 0 when the call failed
+pub fun effect_record(call: *vm.Call, kind: str, data: *Bytes) i64 {
+    val host: *ExtensionHost = vm.host(call);
+    json_write_close(data, '}');
+    val id: i64 = journal_append(?host.core.journal, host.instance.about.name, kind, bytes_str(data));
+    vector_drop[u8](data);
+    if (id == 0) { vm.fail(call, "the journal cannot be written, so nothing was done"); }
+    ret id;
+}
+
+# fail a call with a composed reason
+# ---
+# call: the native call
+# why:  the reason, released here
+# ret:  what the native function returns
+pub fun call_fail(call: *vm.Call, why: *Bytes) vm.Value {
+    val gave: vm.Value = vm.fail(call, bytes_str(why));
+    vector_drop[u8](why);
+    ret gave;
+}
+
+# copy an argument that is text
+# ---
+# call: the native call
+# at:   the argument's index
+# ret:  the text up to the first 0 in it, released with text_drop
+pub fun call_copy_text(call: *vm.Call, at: u32) str {
+    val v: View = vm.arg_text(call, at);
+    ret text_copy_n(v.data, v.len);
+}
+
+# write an argument as json text. the call fails when the value cannot be passed
+# ---
+# call: the native call
+# at:   the argument's index
+# out:  receives a new buffer with the json, released by the caller either way
+# ret:  whether it was written
+pub fun call_write_value(call: *vm.Call, at: u32, out: *Bytes) bool {
+    @out = vector_make[u8]();
+    val why: str = value_write(call.vm, vm.arg(call, at), out);
+    if (why == nil) { ret true; }
+    vm.fail(call, why);
+    ret false;
+}

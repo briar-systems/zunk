@@ -1,0 +1,127 @@
+# native functions of slab.role, which role.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_write_value;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.instance_add_hook;
+use slab.core.ext.value.value_read;
+use slab.core.role.role.role_call;
+use slab.core.role.role.role_list;
+use slab.core.role.role.role_provide;
+use slab.core.role.role.role_send;
+use slab.core.role.role.role_stop;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("role.mevl")]
+pub val ROLE_API_DECLARATIONS: [_]u8;
+
+# slab.role.provide, only while the extension loads
+# ---
+# call: the native call
+# ret:  nil
+fun role_api_provide(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (host.core.started) { ret vm.fail(call, "what an extension provides is settled as it loads"); }
+
+    val f:    vm.Value = vm.arg_some(call, 1);
+    val name: str      = call_copy_text(call, 0);
+    fin { text_drop(name); }
+
+    var about: Bytes;
+    fin { vector_drop[u8](?about); }
+    if (!call_write_value(call, 2, ?about) || call.failed) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!role_provide(?host.core.roles, host.instance, name, instance_add_hook(host.instance, f), bytes_str(?about), ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.role.call, only once every extension has loaded
+# ---
+# call: the native call
+# ret:  what the role answered. the call fails when the role does
+fun role_api_call(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (!host.core.started) { ret vm.fail(call, "no role can be called until every extension has loaded"); }
+
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+
+    var arg: Bytes;
+    fin { vector_drop[u8](?arg); }
+    if (!call_write_value(call, 1, ?arg)) { ret vm.NIL; }
+
+    var out: Bytes = vector_make[u8]();
+    if (!role_call(?host.core.roles, host.instance, name, bytes_str(?arg), ?out)) { ret call_fail(call, ?out); }
+    val gave: vm.Value = value_read(call.vm, out.data, out.len);
+    vector_drop[u8](?out);
+    ret gave;
+}
+
+# slab.role.send, only once every extension has loaded
+# ---
+# call: the native call
+# ret:  nil
+fun role_api_send(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (!host.core.started) { ret vm.fail(call, "no role can be called until every extension has loaded"); }
+
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+
+    var arg: Bytes;
+    fin { vector_drop[u8](?arg); }
+    if (!call_write_value(call, 1, ?arg)) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!role_send(?host.core.roles, name, bytes_str(?arg), ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.role.list
+# ---
+# call: the native call
+# ret:  an array of { name, by, about }
+fun role_api_list(call: *vm.Call) vm.Value {
+    val host:   *ExtensionHost = vm.host(call);
+    val prefix: str            = call_copy_text(call, 0);
+    fin { text_drop(prefix); }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    role_list(?host.core.roles, prefix, ?out);
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.role.stop
+# ---
+# call: the native call
+# ret:  nil
+fun role_api_stop(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val name: str            = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    role_stop(?host.core.roles, name);
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun role_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.role.provide", role_api_provide);
+    vm.native(program, "slab.role.call", role_api_call);
+    vm.native(program, "slab.role.send", role_api_send);
+    vm.native(program, "slab.role.list", role_api_list);
+    vm.native(program, "slab.role.stop", role_api_stop);
+}

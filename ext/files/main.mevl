@@ -1,0 +1,120 @@
+# tools for the project's files
+
+use slab.file
+use slab.role
+use slab.session
+use std.list
+use std.math
+use std.text
+
+# tool.read
+# ---
+# input: { path, from, count }
+# ret:   the lines asked for, with a note when they are not the whole file
+fun file_read(input: any) any do
+    var lines: []str = text.split(file.read(input.path), "\n")
+    if lines.len > 0 and lines[lines.len] == "" do
+        lines.pop()
+    end
+
+    var most: int = math.min(input.count or session.setting("lines"), session.setting("lines")) as int
+    var from: int = math.max(input.from or 1, 1) as int
+    var to: int = math.min(from + most - 1, lines.len) as int
+    var shown: str = text.join(lines[from..to], "\n")
+    if from > 1 or to < lines.len do
+        shown = shown + "\n[lines {from} to {to} of {lines.len}]"
+    end
+    ret shown
+end
+
+# tool.list
+# ---
+# input: { path }
+# ret:   the names in the folder, one on each line, folders ending in /
+fun folder_list(input: any) any do
+    var names: []str = []
+    for item in file.list(input.path or ".") do
+        if item.folder do
+            names.push(item.name + "/")
+        end
+        or do
+            names.push(item.name)
+        end
+    end
+    list.sort(names)
+    ret text.join(names, "\n")
+end
+
+# tool.write
+# ---
+# input: { path, text }
+# ret:   that it was written
+fun file_write(input: any) any do
+    file.write(input.path, input.text)
+    ret "wrote {input.path}"
+end
+
+# tool.edit
+# ---
+# input: { path, old, new }
+# ret:   that it was edited. fails unless old is in the file exactly once
+fun file_edit(input: any) any do
+    var old: str = input.old
+    var new: str = input.new
+    if old == nil or old == "" do
+        fail "old must be the text to replace"
+    end
+
+    # a text that is there twice does not say which one is meant
+    var before: str = file.read(input.path)
+    var at: int = text.find(before, old)
+    if at == 0 do
+        fail "old is not in {input.path}. it must match exactly, spaces and all"
+    end
+    if text.find(before, old, at + 1) != 0 do
+        fail "old is in {input.path} more than once. take in more of the lines around it"
+    end
+
+    file.write(input.path, before[..(at - 1)] + new + before[(at + old.len)..])
+    ret "edited {input.path}"
+end
+
+# the json schema of a tool's input
+# ---
+# fields:   the schema of each field by name
+# required: the names of the fields that must be there
+# ret:      the schema
+fun input_schema(fields: rec, required: []any) any do
+    ret { type: "object", properties: fields, required: required }
+end
+
+# the schema of a path
+var PATH_SCHEMA: rec = { type: "string", description: "a path from the project folder" }
+
+role.provide("tool.read", file_read, {
+    about: "Read a text file.",
+    input: input_schema({
+        path: PATH_SCHEMA,
+        from: { type: "integer", description: "the first line to read, from 1" },
+        count: { type: "integer", description: "how many lines" }
+    }, ["path"])
+})
+role.provide("tool.list", folder_list, {
+    about: "List what a folder holds. Folders end in /.",
+    input: input_schema({ path: PATH_SCHEMA }, [])
+})
+role.provide("tool.write", file_write, {
+    about: "Write a whole file, new or in place of what it held. To change part of a file use edit.",
+    input: input_schema({
+        path: PATH_SCHEMA,
+        text: { type: "string", description: "all of its text" }
+    }, ["path", "text"])
+})
+role.provide("tool.edit", file_edit, {
+    about: "Replace one piece of text in a file. old must match the file exactly and be in it once.",
+    input: input_schema({
+        path: PATH_SCHEMA,
+        old: { type: "string", description: "the text to replace" },
+        new: { type: "string", description: "what replaces it" }
+    }, ["path", "old", "new"])
+})

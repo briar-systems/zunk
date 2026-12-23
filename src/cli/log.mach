@@ -1,0 +1,63 @@
+# slab log: print a session's journal, the newest session's by default
+
+use slab.cli.line.line_append_entry;
+use slab.cli.options.CliOptions;
+use slab.core.journal.journal.Journal;
+use slab.core.journal.journal.journal_close;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_last_id;
+use slab.core.journal.journal.journal_open;
+use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_drop;
+use slab.project.workspace.workspace_find;
+use slab.project.workspace.workspace_newest_session_id;
+use slab.project.workspace.workspace_session_path;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.print;
+use std.types.string.str;
+
+# run the command
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun log_main(options: *CliOptions) i64 {
+    var workspace: Workspace = workspace_find(options.slab.dir);
+    fin { workspace_drop(?workspace); }
+
+    var id: str = nil;
+    if (options.count > 0) { id = text_copy(options.rest[0]); }
+    or                     { id = workspace_newest_session_id(?workspace); }
+    if (id == nil) {
+        print.eprintln("slab: there is no session here yet");
+        ret 1;
+    }
+
+    val file: str = workspace_session_path(?workspace, id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+
+    var j: Journal;
+    if (!journal_open(?j, file, workspace.blobs)) {
+        print.eprintlnf("slab: the session cannot be read: {}", file);
+        ret 1;
+    }
+
+    var out: Bytes = vector_make[u8]();
+    var i:   i64   = 1;
+    for (i <= journal_last_id(?j)) {
+        line_append_entry(journal_get(?j, i), ?out);
+        i = i + 1;
+    }
+
+    print.print(bytes_str(?out));
+    vector_drop[u8](?out);
+    journal_close(?j);
+    ret 0;
+}

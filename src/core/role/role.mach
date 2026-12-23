@@ -1,0 +1,470 @@
+# roles: how extensions call each other without knowing each other
+#
+# a role is a name with a function behind it, such as loop, model or tool.read. callers name
+# the role, and which extension answers is settled as slab starts:
+#
+# - an extension the person added takes a role from a carried one
+# - two extensions the person added cannot share a role unless slab.toml names one
+#
+# an extension that takes a role keeps the previous provider below it. calling a role it
+# provides itself reaches the one below, so a loop or model can wrap another.
+#
+# a call waits for its answer. a call that would make extensions wait for each other in a
+# cycle is refused, naming both.
+#
+# a tool acts with its own extension's grants for anyone who calls it, so approval is
+# checked here and not by the caller: every gate.* role is asked before any tool.* role is
+# called, and each of them can refuse.
+
+use slab.core.ext.instance.Instance;
+use slab.core.ext.instance.instance_stop;
+use slab.core.role.mailbox.Request;
+use slab.core.role.mailbox.mailbox_post;
+use slab.core.role.mailbox.request_make;
+use slab.core.role.mailbox.request_wait;
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_text;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_starts_with;
+
+# an extension that provides a role
+# ---
+# owner: the extension
+# hook:  the index of its function
+# about: what it says about the role, as json text
+rec RoleProvider {
+    owner: *Instance;
+    hook:  usize;
+    about: str;
+}
+
+# a role with its providers
+# ---
+# name:      its name
+# providers: who provides it, never empty. the last one answers, and each one before it is below
+#            the next
+rec Role {
+    name:      str;
+    providers: Vector[RoleProvider];
+}
+
+# the provider slab.toml names for a role
+# ---
+# role: the role's name
+# name: the extension's name
+pub rec RoleChoice {
+    role: str;
+    name: str;
+}
+
+# every role
+# ---
+# lock:    guards all, and every instance's waiting
+# all:     the roles, in the order they were first provided
+# choices: the providers slab.toml names
+pub rec RoleTable {
+    lock:    mutex.Mutex;
+    all:     Vector[Role];
+    choices: Vector[RoleChoice];
+}
+
+# the reason a call fails with when it was told to stop
+pub val ROLE_STOPPED: str = "stopped";
+
+# make a table without roles
+# ---
+# ret: the table, released with role_table_drop
+pub fun role_table_make() RoleTable {
+    ret RoleTable{lock: mutex.make(), all: vector_make[Role](), choices: vector_make[RoleChoice]()};
+}
+
+# release a table
+# ---
+# table: the role table
+pub fun role_table_drop(table: *RoleTable) {
+    var i: usize = 0;
+    for (i < table.all.len) {
+        text_drop(table.all.data[i].name);
+
+        val by: *Vector[RoleProvider] = ?table.all.data[i].providers;
+        var n:  usize                 = 0;
+        for (n < by.len) {
+            text_drop(by.data[n].about);
+            n = n + 1;
+        }
+
+        vector_drop[RoleProvider](by);
+        i = i + 1;
+    }
+    vector_drop[Role](?table.all);
+
+    i = 0;
+    for (i < table.choices.len) {
+        text_drop(table.choices.data[i].role);
+        text_drop(table.choices.data[i].name);
+        i = i + 1;
+    }
+    vector_drop[RoleChoice](?table.choices);
+}
+
+# look up a role. the caller holds the lock
+# ---
+# table: the role table
+# name:  the role's name
+# ret:   the role, or nil
+fun role_table_find(table: *RoleTable, name: str) *Role {
+    var i: usize = 0;
+    for (i < table.all.len) {
+        if (str_equals(table.all.data[i].name, name)) { ret ?table.all.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# the provider that answers a role
+# ---
+# role: the role
+# ret:  the provider
+fun role_top_provider(role: *Role) *RoleProvider {
+    ret ?role.providers.data[role.providers.len - 1];
+}
+
+# find an extension among a role's providers
+# ---
+# role:     the role
+# instance: the extension
+# ret:      its index, or how many providers there are when it is none of them
+fun role_provider_index(role: *Role, instance: *Instance) usize {
+    var i: usize = 0;
+    for (i < role.providers.len && role.providers.data[i].owner != instance) { i = i + 1; }
+    ret i;
+}
+
+# the provider slab.toml names for a role
+# ---
+# table: the role table
+# role:  the role's name
+# ret:   the extension's name, or nil
+fun role_table_choice(table: *RoleTable, role: str) str {
+    var i: usize = 0;
+    for (i < table.choices.len) {
+        if (str_equals(table.choices.data[i].role, role)) { ret table.choices.data[i].name; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# register an extension as a role's provider
+# ---
+# table:    the role table
+# instance: the extension instance
+# name:     the role's name, copied
+# hook:     the index of the function behind it
+# about:    what the extension says about it, as json text, copied
+# why:      receives why it may not
+# ret:      false when another extension the person added has the role and slab.toml names
+#           neither
+pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: usize, about: str, why: *Bytes) bool {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+    val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
+
+    val had: *Role = role_table_find(table, name);
+    if (had == nil) {
+        var role: Role = Role{name: text_copy(name), providers: vector_make[RoleProvider]()};
+        vector_push[RoleProvider](?role.providers, one);
+        vector_push[Role](?table.all, role);
+        ret true;
+    }
+
+    # a second registration by the same extension replaces its first
+    val at: usize = role_provider_index(had, instance);
+    if (at < had.providers.len) {
+        text_drop(had.providers.data[at].about);
+        had.providers.data[at] = one;
+        ret true;
+    }
+
+    # two extensions the person added need slab.toml to choose
+    val over: *Instance = role_top_provider(had).owner;
+    val said: str       = role_table_choice(table, name);
+    if (said == nil && over.dir != nil && instance.dir != nil) {
+        bytes_append_str(why, "the role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, " is provided by both ");
+        bytes_append_str(why, over.about.name);
+        bytes_append_str(why, " and ");
+        bytes_append_str(why, instance.about.name);
+        bytes_append_str(why, ". slab.toml says which is meant with [role] \"");
+        bytes_append_str(why, name);
+        bytes_append_str(why, "\" = \"name\"");
+        text_drop(one.about);
+        ret false;
+    }
+
+    # it goes on top, or just below the top when the current provider stays
+    vector_push[RoleProvider](?had.providers, one);
+    var stays: bool = over.dir != nil;
+    if (said != nil) { stays = !str_equals(said, instance.about.name); }
+
+    if (stays) {
+        val n: usize = had.providers.len;
+        had.providers.data[n - 1] = had.providers.data[n - 2];
+        had.providers.data[n - 2] = one;
+    }
+
+    ret true;
+}
+
+# whether a call would make extensions wait for each other in a cycle
+# ---
+# from: the extension that calls, or nil for slab itself
+# to:   the extension that would answer
+# ret:  whether it would
+fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
+    if (from == nil) { ret false; }
+    var at: *Instance = to;
+    for (at != nil) {
+        if (at == from) { ret true; }
+        at = at.waiting;
+    }
+    ret false;
+}
+
+# put a call into the mailbox of a role's provider
+# ---
+# table:   the role table
+# from:    the extension that calls, or nil for slab itself
+# name:    the role's name
+# data:    the argument as json text
+# request: receives the answer, or nil when nobody waits
+# why:     receives the reason on failure, appended
+# ret:     whether it was accepted
+fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+    val role: *Role = role_table_find(table, name);
+    if (role == nil) {
+        bytes_append_str(why, "no extension provides the role ");
+        bytes_append_str(why, name);
+        ret false;
+    }
+
+    # a provider that calls its own role reaches the one below it
+    var at: usize = role.providers.len;
+    if (from != nil) { at = role_provider_index(role, from); }
+    if (at == 0) {
+        bytes_append_str(why, from.about.name);
+        bytes_append_str(why, " called the role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, ", which it provides itself with nothing beneath it");
+        ret false;
+    }
+
+    # a caller that already waits, directly or not, would never be answered
+    val to: *RoleProvider = ?role.providers.data[at - 1];
+    if (request != nil && role_wait_is_ring(from, to.owner)) {
+        bytes_append_str(why, from.about.name);
+        bytes_append_str(why, " called the role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, " while its provider ");
+        bytes_append_str(why, to.owner.about.name);
+        bytes_append_str(why, " waits on it, so neither would ever go on");
+        ret false;
+    }
+
+    if (!mailbox_post(?to.owner.mailbox, to.hook, data, request)) {
+        bytes_append_str(why, "slab is ending");
+        ret false;
+    }
+    if (request != nil && from != nil) { from.waiting = to.owner; }
+    ret true;
+}
+
+# what the names of tools start with
+val ROLE_TOOL_PREFIX: str = "tool.";
+# what the names of gates start with
+val ROLE_GATE_PREFIX: str = "gate.";
+
+# ask every gate whether a tool may be called
+# ---
+# table: the role table
+# from:  the extension that calls, or nil for slab itself
+# name:  the tool's role
+# data:  the tool's argument as json text
+# out:   receives the reason when a gate refuses or fails, appended
+# ret:   whether every gate allows it
+fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
+    var asked: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?asked); }
+
+    # what a gate decides on: the tool, who calls it and with what
+    json_write_open(?asked, '{');
+    json_write_key(?asked, "role");
+    json_write_string(?asked, name);
+    json_write_key(?asked, "by");
+    if (from == nil) { json_write_raw(?asked, "null"); }
+    or               { json_write_string(?asked, from.about.name); }
+
+    json_write_key(?asked, "value");
+    json_write_raw(?asked, data);
+    json_write_close(?asked, '}');
+
+    # the providers are settled before the first call, so the table can be read without its lock
+    var i: usize = 0;
+    for (i < table.all.len) {
+        val gate: str = table.all.data[i].name;
+        i = i + 1;
+        if (!str_starts_with(gate, ROLE_GATE_PREFIX)) { cnt; }
+
+        # nil from the gate means go on
+        var said: Bytes = vector_make[u8]();
+        val went: bool  = role_deliver(table, from, gate, bytes_str(?asked), ?said);
+        if (went && str_equals(bytes_str(?said), "null")) {
+            vector_drop[u8](?said);
+            cnt;
+        }
+
+        # anything else is the reason to refuse, and so is a gate that failed
+        var doc: JsonDoc;
+        if (went && json_doc_parse(said.data, said.len, ?doc)) {
+            json_value_append_text(json_doc_root(?doc), out);
+            json_doc_drop(?doc);
+        }
+        or { bytes_append(out, said.data, said.len); }
+        vector_drop[u8](?said);
+        ret false;
+    }
+    ret true;
+}
+
+# call a role and wait for its answer. a tool is only reached when every gate allows it
+# ---
+# table: the role table
+# from:  the extension that calls, or nil for slab itself
+# name:  the role's name
+# data:  the argument as json text
+# out:   receives the result as json text, or the reason it failed, appended
+# ret:   whether it succeeded
+pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
+    if (str_starts_with(name, ROLE_TOOL_PREFIX) && !role_ask_gates(table, from, name, data, out)) { ret false; }
+    ret role_deliver(table, from, name, data, out);
+}
+
+# call a role's provider and wait, without asking the gates
+# ---
+# table: the role table
+# from:  the extension that calls, or nil for slab itself
+# name:  the role's name
+# data:  the argument as json text
+# out:   receives the result as json text, or the reason it failed, appended
+# ret:   whether it succeeded
+fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
+    if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
+        bytes_append_str(out, ROLE_STOPPED);
+        ret false;
+    }
+
+    var request: Request = request_make();
+    if (!role_post(table, from, name, data, ?request, out)) { ret false; }
+    request_wait(?request);
+
+    # the caller waits for nobody now
+    if (from != nil) {
+        mutex.lock(?table.lock);
+        from.waiting = nil;
+        mutex.unlock(?table.lock);
+    }
+
+    bytes_append(out, request.reply.data, request.reply.len);
+    vector_drop[u8](?request.reply);
+    ret request.ok;
+}
+
+# call a role without waiting for its answer. tools are refused here, since a gate has to be
+# waited for
+# ---
+# table: the role table
+# name:  the role's name
+# data:  the argument as json text
+# why:   receives why it could not be left
+# ret:   whether the call was accepted
+pub fun role_send(table: *RoleTable, name: str, data: str, why: *Bytes) bool {
+    if (str_starts_with(name, ROLE_TOOL_PREFIX)) {
+        bytes_append_str(why, "a tool is called and not sent to, since a gate may refuse it");
+        ret false;
+    }
+    ret role_post(table, nil, name, data, nil, why);
+}
+
+# stop a role's provider and every extension it waits for in turn. a second stop interrupts
+# whichever ignored the first
+# ---
+# table: the role table
+# name:  the role's name
+pub fun role_stop(table: *RoleTable, name: str) {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+    val role: *Role = role_table_find(table, name);
+    if (role == nil) { ret; }
+
+    var at: *Instance = role_top_provider(role).owner;
+    for (at != nil) {
+        instance_stop(at);
+        at = at.waiting;
+    }
+}
+
+# write the roles below a prefix as a json array of { name, by, about }
+# ---
+# table:  the role table
+# prefix: what their names start with
+# out:    receives the array, appended
+pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
+    mutex.lock(?table.lock);
+    fin { mutex.unlock(?table.lock); }
+
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < table.all.len) {
+        val role: *Role = ?table.all.data[i];
+        i = i + 1;
+        if (!str_starts_with(role.name, prefix)) { cnt; }
+
+        json_write_open(out, '{');
+        json_write_key(out, "name");
+        json_write_string(out, role.name);
+        json_write_key(out, "by");
+        json_write_string(out, role_top_provider(role).owner.about.name);
+        json_write_key(out, "about");
+        json_write_raw(out, role_top_provider(role).about);
+        json_write_close(out, '}');
+    }
+
+    json_write_close(out, ']');
+}

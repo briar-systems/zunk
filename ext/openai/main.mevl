@@ -1,0 +1,258 @@
+# a model behind an OpenAI style chat completions api
+#
+# model { system, messages, tools } returns { text, calls, usage, model }, where a call is
+# { id, name, input }. an input that is not valid json is nil, and its text is kept in raw.
+# the text is told as message.part entries while it arrives.
+
+use slab.http
+use slab.journal
+use slab.json
+use slab.role
+use slab.session
+use std.text
+
+# the model to ask, or "" until the first call looks one up
+var model_name: str = session.setting("model")
+
+# build the headers of a request
+# ---
+# ret: the headers by name
+fun header_build() rec do
+    var headers: rec = {}
+    headers["content-type"] = "application/json"
+
+    var variable: str = session.setting("key")
+    if variable != "" do
+        var key: str = session.env(variable)
+        if key == nil do
+            fail "the environment variable {variable} holds no api key"
+        end
+        headers["authorization"] = "Bearer " + key
+    end
+    ret headers
+end
+
+# describe an error the api answered with
+# ---
+# status: the answer's status
+# body:   the answer's body
+# ret:    the api's own message, or the start of the body when it has none
+fun error_describe(status: int, body: str) str do
+    var why: str = body[1..300]
+    try do
+        var parsed: any = json.parse(body)
+        if parsed.error is str do
+            why = parsed.error
+        end
+        or parsed.error.message is str do
+            why = parsed.error.message
+        end
+    end
+    ret "the api answered {status}: {why}"
+end
+
+# read a stream to its end
+# ---
+# stream: the stream
+# ret:    everything it had left
+fun stream_read_all(stream: rec) str do
+    var pieces: []str = []
+    var piece: str = http.read(stream)
+    for piece != nil do
+        pieces.push(piece)
+        piece = http.read(stream)
+    end
+    ret text.join(pieces)
+end
+
+# send a request, and send it again with growing pauses while the api is busy
+# ---
+# method: the method
+# path:   the path below the url setting
+# body:   the body
+# ret:    the stream of an answer the api accepted
+fun request_send(method: str, path: str, body: str) rec do
+    var pause: num = 1
+    for attempt in 1..(session.setting("tries") as int) do
+        var stream: rec = http.open(http.request{
+            method: method,
+            url: session.setting("url") + path,
+            headers: header_build(),
+            body: body,
+            seconds: session.setting("quiet")
+        })
+        var status: int = stream.status as int
+        if status >= 200 and status < 300 do
+            ret stream
+        end
+
+        # only a busy or broken server is worth another try
+        var why: str = error_describe(status, stream_read_all(stream))
+        http.close(stream)
+        if (status != 429 and status < 500) or attempt == session.setting("tries") do
+            fail why
+        end
+        session.sleep(pause)
+        pause = pause * 3
+    end
+    fail "the setting tries must be at least 1"
+end
+
+# find a model when the settings name none
+# ---
+# ret: the id of the first model the api lists
+fun model_find_first() str do
+    var listed: any = json.parse(stream_read_all(request_send("GET", "/models", "")))
+    var models: []any = listed.data as []any
+    if models.len == 0 do
+        fail "the api at {session.setting("url")} lists no models"
+    end
+    ret models[1].id
+end
+
+# turn a message into the api's form
+# ---
+# message: the message as context builds it
+# ret:     the message for the api
+fun message_convert(message: any) any do
+    if message.role == "tool" do
+        ret { role: "tool", tool_call_id: message.call, content: message.text }
+    end
+    if message.role != "assistant" or (message.calls as []any).len == 0 do
+        ret { role: message.role, content: message.text }
+    end
+
+    var calls: []any = []
+    for call in message.calls as []any do
+        var input: str = call.raw or json.write(call.input)
+        calls.push({ id: call.id, type: "function", function: { name: call.name, arguments: input } })
+    end
+    ret { role: "assistant", content: message.text, tool_calls: calls }
+end
+
+# build the body of a chat request
+# ---
+# shown: what context built
+# ret:   the body
+fun request_build(shown: any) rec do
+    var messages: []any = [{ role: "system", content: shown.system }]
+    for message in shown.messages as []any do
+        messages.push(message_convert(message))
+    end
+    var body: rec = {
+        model: model_name,
+        messages: messages,
+        stream: true,
+        stream_options: { include_usage: true }
+    }
+
+    # some apis refuse an empty list of tools
+    var tools: []any = []
+    for tool in shown.tools as []any do
+        tools.push({ type: "function", function: { name: tool.name, description: tool.about, parameters: tool.input } })
+    end
+    if tools.len > 0 do
+        body.tools = tools
+    end
+
+    for key, value in session.setting("extra") as rec do
+        body[key] = value
+    end
+    ret body
+end
+
+# add a piece of a call to the calls so far. the first piece of a call has its id and name,
+# and the others continue its input
+# ---
+# calls: the calls so far
+# piece: the piece, as the api sent it
+fun call_append_piece(calls: []any, piece: any) do
+    # some apis leave out the index and send each call whole
+    var at: int = calls.len + 1
+    if piece.index != nil do
+        at = (piece.index as int) + 1
+    end
+    for calls.len < at do
+        calls.push({ id: "", name: "", raw: "" })
+    end
+
+    var call: rec = calls[at]
+    call.id = piece.id or call.id
+    call.name = piece.function.name or call.name
+    call.raw = call.raw + (piece.function.arguments or "")
+end
+
+# parse the input of finished calls. raw stays only where the input is not valid json
+# ---
+# calls: the calls
+fun call_parse_inputs(calls: []any) do
+    for call in calls do
+        var failure: err = try do
+            call.input = json.parse(call.raw) as rec
+        end
+        if failure == nil do
+            call.raw = nil
+        end
+    end
+end
+
+# read an answer from its events, telling its text as it arrives
+# ---
+# stream: the stream
+# ret:    { text, calls, usage, model }
+fun answer_read(stream: rec) any do
+    var parts: []str = []
+    var calls: []any = []
+    var usage: any = nil
+    var name: str = model_name
+    var is_finished: bool = false
+
+    for do
+        var event: rec = http.next(stream)
+        if event == nil or event.data == "[DONE]" do
+            brk
+        end
+        var chunk: any = json.parse(event.data)
+        if chunk.error != nil do
+            fail error_describe(stream.status as int, event.data)
+        end
+
+        name = chunk.model or name
+        if chunk.usage != nil do
+            usage = { input: chunk.usage.prompt_tokens, output: chunk.usage.completion_tokens }
+        end
+
+        for choice in (chunk.choices or []) as []any do
+            var delta: any = choice.delta or {}
+            if delta.content != nil and delta.content != "" do
+                parts.push(delta.content)
+                journal.tell("message.part", { text: delta.content })
+            end
+            for piece in (delta.tool_calls or []) as []any do
+                call_append_piece(calls, piece)
+            end
+            is_finished = is_finished or choice.finish_reason != nil
+        end
+    end
+    http.close(stream)
+
+    # half an answer could be half a command, so none of it is used
+    if not is_finished do
+        fail "the answer was cut short"
+    end
+    call_parse_inputs(calls)
+    ret { text: text.join(parts), calls: calls, usage: usage, model: name }
+end
+
+# the model role
+# ---
+# shown: what context built
+# ret:   { text, calls, usage, model }
+fun model_answer(shown: any) any do
+    if model_name == "" do
+        model_name = model_find_first()
+    end
+    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(shown))))
+end
+
+role.provide("model", model_answer)

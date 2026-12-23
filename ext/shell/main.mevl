@@ -1,0 +1,59 @@
+# a tool to run shell commands
+
+use slab.process
+use slab.role
+use slab.session
+use std.math
+
+# shorten output to the limit setting. the start and the end are kept, since that is where
+# errors and results are
+# ---
+# output: the output
+# ret:    the output, with a note where it was cut
+fun output_clip(output: str) str do
+    var most: int = session.setting("limit") as int
+    if output.len <= most do
+        ret output
+    end
+    var half: int = most // 2
+    ret output[..half] + "\n[{output.len - half * 2} characters left out]\n" + output[(output.len - half + 1)..]
+end
+
+# tool.shell
+# ---
+# input: { command, seconds }
+# ret:   the output. fails with the exit code and the output when the command does
+fun command_run(input: any) any do
+    var seconds: num = math.min(input.seconds or session.setting("seconds"), session.setting("most"))
+    var result: rec = process.shell(input.command, seconds)
+    var output: str = output_clip(result.output)
+
+    if result.ended == "time" do
+        fail "ended after {seconds} seconds\n" + output
+    end
+    if result.code != 0 do
+        fail "exit {result.code}\n" + output
+    end
+    if output == "" do
+        ret "exit 0, no output"
+    end
+    ret output
+end
+
+# the shell commands are written for, which the model has to know
+var shell_name: str = "sh"
+if process.host() == "windows" do
+    shell_name = "cmd.exe"
+end
+
+role.provide("tool.shell", command_run, {
+    about: "Run a {shell_name} command in the project folder on {process.host()} and give its output.",
+    input: {
+        type: "object",
+        properties: {
+            command: { type: "string", description: "the command" },
+            seconds: { type: "integer", description: "how long it may run" }
+        },
+        required: ["command"]
+    }
+})

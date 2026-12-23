@@ -1,0 +1,207 @@
+# the files of an extension, read once
+#
+# carried extensions and ones from a folder are the same from here on. what is hashed,
+# approved and run is always the bytes that were read, never the file on disk again.
+
+use crypto.hash.sha256;
+use slab.core.journal.blob.blob_hash_append;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.text_drop_n;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_insert;
+use slab.util.memory.vector_make;
+use slab.util.path.path_relative;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# the name of an extension's manifest
+pub val BUNDLE_MANIFEST: str = "extension.toml";
+# the name of the program an extension starts with
+pub val BUNDLE_MAIN: str = "main.mevl";
+
+# how deep an extension's folders may nest
+val BUNDLE_DEPTH_MAX: usize = 8;
+
+# one file of an extension
+# ---
+# path: its path from the extension's folder, with / between its parts
+# text: its bytes, terminated
+# len:  how many there are
+pub rec BundleFile {
+    path: str;
+    text: str;
+    len:  usize;
+}
+
+# an extension's files
+# ---
+# dir:   the folder they came from, or nil for a carried extension
+# files: the files, sorted by path in byte order
+pub rec Bundle {
+    dir:   str;
+    files: Vector[BundleFile];
+}
+
+# make a bundle without files
+# ---
+# dir: the folder they will come from, copied, or nil
+# ret: the bundle, released with bundle_drop
+pub fun bundle_make(dir: str) Bundle {
+    var bundle: Bundle;
+    bundle.dir = nil;
+    if (dir != nil) { bundle.dir = text_copy(dir); }
+    bundle.files = vector_make[BundleFile]();
+    ret bundle;
+}
+
+# add a file at its sorted position
+# ---
+# bundle: the bundle
+# name:   its path from the extension's folder, copied
+# data:   its bytes, copied
+# n:      how many
+pub fun bundle_add(bundle: *Bundle, name: str, data: *u8, n: usize) {
+    var at: usize = 0;
+    for (at < bundle.files.len && str_compare(bundle.files.data[at].path, name) < 0) { at = at + 1; }
+    vector_insert[BundleFile](?bundle.files, at, BundleFile{path: text_copy(name), text: text_copy_n(data, n), len: n});
+}
+
+# look up a file
+# ---
+# bundle: the bundle
+# name:   its path from the extension's folder
+# ret:    the file, or nil
+pub fun bundle_find(bundle: *Bundle, name: str) *BundleFile {
+    var i: usize = 0;
+    for (i < bundle.files.len) {
+        if (str_equals(bundle.files.data[i].path, name)) { ret ?bundle.files.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# read an extension from a folder: its manifest and every program below it
+# ---
+# dir: the folder, absolute
+# out: receives the bundle, released with bundle_drop
+# why: receives why there is none
+# ret: whether there is an extension in the folder
+pub fun bundle_open(dir: str, out: *Bundle, why: *Bytes) bool {
+    @out = bundle_make(dir);
+    if (!bundle_add_folder(out, dir, 0) || bundle_find(out, BUNDLE_MANIFEST) == nil) {
+        bytes_append_str(why, "there is no extension in ");
+        bytes_append_str(why, dir);
+        bundle_drop(out);
+        ret false;
+    }
+
+    if (bundle_find(out, BUNDLE_MAIN) == nil) {
+        bytes_append_str(why, "it has no main.mevl");
+        bundle_drop(out);
+        ret false;
+    }
+
+    ret true;
+}
+
+# add the manifest and programs of a folder and the folders in it
+# ---
+# bundle: the bundle
+# dir:    the folder, absolute
+# depth:  how deep it is below the extension's own folder
+# ret:    whether the folder could be read and is not too deep
+fun bundle_add_folder(bundle: *Bundle, dir: str, depth: usize) bool {
+    if (depth > BUNDLE_DEPTH_MAX) { ret false; }
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, dir);
+    if (sel got.err) { ret false; }
+    fin { fs.listed_dnit(?got.ok); }
+
+    var i: usize = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+        if (!sel item.name)      { cnt; }
+        if (item.name[0] == '.') { cnt; }
+
+        val at:     str                       = path_resolve(dir, item.name);
+        val folder: res[bool, io_error.Error] = fs.is_dir(at);
+        val name:   str                       = path_relative(bundle.dir, at);
+
+        # other files are left out, since nothing would read them
+        if (sel folder.ok && folder.ok) { bundle_add_folder(bundle, at, depth + 1); }
+        or (str_ends_with(name, ".mevl") || str_equals(name, BUNDLE_MANIFEST)) {
+            var text: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, at);
+            if (sel text.ok) {
+                bundle_add(bundle, name, text.ok.data, text.ok.len);
+                vector_drop[u8](?text.ok);
+            }
+        }
+
+        text_drop(name);
+        text_drop(at);
+    }
+    ret true;
+}
+
+# append a hash over all files, which changes when any path or byte does
+# ---
+# bundle: the bundle
+# out:    receives the hash in hex, appended
+pub fun bundle_hash(bundle: *Bundle, out: *Bytes) {
+    var s: sha256.State = sha256.make();
+    var i: usize        = 0;
+    for (i < bundle.files.len) {
+        val file: *BundleFile = ?bundle.files.data[i];
+        i = i + 1;
+
+        # each length goes in before what it measures, so different files never hash alike
+        var head: Bytes = vector_make[u8]();
+        bytes_append_int(?head, str_len(file.path)::i64);
+        bytes_append_byte(?head, ' ');
+        bytes_append_int(?head, file.len::i64);
+        bytes_append_byte(?head, ' ');
+        bytes_append_str(?head, file.path);
+
+        sha256.update(?s, head.data, head.len);
+        sha256.update(?s, file.text, file.len);
+        vector_drop[u8](?head);
+    }
+
+    var raw: [32]u8;
+    sha256.final(?s, ?raw[0]);
+    blob_hash_append(?raw[0], out);
+}
+
+# release a bundle
+# ---
+# bundle: the bundle
+pub fun bundle_drop(bundle: *Bundle) {
+    var i: usize = 0;
+    for (i < bundle.files.len) {
+        val file: *BundleFile = ?bundle.files.data[i];
+        text_drop(file.path);
+        text_drop_n(file.text, file.len);
+        i = i + 1;
+    }
+    vector_drop[BundleFile](?bundle.files);
+    text_drop(bundle.dir);
+}

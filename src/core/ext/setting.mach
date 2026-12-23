@@ -1,0 +1,162 @@
+# extension settings: values by name, each stored as json text
+#
+# a manifest declares every setting with its default. slab.toml overrides the defaults, and
+# the command line overrides slab.toml.
+
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_text;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_float;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use toml.lookup;
+use toml.value;
+
+# one setting
+# ---
+# name: its name
+# json: its value as json text
+pub rec Setting {
+    name: str;
+    json: str;
+}
+
+# write a toml value as json. a date has no json form and is written as null
+# ---
+# out: receives the json, appended
+# v:   the toml value
+pub fun setting_write_toml(out: *Bytes, v: *value.Value) {
+    if (v.tag == value.TYPE_STRING)  { json_write_string(out, v.data.string); }
+    or (v.tag == value.TYPE_INTEGER) { json_write_int(out, v.data.integer); }
+    or (v.tag == value.TYPE_FLOAT)   { json_write_float(out, v.data.float); }
+    or (v.tag == value.TYPE_BOOL)    { json_write_bool(out, v.data.boolean); }
+
+    or (v.tag == value.TYPE_ARRAY) {
+        json_write_open(out, '[');
+        var i: usize = 0;
+        for (i < lookup.array_len(?v.data.array)) {
+            val one: opt[*value.Value] = lookup.array_get(?v.data.array, i);
+            if (sel one.some) { setting_write_toml(out, one.some); }
+            i = i + 1;
+        }
+        json_write_close(out, ']');
+    }
+    or (v.tag == value.TYPE_TABLE) {
+        val t: *value.Table = ?v.data.table;
+        json_write_open(out, '{');
+        var i: usize = 0;
+        for (i < lookup.table_len(t)) {
+            val k:   opt[str]          = lookup.table_key(t, i);
+            val one: opt[*value.Value] = lookup.table_value(t, i);
+            i = i + 1;
+            if (sel k.none)   { cnt; }
+            if (sel one.none) { cnt; }
+            json_write_key(out, k.some);
+            setting_write_toml(out, one.some);
+        }
+        json_write_close(out, '}');
+    }
+    or { json_write_raw(out, "null"); }
+}
+
+# give a setting a value, replacing the one it has
+# ---
+# all:  the settings
+# name: the setting's name, copied
+# text: the value as json text, copied
+pub fun setting_list_set(all: *Vector[Setting], name: str, text: str) {
+    val had: *Setting = setting_list_find(all, name);
+    if (had != nil) {
+        text_drop(had.json);
+        had.json = text_copy(text);
+        ret;
+    }
+    vector_push[Setting](all, Setting{name: text_copy(name), json: text_copy(text)});
+}
+
+# set every value of a toml table
+# ---
+# all: the settings
+# t:   the table
+pub fun setting_list_take_table(all: *Vector[Setting], t: *value.Table) {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val k:   opt[str]          = lookup.table_key(t, i);
+        val one: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel k.none)   { cnt; }
+        if (sel one.none) { cnt; }
+
+        var text: Bytes = vector_make[u8]();
+        setting_write_toml(?text, one.some);
+        setting_list_set(all, k.some, bytes_str(?text));
+        vector_drop[u8](?text);
+    }
+}
+
+# look up a setting
+# ---
+# all:  the settings
+# name: its name
+# ret:  the setting, or nil
+pub fun setting_list_find(all: *Vector[Setting], name: str) *Setting {
+    var i: usize = 0;
+    for (i < all.len) {
+        if (str_equals(all.data[i].name, name)) { ret ?all.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# copy a setting's value when it is a string
+# ---
+# all:  the settings
+# name: the setting's name
+# ret:  the text, released with text_drop. empty when there is no such string
+pub fun setting_list_copy_text(all: *Vector[Setting], name: str) str {
+    val s: *Setting = setting_list_find(all, name);
+    if (s == nil) { ret text_copy(""); }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    var doc: JsonDoc;
+    var i:   usize = 0;
+    for (s.json[i] != 0) { i = i + 1; }
+    if (!json_doc_parse(s.json, i, ?doc)) { ret text_copy(""); }
+    json_value_append_text(json_doc_root(?doc), ?out);
+    json_doc_drop(?doc);
+    ret text_copy_n(out.data, out.len);
+}
+
+# release a list of settings
+# ---
+# all: the settings
+pub fun setting_list_drop(all: *Vector[Setting]) {
+    var i: usize = 0;
+    for (i < all.len) {
+        text_drop(all.data[i].name);
+        text_drop(all.data[i].json);
+        i = i + 1;
+    }
+    vector_drop[Setting](all);
+}

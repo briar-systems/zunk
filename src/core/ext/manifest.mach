@@ -1,0 +1,280 @@
+# an extension's manifest, extension.toml in its folder
+#
+#     name    = "openai"
+#     version = "0.1.0"
+#     about   = "models behind an OpenAI style api"
+#
+#     [setting]
+#     url = "http://localhost:11434/v1"
+#
+#     [grant]
+#     net = ["$url"]
+#
+# it declares what the extension is and everything it may do outside slab, before any of its
+# code runs. a scope that starts with $ takes the value of that setting, and for a net grant
+# the host of the url in it.
+
+use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_list_copy_text;
+use slab.core.ext.setting.setting_list_drop;
+use slab.core.ext.setting.setting_list_take_table;
+#[testing]
+use slab.core.grant.GRANT_ENV;
+use slab.core.grant.GRANT_NET;
+use slab.core.grant.GRANT_READ;
+use slab.core.grant.Grant;
+use slab.core.grant.GrantKind;
+use slab.core.grant.grant_kind_find;
+use slab.core.grant.grant_kind_is_path;
+#[testing]
+use slab.core.grant.grant_list_allows;
+use slab.core.grant.grant_list_drop;
+use slab.core.grant.url_copy_host;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use slab.util.path.path_follow_links;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
+use toml.error.TomlError;
+use toml.lookup;
+use toml.parse;
+use toml.tree;
+use toml.value;
+
+# what a manifest declares
+# ---
+# name:     the extension's name
+# version:  its version, shown to a person
+# about:    what it is, in one line
+# settings: every setting it has, at its default
+# grants:   what it asks for, with the scopes as they were written until manifest_resolve_grants
+pub rec Manifest {
+    name:     str;
+    version:  str;
+    about:    str;
+    settings: Vector[Setting];
+    grants:   Vector[Grant];
+}
+
+# whether a name is one an extension can have: lowercase letters, digits and dashes
+# ---
+# s:   the name, or nil
+# ret: whether it is
+pub fun manifest_name_is_valid(s: str) bool {
+    if (s == nil || s[0] == 0) { ret false; }
+    var i: usize = 0;
+    for (s[i] != 0) {
+        val c: u8 = s[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# copy a string of a toml table
+# ---
+# t:   the table
+# key: the string's key
+# ret: the string, released with text_drop. empty when there is none
+fun manifest_copy_field(t: *value.Table, key: str) str {
+    val got: opt[str] = lookup.get_str(t, key);
+    if (sel got.none) { ret text_copy(""); }
+    ret text_copy(got.some);
+}
+
+# read a manifest
+# ---
+# text: its toml
+# n:    its byte length
+# out:  receives the manifest, released with manifest_drop whatever is returned
+# why:  receives why it is not one
+# ret:  whether it is valid
+pub fun manifest_read(text: *u8, n: usize, out: *Manifest, why: *Bytes) bool {
+    out.name     = nil;
+    out.version  = nil;
+    out.about    = nil;
+    out.settings = vector_make[Setting]();
+    out.grants   = vector_make[Grant]();
+
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text, n);
+    if (sel parsed.err) {
+        bytes_append_str(why, "its extension.toml is not valid TOML");
+        ret false;
+    }
+    val t: *value.Table = ?parsed.ok;
+    fin { tree.dnit(memory_allocator, t); }
+
+    out.name    = manifest_copy_field(t, "name");
+    out.version = manifest_copy_field(t, "version");
+    out.about   = manifest_copy_field(t, "about");
+
+    if (!manifest_name_is_valid(out.name)) {
+        bytes_append_str(why, "its name must be lowercase letters, digits and dashes");
+        ret false;
+    }
+
+    val settings: opt[*value.Table] = lookup.get_table(t, "setting");
+    if (sel settings.some) { setting_list_take_table(?out.settings, settings.some); }
+
+    val grants: opt[*value.Table] = lookup.get_table(t, "grant");
+    if (sel grants.none) { ret true; }
+    ret manifest_take_grants(grants.some, out, why);
+}
+
+# read the grants a manifest asks for
+# ---
+# t:   its [grant] table
+# out: the manifest, receives the grants
+# why: receives the reason on failure, appended
+# ret: whether every one is a kind slab has, with a list of scopes
+fun manifest_take_grants(t: *value.Table, out: *Manifest, why: *Bytes) bool {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val name: opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel name.none) { cnt; }
+        if (sel held.none) { cnt; }
+
+        val v:    *value.Value = held.some;
+        val kind: *GrantKind   = grant_kind_find(name.some);
+        if (kind == nil || v.tag != value.TYPE_ARRAY) {
+            bytes_append_str(why, "it asks for a grant slab does not have, or not as a list: ");
+            bytes_append_str(why, name.some);
+            ret false;
+        }
+
+        # keep the scopes as they are written
+        var grant: Grant = Grant{kind: kind, scopes: vector_make[str]()};
+        var n:     usize = 0;
+        for (n < lookup.array_len(?v.data.array)) {
+            val one: opt[*value.Value] = lookup.array_get(?v.data.array, n);
+            n = n + 1;
+            if (sel one.none) { cnt; }
+            val s: *value.Value = one.some;
+            if (s.tag == value.TYPE_STRING) { vector_push[str](?grant.scopes, text_copy(s.data.string)); }
+        }
+
+        vector_push[Grant](?out.grants, grant);
+    }
+    ret true;
+}
+
+# turn every scope into what it is compared as: a setting's value for $name, and an absolute
+# path with its links followed for files
+# ---
+# manifest:  the manifest, its settings at their final values
+# workspace: the folder relative paths start at
+pub fun manifest_resolve_grants(manifest: *Manifest, workspace: str) {
+    var i: usize = 0;
+    for (i < manifest.grants.len) {
+        val grant: *Grant = ?manifest.grants.data[i];
+        i = i + 1;
+        var k: usize = 0;
+        for (k < grant.scopes.len) {
+            # set a leading ! aside until the scope is resolved
+            var scope: str  = grant.scopes.data[k];
+            val back:  bool = scope[0] == '!';
+            if (back) {
+                val rest: str = text_copy(?scope[1]);
+                text_drop(scope);
+                scope = rest;
+            }
+
+            # the value of a setting, or the host of the url in it
+            if (scope[0] == '$') {
+                val held: str = setting_list_copy_text(?manifest.settings, ?scope[1]);
+                text_drop(scope);
+                scope = held;
+                if (str_equals(grant.kind.name, GRANT_NET)) {
+                    scope = url_copy_host(held);
+                    text_drop(held);
+                }
+            }
+
+            # a setting that is empty grants nothing. as a path it would mean the workspace
+            if (scope[0] == 0) {
+                text_drop(scope);
+                vector_remove[str](?grant.scopes, k, 1);
+                cnt;
+            }
+
+            # an absolute path with its links followed
+            if (grant_kind_is_path(grant.kind)) {
+                val whole: str = path_resolve(workspace, scope);
+                text_drop(scope);
+                scope = path_follow_links(whole);
+                text_drop(whole);
+            }
+
+            # put the ! back
+            if (back) {
+                var said: Bytes = vector_make[u8]();
+                bytes_append_byte(?said, '!');
+                bytes_append_str(?said, scope);
+                text_drop(scope);
+                scope = text_copy(bytes_str(?said));
+                vector_drop[u8](?said);
+            }
+
+            grant.scopes.data[k] = scope;
+            k                    = k + 1;
+        }
+    }
+}
+
+# release a manifest
+# ---
+# manifest: the manifest
+pub fun manifest_drop(manifest: *Manifest) {
+    text_drop(manifest.name);
+    text_drop(manifest.version);
+    text_drop(manifest.about);
+    setting_list_drop(?manifest.settings);
+    grant_list_drop(?manifest.grants);
+}
+
+test manifest_resolve_grants__uses_settings_and_drops_empty_ones {
+    if (!memory_test_init()) { ret 1; }
+    val text: str =
+        \\name = "x"
+        \\[setting]
+        \\url = "http://localhost:80/v1"
+        \\none = ""
+        \\[grant]
+        \\net = ["$url"]
+        \\read = ["$none", "sub"]
+        \\env = ["$none"]
+    ;
+    var why:      Bytes = vector_make[u8]();
+    var manifest: Manifest;
+    if (!manifest_read(text, str_len(text), ?manifest, ?why)) { ret 2; }
+    fin { manifest_drop(?manifest); }
+    manifest_resolve_grants(?manifest, "/work");
+
+    if (!grant_list_allows(?manifest.grants, GRANT_NET, "localhost:80")) { ret 3; }
+    if (!grant_list_allows(?manifest.grants, GRANT_READ, "/work/sub/a")) { ret 4; }
+    if (grant_list_allows(?manifest.grants, GRANT_READ, "/work/a"))      { ret 5; }
+    if (grant_list_allows(?manifest.grants, GRANT_ENV, ""))              { ret 6; }
+}

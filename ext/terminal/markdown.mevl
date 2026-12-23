@@ -1,0 +1,315 @@
+# a model's markdown as rows: headings, lists, quotes, code, tables and styled words
+#
+# models write a small, regular part of markdown, and only that is read here. anything else
+# is shown as it was written, so no text is ever lost.
+
+use look
+use slab.terminal
+use std.math
+use std.parse
+use std.text
+
+# what every row starts with
+var MARGIN: str = "  "
+
+# find the end of a styled span
+# ---
+# line: the line
+# mark: what the span starts and ends with
+# from: the position after its start
+# ret:  the position of the closing mark, 0 when there is none or the span would be empty
+fun span_find_end(line: str, mark: str, from: int) int do
+    if from > line.len or line[from] == " " do
+        ret 0
+    end
+    var at: int = text.find(line, mark, from)
+    if at == from do
+        ret 0
+    end
+    ret at
+end
+
+# split a line into parts by its inline marks
+# ---
+# line: the line
+# bold: every part is bold, as in a heading
+# ret:  the parts
+fun line_split(line: str, bold: bool = false) []any do
+    var parts: []any = []
+    var plain: str = ""
+    var at: int = 1
+    for at <= line.len do
+        var mark: str = ""
+        if line[at] == "`" do
+            mark = "`"
+        end
+        or line[at..(at + 1)] == "**" do
+            mark = "**"
+        end
+
+        var end_: int = 0
+        if mark != "" do
+            end_ = span_find_end(line, mark, at + mark.len)
+        end
+        if end_ == 0 do
+            plain = plain + line[at]
+            at = at + 1
+            cnt
+        end
+
+        parts.push(look.part(plain, look.COLOR_PLAIN, bold))
+        plain = ""
+        var inside: str = line[(at + mark.len)..(end_ - 1)]
+        if mark == "`" do
+            parts.push(look.part(inside, look.COLOR_ACCENT, bold))
+        end
+        or do
+            parts.push(look.part(inside, look.COLOR_PLAIN, true))
+        end
+        at = end_ + mark.len
+    end
+    parts.push(look.part(plain, look.COLOR_PLAIN, bold))
+    ret parts
+end
+
+# how many columns parts take
+# ---
+# parts: the parts
+# ret:   their width
+fun part_width(parts: []any) int do
+    var columns: int = 0
+    for p in parts do
+        columns = columns + terminal.width(p.text)
+    end
+    ret columns
+end
+
+# split parts into words, each an array of parts, since a word can change its style midway
+# ---
+# parts: the parts
+# ret:   the words
+fun word_split(parts: []any) []any do
+    var words: []any = []
+    var word: []any = []
+    for p in parts do
+        for i, piece in text.split(p.text, " ") do
+            if i > 1 do
+                words.push(word)
+                word = []
+            end
+            if piece != "" do
+                word.push(look.part(piece, p.fg, p.bold))
+            end
+        end
+    end
+    words.push(word)
+    ret words
+end
+
+# add parts as rows, broken between words
+# ---
+# rows:    receives the rows
+# parts:   the parts
+# columns: how wide a row may be
+# first:   what the first row starts with, a part
+# rest:    what the others start with
+fun part_wrap(rows: []any, parts: []any, columns: int, first: any, rest: str) do
+    var row: []any = [first]
+    var room: int = math.max(columns - terminal.width(rest), 1) as int
+    var used: int = 0
+    for word in word_split(parts) do
+        var wide: int = part_width(word as []any)
+        if used > 0 and used + 1 + wide > room do
+            rows.push(row)
+            row = [look.part(rest)]
+            used = 0
+        end
+        if used > 0 do
+            row.push(look.part(" "))
+            used = used + 1
+        end
+
+        for p in word as []any do
+            # a word that is wider than a row is cut into pieces that fit
+            for i, piece in terminal.wrap(p.text, math.max(room - used, 1) as int) do
+                if i > 1 do
+                    rows.push(row)
+                    row = [look.part(rest)]
+                    used = 0
+                end
+                row.push(look.part(piece, p.fg, p.bold))
+                used = used + terminal.width(piece)
+            end
+        end
+    end
+    rows.push(row)
+end
+
+# split a table's row into its cells
+# ---
+# line: the row as it was written
+# ret:  the text of each cell
+fun cell_split(line: str) []str do
+    var inner: str = text.trim(line)
+    inner = inner[2..]
+    if text.ends(inner, "|") do
+        inner = inner[..(inner.len - 1)]
+    end
+    var cells: []str = []
+    for cell in text.split(inner, "|") do
+        cells.push(text.trim(cell))
+    end
+    ret cells
+end
+
+# whether a table's row is the line under its head
+# ---
+# cells: the row's cells
+# ret:   whether each is made of dashes and colons
+fun cell_is_rule(cells: []str) bool do
+    for cell in cells do
+        if text.find(cell, "-") == 0 or text.replace(text.replace(cell, "-", ""), ":", "") != "" do
+            ret false
+        end
+    end
+    ret true
+end
+
+# add a table as rows
+# ---
+# rows:    receives the rows
+# lines:   the table's lines
+# columns: how wide a row may be
+fun table_lay(rows: []any, lines: []str, columns: int) do
+    var table: []any = []
+    var widths: []int = []
+    for line in lines do
+        var cells: []str = cell_split(line)
+        if cell_is_rule(cells) do
+            cnt
+        end
+
+        # the first row is the head, and every column is as wide as its widest cell
+        var laid: []any = []
+        for i, cell in cells do
+            var parts: []any = line_split(cell, table.len == 0)
+            laid.push(parts)
+            if i > widths.len do
+                widths.push(0)
+            end
+            widths[i] = math.max(widths[i], part_width(parts)) as int
+        end
+        table.push(laid)
+    end
+
+    # one that is too wide to line up is shown as it was written
+    var total: int = MARGIN.len
+    for wide in widths do
+        total = total + wide + 2
+    end
+    if total > columns do
+        for line in lines do
+            part_wrap(rows, line_split(line), columns, look.part(MARGIN), MARGIN + "  ")
+        end
+        ret
+    end
+
+    for laid in table do
+        var row: []any = [look.part(MARGIN)]
+        for i, parts in laid as []any do
+            for p in parts as []any do
+                row.push(p)
+            end
+            row.push(look.part(text.repeat(" ", widths[i] - part_width(parts as []any) + 2)))
+        end
+        rows.push(row)
+    end
+end
+
+# find the marker a list item starts with
+# ---
+# line: the line without its indent
+# ret:  the marker with the space after it, or "" when it is no list item
+fun item_marker(line: str) str do
+    for bullet in ["- ", "* ", "+ "] do
+        if text.starts(line, bullet) do
+            ret bullet
+        end
+    end
+    var dot: int = text.find(line, ". ")
+    if dot > 1 and dot <= 4 and parse.int(line[..(dot - 1)]) != nil do
+        ret line[..(dot + 1)]
+    end
+    ret ""
+end
+
+# add a line that is neither code nor a table
+# ---
+# rows:    receives the rows
+# line:    the line
+# columns: how wide a row may be
+fun line_lay(rows: []any, line: str, columns: int) do
+    var inner: str = text.trim(line)
+    if inner == "" do
+        rows.push("")
+        ret
+    end
+
+    # a heading is one to six # and a space
+    var space: int = text.find(inner, " ")
+    if space > 1 and space <= 7 and inner[..(space - 1)] == text.repeat("#", space - 1) do
+        part_wrap(rows, line_split(inner[(space + 1)..], true), columns, look.part(MARGIN), MARGIN)
+        ret
+    end
+    if text.starts(inner, "> ") do
+        part_wrap(rows, line_split(inner[3..]), columns, look.dim(MARGIN + "| "), MARGIN + "  ")
+        ret
+    end
+
+    # the rows of a list item line up after its marker
+    var indent: str = MARGIN + text.repeat(" ", math.max(text.find(line, inner[1]) - 1, 0) as int)
+    var marker: str = item_marker(inner)
+    var shown: str = marker
+    if marker != "" and parse.int(marker[1]) == nil do
+        shown = "- "
+    end
+    part_wrap(rows, line_split(inner[(marker.len + 1)..]), columns, look.part(indent + shown, look.COLOR_ACCENT), indent + text.repeat(" ", marker.len))
+end
+
+# lay out a text
+# ---
+# source:  the markdown
+# columns: how wide a row may be
+# ret:     the rows
+fun markdown_lay(source: str, columns: int) []any do
+    var rows: []any = []
+    var table: []str = []
+    var is_code: bool = false
+    for line in text.split(text.trim(source), "\n") do
+        var inner: str = text.trim(line)
+        if not is_code and text.starts(inner, "|") do
+            table.push(line)
+            cnt
+        end
+        if table.len > 0 do
+            table_lay(rows, table, columns)
+            table = []
+        end
+
+        if text.starts(inner, "```") do
+            is_code = not is_code
+        end
+        or is_code do
+            for piece in terminal.wrap(line, columns - 4) do
+                rows.push([look.part(MARGIN + "  " + piece, look.COLOR_ACCENT)])
+            end
+        end
+        or do
+            line_lay(rows, line, columns)
+        end
+    end
+    if table.len > 0 do
+        table_lay(rows, table, columns)
+    end
+    ret rows
+end

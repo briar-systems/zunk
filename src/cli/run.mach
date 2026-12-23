@@ -1,0 +1,82 @@
+# slab run: take one turn. the answer goes to stdout and progress to stderr
+
+use slab.cli.follow.follow_call;
+use slab.cli.options.CliOptions;
+use slab.cli.options.cli_options_append_text;
+use slab.core.core.Core;
+use slab.core.core.core_close;
+use slab.project.assembly.assembly_open;
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.print;
+use std.types.bool.bool;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# run the command
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun run_main(options: *CliOptions) i64 {
+    var text: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?text); }
+    cli_options_append_text(options, ?text);
+
+    if (text.len == 0) {
+        print.eprintln("slab run needs something to do, as: slab run \"what does this project do?\"");
+        ret 2;
+    }
+
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    var core: Core;
+    if (!assembly_open(?core, ?options.slab, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 2;
+    }
+
+    fin { core_close(?core); }
+    val ok: bool = follow_call(?core, "loop", bytes_str(?text), ?why);
+    if (!ok) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 1;
+    }
+    ret run_print_result(?why);
+}
+
+# print how a turn ended
+# ---
+# gave: the loop's result as json text
+# ret:  the exit status, 0 when the turn was done
+fun run_print_result(gave: *Bytes) i64 {
+    var doc: JsonDoc;
+    if (!json_doc_parse(gave.data, gave.len, ?doc)) { ret 1; }
+    fin { json_doc_drop(?doc); }
+
+    val ended: str = json_value_copy_text(json_value_get(json_doc_root(?doc), "ended"));
+    val text:  str = json_value_copy_text(json_value_get(json_doc_root(?doc), "text"));
+    val why:   str = json_value_copy_text(json_value_get(json_doc_root(?doc), "why"));
+    fin {
+        text_drop(ended);
+        text_drop(text);
+        text_drop(why);
+    }
+
+    if (str_equals(ended, "done")) {
+        print.println(text);
+        ret 0;
+    }
+
+    if (str_equals(ended, "stopped")) { print.eprintln("slab: stopped"); }
+    or                                { print.eprintlnf("slab: {}", why); }
+    ret 1;
+}

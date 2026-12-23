@@ -1,0 +1,306 @@
+# slab.toml: which extensions run, and their settings
+#
+#     [ext]
+#     undo = false          # leave out a carried extension
+#     mine = "./mine"       # add one from a folder, relative to this file
+#
+#     [role]
+#     loop = "mine"         # choose between two extensions that provide a role
+#
+#     [setting.openai]
+#     model = "qwen3"
+#
+# the person has one in their config folder, and the project can have one that overrides it.
+# the project's may have arrived with a repository, so it has no effect until approved.
+
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_list_drop;
+use slab.core.ext.setting.setting_list_set;
+use slab.core.ext.setting.setting_list_take_table;
+use slab.core.journal.blob.blob_hash;
+use slab.core.role.role.RoleChoice;
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_insert;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.process.env;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use toml.error.TomlError;
+use toml.lookup;
+use toml.parse;
+use toml.tree;
+use toml.value;
+
+# what the config says about one extension
+# ---
+# name:     its name
+# dir:      the folder it is in, or nil for a carried one
+# off:      it is left out
+# settings: the settings it is given
+pub rec ExtensionConfig {
+    name:     str;
+    dir:      str;
+    off:      bool;
+    settings: Vector[Setting];
+}
+
+# what every config file and option adds up to
+# ---
+# all:     the extensions, in the order they were first named
+# choices: which extension provides which role
+pub rec Config {
+    all:     Vector[ExtensionConfig];
+    choices: Vector[RoleChoice];
+}
+
+# make an empty config
+# ---
+# ret: the config, released with config_drop
+pub fun config_make() Config {
+    ret Config{all: vector_make[ExtensionConfig](), choices: vector_make[RoleChoice]()};
+}
+
+# look up what is said about an extension, adding an empty entry when nothing is
+# ---
+# config: the config
+# name:   its name
+# ret:    the entry, valid until another one is added
+pub fun config_find_extension(config: *Config, name: str) *ExtensionConfig {
+    var i: usize = 0;
+    for (i < config.all.len) {
+        if (str_equals(config.all.data[i].name, name)) { ret ?config.all.data[i]; }
+        i = i + 1;
+    }
+    vector_push[ExtensionConfig](?config.all, ExtensionConfig{name: text_copy(name), dir: nil, off: false, settings: vector_make[Setting]()});
+    ret ?config.all.data[config.all.len - 1];
+}
+
+# the path of the person's own slab.toml
+# ---
+# ret: the path, released with text_drop, or nil when the host has no config folder
+pub fun config_home_path() str {
+    val got: res[OwnedString, env.DirError] = env.config_dir(memory_allocator);
+    if (sel got.err) { ret nil; }
+    var dir: OwnedString = got.ok;
+    val at:  str         = path_resolve(dir.data, "slab/slab.toml");
+    owned_dnit(?dir);
+    ret at;
+}
+
+# read a slab.toml into a config, overriding what is there
+# ---
+# config: the config
+# file:   the file's path, absolute. a missing file changes nothing
+# held:   the file has to be approved
+# why:    receives what is wrong with it
+# ret:    whether it is approved and valid
+pub fun config_read(config: *Config, file: str, held: bool, why: *Bytes) bool {
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.err) { ret true; }
+    fin { vector_drop[u8](?got.ok); }
+
+    # compare the bytes that were read, since the file may change a moment later
+    if (held && !config_is_approved(got.ok.data, got.ok.len)) {
+        bytes_append_str(why, file);
+        bytes_append_str(why, " is new or has changed. read it, then approve it with: slab approve");
+        ret false;
+    }
+
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, got.ok.data, got.ok.len);
+    if (sel parsed.err) {
+        bytes_append_str(why, file);
+        bytes_append_str(why, " is not valid TOML");
+        ret false;
+    }
+
+    val t: *value.Table = ?parsed.ok;
+    fin { tree.dnit(memory_allocator, t); }
+
+    val dir: str = path_resolve(file, "..");
+    fin { text_drop(dir); }
+    val extensions: opt[*value.Table] = lookup.get_table(t, "ext");
+    if (sel extensions.some && !config_take_extensions(config, extensions.some, dir, why)) { ret false; }
+
+    val choices: opt[*value.Table] = lookup.get_table(t, "role");
+    if (sel choices.some) { config_take_choices(config, choices.some); }
+    val settings: opt[*value.Table] = lookup.get_table(t, "setting");
+    if (sel settings.some) { config_take_settings(config, settings.some); }
+    ret true;
+}
+
+# whether a config file's text is approved
+# ---
+# text: the text
+# n:    its byte length
+# ret:  whether it is
+fun config_is_approved(text: *u8, n: usize) bool {
+    var h: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?h); }
+    blob_hash(text, n, ?h);
+    ret approval_exists(bytes_str(?h));
+}
+
+# read an [ext] table
+# ---
+# config: the config
+# t:      the table
+# dir:    the folder its paths are relative to
+# why:    receives the reason on failure, appended
+# ret:    whether every value is a bool or a folder
+fun config_take_extensions(config: *Config, t: *value.Table, dir: str, why: *Bytes) bool {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val name: opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel name.none) { cnt; }
+        if (sel held.none) { cnt; }
+
+        val v:         *value.Value     = held.some;
+        val extension: *ExtensionConfig = config_find_extension(config, name.some);
+
+        if (v.tag == value.TYPE_BOOL) { extension.off = !v.data.boolean; }
+        or (v.tag == value.TYPE_STRING) {
+            text_drop(extension.dir);
+            extension.dir = path_resolve(dir, v.data.string);
+            extension.off = false;
+        }
+        or {
+            bytes_append_str(why, "[ext] ");
+            bytes_append_str(why, name.some);
+            bytes_append_str(why, " must be true, false or the folder it is in");
+            ret false;
+        }
+    }
+    ret true;
+}
+
+# read a [role] table
+# ---
+# config: the config
+# t:      the table
+fun config_take_choices(config: *Config, t: *value.Table) {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val name: opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel name.none) { cnt; }
+        if (sel held.none) { cnt; }
+
+        val v: *value.Value = held.some;
+
+        # the first match counts, so a later file goes to the front
+        if (v.tag == value.TYPE_STRING) {
+            vector_insert[RoleChoice](?config.choices, 0, RoleChoice{role: text_copy(name.some), name: text_copy(v.data.string)});
+        }
+    }
+}
+
+# read a [setting] table, which has a table for each extension
+# ---
+# config: the config
+# t:      the table
+fun config_take_settings(config: *Config, t: *value.Table) {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val name: opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel name.none) { cnt; }
+        if (sel held.none) { cnt; }
+
+        val v: *value.Value = held.some;
+        if (v.tag == value.TYPE_TABLE) { setting_list_take_table(?config_find_extension(config, name.some).settings, ?v.data.table); }
+    }
+}
+
+# apply a setting from the command line
+# ---
+# config: the config
+# said:   ext.key=value, where the value is json, or else taken as a string
+# why:    receives what is wrong with it
+# ret:    whether it is written like that
+pub fun config_set(config: *Config, said: str, why: *Bytes) bool {
+    var dot: usize = 0;
+    for (said[dot] != 0 && said[dot] != '.' && said[dot] != '=') { dot = dot + 1; }
+    var eq: usize = dot;
+    for (said[eq] != 0 && said[eq] != '=') { eq = eq + 1; }
+
+    if (said[dot] != '.' || said[eq] != '=' || dot == 0 || eq == dot + 1) {
+        bytes_append_str(why, "a setting is written ext.key=value, and not ");
+        bytes_append_str(why, said);
+        ret false;
+    }
+
+    val name: str = text_copy_n(said, dot);
+    val key:  str = text_copy_n(?said[dot + 1], eq - dot - 1);
+    fin {
+        text_drop(name);
+        text_drop(key);
+    }
+
+    val text: str = ?said[eq + 1];
+    var doc:  JsonDoc;
+
+    # keep a value that is json as it is
+    if (text[0] != 0 && json_doc_parse(text, str_len(text), ?doc)) {
+        json_doc_drop(?doc);
+        setting_list_set(?config_find_extension(config, name).settings, key, text);
+        ret true;
+    }
+
+    # quote any other as a string
+    var quoted: Bytes = vector_make[u8]();
+    json_write_string(?quoted, text);
+    setting_list_set(?config_find_extension(config, name).settings, key, bytes_str(?quoted));
+    vector_drop[u8](?quoted);
+    ret true;
+}
+
+# release a config
+# ---
+# config: the config
+pub fun config_drop(config: *Config) {
+    var i: usize = 0;
+    for (i < config.all.len) {
+        text_drop(config.all.data[i].name);
+        text_drop(config.all.data[i].dir);
+        setting_list_drop(?config.all.data[i].settings);
+        i = i + 1;
+    }
+    vector_drop[ExtensionConfig](?config.all);
+
+    i = 0;
+    for (i < config.choices.len) {
+        text_drop(config.choices.data[i].role);
+        text_drop(config.choices.data[i].name);
+        i = i + 1;
+    }
+    vector_drop[RoleChoice](?config.choices);
+}

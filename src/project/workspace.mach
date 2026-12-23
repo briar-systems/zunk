@@ -1,0 +1,187 @@
+# the workspace: the folder slab works in, and the files it keeps there
+#
+#     slab.toml              the project's config
+#     .slab/session/ID.jsonl a session's journal
+#     .slab/blob/            file contents by hash
+#
+# .slab holds conversations and file contents, so it has a .gitignore that covers all of it.
+
+use slab.util.clock.clock_append_stamp;
+use slab.util.clock.clock_wall;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# the name of the project's config
+pub val WORKSPACE_CONFIG_NAME: str = "slab.toml";
+
+# what the name of a session's file ends with
+val SESSION_FILE_SUFFIX: str = ".jsonl";
+
+# a workspace's paths, all absolute
+# ---
+# root:     the folder
+# sessions: where session files are
+# blobs:    where file contents are stored
+pub rec Workspace {
+    root:     str;
+    sessions: str;
+    blobs:    str;
+}
+
+# whether a folder has a file or folder of a name
+# ---
+# dir:  the folder
+# name: the name
+# ret:  whether it has
+fun workspace_folder_has(dir: str, name: str) bool {
+    val at:  str                       = path_resolve(dir, name);
+    val got: res[bool, io_error.Error] = fs.exists(at);
+    text_drop(at);
+    ret sel got.ok && got.ok;
+}
+
+# find the workspace a folder is in: the nearest folder upwards with a slab.toml or a .git
+# ---
+# from: the folder, absolute
+# ret:  the workspace, released with workspace_drop. the folder itself when none is found
+pub fun workspace_find(from: str) Workspace {
+    var at: str = path_resolve(from, "");
+    for (!workspace_folder_has(at, WORKSPACE_CONFIG_NAME) && !workspace_folder_has(at, ".git")) {
+        val up: str = path_resolve(at, "..");
+
+        # at the top without a match
+        if (str_equals(up, at)) {
+            text_drop(up);
+
+            text_drop(at);
+            at = path_resolve(from, "");
+            brk;
+        }
+        text_drop(at);
+        at = up;
+    }
+    ret Workspace{root: at, sessions: path_resolve(at, ".slab/session"), blobs: path_resolve(at, ".slab/blob")};
+}
+
+# create the folders slab keeps files in
+# ---
+# workspace: the workspace
+# ret:       whether they are there
+pub fun workspace_prepare(workspace: *Workspace) bool {
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, workspace.sessions, 0o700);
+    if (sel made.err) { ret false; }
+    val also: err[fs.FsError] = fs.create_dir_all(memory_allocator, workspace.blobs, 0o700);
+    if (sel also.err) { ret false; }
+
+    if (workspace_folder_has(workspace.root, ".slab/.gitignore")) { ret true; }
+
+    val ignore: str             = path_resolve(workspace.root, ".slab/.gitignore");
+    val wrote:  err[fs.FsError] = fs.write_bytes(ignore, "*\n", 2, 0o600);
+    text_drop(ignore);
+    ret !sel wrote.err;
+}
+
+# make an id for a new session: the time it starts, with a number when that is taken
+# ---
+# workspace: the workspace
+# ret:       the id, released with text_drop
+pub fun workspace_make_session_id(workspace: *Workspace) str {
+    var id: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?id); }
+
+    val now: i64 = clock_wall();
+    var nth: i64 = 1;
+    for {
+        id.len = 0;
+        clock_append_stamp(?id, now);
+        # two in one second are told apart
+        if (nth > 1) {
+            bytes_append_byte(?id, '-');
+            bytes_append_int(?id, nth);
+        }
+
+        val file: str                       = workspace_session_path(workspace, bytes_str(?id));
+        val had:  res[bool, io_error.Error] = fs.exists(file);
+        text_drop(file);
+        if (sel had.err) { brk; }
+        if (!had.ok)     { brk; }
+        nth = nth + 1;
+    }
+    ret text_copy(bytes_str(?id));
+}
+
+# find the newest session
+# ---
+# workspace: the workspace
+# ret:       its id, released with text_drop, or nil when there is none
+pub fun workspace_newest_session_id(workspace: *Workspace) str {
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, workspace.sessions);
+    if (sel got.err) { ret nil; }
+    fin { fs.listed_dnit(?got.ok); }
+
+    var best: str   = nil;
+    var i:    usize = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+
+        if (!sel item.name)                                 { cnt; }
+        if (!str_ends_with(item.name, SESSION_FILE_SUFFIX)) { cnt; }
+
+        # an id is the time the session started, so the last by name is the newest
+        val id: str = text_copy_n(item.name, str_len(item.name) - str_len(SESSION_FILE_SUFFIX));
+        if (best == nil || str_compare(id, best) > 0) {
+            text_drop(best);
+            best = id;
+        }
+        or { text_drop(id); }
+    }
+    ret best;
+}
+
+# the path of a session's file
+# ---
+# workspace: the workspace
+# id:        the session's id
+# ret:       the path, released with text_drop
+pub fun workspace_session_path(workspace: *Workspace, id: str) str {
+    var name: Bytes = vector_make[u8]();
+    bytes_append_str(?name, id);
+    bytes_append_str(?name, SESSION_FILE_SUFFIX);
+    val file: str = path_resolve(workspace.sessions, bytes_str(?name));
+    vector_drop[u8](?name);
+    ret file;
+}
+
+# release a workspace
+# ---
+# workspace: the workspace
+pub fun workspace_drop(workspace: *Workspace) {
+    text_drop(workspace.root);
+    text_drop(workspace.sessions);
+    text_drop(workspace.blobs);
+}

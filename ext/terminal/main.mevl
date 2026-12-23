@@ -1,0 +1,583 @@
+# the conversation on the terminal
+#
+# it hears of every journal entry and every key, and draws the screen after each. a turn is
+# sent to the loop without waiting for it, so the screen stays alive while the turn runs.
+
+use editor
+use look
+use question
+use slab.journal
+use slab.role
+use slab.session
+use slab.terminal
+use std.list
+use std.math
+use std.text
+use std.time
+use transcript
+
+# how many lines of the draft are shown at once
+var DRAFT_LINES: int = 8
+
+# how many commands are offered at once
+var COMMANDS_OFFERED: int = 6
+
+# the terminal's size
+var screen_width: int = 0
+var screen_height: int = 0
+
+# how many rows the conversation is scrolled back from its end, how many it had when last
+# drawn, and how many were added below since it was scrolled back
+var scroll_back: int = 0
+var scroll_rows: int = 0
+var scroll_unseen: int = 0
+
+# a turn runs, since when, and whether it was told to stop
+var turn_is_running: bool = false
+var turn_started: num = 0
+var turn_is_stopping: bool = false
+
+# a message to send once the turn has ended, or ""
+var message_queued: str = ""
+
+# the model that answered last, and how many tokens it was shown
+var model_name: str = ""
+var model_tokens: num = nil
+
+# list every command: the screen's own, and each role that starts with command.
+# ---
+# ret: the commands, each { name, about }
+fun command_list() []any do
+    var commands: []any = [{ name: "help", about: "show the keys and commands" }, { name: "quit", about: "leave" }]
+    for provided in role.list("command.") do
+        var name: str = provided.name
+        commands.push({ name: name[9..], about: (provided.about or {}).about or "" })
+    end
+    ret commands
+end
+
+# find the commands a name could mean
+# ---
+# name: a command's name or the start of one
+# ret:  the command of exactly that name, or else all that start with it
+fun command_find(name: str) []any do
+    var found: []any = []
+    for command in command_list() do
+        if command.name == name do
+            ret [command]
+        end
+        if text.starts(command.name, name) do
+            found.push(command)
+        end
+    end
+    ret found
+end
+
+# find the commands to offer below the draft
+# ---
+# ret: the commands the draft could become, none when it is not a command
+fun command_offer() []any do
+    if not text.starts(editor.draft, "/") or text.find(editor.draft, " ") != 0 do
+        ret []
+    end
+    ret command_find(editor.draft[2..])
+end
+
+# show the keys and commands
+fun help_show() do
+    var help: str = "enter         send, or answer a question\n"
+    help = help + "alt+enter     new line\n"
+    help = help + "esc           stop the turn\n"
+    help = help + "up, down      move, and from the first and last line go through sent messages\n"
+    help = help + "ctrl+left     go back a word, ctrl+right forward\n"
+    help = help + "page up       scroll back, page down forward\n"
+    help = help + "ctrl+o        show long output in full, or cut it again\n"
+    help = help + "ctrl+d        leave\n"
+    for command in command_list() do
+        help = help + "\n/{command.name:<12} {command.about}"
+    end
+    transcript.block_add("note", help)
+end
+
+# leave, with the last answer and the way back left on the terminal
+fun screen_quit() do
+    var farewell: str = ""
+    if transcript.blocks.len > 0 do
+        farewell = "slab -c goes on with this conversation"
+        var answer: str = text.trim(transcript.answer_find_last())
+        if answer != "" do
+            farewell = answer + "\n\n" + farewell
+        end
+    end
+    session.quit(farewell)
+end
+
+# start a turn
+# ---
+# message: what the person asks
+fun turn_send(message: str) do
+    turn_is_running = true
+    turn_is_stopping = false
+    turn_started = time.now()
+    role.send("loop", { text: message })
+end
+
+# tell the turn to stop
+fun turn_stop() do
+    if turn_is_running do
+        turn_is_stopping = true
+        role.stop("loop")
+    end
+end
+
+# note that the turn has ended, and send the message that waited for it. after a turn that
+# did not end well it goes back into the box, since the person may want to change it
+# ---
+# is_done: whether the turn ended as it should
+fun turn_finish(is_done: bool) do
+    turn_is_running = false
+    question.question_close()
+    var message: str = message_queued
+    message_queued = ""
+    if message == "" do
+        ret
+    end
+
+    if is_done do
+        turn_send(message)
+        ret
+    end
+    if editor.draft != "" do
+        message = message + "\n" + editor.draft
+    end
+    editor.draft_set(message)
+end
+
+# run a command
+# ---
+# line: the command without its /
+# ret:  whether it was taken, so the draft can go
+fun command_run(line: str) bool do
+    var name: str = text.split(line, " ")[1]
+    var found: []any = command_find(name)
+    if found.len == 0 do
+        transcript.block_add("warn", "there is no command /{name}. /help lists them")
+        ret false
+    end
+    if found.len > 1 do
+        var names: []str = []
+        for command in found do
+            names.push("/" + command.name)
+        end
+        transcript.block_add("warn", "which one: " + text.join(names, ", ") + "?")
+        ret false
+    end
+
+    var full: str = found[1].name
+    if full == "help" do
+        help_show()
+        ret true
+    end
+    if full == "quit" do
+        screen_quit()
+        ret true
+    end
+    if turn_is_running do
+        transcript.block_add("warn", "/{full} has to wait for the turn to end. esc stops it")
+        ret false
+    end
+    role.send("command." + full, { text: text.trim(line[(name.len + 1)..]) })
+    ret true
+end
+
+# send the draft: run it as a command, start a turn with it, or queue it while one runs
+fun draft_send() do
+    var message: str = text.trim(editor.draft)
+    if message == "" do
+        ret
+    end
+    scroll_back = 0
+
+    if text.starts(message, "/") do
+        if command_run(message[2..]) do
+            editor.draft_take()
+        end
+        ret
+    end
+    editor.draft_take()
+    if not turn_is_running do
+        turn_send(message)
+        ret
+    end
+    if message_queued != "" do
+        message = message_queued + "\n" + message
+    end
+    message_queued = message
+end
+
+# scroll the question when it is too long to show, or else the conversation
+# ---
+# rows: by how much, negative for back
+fun screen_scroll(rows: int) do
+    if question.question_scroll(rows) do
+        ret
+    end
+    if scroll_back == 0 do
+        scroll_unseen = 0
+    end
+    scroll_back = math.max(scroll_back - rows, 0) as int
+end
+
+# do what ctrl+c does: stop the turn, or clear the draft, or leave
+fun key_take_interrupt() do
+    if turn_is_running do
+        turn_stop()
+    end
+    or editor.draft != "" do
+        editor.draft_set("")
+    end
+    or do
+        screen_quit()
+    end
+end
+
+# take a key that works whatever is on the screen
+# ---
+# key: the key event
+# ret: whether it was one
+fun key_take_global(key: any) bool do
+    var name: str = key.key
+    if key.ctrl and name == "c" do
+        key_take_interrupt()
+    end
+    or key.ctrl and name == "d" and editor.draft == "" do
+        screen_quit()
+    end
+    or key.ctrl and name == "o" do
+        transcript.block_toggle_expanded()
+    end
+    or name == "escape" do
+        turn_stop()
+    end
+    or name == "pageup" do
+        screen_scroll(-(screen_height // 2))
+    end
+    or name == "pagedown" do
+        screen_scroll(screen_height // 2)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# take a key
+# ---
+# key: the key event
+fun key_take(key: any) do
+    if key_take_global(key) do
+        ret
+    end
+
+    # a question takes the arrows and enter, and every other key still goes to the draft
+    if question.asked != nil do
+        var id: any = question.asked.id
+        var choice: str = question.question_take_key(key.key)
+        if choice != nil do
+            if choice != "" do
+                question.question_close()
+                journal.append("answer", { ask: id, choice: choice })
+            end
+            ret
+        end
+    end
+
+    if key.key == "tab" do
+        var offered: []any = command_offer()
+        if offered.len > 0 do
+            editor.draft_set("/" + offered[1].name + " ")
+        end
+        ret
+    end
+    if key.key == "enter" and not key.alt and not key.shift do
+        draft_send()
+        ret
+    end
+    editor.key_take(key)
+end
+
+# take a terminal event
+# ---
+# event: the event
+fun event_take(event: any) do
+    if event.kind == "size" do
+        screen_width = event.width as int
+        screen_height = event.height as int
+    end
+    or event.kind == "key" do
+        key_take(event)
+    end
+    or event.kind == "paste" do
+        editor.draft_insert(text.replace(text.replace(event.text, "\r\n", "\n"), "\r", "\n"))
+    end
+    or event.kind == "wheel" and event.up do
+        screen_scroll(-3)
+    end
+    or event.kind == "wheel" do
+        screen_scroll(3)
+    end
+end
+
+# take a journal entry
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    transcript.entry_take(entry)
+    if entry.kind == "message" and entry.data.role == "assistant" do
+        model_name = entry.data.model or model_name
+        if entry.data.usage != nil do
+            model_tokens = entry.data.usage.input
+        end
+    end
+    or entry.kind == "turn.end" do
+        turn_finish(entry.data.ended == "done")
+    end
+    or entry.kind == "fault" and entry.data.extension == "loop" do
+        turn_finish(false)
+    end
+end
+
+# do something and draw the result. slab does not tell an extension of its own faults, so
+# one is shown here
+# ---
+# take: what to do
+# with: what it is called with
+fun screen_update(take: fun(any), with: any) do
+    var failure: err = try do
+        take(with)
+    end
+    if failure != nil do
+        transcript.block_add("bad", "the terminal failed: {failure.message}")
+    end
+    screen_draw()
+end
+
+# the terminal's listener
+# ---
+# event: the event
+fun screen_on_event(event: any) do
+    # a tick only moves the clock of a running turn
+    if event.kind == "tick" and not turn_is_running do
+        ret
+    end
+    screen_update(event_take, event)
+end
+
+# the journal's listener
+# ---
+# entry: the entry
+fun screen_on_entry(entry: any) do
+    screen_update(entry_take, entry)
+end
+
+# the ask role: show a question. its answer is an entry of its own, once there is one
+# ---
+# q:   the question
+# ret: nil
+fun screen_ask(q: any) any do
+    scroll_back = 0
+    question.question_open(q)
+    screen_draw()
+    ret nil
+end
+
+# a line across the screen
+# ---
+# label: a text in it, or ""
+# ret:   the row
+fun rule_lay(label: str = "") any do
+    if label == "" do
+        ret [look.dim(text.repeat("─", screen_width))]
+    end
+    ret [look.dim("── {label} " + text.repeat("─", math.max(screen_width - terminal.width(label) - 4, 0) as int))]
+end
+
+# write a time
+# ---
+# seconds: the time
+# ret:     as 42s or 3m 07s
+fun duration_write(seconds: num) str do
+    var all: int = seconds as int
+    if all < 60 do
+        ret "{all}s"
+    end
+    ret "{all // 60}m {all % 60:02}s"
+end
+
+# say what the turn is doing
+# ---
+# ret: a word or two
+fun turn_describe() str do
+    if turn_is_stopping do
+        ret "stopping"
+    end
+    var tool: str = transcript.call_find_running()
+    if tool != "" do
+        ret "running " + tool
+    end
+    if transcript.streaming != nil do
+        ret "writing"
+    end
+    ret "thinking"
+end
+
+# lay out the status row: what goes on at the left, the model at the right
+# ---
+# ret: the row
+fun status_lay() any do
+    var row: []any = []
+    if question.asked != nil do
+        row = [look.part("  waiting for you", look.COLOR_WARN), look.dim("  up and down choose, enter answers, esc stops")]
+    end
+    or scroll_back > 0 and scroll_unseen > 0 do
+        row = [look.part("  {scroll_unseen} new rows below", look.COLOR_ACCENT), look.dim("  page down")]
+    end
+    or scroll_back > 0 do
+        row = [look.dim("  scrolled back, page down returns")]
+    end
+    or turn_is_running do
+        row = [look.part("  " + turn_describe(), look.COLOR_ACCENT), look.dim("  {duration_write(time.now() - turn_started)}  esc stops")]
+    end
+    or do
+        row = [look.dim("  /help")]
+    end
+
+    var right: str = model_name
+    if model_tokens != nil do
+        right = "{model_name}  {model_tokens / 1000:.1}k tokens"
+    end
+    var used: int = 0
+    for p in row do
+        used = used + terminal.width(p.text)
+    end
+    var gap: int = screen_width - used - terminal.width(right) - 2
+    if gap >= 2 do
+        row.push(text.repeat(" ", gap))
+        row.push(look.dim(right))
+    end
+    ret row
+end
+
+# lay out the draft between its rules, which say how much of it is out of sight
+# ---
+# rows: receives the rows
+# ret:  { x, y }, the cursor's place in the rows from 0
+fun draft_lay(rows: []any) any do
+    var laid: any = editor.draft_lay(screen_width - 2)
+    var lines: []any = laid.lines as []any
+    var y: int = laid.y as int
+    var above: int = math.max(y - DRAFT_LINES + 1, 0) as int
+    var last: int = math.min(above + DRAFT_LINES, lines.len) as int
+
+    var label: str = ""
+    if above > 0 do
+        label = "{above} more lines above"
+    end
+    rows.push(rule_lay(label))
+
+    var place: any = { x: (laid.x as int) + 2, y: rows.len + y - above }
+    for i in (above + 1)..last do
+        var mark: str = "  "
+        if i == 1 do
+            mark = "> "
+        end
+        rows.push([look.part(mark, look.COLOR_ACCENT, true), lines[i]])
+    end
+
+    label = ""
+    if last < lines.len do
+        label = "{lines.len - last} more lines below"
+    end
+    rows.push(rule_lay(label))
+    ret place
+end
+
+# lay out what is above the draft: a question, a queued message, commands to choose from
+# ---
+# rows: receives the rows
+fun notice_lay(rows: []any) do
+    if question.asked != nil do
+        rows.push(rule_lay())
+        for row in question.question_lay(screen_width, screen_height // 2) do
+            rows.push(row)
+        end
+    end
+    if message_queued != "" do
+        rows.push([look.dim("  next: " + terminal.wrap(message_queued, math.max(screen_width - 12, 1) as int)[1])])
+    end
+    for i, command in command_offer() do
+        if i <= COMMANDS_OFFERED do
+            rows.push([look.part("  /{command.name:<12}", look.COLOR_ACCENT), look.dim(" {command.about}")])
+        end
+    end
+end
+
+# lay out the part of the conversation that is in sight
+# ---
+# room: how many rows there are for it
+# ret:  the rows, always as many as there is room for
+fun conversation_lay(room: int) []any do
+    # what is read stays in place while rows are added below it
+    var count: int = transcript.row_count(screen_width)
+    if scroll_back > 0 and count > scroll_rows do
+        scroll_back = scroll_back + count - scroll_rows
+        scroll_unseen = scroll_unseen + count - scroll_rows
+    end
+    scroll_rows = count
+    scroll_back = math.min(scroll_back, math.max(count - room, 0)) as int
+    scroll_unseen = math.min(scroll_unseen, scroll_back) as int
+
+    var rows: []any = transcript.row_slice(count - scroll_back - room + 1, count - scroll_back)
+    if count == 0 do
+        rows = ["", [look.part("  slab", look.COLOR_ACCENT, true)], [look.dim("  " + session.folder())]]
+    end
+
+    # the draft is at the bottom from the start, so it never moves
+    for rows.len < room do
+        rows.push("")
+    end
+    ret rows
+end
+
+# draw the whole screen
+fun screen_draw() do
+    if screen_width < 10 or screen_height < 8 do
+        terminal.draw(["slab needs", "more room"])
+        ret
+    end
+
+    var under: []any = []
+    notice_lay(under)
+    var place: any = draft_lay(under)
+    under.push(status_lay())
+
+    var room: int = math.max(screen_height - under.len, 0) as int
+    var rows: []any = conversation_lay(room)
+    for row in under do
+        rows.push(row)
+    end
+    terminal.draw(rows, place.x as int, (place.y as int) + room)
+end
+
+role.provide("ask", screen_ask)
+journal.on("", screen_on_entry)
+terminal.open(screen_on_event, session.setting("mouse"))
+
+# a session that is continued is shown from its start
+for entry in journal.read(1) do
+    transcript.entry_take(entry)
+    if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
+        editor.history.push(entry.data.text)
+        editor.history_at = editor.history.len + 1
+    end
+end

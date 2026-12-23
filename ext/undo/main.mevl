@@ -1,0 +1,159 @@
+# taking back a turn's changes to files, all of them or none
+#
+# the journal has the hash of every file before and after each change. when a file was
+# changed by something else since, nothing is touched. what a command did is not in the
+# journal, so undo can only point out that one ran.
+
+use slab.file
+use slab.journal
+use slab.role
+use std.text
+
+# a file a turn changed. each hash is nil for no file
+# ---
+# path:   the file
+# before: what it held before the turn's first change
+# prior:  what it held before the turn's last change
+# after:  what it held after the turn's last change
+def change as {
+    path:   str
+    before: str = nil
+    prior:  str = nil
+    after:  str = nil
+}
+
+# find the last turn that was not undone
+# ---
+# entries: the whole journal
+# ret:     { first, last }, the ids of its first and last entry, or nil
+fun turn_find_last(entries: []any) any do
+    var undone: rec = {}
+    for entry in entries do
+        if entry.kind == "undo" do
+            undone[entry.data.turn] = true
+        end
+    end
+
+    # a turn that slab died in has no end, and goes on to the last entry
+    var found: any = nil
+    for id, entry in entries do
+        if entry.kind == "turn.start" and not undone[entry.id] do
+            found = { first: entry.id, last: entries.len }
+        end
+        or found != nil and entry.kind == "turn.end" and entry.data.turn == found.first do
+            found.last = id
+        end
+    end
+    ret found
+end
+
+# find what a turn did to a file
+# ---
+# changes: the changes so far, receives a new one when the file is not among them
+# path:    the file
+# before:  the hash of what it holds, for a new one
+# ret:     the change
+fun change_find(changes: []change, path: str, before: str) change do
+    for c in changes do
+        if c.path == path do
+            ret c
+        end
+    end
+    var added: change = change{ path: path, before: before }
+    changes.push(added)
+    ret added
+end
+
+# collect what a turn did to files
+# ---
+# entries: the whole journal
+# turn:    { first, last }
+# ret:     one change for each file
+fun change_collect(entries: []any, turn: any) []change do
+    var changes: []change = []
+    for id in (turn.first as int)..(turn.last as int) do
+        var entry: any = entries[id]
+        if entry.kind == "effect.write" do
+            var c: change = change_find(changes, entry.data.path, entry.data.before)
+            c.prior = entry.data.before
+            c.after = entry.data.after
+        end
+    end
+    ret changes
+end
+
+# whether a turn ran a command, other than the project's check
+# ---
+# entries: the whole journal
+# turn:    { first, last }
+# ret:     whether it did
+fun turn_ran_command(entries: []any, turn: any) bool do
+    for id in (turn.first as int)..(turn.last as int) do
+        if entries[id].kind == "effect.run" and entries[id].by != "check" do
+            ret true
+        end
+    end
+    ret false
+end
+
+# fail when a file holds something the turn did not leave in it
+# ---
+# changes: the changes to take back
+fun change_check(changes: []change) do
+    var changed: []str = []
+    for c in changes do
+        # a change is journaled before it is made, so slab may have died in between
+        var now: str = file.hash(c.path)
+        if now != c.after and now != c.before and now != c.prior do
+            changed.push(c.path)
+        end
+    end
+    if changed.len > 0 do
+        fail "changed since by something else, so nothing was undone: " + text.join(changed, ", ")
+    end
+end
+
+# put a file back to what it held before the turn
+# ---
+# c: the change to take back
+fun change_revert(c: change) do
+    if file.hash(c.path) == c.before do
+        ret
+    end
+    if c.before == nil do
+        file.remove(c.path)
+        ret
+    end
+    file.write(c.path, journal.blob(c.before))
+end
+
+# command.undo
+# ---
+# ret: nil. fails when there is no turn to undo or a file was changed since
+fun turn_undo(_: any) any do
+    var entries: []any = journal.read(1)
+    var turn: any = turn_find_last(entries)
+    if turn == nil do
+        fail "there is no turn to undo"
+    end
+
+    # every file is checked before the first one is touched
+    var changes: []change = change_collect(entries, turn)
+    change_check(changes)
+    for c in changes do
+        change_revert(c)
+    end
+    journal.append("undo", { turn: turn.first, files: changes.len })
+
+    var summary: str = "undone, with {changes.len} files put back"
+    if changes.len == 1 do
+        summary = "undone, with 1 file put back"
+    end
+    if turn_ran_command(entries, turn) do
+        summary = summary + ". the turn also ran commands, and what they changed is still there"
+    end
+    journal.append("note", { text: summary })
+    ret nil
+end
+
+role.provide("command.undo", turn_undo, { about: "take back the last turn and the files it changed" })

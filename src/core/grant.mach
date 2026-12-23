@@ -1,0 +1,191 @@
+# grants: what an extension may do outside slab
+#
+# a manifest asks for grants, a person approves them, and every native function that
+# reaches outside checks them here first. extensions cannot replace anything in this file.
+#
+# each kind of grant is a row of GRANT_KINDS with its own way to compare a scope with a
+# subject, so a new kind is a new row. a scope that starts with ! removes its subjects
+# again, whatever else is granted, as in write = [".", "!.git"].
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_is_inside;
+use slab.util.path.path_touches;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# a kind of grant
+# ---
+# name:   the key in a manifest's [grant] table
+# about:  what it allows, shown to the person who approves it
+# covers: whether a scope includes a subject
+# bars:   whether a scope written with ! excludes a subject
+pub rec GrantKind {
+    name:   str;
+    about:  str;
+    covers: fun(str, str) bool;
+    bars:   fun(str, str) bool;
+}
+
+# read files. scopes are paths
+pub val GRANT_READ: str = "read";
+# change files. scopes are paths
+pub val GRANT_WRITE: str = "write";
+# run programs. scopes are program names, or shell
+pub val GRANT_RUN: str = "run";
+# send requests. scopes are host:port
+pub val GRANT_NET: str = "net";
+# read environment variables. scopes are their names
+pub val GRANT_ENV: str = "env";
+# draw on the terminal and read its keys
+pub val GRANT_TERMINAL: str = "terminal";
+
+# how many kinds of grant there are
+pub val GRANT_KIND_COUNT: usize = 6;
+# every kind of grant
+pub val GRANT_KINDS: [GRANT_KIND_COUNT]GrantKind = [GRANT_KIND_COUNT]GrantKind{
+    GrantKind{name: GRANT_READ, about: "read files under", covers: path_is_inside, bars: path_touches},
+    GrantKind{name: GRANT_WRITE, about: "change files under", covers: path_is_inside, bars: path_touches},
+    GrantKind{name: GRANT_RUN, about: "run programs, which can do anything you can:", covers: scope_matches_name, bars: scope_matches_name},
+    GrantKind{name: GRANT_NET, about: "send requests to", covers: scope_matches_name, bars: scope_matches_name},
+    GrantKind{name: GRANT_ENV, about: "read the environment variable", covers: scope_matches_name, bars: scope_matches_name},
+    GrantKind{name: GRANT_TERMINAL, about: "draw on and read keys from", covers: scope_matches_name, bars: scope_matches_name}
+};
+
+# a grant an extension holds
+# ---
+# kind:   what it allows
+# scopes: what it allows that for, each owned
+pub rec Grant {
+    kind:   *GrantKind;
+    scopes: Vector[str];
+}
+
+# compare a scope that is a name, or * for any
+# ---
+# scope:   the scope
+# subject: the name asked for
+# ret:     whether the scope includes it
+fun scope_matches_name(scope: str, subject: str) bool {
+    ret str_equals(scope, "*") || str_equals(scope, subject);
+}
+
+# look up a kind of grant
+# ---
+# name: its name in a manifest
+# ret:  the kind, or nil
+pub fun grant_kind_find(name: str) *GrantKind {
+    var i: usize = 0;
+    for (i < GRANT_KIND_COUNT) {
+        if (str_equals(GRANT_KINDS[i].name, name)) { ret ?GRANT_KINDS[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# whether a kind's scopes are paths, which are made absolute as an extension loads
+# ---
+# kind: the kind
+# ret:  whether they are
+pub fun grant_kind_is_path(kind: *GrantKind) bool {
+    ret kind == grant_kind_find(GRANT_READ) || kind == grant_kind_find(GRANT_WRITE);
+}
+
+# whether a list of grants allows something
+# ---
+# held:    the grants
+# name:    the kind that is needed
+# subject: what it is needed for
+# ret:     whether some scope includes the subject and none excludes it
+pub fun grant_list_allows(held: *Vector[Grant], name: str, subject: str) bool {
+    var given: bool  = false;
+    var i:     usize = 0;
+    for (i < held.len) {
+        val grant: *Grant = ?held.data[i];
+        i = i + 1;
+        if (!str_equals(grant.kind.name, name)) { cnt; }
+
+        # one scope that excludes the subject settles it
+        var k: usize = 0;
+        for (k < grant.scopes.len) {
+            val scope: str = grant.scopes.data[k];
+            k = k + 1;
+            if (scope[0] == '!' && grant.kind.bars(?scope[1], subject)) { ret false; }
+            if (scope[0] != '!' && grant.kind.covers(scope, subject))   { given = true; }
+        }
+    }
+    ret given;
+}
+
+# the host and port of a url in the form a net scope is written
+# ---
+# url: the url, http or https
+# ret: host:port, released with text_drop. empty for any other scheme
+pub fun url_copy_host(url: str) str {
+    var at:   usize = 0;
+    var port: str   = ":443";
+    if (url_has_scheme(url, "https://")) { at = 8; }
+    or (url_has_scheme(url, "http://")) {
+        at   = 7;
+        port = ":80";
+    }
+    or { ret text_copy(""); }
+
+    # the host ends where the path, query or fragment begins
+    var end:    usize = at;
+    var ported: bool  = false;
+    for (url[end] != 0 && url[end] != '/' && url[end] != '?' && url[end] != '#') {
+        if (url[end] == ':') { ported = true; }
+        end = end + 1;
+    }
+
+    # a url without a port uses its scheme's
+    var out: Bytes = vector_make[u8]();
+    bytes_append(?out, ?url[at], end - at);
+    if (!ported) { bytes_append_str(?out, port); }
+    val host: str = text_copy_n(out.data, out.len);
+    vector_drop[u8](?out);
+    ret host;
+}
+
+# whether a url starts with a scheme
+# ---
+# s:    the url
+# head: the scheme with its ://
+# ret:  whether it does
+fun url_has_scheme(s: str, head: str) bool {
+    var i: usize = 0;
+    for (head[i] != 0) {
+        if (s[i] != head[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# release a list of grants with their scopes
+# ---
+# held: the grants
+pub fun grant_list_drop(held: *Vector[Grant]) {
+    var i: usize = 0;
+    for (i < held.len) {
+        var k: usize = 0;
+        for (k < held.data[i].scopes.len) {
+            text_drop(held.data[i].scopes.data[k]);
+            k = k + 1;
+        }
+        vector_drop[str](?held.data[i].scopes);
+        i = i + 1;
+    }
+    vector_drop[Grant](held);
+}

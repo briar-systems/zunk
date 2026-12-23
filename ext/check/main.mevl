@@ -1,0 +1,57 @@
+# the project's own check
+#
+# a model that says it is done may be wrong. check.project runs the command setting after a
+# turn that changed something, and returns nil when it passes, or its output when it fails.
+
+use slab.journal
+use slab.process
+use slab.role
+use slab.session
+
+# whether a turn wrote a file or ran a program, other than this check
+# ---
+# turn: the turn's id
+# ret:  whether it did
+fun turn_has_effect(turn: int) bool do
+    for entry in journal.read(turn) do
+        if (entry.kind == "effect.write" or entry.kind == "effect.run") and entry.by != "check" do
+            ret true
+        end
+    end
+    ret false
+end
+
+# shorten output to the limit setting. the end is kept, since that is where a check says what
+# is wrong
+# ---
+# output: the output
+# ret:    the output, with a note where it was cut
+fun output_clip(output: str) str do
+    var most: int = session.setting("limit") as int
+    if output.len <= most do
+        ret output
+    end
+    ret "[the start is left out]\n" + output[(output.len - most + 1)..]
+end
+
+# the check role
+# ---
+# request: { turn }
+# ret:     nil when the check passes or has nothing to check, or what the model should fix
+fun check_run(request: any) any do
+    var command: str = session.setting("command")
+    if command == "" or not turn_has_effect(request.turn as int) do
+        ret nil
+    end
+
+    var result: rec = process.shell(command, session.setting("seconds"))
+    var output: str = output_clip(result.output)
+    var is_ok: bool = result.code == 0 and result.ended == "exit"
+    journal.append("check", { command: command, ok: is_ok, code: result.code, output: output })
+    if is_ok do
+        ret nil
+    end
+    ret "The project's check failed. Put right what is wrong.\n\n$ {command}\nexit {result.code}\n{output}"
+end
+
+role.provide("check.project", check_run)

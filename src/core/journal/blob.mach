@@ -1,0 +1,125 @@
+# file contents stored by hash
+#
+# journal entries name a file's contents by hash, and the bytes are stored here. equal
+# contents are stored once, and a stored file is never changed.
+
+use crypto.hash.sha256;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# the length of a hash in hex digits
+pub val BLOB_HASH_LENGTH: usize = 64;
+
+# append the sha-256 of some bytes in hex
+# ---
+# data: the bytes
+# n:    how many
+# out:  receives the hash, appended
+pub fun blob_hash(data: *u8, n: usize, out: *Bytes) {
+    var raw: [32]u8;
+    sha256.hash(data, n, ?raw[0]);
+    blob_hash_append(?raw[0], out);
+}
+
+# append a finished digest in hex
+# ---
+# raw: the 32 bytes of the digest
+# out: receives the hash, appended
+pub fun blob_hash_append(raw: *u8, out: *Bytes) {
+    val hex: str   = "0123456789abcdef";
+    var i:   usize = 0;
+    for (i < 32) {
+        bytes_append_byte(out, hex[raw[i] >> 4]);
+        bytes_append_byte(out, hex[raw[i] & 15]);
+        i = i + 1;
+    }
+}
+
+# whether a text is a hash. only a hash is ever turned into a path here
+# ---
+# h:   the text
+# ret: whether it is
+fun blob_hash_is_valid(h: str) bool {
+    if (str_len(h) != BLOB_HASH_LENGTH) { ret false; }
+    var i: usize = 0;
+    for (i < BLOB_HASH_LENGTH) {
+        val c: u8 = h[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the path a hash is stored at. its first two digits are a folder, so no folder grows too large
+# ---
+# dir: the blob folder
+# h:   the hash
+# ret: the path, released with text_drop
+fun blob_path(dir: str, h: str) str {
+    var rel: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?rel); }
+    bytes_append(?rel, h, 2);
+    bytes_append_byte(?rel, '/');
+    bytes_append_str(?rel, ?h[2]);
+    ret path_resolve(dir, bytes_str(?rel));
+}
+
+# store some bytes
+# ---
+# dir:  the blob folder
+# data: the bytes
+# n:    how many
+# out:  receives their hash, appended
+# ret:  whether they are stored, now or since before
+pub fun blob_store(dir: str, data: *u8, n: usize, out: *Bytes) bool {
+    val from: usize = out.len;
+    blob_hash(data, n, out);
+
+    val at: str = blob_path(dir, ?bytes_str(out)[from]);
+    fin { text_drop(at); }
+
+    # equal contents are there already
+    val has: res[bool, io_error.Error] = fs.exists(at);
+    if (sel has.ok && has.ok) { ret true; }
+
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, at, data, n, 0o600, 0o700);
+    ret !sel wrote.err;
+}
+
+# read the bytes a hash names
+# ---
+# dir: the blob folder
+# h:   the hash
+# out: receives the bytes, appended
+# ret: whether they are stored
+pub fun blob_read(dir: str, h: str, out: *Bytes) bool {
+    if (!blob_hash_is_valid(h)) { ret false; }
+
+    val at: str = blob_path(dir, h);
+    fin { text_drop(at); }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, at);
+    if (sel got.err) { ret false; }
+    bytes_append(out, got.ok.data, got.ok.len);
+    vector_drop[u8](?got.ok);
+    ret true;
+}

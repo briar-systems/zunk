@@ -1,0 +1,120 @@
+# native functions of slab.session, which session.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_is_granted;
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_quit;
+use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_list_find;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_ENV;
+use slab.core.role.role.ROLE_STOPPED;
+use slab.util.clock.clock_now;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use std.process.env;
+use std.sync.atomic;
+use std.system.os;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.string.OwnedString;
+use std.types.string.owned_dnit;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# the module's declarations
+#[embed("session.mevl")]
+pub val SESSION_API_DECLARATIONS: [_]u8;
+
+# slab.session.folder
+# ---
+# call: the native call
+# ret:  the workspace's path
+fun session_api_folder(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    ret value_from_str(call.vm, host.core.workspace);
+}
+
+# slab.session.id
+# ---
+# call: the native call
+# ret:  the session's id
+fun session_api_id(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    ret value_from_str(call.vm, host.core.session);
+}
+
+# slab.session.setting
+# ---
+# call: the native call
+# ret:  the setting's value. the call fails when the manifest does not declare it
+fun session_api_setting(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val name: str            = call_copy_text(call, 0);
+    fin { text_drop(name); }
+    val got: *Setting = setting_list_find(?host.instance.about.settings, name);
+    if (got == nil) { ret vm.fail(call, "the extension's manifest has no such setting"); }
+    ret value_read(call.vm, got.json, str_len(got.json));
+}
+
+# slab.session.env
+# ---
+# call: the native call
+# ret:  the variable's value, or nil when it is not set
+fun session_api_env(call: *vm.Call) vm.Value {
+    val name: str = call_copy_text(call, 0);
+    fin { text_drop(name); }
+
+    if (!call_is_granted(call, GRANT_ENV, name)) { ret vm.NIL; }
+    val got: res[opt[OwnedString], env.EnvError] = env.value(memory_allocator, name);
+    if (sel got.err)     { ret vm.NIL; }
+    if (sel got.ok.none) { ret vm.NIL; }
+
+    var text: OwnedString = got.ok.some;
+    val v:    vm.Value    = value_from_text(call.vm, text.data, text.len);
+    owned_dnit(?text);
+    ret v;
+}
+
+# slab.session.sleep, which ends early with a failure when the extension is told to stop
+# ---
+# call: the native call
+# ret:  nil
+fun session_api_sleep(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    val until: i64            = clock_now() + (vm.arg_num(call, 0) * 1000.0)::i64;
+    for (clock_now() < until) {
+        if (atomic.load(?host.instance.mailbox.stop) != 0) { ret vm.fail(call, ROLE_STOPPED); }
+        os.sleep(20000000);
+    }
+    ret vm.NIL;
+}
+
+# slab.session.quit
+# ---
+# call: the native call
+# ret:  nil
+fun session_api_quit(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val said: str            = call_copy_text(call, 0);
+    fin { text_drop(said); }
+
+    if (said[0] == 0) { core_quit(host.core, nil); }
+    or                { core_quit(host.core, said); }
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun session_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.session.folder", session_api_folder);
+    vm.native(program, "slab.session.id", session_api_id);
+    vm.native(program, "slab.session.setting", session_api_setting);
+    vm.native(program, "slab.session.env", session_api_env);
+    vm.native(program, "slab.session.sleep", session_api_sleep);
+    vm.native(program, "slab.session.quit", session_api_quit);
+}

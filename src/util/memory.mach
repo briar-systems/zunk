@@ -1,0 +1,253 @@
+# allocation helpers over one process-wide allocator
+#
+# a refused allocation ends the process. slab cannot keep its journal without memory, so
+# threading a result through every call would only move the same exit further out.
+
+use A: std.allocator;
+#[testing]
+use std.allocator.page;
+use std.collections.slice;
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.memory;
+use std.system.panic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# a growable byte buffer
+pub def Bytes: Vector[u8];
+
+# the process's allocator, set once by main before anything allocates
+pub var memory_allocator: *A.Allocator = nil;
+
+# called before the process ends on a refused allocation, or nil. the terminal uses it to
+# restore the screen
+pub var memory_on_refused: fun() = nil;
+
+# end the process because an allocation was refused
+#[noreturn]
+pub fun memory_refuse() {
+    if (memory_on_refused != nil) { memory_on_refused(); }
+    panic.panic("slab: out of memory\n");
+}
+
+# make an empty vector on the process allocator
+# ---
+# [T]: the element type
+# ret: the vector, released with vector_drop
+pub fun vector_make[T]() Vector[T] {
+    ret vector.init[T](memory_allocator);
+}
+
+# append one element
+# ---
+# [T]: the element type
+# v:   the vector
+# x:   the element
+pub fun vector_push[T](v: *Vector[T], x: T) {
+    val r: res[usize, A.Error] = vector.push[T](v, x);
+    if (sel r.err) { memory_refuse(); }
+}
+
+# insert one element, moving the ones after it
+# ---
+# [T]: the element type
+# v:   the vector
+# at:  the index it goes to, at most the length
+# x:   the element
+pub fun vector_insert[T](v: *Vector[T], at: usize, x: T) {
+    val r: res[usize, vector.VectorError] = vector.insert[T](v, at, x);
+    if (sel r.err) { memory_refuse(); }
+}
+
+# remove elements and close the gap
+# ---
+# [T]:   the element type
+# v:     the vector
+# at:    the index of the first one to remove
+# count: how many to remove, clamped to what is there
+pub fun vector_remove[T](v: *Vector[T], at: usize, count: usize) {
+    if (count == 0 || at >= v.len) { ret; }
+    var n: usize = count;
+    if (at + n > v.len) { n = v.len - at; }
+
+    # close the gap
+    memory.move[T](?v.data[at], ?v.data[at + n], v.len - at - n);
+    v.len = v.len - n;
+}
+
+# allocate one zeroed object
+# ---
+# [T]: the element type
+# ret: the object, released with object_drop
+pub fun object_make[T]() *T {
+    val r: res[*T, A.Error] = A.allocate[T](memory_allocator, 1);
+    if (sel r.err) { memory_refuse(); }
+    memory.zero[T](r.ok, 1);
+    ret r.ok;
+}
+
+# release an object object_make allocated
+# ---
+# [T]: the element type
+# p:   the object
+pub fun object_drop[T](p: *T) {
+    val r: err[A.Error] = A.deallocate[T](memory_allocator, p, 1);
+}
+
+# release a vector's storage. what its elements own is the caller's to release
+# ---
+# [T]: the element type
+# v:   the vector
+pub fun vector_drop[T](v: *Vector[T]) {
+    vector.dnit[T](v);
+}
+
+# append several elements
+# ---
+# [T]: the element type
+# v:   the vector
+# p:   the first element to copy
+# n:   how many to copy
+pub fun vector_append[T](v: *Vector[T], p: *T, n: usize) {
+    if (n == 0) { ret; }
+    val r: res[usize, A.Error] = vector.extend[T](v, slice.make[T](p, n));
+    if (sel r.err) { memory_refuse(); }
+}
+
+# append bytes
+# ---
+# b: the buffer
+# p: the first byte to copy
+# n: how many to copy
+pub fun bytes_append(b: *Bytes, p: *u8, n: usize) {
+    vector_append[u8](b, p, n);
+}
+
+# append a string without its terminator
+# ---
+# b: the buffer
+# s: the string, nil read as empty
+pub fun bytes_append_str(b: *Bytes, s: str) {
+    if (s == nil) { ret; }
+    bytes_append(b, s, str_len(s));
+}
+
+# append one byte
+# ---
+# b: the buffer
+# c: the byte
+pub fun bytes_append_byte(b: *Bytes, c: u8) {
+    vector_push[u8](b, c);
+}
+
+# append an integer in decimal
+# ---
+# b: the buffer
+# v: the integer
+pub fun bytes_append_int(b: *Bytes, v: i64) {
+    var buf: [24]u8;
+    var n:   usize = 0;
+    var u:   u64   = v::u64;
+
+    # the magnitude is taken unsigned, so the least i64 is written too
+    if (v < 0) {
+        bytes_append_byte(b, '-');
+        u = (0 - v)::u64;
+    }
+
+    # digits come out last first
+    for {
+        buf[n] = '0' + (u % 10)::u8;
+        n      = n + 1;
+        u      = u / 10;
+        if (u == 0) { brk; }
+    }
+
+    for (n > 0) {
+        n = n - 1;
+        bytes_append_byte(b, buf[n]);
+    }
+}
+
+# reserve room for a caller that writes into the buffer itself
+# ---
+# b:   the buffer. its length is left for the caller to move
+# n:   how many bytes to make room for
+# ret: where they go, valid until the buffer changes
+pub fun bytes_reserve(b: *Bytes, n: usize) *u8 {
+    val r: res[usize, A.Error] = vector.reserve[u8](b, n + 1);
+    if (sel r.err) { memory_refuse(); }
+    ret ?b.data[b.len];
+}
+
+# view the buffer as a terminated string
+# ---
+# b:   the buffer
+# ret: the string, borrowed until the buffer changes
+pub fun bytes_str(b: *Bytes) str {
+    bytes_append_byte(b, 0);
+    b.len = b.len - 1;
+    ret b.data;
+}
+
+# copy bytes into an owned, terminated string
+# ---
+# p:   the first byte to copy
+# n:   how many to copy
+# ret: the string, released with text_drop, or text_drop_n when it may hold a 0
+pub fun text_copy_n(p: *u8, n: usize) str {
+    val r: res[*u8, A.Error] = A.allocate[u8](memory_allocator, n + 1);
+    if (sel r.err) { memory_refuse(); }
+    val out: *u8 = r.ok;
+    if (n > 0) { memory.copy[u8](out, p, n); }
+    out[n] = 0;
+    ret out;
+}
+
+# copy a string
+# ---
+# s:   the string, nil read as empty
+# ret: the copy, released with text_drop
+pub fun text_copy(s: str) str {
+    if (s == nil) { ret text_copy_n(nil, 0); }
+    ret text_copy_n(s, str_len(s));
+}
+
+# release a string text_copy or text_copy_n made
+# ---
+# s: the string, or nil
+pub fun text_drop(s: str) {
+    if (s == nil) { ret; }
+    val r: err[A.Error] = A.deallocate[u8](memory_allocator, s, str_len(s) + 1);
+}
+
+# release a string that may hold a 0 of its own
+# ---
+# s: the string, or nil
+# n: the length it was copied with
+pub fun text_drop_n(s: str, n: usize) {
+    if (s == nil) { ret; }
+    val r: err[A.Error] = A.deallocate[u8](memory_allocator, s, n + 1);
+}
+
+# the allocator tests run on
+#[testing]
+var memory_test_allocator: A.Allocator;
+
+# set the process allocator up for a test
+# ---
+# ret: whether it could be set up
+#[testing]
+pub fun memory_test_init() bool {
+    val made: err[A.Error] = page.make(?memory_test_allocator);
+    if (sel made.err) { ret false; }
+    memory_allocator = ?memory_test_allocator;
+    ret true;
+}

@@ -1,0 +1,201 @@
+# values passed between extensions and the journal, as json text
+#
+# extensions share no memory. a value is written out by one vm and read back by another, so
+# anything that is passed can also be stored, shown and replayed.
+
+use mevl.vm;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_key;
+use slab.util.json.json_value_append_text;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_bool;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_float;
+use slab.util.json.json_value_int;
+use slab.util.json.json_value_is_array;
+use slab.util.json.json_value_is_bool;
+use slab.util.json.json_value_is_int;
+use slab.util.json.json_value_is_null;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_value_is_string;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_float;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# how deep a value may nest, which also catches one that contains itself
+val VALUE_DEPTH_MAX: usize = 64;
+
+# write a vm value as json
+# ---
+# program: the vm the value is in
+# v:       the value
+# out:     receives the json, appended
+# ret:     nil, or why the value cannot be passed
+pub fun value_write(program: *vm.Vm, v: vm.Value, out: *Bytes) str {
+    ret value_write_nested(program, v, out, 0);
+}
+
+# value_write at a known depth
+# ---
+# m:     the vm the value is in
+# v:     the value
+# out:   receives the json, appended
+# depth: how deep it is nested
+# ret:   nil, or why the value cannot be passed
+fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
+    if (depth > VALUE_DEPTH_MAX) { ret "a value passed on nests too deep, or holds itself"; }
+
+    # scalars
+    if (vm.is_nil(v)) {
+        json_write_raw(out, "null");
+        ret nil;
+    }
+    if (vm.is_bool(v)) {
+        json_write_bool(out, vm.as_bool(v));
+        ret nil;
+    }
+    if (vm.is_int(v)) {
+        json_write_int(out, vm.as_int(v));
+        ret nil;
+    }
+    if (vm.is_num(v)) {
+        json_write_float(out, vm.as_num(v));
+        ret nil;
+    }
+    if (vm.is_str(v)) {
+        val s: View = vm.as_str(v);
+        json_write_string_n(out, s.data, s.len);
+        ret nil;
+    }
+
+    # containers, one level deeper
+    if (vm.is_array(v)) {
+        json_write_open(out, '[');
+        var i: u64 = 0;
+        for (i < vm.len(v)) {
+            val why: str = value_write_nested(m, vm.item(m, v, i), out, depth + 1);
+            if (why != nil) { ret why; }
+            i = i + 1;
+        }
+        json_write_close(out, ']');
+        ret nil;
+    }
+
+    if (vm.is_record(v)) {
+        json_write_open(out, '{');
+
+        var place: u64      = 0;
+        var key:   vm.Value = vm.NIL;
+        var held:  vm.Value = vm.NIL;
+        for (vm.next(m, v, ?place, ?key, ?held)) {
+            if (!vm.is_str(key)) { ret "a record passed on has a key that is not text"; }
+            val name: View = vm.as_str(key);
+            json_write_string_n(out, name.data, name.len);
+            bytes_append_byte(out, ':');
+
+            val why: str = value_write_nested(m, held, out, depth + 1);
+            if (why != nil) { ret why; }
+        }
+        json_write_close(out, '}');
+        ret nil;
+    }
+
+    ret "only text, numbers, bools, arrays and records can be passed on";
+}
+
+# read a vm value from json text
+# ---
+# program: the vm to make it in
+# text:    the json
+# n:       its byte length
+# ret:     the value, nil when the text is not json
+pub fun value_read(program: *vm.Vm, text: *u8, n: usize) vm.Value {
+    var doc: JsonDoc;
+    if (n == 0 || !json_doc_parse(text, n, ?doc)) { ret vm.NIL; }
+    val out: vm.Value = value_from_json(program, json_doc_root(?doc));
+    json_doc_drop(?doc);
+    ret out;
+}
+
+# make a vm value from a parsed one
+# ---
+# program: the vm to make it in
+# value:   the value, or nil
+# ret:     the value
+pub fun value_from_json(program: *vm.Vm, value: *JsonValue) vm.Value {
+    if (value == nil || json_value_is_null(value)) { ret vm.NIL; }
+
+    if (json_value_is_string(value)) {
+        var said: Bytes = vector_make[u8]();
+        json_value_append_text(value, ?said);
+
+        val s: vm.Value = value_from_text(program, said.data, said.len);
+        vector_drop[u8](?said);
+        ret s;
+    }
+
+    if (json_value_is_array(value)) {
+        val list: vm.Value = vm.array(program);
+        var i:    usize    = 0;
+        for (i < json_value_count(value)) {
+            vm.push(program, list, value_from_json(program, json_value_at(value, i)));
+            i = i + 1;
+        }
+        ret list;
+    }
+
+    if (json_value_is_object(value)) {
+        val rec_: vm.Value = vm.record(program);
+        var i:    usize    = 0;
+        for (i < json_value_count(value)) {
+            var name: Bytes = vector_make[u8]();
+            json_value_append_key(value, i, ?name);
+            vm.put(program, rec_, bytes_str(?name), value_from_json(program, json_value_at(value, i)));
+            vector_drop[u8](?name);
+            i = i + 1;
+        }
+        ret rec_;
+    }
+
+    if (json_value_is_bool(value)) { ret vm.bool(json_value_bool(value)); }
+    if (json_value_is_int(value))  { ret vm.int(program, json_value_int(value)); }
+    ret vm.num(json_value_float(value));
+}
+
+# make a vm string from bytes
+# ---
+# program: the vm to make it in
+# data:    the bytes, which may be nil when there are none
+# n:       how many
+# ret:     the string
+pub fun value_from_text(program: *vm.Vm, data: *u8, n: usize) vm.Value {
+    if (n == 0) { ret vm.str(program, View{data: "", len: 0}); }
+    ret vm.str(program, View{data: data, len: n});
+}
+
+# make a vm string from a terminated one
+# ---
+# program: the vm to make it in
+# s:       the string, or nil
+# ret:     the string, or nil for nil
+pub fun value_from_str(program: *vm.Vm, s: str) vm.Value {
+    if (s == nil) { ret vm.NIL; }
+    ret value_from_text(program, s, str_len(s));
+}

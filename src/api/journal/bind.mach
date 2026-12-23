@@ -1,0 +1,184 @@
+# native functions of slab.journal, which journal.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_write_value;
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_broadcast;
+use slab.core.ext.instance.Subscription;
+use slab.core.ext.instance.instance_add_hook;
+use slab.core.ext.value.value_from_text;
+use slab.core.ext.value.value_read;
+use slab.core.journal.blob.blob_read;
+use slab.core.journal.journal.JournalEntry;
+use slab.core.journal.journal.journal_append;
+use slab.core.journal.journal.journal_entry_write;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_kind_matches;
+use slab.core.journal.journal.journal_last_id;
+use slab.core.journal.journal.journal_wait;
+use slab.core.role.role.ROLE_STOPPED;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.types.bool.bool;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("journal.mevl")]
+pub val JOURNAL_API_DECLARATIONS: [_]u8;
+
+# whether extensions may add entries of a kind. effect, refused and fault entries are the core's
+# record of what happened, so no extension can write one
+# ---
+# kind: the kind
+# ret:  whether they may
+fun journal_api_kind_is_allowed(kind: str) bool {
+    ret kind[0] != 0 && !journal_kind_matches(kind, "effect") && !journal_kind_matches(kind, "refused") && !journal_kind_matches(kind, "fault");
+}
+
+# slab.journal.append
+# ---
+# call: the native call
+# ret:  the new entry's id
+fun journal_api_append(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val kind: str            = call_copy_text(call, 0);
+    fin { text_drop(kind); }
+
+    var said: Bytes;
+    fin { vector_drop[u8](?said); }
+    if (!call_write_value(call, 1, ?said))  { ret vm.NIL; }
+    if (!journal_api_kind_is_allowed(kind)) { ret vm.fail(call, "an entry of this kind is only slab's to add"); }
+
+    val id: i64 = journal_append(?host.core.journal, host.instance.about.name, kind, bytes_str(?said));
+    if (id == 0) { ret vm.fail(call, "the journal cannot be written"); }
+    ret vm.int(call.vm, id);
+}
+
+# slab.journal.tell, which delivers an entry without storing it
+# ---
+# call: the native call
+# ret:  nil
+fun journal_api_tell(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val kind: str            = call_copy_text(call, 0);
+    fin { text_drop(kind); }
+
+    var said: Bytes;
+    fin { vector_drop[u8](?said); }
+    if (!call_write_value(call, 1, ?said))  { ret vm.NIL; }
+    if (!journal_api_kind_is_allowed(kind)) { ret vm.fail(call, "an entry of this kind is only slab's to add"); }
+
+    var e: JournalEntry = JournalEntry{id: 0, at: 0, by: host.instance.about.name, kind: kind, data: bytes_str(?said)};
+
+    var line: Bytes = vector_make[u8]();
+    journal_entry_write(?e, ?line);
+    core_broadcast(host.core, kind, bytes_str(?line), nil);
+    vector_drop[u8](?line);
+    ret vm.NIL;
+}
+
+# slab.journal.on, only while the extension loads
+# ---
+# call: the native call
+# ret:  nil
+fun journal_api_on(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (host.core.started) { ret vm.fail(call, "what an extension listens for is settled as it loads"); }
+
+    val f: vm.Value = vm.arg_some(call, 1);
+    if (call.failed) { ret vm.NIL; }
+    vector_push[Subscription](?host.instance.subscriptions, Subscription{kind: call_copy_text(call, 0), hook: instance_add_hook(host.instance, f)});
+    ret vm.NIL;
+}
+
+# make a vm value from an entry
+# ---
+# call:  the native call
+# entry: the entry, or nil
+# ret:   the value, nil for nil
+fun journal_api_entry(call: *vm.Call, entry: *JournalEntry) vm.Value {
+    if (entry == nil) { ret vm.NIL; }
+    var line: Bytes = vector_make[u8]();
+    journal_entry_write(entry, ?line);
+    val v: vm.Value = value_read(call.vm, line.data, line.len);
+    vector_drop[u8](?line);
+    ret v;
+}
+
+# slab.journal.read
+# ---
+# call: the native call
+# ret:  an array of the entries in the range
+fun journal_api_read(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var from: i64            = vm.arg_int(call, 0);
+    var to:   i64            = vm.arg_int(call, 1);
+    val all:  vm.Value       = vm.array(call.vm);
+    val end:  i64            = journal_last_id(?host.core.journal);
+
+    # clamp the range to the entries there are, 0 meaning the last
+    if (from < 1)            { from = 1; }
+    if (to == 0 || to > end) { to = end; }
+
+    for (from <= to) {
+        vm.push(call.vm, all, journal_api_entry(call, journal_get(?host.core.journal, from)));
+        from = from + 1;
+    }
+    ret all;
+}
+
+# slab.journal.last
+# ---
+# call: the native call
+# ret:  the last entry's id
+fun journal_api_last(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    ret vm.int(call.vm, journal_last_id(?host.core.journal));
+}
+
+# slab.journal.wait
+# ---
+# call: the native call
+# ret:  the entry. the call fails when the extension is told to stop
+fun journal_api_wait(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val kind: str            = call_copy_text(call, 0);
+    fin { text_drop(kind); }
+
+    val entry: *JournalEntry = journal_wait(?host.core.journal, kind, vm.arg_int(call, 1), ?host.instance.mailbox.stop);
+    if (entry == nil) { ret vm.fail(call, ROLE_STOPPED); }
+    ret journal_api_entry(call, entry);
+}
+
+# slab.journal.blob
+# ---
+# call: the native call
+# ret:  the contents stored under the hash, or nil
+fun journal_api_blob(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val h:    str            = call_copy_text(call, 0);
+    fin { text_drop(h); }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    if (!blob_read(host.core.journal.blobs, h, ?out)) { ret vm.NIL; }
+    ret value_from_text(call.vm, out.data, out.len);
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun journal_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.journal.append", journal_api_append);
+    vm.native(program, "slab.journal.tell", journal_api_tell);
+    vm.native(program, "slab.journal.on", journal_api_on);
+    vm.native(program, "slab.journal.read", journal_api_read);
+    vm.native(program, "slab.journal.last", journal_api_last);
+    vm.native(program, "slab.journal.wait", journal_api_wait);
+    vm.native(program, "slab.journal.blob", journal_api_blob);
+}

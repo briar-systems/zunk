@@ -1,0 +1,125 @@
+# a question the person has to answer, as approve asks it
+#
+# nothing is chosen at first, and only the arrows and enter answer. somebody who types while
+# the question appears therefore cannot agree to anything by accident, and what they type
+# still goes into the draft.
+
+use look
+use slab.json
+use slab.terminal
+use std.math
+use std.time
+
+# how long after a question appears its keys start to count
+var GUARD_SECONDS: num = 0.6
+
+# the question, { id, tool, value, choices }, or nil
+var asked: any = nil
+
+# when it appeared
+var asked_at: num = 0
+
+# the choice that is marked, 0 for none
+var marked: int = 0
+
+# the first line of the value that is shown, and how far that can go
+var top: int = 1
+var top_last: int = 1
+
+# show a question
+# ---
+# q: the question
+fun question_open(q: any) do
+    asked = q
+    asked_at = time.clock()
+    marked = 0
+    top = 1
+end
+
+# drop the question
+fun question_close() do
+    asked = nil
+end
+
+# scroll what the question is about
+# ---
+# rows: by how much, negative for up
+# ret:  whether there was anything to scroll
+fun question_scroll(rows: int) bool do
+    if asked == nil or top_last == 1 do
+        ret false
+    end
+    top = math.clamp(top + rows, 1, top_last) as int
+    ret true
+end
+
+# take a key
+# ---
+# name: the key's name
+# ret:  the id of the choice that was made, "" when the key was used, or nil when it was not
+fun question_take_key(name: str) str do
+    if name != "up" and name != "down" and name != "enter" do
+        ret nil
+    end
+    if time.clock() - asked_at < GUARD_SECONDS do
+        ret ""
+    end
+
+    var choices: []any = asked.choices as []any
+    if name == "enter" do
+        if marked == 0 do
+            ret ""
+        end
+        ret choices[marked].id
+    end
+    if name == "down" do
+        marked = math.min(marked + 1, choices.len) as int
+        ret ""
+    end
+    marked = math.max(marked - 1, 1) as int
+    ret ""
+end
+
+# lay out the question: what would run in full, or a part of it that says so, and the
+# choices
+# ---
+# columns: how wide a row may be
+# height:  how many rows there are for it
+# ret:     the rows
+fun question_lay(columns: int, height: int) []any do
+    var choices: []any = asked.choices as []any
+    var value: str = ""
+    if asked.value is rec and asked.value.command is str do
+        value = asked.value.command
+    end
+    or do
+        value = json.write(asked.value)
+    end
+
+    var lines: []any = terminal.wrap(value, columns - 4)
+    var room: int = math.max(height - choices.len - 3, 1) as int
+    if lines.len <= room do
+        room = lines.len
+    end
+    top_last = lines.len - room + 1
+    top = math.min(top, top_last) as int
+    var last: int = top + room - 1
+
+    var rows: []any = [[look.part("  allow {asked.tool}?", look.COLOR_WARN, true)]]
+    for i in top..last do
+        rows.push([look.part("    " + lines[i])])
+    end
+    if top_last > 1 do
+        rows.push([look.part("  lines {top} to {last} of {lines.len}, page up and page down show the rest", look.COLOR_WARN)])
+    end
+
+    for i, choice in choices do
+        if i == marked do
+            rows.push([look.part("  > {choice.text}", look.COLOR_ACCENT, true)])
+        end
+        or do
+            rows.push([look.part("    {choice.text}")])
+        end
+    end
+    ret rows
+end

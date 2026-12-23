@@ -1,0 +1,51 @@
+# slab: a small agent harness made of replaceable extensions
+
+use slab.cli.cli.cli_main;
+use slab.cli.options.CliOptions;
+use slab.cli.options.cli_options_read;
+use slab.test.scenario;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.vector_make;
+use A: std.allocator;
+use std.allocator.heap;
+use std.print;
+use std.runtime;
+use std.system.os;
+use std.types.error.err;
+use std.types.size.usize;
+use std.types.string.str;
+
+# where the heap gets its memory from
+var main_spans: heap.Source;
+# the heap
+var main_store: heap.Heap;
+# the heap's allocator, which memory_allocator points to
+var main_allocator: A.Allocator;
+
+# set up the allocator, parse the command line and run it
+# ---
+# argc: how many arguments there are
+# argv: the arguments, the program's name first
+# ret:  the exit status
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    heap.native_source(?main_spans);
+    val made: err[A.Error] = heap.init(?main_store, ?main_spans, 0);
+    if (sel made.err) { ret 3; }
+    val wired: err[A.Error] = heap.allocator(?main_allocator, ?main_store);
+    if (sel wired.err) { ret 3; }
+    memory_allocator = ?main_allocator;
+
+    # a write to a closed pipe or peer returns an error instead of ending the process
+    os.ignore_sigpipe();
+
+    var options: CliOptions;
+    var why:     Bytes = vector_make[u8]();
+    if (!cli_options_read(?options, (?argv[1])::*str, (argc - 1)::usize, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 2;
+    }
+    ret cli_main(?options);
+}

@@ -1,0 +1,152 @@
+# native functions of slab.process, which process.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.effect_add_text;
+use slab.api.call.effect_begin;
+use slab.api.call.effect_record;
+use slab.api.process.runner.PROCESS_FLOODED;
+use slab.api.process.runner.PROCESS_NOT_STARTED;
+use slab.api.process.runner.PROCESS_STOPPED;
+use slab.api.process.runner.PROCESS_TIMED_OUT;
+use slab.api.process.runner.ProcessCommand;
+use slab.api.process.runner.ProcessEnd;
+use slab.api.process.runner.process_run;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.core.grant.GRANT_RUN;
+use slab.core.role.role.ROLE_STOPPED;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("process.mevl")]
+pub val PROCESS_API_DECLARATIONS: [_]u8;
+
+# the scope of a run grant that allows the host's shell
+val PROCESS_API_SHELL_SCOPE: str = "shell";
+
+# the host's name as extensions see it
+$if ($mach.build.sys == $mach.sys.windows) { val PROCESS_API_HOST: str = "windows"; }
+$or ($mach.build.sys == $mach.sys.darwin)  { val PROCESS_API_HOST: str = "macos"; }
+$or                                        { val PROCESS_API_HOST: str = "linux"; }
+
+# slab.process.run
+# ---
+# call: the native call
+# ret:  { code, output, ended }
+fun process_api_run(call: *vm.Call) vm.Value {
+    val given:   vm.Value = vm.arg_some(call, 0);
+    val seconds: f64      = vm.arg_num(call, 1);
+    if (call.failed)        { ret vm.NIL; }
+    if (vm.len(given) == 0) { ret vm.fail(call, "a program to run is a list that starts with its name"); }
+
+    # collect the arguments, for the program and for the journal
+    var args: Vector[str] = vector_make[str]();
+    fin {
+        var k: usize = 0;
+        for (k < args.len) {
+            text_drop(args.data[k]);
+            k = k + 1;
+        }
+        vector_drop[str](?args);
+    }
+
+    var data: Bytes = effect_begin();
+    json_write_key(?data, "args");
+    json_write_open(?data, '[');
+
+    var i: u64 = 0;
+    for (i < vm.len(given)) {
+        val one: View = vm.as_str(vm.item(call.vm, given, i));
+        vector_push[str](?args, text_copy_n(one.data, one.len));
+        json_write_string_n(?data, one.data, one.len);
+        i = i + 1;
+    }
+
+    json_write_close(?data, ']');
+    vector_push[str](?args, nil);
+
+    if (!call_is_granted(call, GRANT_RUN, args.data[0])) {
+        vector_drop[u8](?data);
+        ret vm.NIL;
+    }
+    if (effect_record(call, "effect.run", ?data) == 0) { ret vm.NIL; }
+
+    ret process_api_run_command(call, ProcessCommand.args{args.data}, seconds);
+}
+
+# slab.process.shell
+# ---
+# call: the native call
+# ret:  { code, output, ended }
+fun process_api_shell(call: *vm.Call) vm.Value {
+    val seconds: f64 = vm.arg_num(call, 1);
+    val command: str = call_copy_text(call, 0);
+    fin { text_drop(command); }
+
+    if (call.failed || !call_is_granted(call, GRANT_RUN, PROCESS_API_SHELL_SCOPE)) { ret vm.NIL; }
+
+    var data: Bytes = effect_begin();
+    effect_add_text(?data, "shell", command);
+    if (effect_record(call, "effect.run", ?data) == 0) { ret vm.NIL; }
+    ret process_api_run_command(call, ProcessCommand.shell{command}, seconds);
+}
+
+# run a command that is granted and journaled
+# ---
+# call:    the native call
+# command: the command
+# seconds: how long it may run
+# ret:     { code, output, ended }. the call fails when it could not run or was stopped
+fun process_api_run_command(call: *vm.Call, command: ProcessCommand, seconds: f64) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var out:  Bytes          = vector_make[u8]();
+    var code: i64            = 0;
+
+    val how: ProcessEnd = process_run(command, host.core.workspace, (seconds * 1000.0)::i64, ?host.instance.mailbox.stop, ?code, ?out);
+
+    if (how == PROCESS_NOT_STARTED) { ret call_fail(call, ?out); }
+    fin { vector_drop[u8](?out); }
+    if (how == PROCESS_STOPPED) { ret vm.fail(call, ROLE_STOPPED); }
+    if (how == PROCESS_FLOODED) { ret vm.fail(call, "the program wrote more than 64 MB and was ended"); }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "code", vm.int(call.vm, code));
+    vm.put(call.vm, gave, "output", value_from_text(call.vm, out.data, out.len));
+    if (how == PROCESS_TIMED_OUT) { vm.put(call.vm, gave, "ended", value_from_str(call.vm, "time")); }
+    or                            { vm.put(call.vm, gave, "ended", value_from_str(call.vm, "exit")); }
+    ret gave;
+}
+
+# slab.process.host
+# ---
+# call: the native call
+# ret:  linux, macos or windows
+fun process_api_host(call: *vm.Call) vm.Value {
+    ret value_from_str(call.vm, PROCESS_API_HOST);
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun process_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.process.run", process_api_run);
+    vm.native(program, "slab.process.shell", process_api_shell);
+    vm.native(program, "slab.process.host", process_api_host);
+}

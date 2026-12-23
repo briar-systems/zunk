@@ -1,0 +1,177 @@
+# running a program to its end, within a time limit
+#
+# output goes to a temporary file that is read once the program has ended. a program that
+# writes a lot, or leaves a child behind that holds its output open, therefore blocks nobody.
+
+use slab.util.clock.clock_now;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.stream;
+use std.process.exec;
+use std.sync.atomic;
+use std.system.os;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# how a program ended
+pub def ProcessEnd: u8;
+pub val PROCESS_NOT_STARTED: ProcessEnd = 0;  # it could not be started
+pub val PROCESS_EXITED:      ProcessEnd = 1;  # by itself
+pub val PROCESS_TIMED_OUT:   ProcessEnd = 2;  # its time was up
+pub val PROCESS_STOPPED:     ProcessEnd = 3;  # whoever ran it was told to stop
+pub val PROCESS_FLOODED:     ProcessEnd = 4;  # it wrote more than MOST
+
+# the most a program may write
+pub val PROCESS_OUTPUT_MAX: usize = 64 << 20;
+
+# how long to sleep between looks at a running program
+val PROCESS_POLL_NS: i64 = 4000000;
+
+# the file a program reads as its empty input
+$if ($mach.build.sys == $mach.sys.windows) {
+    val PROCESS_NULL_DEVICE: str = "NUL";
+}
+$or {
+    val PROCESS_NULL_DEVICE: str = "/dev/null";
+}
+
+# what to run
+# ---
+# args:  a program and its arguments, ended by nil
+# shell: a command line for the host's shell
+pub tag ProcessCommand: u8 {
+    args:  *str;
+    shell: str;
+}
+
+# start a command
+# ---
+# command: the command
+# options: its folder, streams and process group
+# why:     receives the reason on failure, appended
+# ret:     the child, or none
+fun process_spawn(command: ProcessCommand, options: exec.SpawnOptions, why: *Bytes) opt[exec.Child] {
+    if (sel command.shell) { ret process_spawn_result(exec.spawn_shell_with_options(command.shell, os.Environment.inherit{}, options), why); }
+
+    val found: res[str, exec.Error] = exec.resolve(memory_allocator, command.args[0]);
+    if (sel found.err) {
+        bytes_append_str(why, "there is no program ");
+        bytes_append_str(why, command.args[0]);
+        ret opt[exec.Child].none{};
+    }
+
+    fin { text_drop(found.ok); }
+    ret process_spawn_result(exec.spawn_with_options(found.ok, command.args::**u8, os.Environment.inherit{}, options), why);
+}
+
+# turn a spawn's result into a child or a reason
+# ---
+# got: the result
+# why: receives the reason on failure, appended
+# ret: the child, or none
+fun process_spawn_result(got: res[exec.Child, exec.Error], why: *Bytes) opt[exec.Child] {
+    if (sel got.ok)  { ret opt[exec.Child].some{got.ok}; }
+    if (sel got.err) { bytes_append_str(why, exec.message(got.err)); }
+    ret opt[exec.Child].none{};
+}
+
+# run a command and wait for its end
+# ---
+# command: the command
+# cwd:     the folder it runs in
+# ms:      how many milliseconds it may run
+# stop:    ends it once this is not 0
+# code:    receives its exit code, or 128 plus the signal that ended it
+# out:     receives what it wrote to both outputs, or why it was not started, appended
+# ret:     how it ended
+pub fun process_run(command: ProcessCommand, cwd: str, ms: i64, stop: *i64, code: *i64, out: *Bytes) ProcessEnd {
+    var kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
+    if (sel kept.err) {
+        bytes_append_str(out, "there is nowhere to keep what it writes");
+        ret PROCESS_NOT_STARTED;
+    }
+    fin { fs.temp_close_and_remove(?kept.ok); }
+
+    val empty: res[stream.File, io_error.Error] = fs.open(PROCESS_NULL_DEVICE);
+    if (sel empty.err) {
+        bytes_append_str(out, "it could not be given an empty input");
+        ret PROCESS_NOT_STARTED;
+    }
+
+    var input: stream.File = empty.ok;
+    fin { stream.close(?input); }
+
+    var options: exec.SpawnOptions = exec.spawn_options();
+    options.cwd     = cwd;
+    options.stdin   = input.handle.value;
+    options.stdout  = kept.ok.file.handle.value;
+    options.stderr  = kept.ok.file.handle.value;
+    options.grouped = true;
+
+    val began: opt[exec.Child] = process_spawn(command, options, out);
+    if (sel began.none) { ret PROCESS_NOT_STARTED; }
+
+    val how: ProcessEnd = process_attend(began.some, clock_now() + ms, stop, kept.ok.path, code);
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, kept.ok.path);
+    if (sel got.ok) {
+        bytes_append(out, got.ok.data, got.ok.len);
+        vector_drop[u8](?got.ok);
+    }
+    ret how;
+}
+
+# wait for a child, and end it when its time is up, it is stopped or it writes too much
+# ---
+# child:   the child
+# until:   when its time is up, on the clock of clock_now
+# stop:    a flag another thread sets to nonzero to end the wait
+# written: the path of the file its output goes to
+# code:    receives its exit code, or 128 plus the signal that ended it
+# ret:     how it ended
+fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code: *i64) ProcessEnd {
+    var how: ProcessEnd = PROCESS_EXITED;
+    for {
+        val seen: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(child);
+
+        if (sel seen.err) { ret how; }
+
+        if (sel seen.ok.some) {
+            @code = exec.code(seen.ok.some)::i64;
+            if (exec.signaled(seen.ok.some)) { @code = 128 + exec.signal(seen.ok.some)::i64; }
+            ret how;
+        }
+
+        if (how == PROCESS_EXITED) {
+            if (atomic.load(stop) != 0)                            { how = PROCESS_STOPPED; }
+            or (clock_now() > until)                               { how = PROCESS_TIMED_OUT; }
+            or (process_output_size(written) > PROCESS_OUTPUT_MAX) { how = PROCESS_FLOODED; }
+
+            # end the whole group, so nothing it started outlives it
+            if (how != PROCESS_EXITED) { exec.kill_group(child); }
+        }
+
+        os.sleep(PROCESS_POLL_NS);
+    }
+    ret how;
+}
+
+# the size of an output file
+# ---
+# path: its path
+# ret:  the size in bytes, 0 when it cannot be read
+fun process_output_size(path: str) usize {
+    val got: res[fs.Metadata, io_error.Error] = fs.metadata(path);
+    if (sel got.err) { ret 0; }
+    ret got.ok.size;
+}

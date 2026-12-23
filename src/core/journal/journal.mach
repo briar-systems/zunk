@@ -1,0 +1,311 @@
+# the journal: every event of a session in order, only ever appended to
+#
+# it is the source of truth. what the model is shown, what the screen draws, what undo
+# restores and what a resumed session starts from are all derived from it. it is also the
+# event bus: each new entry is delivered to the extensions that subscribed to its kind.
+#
+# a session is a file with one line of json per entry. an entry is on disk before anyone is
+# told of it, so nothing acts on an entry a crash could lose.
+
+use slab.util.clock.clock_after;
+use slab.util.clock.clock_wall;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_int;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# one event
+# ---
+# id:   its position in the session, from 1
+# at:   unix time in milliseconds
+# by:   the extension that added it, or slab
+# kind: words separated by dots, as tool.result
+# data: its payload as json text
+pub rec JournalEntry {
+    id:   i64;
+    at:   i64;
+    by:   str;
+    kind: str;
+    data: str;
+}
+
+# called with each new entry, in order and with the journal locked, so it may only hand the
+# entry on
+pub def JournalListener: fun(ptr, *JournalEntry);
+
+# a session's journal
+# ---
+# lock:     guards entries
+# grown:    broadcast on each new entry
+# entries:  every entry, the one with id n at index n - 1. an entry never moves or changes
+# file:     the path of the session's file
+# blobs:    the folder file contents are stored in
+# listener: called with each new entry, or nil
+# context:  the listener's first argument
+pub rec Journal {
+    lock:     mutex.Mutex;
+    grown:    condition.Condition;
+    entries:  Vector[*JournalEntry];
+    file:     str;
+    blobs:    str;
+    listener: JournalListener;
+    context:  ptr;
+}
+
+# how long a wait sleeps before it checks its stop flag again
+val JOURNAL_WAIT_SLICE_MS: i64 = 50;
+
+# open a session and read the entries it has. a last line cut short by a crash is dropped
+# ---
+# journal: receives the journal, which must not move until journal_close
+# file:    the path of the session's file, which need not exist
+# blobs:   the folder file contents are stored in
+# ret:     whether the file could be read and repaired
+pub fun journal_open(journal: *Journal, file: str, blobs: str) bool {
+    journal.lock     = mutex.make();
+    journal.grown    = condition.make();
+    journal.entries  = vector_make[*JournalEntry]();
+    journal.file     = text_copy(file);
+    journal.blobs    = text_copy(blobs);
+    journal.listener = nil;
+    journal.context  = nil;
+
+    # a session without a file is new
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.err) { ret true; }
+    fin { vector_drop[u8](?got.ok); }
+
+    # restore an entry from each complete line
+    var from: usize = 0;
+    var i:    usize = 0;
+    for (i < got.ok.len) {
+        if (got.ok.data[i] != '\n') {
+            i = i + 1;
+            cnt;
+        }
+        if (!journal_restore_entry(journal, ?got.ok.data[from], i - from)) { ret false; }
+        i    = i + 1;
+        from = i;
+    }
+
+    # cut the incomplete last line off the file, so the next entry starts a line
+    if (from == got.ok.len) { ret true; }
+    val cut: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, got.ok.data, from, 0o600, 0o700);
+    ret !sel cut.err;
+}
+
+# release a journal nothing uses any more
+# ---
+# journal: the journal
+pub fun journal_close(journal: *Journal) {
+    var i: usize = 0;
+    for (i < journal.entries.len) {
+        val entry: *JournalEntry = journal.entries.data[i];
+        text_drop(entry.by);
+        text_drop(entry.kind);
+        text_drop(entry.data);
+        object_drop[JournalEntry](entry);
+        i = i + 1;
+    }
+
+    vector_drop[*JournalEntry](?journal.entries);
+    text_drop(journal.file);
+    text_drop(journal.blobs);
+}
+
+# restore an entry from its line
+# ---
+# journal: the journal, receives the entry
+# line:    the line without its newline
+# n:       its byte length
+# ret:     whether it is the entry that comes next
+fun journal_restore_entry(journal: *Journal, line: *u8, n: usize) bool {
+    var doc: JsonDoc;
+    if (!json_doc_parse(line, n, ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+
+    # ids have no gaps, so any other id means a damaged file
+    val top: *JsonValue = json_doc_root(?doc);
+    if (json_value_int(json_value_get(top, "id")) != journal.entries.len::i64 + 1) { ret false; }
+
+    val entry: *JournalEntry = object_make[JournalEntry]();
+    entry.id   = journal.entries.len::i64 + 1;
+    entry.at   = json_value_int(json_value_get(top, "at"));
+    entry.by   = json_value_copy_text(json_value_get(top, "by"));
+    entry.kind = json_value_copy_text(json_value_get(top, "kind"));
+
+    var data: Bytes = vector_make[u8]();
+    json_write_value(?data, json_value_get(top, "data"));
+    entry.data = text_copy_n(data.data, data.len);
+    vector_drop[u8](?data);
+    vector_push[*JournalEntry](?journal.entries, entry);
+    ret true;
+}
+
+# write an entry as one json object
+# ---
+# entry: the journal entry
+# out:   receives the object, appended
+pub fun journal_entry_write(entry: *JournalEntry, out: *Bytes) {
+    json_write_open(out, '{');
+    json_write_key(out, "id");
+    json_write_int(out, entry.id);
+    json_write_key(out, "at");
+    json_write_int(out, entry.at);
+
+    json_write_key(out, "by");
+    json_write_string(out, entry.by);
+    json_write_key(out, "kind");
+    json_write_string(out, entry.kind);
+
+    json_write_key(out, "data");
+    json_write_raw(out, entry.data);
+    json_write_close(out, '}');
+}
+
+# append an entry, on disk before anyone is told of it
+# ---
+# journal: the journal
+# by:      who adds it, copied
+# kind:    its kind, copied
+# data:    its payload as json text, copied
+# ret:     its id, or 0 when it could not be written and nothing changed
+pub fun journal_append(journal: *Journal, by: str, kind: str, data: str) i64 {
+    val entry: *JournalEntry = object_make[JournalEntry]();
+    entry.at   = clock_wall();
+    entry.by   = text_copy(by);
+    entry.kind = text_copy(kind);
+    entry.data = text_copy(data);
+
+    mutex.lock(?journal.lock);
+    fin { mutex.unlock(?journal.lock); }
+    entry.id = journal.entries.len::i64 + 1;
+
+    # write it to the file first
+    var line: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?line); }
+    journal_entry_write(entry, ?line);
+    bytes_append_byte(?line, '\n');
+    val wrote: err[fs.FsError] = fs.append_bytes(journal.file, line.data, line.len, 0o600);
+
+    # nobody has seen the entry yet, so it can go
+    if (sel wrote.err) {
+        text_drop(entry.by);
+        text_drop(entry.kind);
+        text_drop(entry.data);
+        object_drop[JournalEntry](entry);
+        ret 0;
+    }
+
+    # then let everyone know
+    vector_push[*JournalEntry](?journal.entries, entry);
+    if (journal.listener != nil) { journal.listener(journal.context, entry); }
+    condition.broadcast(?journal.grown);
+    ret entry.id;
+}
+
+# the id of the last entry
+# ---
+# journal: the journal
+# ret:     the id, or 0 when there is none
+pub fun journal_last_id(journal: *Journal) i64 {
+    mutex.lock(?journal.lock);
+    val n: i64 = journal.entries.len::i64;
+    mutex.unlock(?journal.lock);
+    ret n;
+}
+
+# look up an entry
+# ---
+# journal: the journal
+# id:      its id
+# ret:     the entry, valid as long as the journal, or nil
+pub fun journal_get(journal: *Journal, id: i64) *JournalEntry {
+    mutex.lock(?journal.lock);
+    fin { mutex.unlock(?journal.lock); }
+    if (id < 1 || id > journal.entries.len::i64) { ret nil; }
+    ret journal.entries.data[id - 1];
+}
+
+# whether a kind is another one or below it, as tool.result is below tool
+# ---
+# kind:  the kind
+# asked: the kind to compare with. an empty one matches every kind
+# ret:   whether it matches
+pub fun journal_kind_matches(kind: str, asked: str) bool {
+    var i: usize = 0;
+    for (asked[i] != 0) {
+        if (kind[i] != asked[i]) { ret false; }
+        i = i + 1;
+    }
+    ret i == 0 || kind[i] == 0 || kind[i] == '.';
+}
+
+# wait for an entry
+# ---
+# journal: the journal
+# kind:    the kind it has or is below
+# after:   only entries with a later id count
+# stop:    a flag another thread sets to nonzero to end the wait
+# ret:     the first such entry, or nil when the wait was stopped
+pub fun journal_wait(journal: *Journal, kind: str, after: i64, stop: *i64) *JournalEntry {
+    var seen: i64 = after;
+    if (seen < 0) { seen = 0; }
+
+    mutex.lock(?journal.lock);
+    fin { mutex.unlock(?journal.lock); }
+    for {
+        # look through what came since the last look
+        for (seen < journal.entries.len::i64) {
+            val entry: *JournalEntry = journal.entries.data[seen];
+            seen = seen + 1;
+            if (journal_kind_matches(entry.kind, kind)) { ret entry; }
+        }
+
+        if (atomic.load(stop) != 0) { ret nil; }
+        condition.wait_until(?journal.grown, ?journal.lock, clock_after(JOURNAL_WAIT_SLICE_MS));
+    }
+    ret nil;
+}
+
+test journal_kind_matches__takes_whole_words {
+    if (!journal_kind_matches("tool.result", "tool"))        { ret 1; }
+    if (!journal_kind_matches("tool.result", "tool.result")) { ret 2; }
+    if (journal_kind_matches("toolbox", "tool"))             { ret 3; }
+    if (!journal_kind_matches("anything", ""))               { ret 4; }
+    if (journal_kind_matches("tool", "tool.result"))         { ret 5; }
+}

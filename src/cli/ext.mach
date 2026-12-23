@@ -1,0 +1,326 @@
+# slab list, slab approve and slab eject: managing extensions
+
+use slab.cli.options.CliOptions;
+use slab.core.ext.approval.approval_add;
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_find;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.manifest.manifest_drop;
+use slab.core.ext.manifest.manifest_read;
+use slab.core.ext.manifest.manifest_resolve_grants;
+use slab.core.ext.setting.setting_list_set;
+use slab.core.grant.Grant;
+use slab.core.journal.blob.blob_hash;
+use slab.project.assembly.assembly_open_bundle;
+use slab.project.assembly.assembly_read_config;
+use slab.project.builtin.BUILTIN_COUNT;
+use slab.project.builtin.BUILTIN_NAMES;
+use slab.project.builtin.builtin_exists;
+use slab.project.builtin.builtin_open;
+use slab.project.config.Config;
+use slab.project.config.ExtensionConfig;
+use slab.project.config.config_drop;
+use slab.project.config.config_find_extension;
+use slab.project.workspace.WORKSPACE_CONFIG_NAME;
+use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_drop;
+use slab.project.workspace.workspace_find;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.stream;
+use std.print;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+# print why a command failed
+# ---
+# why: receives the reason on failure, appended
+# ret: the exit status
+fun ext_fail(why: *Bytes) i64 {
+    print.eprintlnf("slab: {}", bytes_str(why));
+    ret 2;
+}
+
+# read the config, with an entry for every carried extension
+# ---
+# options:   the parsed command line
+# workspace: the workspace
+# config:    receives the config, released with config_drop whatever is returned
+# why:       receives the reason on failure, appended
+# ret:       whether it is valid
+fun ext_config_find(options: *CliOptions, workspace: *Workspace, config: *Config, why: *Bytes) bool {
+    if (!assembly_read_config(config, workspace, ?options.slab, false, why)) { ret false; }
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        config_find_extension(config, BUILTIN_NAMES[i]);
+        i = i + 1;
+    }
+    ret true;
+}
+
+# describe an extension and everything it may do, for a person to read
+# ---
+# files:     the extension's files
+# extension: what the config says about it
+# root:      the workspace's folder
+# out:       receives the description, appended
+# why:       receives what is wrong with its manifest
+# ret:       whether its manifest is valid
+fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
+    val file:     *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
+    var manifest: Manifest;
+    fin { manifest_drop(?manifest); }
+    if (!manifest_read(file.text, file.len, ?manifest, why)) { ret false; }
+
+    # with its settings applied, so the scopes shown are the ones that will count
+    var i: usize = 0;
+    for (i < extension.settings.len) {
+        setting_list_set(?manifest.settings, extension.settings.data[i].name, extension.settings.data[i].json);
+        i = i + 1;
+    }
+    manifest_resolve_grants(?manifest, root);
+
+    bytes_append_str(out, manifest.name);
+    bytes_append_byte(out, ' ');
+    bytes_append_str(out, manifest.version);
+    bytes_append_str(out, "  ");
+    bytes_append_str(out, manifest.about);
+    bytes_append_byte(out, '\n');
+
+    if (files.dir != nil) {
+        bytes_append_str(out, "    from ");
+        bytes_append_str(out, files.dir);
+        bytes_append_byte(out, '\n');
+    }
+
+    i = 0;
+    for (i < manifest.grants.len) {
+        val grant: *Grant = ?manifest.grants.data[i];
+        i = i + 1;
+        if (grant.scopes.len == 0) { cnt; }
+
+        bytes_append_str(out, "    may ");
+        bytes_append_str(out, grant.kind.about);
+        var k: usize = 0;
+        for (k < grant.scopes.len) {
+            val scope: str = grant.scopes.data[k];
+            bytes_append_byte(out, ' ');
+            if (scope[0] == '!') {
+                bytes_append_str(out, "but not ");
+                bytes_append_str(out, ?scope[1]);
+            }
+            or { bytes_append_str(out, scope); }
+            k = k + 1;
+        }
+
+        bytes_append_byte(out, '\n');
+    }
+    ret true;
+}
+
+# slab list: describe every extension of this workspace
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun ext_list_main(options: *CliOptions) i64 {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    var workspace: Workspace = workspace_find(options.slab.dir);
+    fin { workspace_drop(?workspace); }
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!ext_config_find(options, ?workspace, ?config, ?why)) { ret ext_fail(?why); }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    var i: usize = 0;
+    for (i < config.all.len) {
+        val extension: *ExtensionConfig = ?config.all.data[i];
+        i = i + 1;
+
+        if (extension.off) {
+            bytes_append_str(?out, extension.name);
+            bytes_append_str(?out, "  left out\n");
+            cnt;
+        }
+
+        # one that cannot run is listed with the reason
+        var files: Bundle;
+        why.len = 0;
+        if (assembly_open_bundle(extension, ?files, false, ?why)) {
+            ext_describe(?files, extension, workspace.root, ?out, ?why);
+            bundle_drop(?files);
+        }
+
+        if (why.len > 0) {
+            bytes_append_str(?out, extension.name);
+            bytes_append_str(?out, "  cannot run: ");
+            bytes_append(?out, why.data, why.len);
+            bytes_append_byte(?out, '\n');
+        }
+    }
+
+    print.print(bytes_str(?out));
+    ret 0;
+}
+
+# ask the person a yes or no question
+# ---
+# question: the question
+# ret:      whether they said yes. no answer is a no
+fun ext_ask_approval(question: str) bool {
+    print.eprintf("{} [y/N] ", question);
+
+    var said: [8]u8;
+    val got:  res[usize, io_error.Error] = stream.read(stream.STDIN, ?said[0], 8);
+    if (sel got.err) { ret false; }
+    ret got.ok > 0 && (said[0] == 'y' || said[0] == 'Y');
+}
+
+# slab approve: show each file and extension that is not approved yet, and ask about it
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun ext_approve_main(options: *CliOptions) i64 {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    var workspace: Workspace = workspace_find(options.slab.dir);
+    fin { workspace_drop(?workspace); }
+    val file: str = path_resolve(workspace.root, WORKSPACE_CONFIG_NAME);
+    fin { text_drop(file); }
+    var asked: usize = 0;
+
+    # the project's config comes first, since it says which extensions there are
+    var text: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel text.ok) {
+        fin { vector_drop[u8](?text.ok); }
+        var h: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?h); }
+        blob_hash(text.ok.data, text.ok.len, ?h);
+
+        if (!approval_exists(bytes_str(?h))) {
+            asked = asked + 1;
+            var shown: Bytes = vector_make[u8]();
+            bytes_append(?shown, text.ok.data, text.ok.len);
+            print.printlnf("{}\n\n{}", file, bytes_str(?shown));
+            vector_drop[u8](?shown);
+
+            if (!ext_ask_approval("use this file?")) { ret 1; }
+            if (!approval_add(bytes_str(?h), file))  { ret ext_fail_approval(); }
+        }
+    }
+
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!ext_config_find(options, ?workspace, ?config, ?why)) { ret ext_fail(?why); }
+
+    var i: usize = 0;
+    for (i < config.all.len) {
+        val extension: *ExtensionConfig = ?config.all.data[i];
+        i = i + 1;
+
+        if (extension.off || extension.dir == nil) { cnt; }
+
+        var files: Bundle;
+        why.len = 0;
+        if (!assembly_open_bundle(extension, ?files, false, ?why)) { ret ext_fail(?why); }
+        fin { bundle_drop(?files); }
+
+        var h: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?h); }
+        bundle_hash(?files, ?h);
+
+        if (approval_exists(bytes_str(?h))) { cnt; }
+        asked = asked + 1;
+
+        var out: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?out); }
+        if (!ext_describe(?files, extension, workspace.root, ?out, ?why)) { ret ext_fail(?why); }
+        print.print(bytes_str(?out));
+
+        if (!ext_ask_approval("let it run?"))             { cnt; }
+        if (!approval_add(bytes_str(?h), extension.name)) { ret ext_fail_approval(); }
+    }
+
+    if (asked == 0) { print.println("there is nothing to approve"); }
+    ret 0;
+}
+
+# print that an approval could not be stored
+# ---
+# ret: the exit status
+fun ext_fail_approval() i64 {
+    print.eprintln("slab: the approval could not be kept");
+    ret 1;
+}
+
+# slab eject: copy a carried extension into a folder, to be changed there
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun ext_eject_main(options: *CliOptions) i64 {
+    if (options.count == 0 || !builtin_exists(options.rest[0])) {
+        print.eprintln("slab eject needs the name of an extension slab carries. slab list has them");
+        ret 2;
+    }
+
+    val name: str = options.rest[0];
+    var to:   str = name;
+    if (options.count > 1) { to = options.rest[1]; }
+
+    val dir: str = path_resolve(options.slab.dir, to);
+    fin { text_drop(dir); }
+    val had: res[bool, io_error.Error] = fs.exists(dir);
+    if (sel had.ok && had.ok) {
+        print.eprintlnf("slab: {} is there already", dir);
+        ret 1;
+    }
+
+    var files: Bundle = builtin_open(name);
+    fin { bundle_drop(?files); }
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, dir, 0o755);
+    if (sel made.err) {
+        print.eprintlnf("slab: {} cannot be made", dir);
+        ret 1;
+    }
+
+    var i: usize = 0;
+    for (i < files.files.len) {
+        val file: *BundleFile = ?files.files.data[i];
+        val at:   str         = path_resolve(dir, file.path);
+        i = i + 1;
+
+        val wrote: err[fs.FsError] = fs.write_bytes(at, file.text, file.len, 0o644);
+        text_drop(at);
+        if (sel wrote.err) {
+            print.eprintlnf("slab: {} cannot be written to", dir);
+            ret 1;
+        }
+    }
+
+    print.printlnf("{} is in {}. to run yours, put this in slab.toml and approve it with: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);
+    ret 0;
+}

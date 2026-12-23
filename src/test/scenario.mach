@@ -1,0 +1,337 @@
+# whole sessions in a temporary workspace, with a scripted model and no terminal
+
+#[testing]
+use slab.api.module.API_MODULES;
+use slab.api.module.API_MODULE_COUNT;
+use slab.core.core.Core;
+use slab.core.core.core_add_extension;
+use slab.core.core.core_close;
+use slab.core.core.core_open;
+use slab.core.core.core_start;
+use slab.core.ext.bundle.BUNDLE_MAIN;
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.bundle_add;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_make;
+use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_list_drop;
+use slab.core.ext.setting.setting_list_set;
+use slab.core.journal.journal.JournalEntry;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_last_id;
+use slab.core.role.role.role_call;
+use slab.project.builtin.BUILTIN_COUNT;
+use slab.project.builtin.BUILTIN_NAMES;
+use slab.project.builtin.builtin_open;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_contains;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# the scripted model, its manifest
+#[testing]
+#[embed("../../test/ext/script/extension.toml")]
+val SCRIPT_MANIFEST: [_]u8;
+# the scripted model, its program
+#[testing]
+#[embed("../../test/ext/script/main.mevl")]
+val SCRIPT_MAIN: [_]u8;
+# one half of a ring of calls, its manifest
+#[testing]
+#[embed("../../test/ext/ring_a/extension.toml")]
+val RING_A_MANIFEST: [_]u8;
+# one half of a ring of calls, its program
+#[testing]
+#[embed("../../test/ext/ring_a/main.mevl")]
+val RING_A_MAIN: [_]u8;
+# the other half of the ring, its manifest
+#[testing]
+#[embed("../../test/ext/ring_b/extension.toml")]
+val RING_B_MANIFEST: [_]u8;
+# the other half of the ring, its program
+#[testing]
+#[embed("../../test/ext/ring_b/main.mevl")]
+val RING_B_MAIN: [_]u8;
+# example/atomic, its manifest
+#[testing]
+#[embed("../../example/atomic/extension.toml")]
+val ATOMIC_MANIFEST: [_]u8;
+# example/atomic, its program
+#[testing]
+#[embed("../../example/atomic/main.mevl")]
+val ATOMIC_MAIN: [_]u8;
+
+# a session under test
+# ---
+# core: its core
+# root: its workspace, a temporary folder
+# why:  the last failure's reason, or the last call's result
+#[testing]
+rec Scenario {
+    core: Core;
+    root: str;
+    why:  Bytes;
+}
+
+# make a temporary workspace and open a core in it. nothing is started yet
+# ---
+# scenario: receives the session, released with scenario_close
+# ret:      whether it is open
+#[testing]
+fun scenario_open(scenario: *Scenario) bool {
+    if (!memory_test_init()) { ret false; }
+    scenario.why = vector_make[u8]();
+
+    # a temporary file has a name nobody else uses, so a folder can take it over
+    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-test");
+    if (sel file.err) { ret false; }
+    scenario.root = text_copy_n(file.ok.path, str_len(file.ok.path));
+    val gone: err[io_error.Error] = fs.temp_close_and_remove(?file.ok);
+    val made: err[io_error.Error] = fs.create_dir(scenario.root, 0o700);
+    if (sel made.err) { ret false; }
+
+    val session: str = path_resolve(scenario.root, "session.jsonl");
+    val blobs:   str = path_resolve(scenario.root, "blob");
+    fin {
+        text_drop(session);
+        text_drop(blobs);
+    }
+    val stored: err[io_error.Error] = fs.create_dir(blobs, 0o700);
+    if (sel stored.err) { ret false; }
+    ret core_open(?scenario.core, scenario.root, "test", session, blobs, ?API_MODULES[0], API_MODULE_COUNT);
+}
+
+# add an extension of the tests, as one the person added
+# ---
+# scenario: the session
+# manifest: its manifest
+# n:        the manifest's length
+# main:     its program
+# k:        the program's length
+# setting:  a setting to give it, or nil
+# json:     the setting's value
+# ret:      whether it was added
+#[testing]
+fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usize, setting: str, json: str) bool {
+    var files: Bundle = bundle_make("test");
+    fin { bundle_drop(?files); }
+    bundle_add(?files, BUNDLE_MANIFEST, manifest, n);
+    bundle_add(?files, BUNDLE_MAIN, main, k);
+
+    var settings: Vector[Setting] = vector_make[Setting]();
+    fin { setting_list_drop(?settings); }
+    if (setting != nil) { setting_list_set(?settings, setting, json); }
+    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+}
+
+# add a carried extension
+# ---
+# scenario: the session
+# name:     its name
+# setting:  a setting to give it, or nil
+# json:     the setting's value
+# ret:      whether it was added
+#[testing]
+fun scenario_add_builtin(scenario: *Scenario, name: str, setting: str, json: str) bool {
+    var files: Bundle = builtin_open(name);
+    fin { bundle_drop(?files); }
+    var settings: Vector[Setting] = vector_make[Setting]();
+    fin { setting_list_drop(?settings); }
+    if (setting != nil) { setting_list_set(?settings, setting, json); }
+    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+}
+
+# open a session that can take turns: the carried extensions and the scripted model
+# ---
+# scenario: receives the session, released with scenario_close
+# mode:     the approve extension's mode, as json text
+# steps:    what the model answers, as json text
+# ret:      whether every extension was added
+#[testing]
+fun scenario_open_turns(scenario: *Scenario, mode: str, steps: str) bool {
+    if (!scenario_open(scenario))                                 { ret false; }
+    if (!scenario_add_builtin(scenario, "loop", "tries", "0"))    { ret false; }
+    if (!scenario_add_builtin(scenario, "context", nil, nil))     { ret false; }
+    if (!scenario_add_builtin(scenario, "files", nil, nil))       { ret false; }
+    if (!scenario_add_builtin(scenario, "shell", nil, nil))       { ret false; }
+    if (!scenario_add_builtin(scenario, "approve", "mode", mode)) { ret false; }
+    if (!scenario_add_builtin(scenario, "undo", nil, nil))        { ret false; }
+    ret scenario_add(scenario, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), "steps", steps);
+}
+
+# call a role, keeping its result or the reason it failed in why
+# ---
+# scenario: the session, started
+# role:     the role
+# data:     the argument as json text
+# ret:      whether the call succeeded
+#[testing]
+fun scenario_call(scenario: *Scenario, role: str, data: str) bool {
+    scenario.why.len = 0;
+    ret role_call(?scenario.core.roles, nil, role, data, ?scenario.why);
+}
+
+# whether the last result or reason has a text in it
+# ---
+# scenario: the session
+# part:     the text
+# ret:      whether it has
+#[testing]
+fun scenario_said(scenario: *Scenario, part: str) bool {
+    ret str_contains(bytes_str(?scenario.why), part);
+}
+
+# whether a file of the workspace holds exactly a text
+# ---
+# scenario: the session
+# name:     the file, from the workspace
+# text:     the text, or nil for no file
+# ret:      whether it does
+#[testing]
+fun scenario_file_is(scenario: *Scenario, name: str, text: str) bool {
+    val path: str = path_resolve(scenario.root, name);
+    fin { text_drop(path); }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, path);
+    if (sel got.err) { ret text == nil; }
+    fin { vector_drop[u8](?got.ok); }
+    if (text == nil) { ret false; }
+
+    val held: str = text_copy_n(got.ok.data, got.ok.len);
+    fin { text_drop(held); }
+    ret str_equals(held, text);
+}
+
+# whether an entry of a kind has a text in its payload
+# ---
+# scenario: the session
+# kind:     the kind
+# part:     the text
+# ret:      whether there is one
+#[testing]
+fun scenario_has_entry(scenario: *Scenario, kind: str, part: str) bool {
+    var id: i64 = 1;
+    for (id <= journal_last_id(?scenario.core.journal)) {
+        val entry: *JournalEntry = journal_get(?scenario.core.journal, id);
+        if (str_equals(entry.kind, kind) && str_contains(entry.data, part)) { ret true; }
+        id = id + 1;
+    }
+    ret false;
+}
+
+# end a session and remove its workspace
+# ---
+# scenario: the session
+#[testing]
+fun scenario_close(scenario: *Scenario) {
+    core_close(?scenario.core);
+    val gone: err[fs.FsError] = fs.remove_all(memory_allocator, scenario.root);
+    text_drop(scenario.root);
+    vector_drop[u8](?scenario.why);
+}
+
+test turn__writes_a_file_and_undo_takes_it_back {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"done it\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 2; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "done it")) { ret 3; }
+    if (!scenario_file_is(?s, "a.txt", "one"))                                            { ret 4; }
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, "a.txt", nil))  { ret 5; }
+    if (scenario_call(?s, "command.undo", "{}"))                                          { ret 6; }
+}
+
+test turn__cannot_write_outside_its_grants {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"../slab-test-out\",\"text\":\"x\"}},{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\".git/hooks/x\",\"text\":\"x\"}},{\"id\":\"3\",\"name\":\"write\",\"input\":{\"path\":\"slab.toml\",\"text\":\"x\"}}]}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 2; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}")) { ret 3; }
+    if (!scenario_file_is(?s, "../slab-test-out", nil))  { ret 4; }
+    if (!scenario_file_is(?s, ".git/hooks/x", nil))      { ret 5; }
+    if (!scenario_file_is(?s, "slab.toml", nil))         { ret 6; }
+    if (!scenario_has_entry(?s, "refused", "hooks"))     { ret 7; }
+    if (scenario_has_entry(?s, "effect.write", ""))      { ret 8; }
+}
+
+test gate__refuses_a_command_nobody_can_approve {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"ask\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"shell\",\"input\":{\"command\":\"echo hi\"}}]}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 2; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))      { ret 3; }
+    if (scenario_has_entry(?s, "effect.run", ""))             { ret 4; }
+    if (!scenario_has_entry(?s, "message", "needs approval")) { ret 5; }
+
+    # the gate stands before the tool, whoever calls it
+    if (scenario_call(?s, "tool.shell", "{\"command\":\"echo hi\"}")) { ret 6; }
+}
+
+test role__wraps_the_provider_below_it {
+    var s: Scenario;
+    # with no try left the failed check fails the turn, which atomic then takes back
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"done it\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "check", "command", "\"exit 1\""))                                                             { ret 2; }
+    if (!scenario_add(?s, ?ATOMIC_MANIFEST[0], $length_of(ATOMIC_MANIFEST), ?ATOMIC_MAIN[0], $length_of(ATOMIC_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                    { ret 4; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "failed")) { ret 5; }
+    if (!scenario_has_entry(?s, "effect.write", "a.txt"))                                { ret 6; }
+    if (!scenario_has_entry(?s, "undo", "") || !scenario_file_is(?s, "a.txt", nil))      { ret 7; }
+}
+
+test role__refuses_a_ring_of_calls {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?RING_A_MANIFEST[0], $length_of(RING_A_MANIFEST), ?RING_A_MAIN[0], $length_of(RING_A_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add(?s, ?RING_B_MANIFEST[0], $length_of(RING_B_MANIFEST), ?RING_B_MAIN[0], $length_of(RING_B_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                    { ret 4; }
+    if (scenario_call(?s, "ring.a", "1") || !scenario_said(?s, "ring-b"))                                                        { ret 5; }
+}
+
+test role__needs_a_choice_between_two_added_extensions {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil)) { ret 2; }
+    if (scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil))  { ret 3; }
+    if (!scenario_said(?s, "[role]"))                                                                                            { ret 4; }
+}
+
+test builtin__every_extension_loads {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    # the terminal's extension is skipped without a screen, and only takes it as it loads
+    s.core.screen = true;
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        if (!scenario_add_builtin(?s, BUILTIN_NAMES[i], nil, nil)) { ret 2; }
+        i = i + 1;
+    }
+    if (!core_start(?s.core) || s.core.running.len != BUILTIN_COUNT) { ret 3; }
+}

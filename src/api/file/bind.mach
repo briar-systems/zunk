@@ -1,0 +1,295 @@
+# native functions of slab.file, which file.mevl documents
+#
+# paths are followed to where they really lead before a grant is checked. a change stores the
+# file's old and new contents by hash and journals both, which is what undo restores from.
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.effect_add_text;
+use slab.api.call.effect_begin;
+use slab.api.call.effect_record;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.core.grant.GRANT_READ;
+use slab.core.grant.GRANT_WRITE;
+use slab.core.journal.blob.blob_hash;
+use slab.core.journal.blob.blob_store;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_follow_links;
+use slab.util.path.path_is_plain;
+use slab.util.path.path_relative;
+use slab.util.path.path_resolve;
+use slab.util.path.path_touches;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("file.mevl")]
+pub val FILE_API_DECLARATIONS: [_]u8;
+
+# what no extension may change, whatever it is granted. one that could write the journal or the
+# settings would be bound by neither
+val FILE_PROTECTED_NAMES: [2]str = [2]str{".slab", "slab.toml"};
+
+# the real path of an argument
+# ---
+# call: the native call
+# at:   the argument's index
+# ret:  the path, absolute and with its links followed, released with text_drop
+fun file_api_path(call: *vm.Call, at: u32) str {
+    val host:  *ExtensionHost = vm.host(call);
+    val said:  str            = call_copy_text(call, at);
+    val whole: str            = path_resolve(host.core.workspace, said);
+    val real:  str            = path_follow_links(whole);
+    text_drop(said);
+    text_drop(whole);
+    ret real;
+}
+
+# check that the calling extension may change a path. the call fails when it may not
+# ---
+# call: the native call
+# p:    the real path
+# ret:  whether it may
+fun file_api_allow_change(call: *vm.Call, p: str) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (!path_is_plain(p)) {
+        vm.fail(call, "this is not the name the file goes by, so it cannot be told what would change");
+        ret false;
+    }
+
+    # slab's own files are refused before any grant is looked at
+    var i: usize = 0;
+    for (i < 2) {
+        val own: str  = path_resolve(host.core.workspace, FILE_PROTECTED_NAMES[i]);
+        val hit: bool = path_touches(own, p);
+        text_drop(own);
+        i = i + 1;
+        if (hit) {
+            vm.fail(call, "this file is slab's own, and no extension may change it");
+            ret false;
+        }
+    }
+
+    ret call_is_granted(call, GRANT_WRITE, p);
+}
+
+# fail a call with a reason that names a file
+# ---
+# call: the native call
+# p:    the file's real path
+# why:  the rest of the sentence, from the space after the name
+# ret:  what the native function returns
+fun file_api_refuse(call: *vm.Call, p: str, why: str) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var line: Bytes          = vector_make[u8]();
+    val name: str            = path_relative(host.core.workspace, p);
+
+    bytes_append_str(?line, name);
+    text_drop(name);
+    bytes_append_str(?line, why);
+    ret call_fail(call, ?line);
+}
+
+# slab.file.read
+# ---
+# call: the native call
+# ret:  the file's contents
+fun file_api_read(call: *vm.Call) vm.Value {
+    val p: str = file_api_path(call, 0);
+    fin { text_drop(p); }
+    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
+    if (sel got.err) { ret file_api_refuse(call, p, " cannot be read"); }
+    val v: vm.Value = value_from_text(call.vm, got.ok.data, got.ok.len);
+    vector_drop[u8](?got.ok);
+    ret v;
+}
+
+# store what a file holds now
+# ---
+# host: the calling extension
+# p:    the file's real path
+# out:  receives the hash, appended. nothing when there is no file
+# ret:  false when there is a file whose contents could not be stored
+fun file_api_store_blob(host: *ExtensionHost, p: str, out: *Bytes) bool {
+    val there: res[bool, io_error.Error] = fs.exists(p);
+    if (sel there.err) { ret false; }
+    if (!there.ok)     { ret true; }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
+    if (sel got.err) { ret false; }
+    val kept: bool = blob_store(host.core.journal.blobs, got.ok.data, got.ok.len, out);
+    vector_drop[u8](?got.ok);
+    ret kept;
+}
+
+# view a hash that may be missing
+# ---
+# b:   the hash, empty when there is no file
+# ret: the hash, or nil when empty
+fun file_api_hash_or_nil(b: *Bytes) str {
+    if (b.len == 0) { ret nil; }
+    ret bytes_str(b);
+}
+
+# journal a change to a file
+# ---
+# call:   the native call
+# p:      the file's real path
+# before: the hash of what it held, empty when it was not there
+# after:  the hash of what it will hold, empty when it is removed
+# ret:    whether it was journaled. the call failed when not
+fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes) bool {
+    val host: *ExtensionHost = vm.host(call);
+    var data: Bytes          = effect_begin();
+    val name: str            = path_relative(host.core.workspace, p);
+    effect_add_text(?data, "path", name);
+    text_drop(name);
+
+    effect_add_text(?data, "before", file_api_hash_or_nil(before));
+    effect_add_text(?data, "after", file_api_hash_or_nil(after));
+    ret effect_record(call, "effect.write", ?data) != 0;
+}
+
+# slab.file.write
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_write(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val p:    str            = file_api_path(call, 0);
+    fin { text_drop(p); }
+    val text: View = vm.arg_text(call, 1);
+    if (call.failed || !file_api_allow_change(call, p)) { ret vm.NIL; }
+
+    var before: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?before); }
+    var after: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?after); }
+    if (!file_api_store_blob(host, p, ?before) || !blob_store(host.core.journal.blobs, text.data, text.len, ?after)) {
+        ret file_api_refuse(call, p, " was not changed, since what it holds could not be kept first");
+    }
+
+    # a write that changes nothing is no effect
+    if (before.len > 0 && str_equals(bytes_str(?before), bytes_str(?after))) { ret vm.NIL; }
+    if (!file_api_record_write(call, p, ?before, ?after))                    { ret vm.NIL; }
+
+    # an existing file keeps its mode, so a script stays executable
+    var mode: i32                              = 0o644;
+    val had:  res[fs.Metadata, io_error.Error] = fs.metadata(p);
+    if (sel had.ok) { mode = (had.ok.mode & 0o777)::i32; }
+
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, p, text.data, text.len, mode, 0o755);
+    if (sel wrote.err) { ret file_api_refuse(call, p, " could not be written"); }
+    ret vm.NIL;
+}
+
+# slab.file.remove
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_remove(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val p:    str            = file_api_path(call, 0);
+    fin { text_drop(p); }
+    if (!file_api_allow_change(call, p)) { ret vm.NIL; }
+
+    var before: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?before); }
+    var after: Bytes = vector_make[u8]();
+
+    if (!file_api_store_blob(host, p, ?before))           { ret file_api_refuse(call, p, " was not removed, since what it holds could not be kept first"); }
+    if (before.len == 0)                                  { ret file_api_refuse(call, p, " is not there"); }
+    if (!file_api_record_write(call, p, ?before, ?after)) { ret vm.NIL; }
+
+    val gone: err[io_error.Error] = fs.remove_file(p);
+    if (sel gone.err) { ret file_api_refuse(call, p, " could not be removed"); }
+    ret vm.NIL;
+}
+
+# slab.file.list
+# ---
+# call: the native call
+# ret:  an array of { name, folder, size }
+fun file_api_list(call: *vm.Call) vm.Value {
+    val p: str = file_api_path(call, 0);
+    fin { text_drop(p); }
+    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, p);
+    if (sel got.err) { ret file_api_refuse(call, p, " is not a folder that can be read"); }
+    fin { fs.listed_dnit(?got.ok); }
+
+    val all: vm.Value = vm.array(call.vm);
+    var i:   usize    = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+        if (!sel item.name) { cnt; }
+
+        val at:   str                              = path_resolve(p, item.name);
+        val seen: res[fs.Metadata, io_error.Error] = fs.metadata(at);
+        text_drop(at);
+        if (sel seen.err) { cnt; }
+
+        val one: vm.Value = vm.record(call.vm);
+        vm.put(call.vm, one, "name", value_from_str(call.vm, item.name));
+        vm.put(call.vm, one, "folder", vm.bool(seen.ok.kind == fs.KIND_DIR));
+        vm.put(call.vm, one, "size", vm.int(call.vm, seen.ok.size::i64));
+        vm.push(call.vm, all, one);
+    }
+    ret all;
+}
+
+# slab.file.hash
+# ---
+# call: the native call
+# ret:  the hash of the file's contents, or nil when it cannot be read
+fun file_api_hash(call: *vm.Call) vm.Value {
+    val p: str = file_api_path(call, 0);
+    fin { text_drop(p); }
+    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
+    if (sel got.err) { ret vm.NIL; }
+
+    var out: Bytes = vector_make[u8]();
+    blob_hash(got.ok.data, got.ok.len, ?out);
+    val v: vm.Value = value_from_text(call.vm, out.data, out.len);
+
+    vector_drop[u8](?out);
+    vector_drop[u8](?got.ok);
+    ret v;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun file_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.file.read", file_api_read);
+    vm.native(program, "slab.file.write", file_api_write);
+    vm.native(program, "slab.file.remove", file_api_remove);
+    vm.native(program, "slab.file.list", file_api_list);
+    vm.native(program, "slab.file.hash", file_api_hash);
+}

@@ -1,0 +1,308 @@
+# a blocking http client over mach-fetch, for extension threads
+#
+# each request has its own connection and event loop, so a slow one only holds up the
+# extension that sent it. https peers are checked against the host's trust anchors, read once.
+
+use fetch.client;
+use now: fetch.clock;
+use fetch.events;
+use http.core.field;
+use http.core.method;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_reserve;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.collections.vector.Vector;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+use tls.cert.bundle;
+use tls.cert.system;
+
+# a request header
+# ---
+# name:  its name, owned
+# value: its value, owned
+pub rec HttpHeader {
+    name:  str;
+    value: str;
+}
+
+# a request, which owns everything in it
+# ---
+# method:  one of HTTP_METHOD_NAMES
+# url:     the url, http or https
+# headers: the headers, in the order they are sent
+# body:    the body, may be empty
+# whole:   how many milliseconds the whole answer may take, 0 for no limit
+# quiet:   how many milliseconds the peer may be silent
+pub rec HttpRequest {
+    method:  str;
+    url:     str;
+    headers: Vector[HttpHeader];
+    body:    Bytes;
+    whole:   i64;
+    quiet:   i64;
+}
+
+# how much of an answer is buffered
+val HTTP_WINDOW_SIZE: usize = 64 << 10;
+
+# the largest server sent event
+val HTTP_EVENT_MAX: usize = 4 << 20;
+
+# the largest request head
+val HTTP_HEAD_MAX: usize = 32 << 10;
+
+# the most headers a request or an answer may have
+val HTTP_HEADER_MAX: usize = 64;
+
+# how long the event loop runs between checks of the stop flag
+val HTTP_POLL_MS: i32 = 20;
+
+# the reason when a wait was stopped
+val HTTP_STOPPED: str = "stopped";
+
+# the host's trust anchors, once trust_is_loaded
+var trust_anchors: bundle.Loaded;
+# trust_anchors was read
+var trust_is_loaded: bool;
+# guards the first read of trust_anchors
+var trust_lock: mutex.Mutex;
+
+# read the host's trust anchors unless they were read before
+# ---
+# ret: whether they are there
+fun trust_load() bool {
+    mutex.lock(?trust_lock);
+    fin { mutex.unlock(?trust_lock); }
+    if (!trust_is_loaded) { trust_is_loaded = system.anchors(memory_allocator, ?trust_anchors) == bundle.OK; }
+    ret trust_is_loaded;
+}
+
+# how many methods can be sent
+val HTTP_METHOD_COUNT: usize = 6;
+# the methods as mach-fetch takes them, in the order of HTTP_METHOD_NAMES
+val HTTP_METHODS: [HTTP_METHOD_COUNT]method.Kind = [HTTP_METHOD_COUNT]method.Kind{method.GET, method.POST, method.PUT, method.PATCH, method.DELETE, method.HEAD};
+# the methods by name
+val HTTP_METHOD_NAMES: [HTTP_METHOD_COUNT]str = [HTTP_METHOD_COUNT]str{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"};
+
+# view a string without copying it
+# ---
+# s:   the string
+# ret: the view, borrowed
+fun view_from_str(s: str) View {
+    ret View{data: s, len: str_len(s)};
+}
+
+# describe why a request failed
+# ---
+# c:   the cause
+# ret: the reason, as the rest of a sentence about the request
+fun http_cause_message(c: client.Cause) str {
+    if (c == client.CAUSE_ADDRESS)   { ret "its host was not found"; }
+    if (c == client.CAUSE_CONNECT)   { ret "nothing answers there"; }
+    if (c == client.CAUSE_TIMEOUT)   { ret "it took too long"; }
+    if (c == client.CAUSE_TOO_LARGE) { ret "the answer is too large"; }
+    if (c == client.CAUSE_UNTRUSTED) { ret "its certificate is not trusted"; }
+    if (c == client.CAUSE_REQUEST)   { ret "the request is not one that can be sent"; }
+    ret "the connection failed";
+}
+
+# how a read of an answer went
+pub def HttpStep: u8;
+pub val HTTP_STEP_MORE:   HttpStep = 1;  # there is more of it
+pub val HTTP_STEP_END:    HttpStep = 2;  # it was read to its end
+pub val HTTP_STEP_FAILED: HttpStep = 3;  # the rest of it will not come
+
+# an open request and its answer
+# ---
+# request:  the request, which the exchange reads from
+# loop:     the connection's event loop
+# exchange: the exchange, which points into the buffers below
+# out:      the encoded request
+# window:   the buffer the answer arrives in
+# fields:   the request's headers as mach-fetch takes them
+# items:    the answer's headers
+# status:   the answer's status
+# piece:    what is left of the last piece, still to be decoded into events
+# decoder:  the event decoder
+# held:     the decoder's buffer, empty until the first event is asked for
+pub rec HttpStream {
+    request:  HttpRequest;
+    loop:     client.Loop;
+    exchange: client.Exchange;
+    out:      Bytes;
+    window:   Bytes;
+    fields:   [HTTP_HEADER_MAX]field.Field;
+    items:    [HTTP_HEADER_MAX]field.Field;
+    status:   i64;
+    piece:    View;
+    decoder:  events.Decoder;
+    held:     Bytes;
+}
+
+# release a request
+# ---
+# request: the request
+pub fun http_request_drop(request: *HttpRequest) {
+    var i: usize = 0;
+    for (i < request.headers.len) {
+        text_drop(request.headers.data[i].name);
+        text_drop(request.headers.data[i].value);
+        i = i + 1;
+    }
+    vector_drop[HttpHeader](?request.headers);
+    vector_drop[u8](?request.body);
+    text_drop(request.method);
+    text_drop(request.url);
+}
+
+# send a request and wait for the head of its answer
+# ---
+# request: the request, owned by this call whatever it returns
+# stop:    gives up once this is not 0
+# why:     receives why there is no answer
+# ret:     the stream, released with http_stream_close, or nil
+pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStream {
+    var own: HttpRequest = request;
+    var i:   usize       = 0;
+    for (i < HTTP_METHOD_COUNT && !str_equals(HTTP_METHOD_NAMES[i], own.method)) { i = i + 1; }
+
+    if (i == HTTP_METHOD_COUNT || own.headers.len > HTTP_HEADER_MAX) {
+        bytes_append_str(why, http_cause_message(client.CAUSE_REQUEST));
+        http_request_drop(?own);
+        ret nil;
+    }
+
+    if (!trust_load()) {
+        bytes_append_str(why, "this host's trust anchors could not be read");
+        http_request_drop(?own);
+        ret nil;
+    }
+
+    val s: *HttpStream = object_make[HttpStream]();
+    if (!client.open_loop(?s.loop, ?trust_anchors.bundle.store)) {
+        bytes_append_str(why, "this host gave no connection");
+        http_request_drop(?own);
+        object_drop[HttpStream](s);
+        ret nil;
+    }
+
+    # the exchange keeps pointers into the stream, so everything lives in it from here
+    s.request = own;
+    s.out     = vector_make[u8]();
+    s.window  = vector_make[u8]();
+    s.held    = vector_make[u8]();
+
+    val room: usize = HTTP_HEAD_MAX + own.body.len;
+    client.make_exchange(?s.exchange, bytes_reserve(?s.out, room), room, bytes_reserve(?s.window, HTTP_WINDOW_SIZE), HTTP_WINDOW_SIZE, ?s.items[0],
+        HTTP_HEADER_MAX, field.limits(HTTP_HEADER_MAX, 16384, 256, 8192));
+
+    # describe the request
+    var q: client.Request = client.request_streamed(HTTP_METHODS[i], view_from_str(own.url));
+    i = 0;
+    for (i < own.headers.len) {
+        val h: *HttpHeader = ?own.headers.data[i];
+        s.fields[i] = field.Field{name: view_from_str(h.name), value: view_from_str(h.value), sensitive: true};
+        i           = i + 1;
+    }
+
+    q.headers      = ?s.fields[0];
+    q.header_count = own.headers.len;
+    q.body         = View{data: own.body.data, len: own.body.len};
+
+    q.idle_timeout_ns = own.quiet::u64 * 1000000;
+    if (own.whole > 0) { q.timeout_ns = own.whole::u64 * 1000000; }
+
+    # run the loop until the head is there
+    var at: client.Status = client.begin(?s.exchange, client.client(?s.loop), q, now.instant());
+    for (at == client.PENDING && atomic.load(stop) == 0) {
+        client.turn(?s.loop, HTTP_POLL_MS);
+        at = client.poll(?s.exchange, now.instant());
+    }
+
+    if (at == client.OK) {
+        val got: client.Response = client.response(?s.exchange);
+        s.status = got.status::i64;
+        ret s;
+    }
+
+    if (at == client.PENDING) { bytes_append_str(why, HTTP_STOPPED); }
+    or                        { bytes_append_str(why, http_cause_message(client.cause(?s.exchange))); }
+    http_stream_close(s);
+    ret nil;
+}
+
+# read the next piece of an answer, waiting for it
+# ---
+# stream: the stream
+# stop:   gives up once this is not 0
+# out:    receives the piece, valid until the next read
+# why:    receives why the rest will not come
+# ret:    how it went
+pub fun http_stream_read(stream: *HttpStream, stop: *i64, out: *View, why: *Bytes) HttpStep {
+    var at: client.Status = client.body(?stream.exchange, now.instant(), out);
+    for (at == client.PENDING && atomic.load(stop) == 0) {
+        client.turn(?stream.loop, HTTP_POLL_MS);
+        at = client.body(?stream.exchange, now.instant(), out);
+    }
+
+    if (at == client.OK)      { ret HTTP_STEP_MORE; }
+    if (at == client.END)     { ret HTTP_STEP_END; }
+    if (at == client.PENDING) { bytes_append_str(why, HTTP_STOPPED); }
+    or                        { bytes_append_str(why, http_cause_message(client.cause(?stream.exchange))); }
+    ret HTTP_STEP_FAILED;
+}
+
+# read the next server sent event of an answer, waiting for it
+# ---
+# stream: the stream
+# stop:   a flag another thread sets to nonzero to end the wait
+# event:  receives the event, valid until the next one
+# why:    receives the reason on failure, appended
+# ret:    how it went
+pub fun http_stream_next_event(stream: *HttpStream, stop: *i64, event: *events.Event, why: *Bytes) HttpStep {
+    if (stream.held.cap == 0) { events.make(?stream.decoder, bytes_reserve(?stream.held, HTTP_EVENT_MAX), HTTP_EVENT_MAX); }
+
+    # decode what is there, then read more
+    for {
+        val got: events.Status = events.next(?stream.decoder, ?stream.piece, event);
+        if (got == events.EVENT) { ret HTTP_STEP_MORE; }
+        if (got != events.MORE) {
+            bytes_append_str(why, "an event of the answer is too large");
+            ret HTTP_STEP_FAILED;
+        }
+
+        val step: HttpStep = http_stream_read(stream, stop, ?stream.piece, why);
+        if (step != HTTP_STEP_MORE) { ret step; }
+    }
+    ret HTTP_STEP_FAILED;
+}
+
+# close a stream, whether or not its answer was read to the end
+# ---
+# stream: the stream
+pub fun http_stream_close(stream: *HttpStream) {
+    # the system may still write into the buffers, so they outlive the exchange
+    client.finish(?stream.exchange);
+    for (!client.destroy_exchange(?stream.exchange)) { client.turn(?stream.loop, 10); }
+    for (client.close_loop(?stream.loop) == client.PENDING) {}
+
+    http_request_drop(?stream.request);
+    vector_drop[u8](?stream.out);
+    vector_drop[u8](?stream.window);
+    vector_drop[u8](?stream.held);
+    object_drop[HttpStream](stream);
+}

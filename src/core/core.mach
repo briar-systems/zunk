@@ -1,0 +1,390 @@
+# the core: the part of slab no extension can replace
+#
+# it does four things: it keeps the journal, enforces the grants, routes calls and entries
+# between extensions, and loads and ends them. it knows nothing of models, prompts, tools or
+# screens. those are extensions, including the ones slab carries.
+#
+# it is opened, given its extensions and started in that order, because every role needs its
+# provider before the first call.
+
+use mevl.vm;
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
+use slab.core.ext.bundle.bundle_find;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.instance.Module;
+use slab.core.ext.instance.instance_drop;
+use slab.core.ext.instance.instance_failure_reason;
+use slab.core.ext.instance.instance_finish;
+use slab.core.ext.instance.instance_load;
+use slab.core.ext.instance.instance_make;
+use slab.core.ext.instance.instance_start;
+use slab.core.ext.instance.instance_stop;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.manifest.manifest_drop;
+use slab.core.ext.manifest.manifest_read;
+use slab.core.ext.manifest.manifest_resolve_grants;
+use slab.core.ext.setting.Setting;
+use slab.core.ext.setting.setting_list_find;
+use slab.core.ext.setting.setting_list_set;
+use slab.core.grant.GRANT_TERMINAL;
+use slab.core.grant.grant_list_allows;
+use slab.core.journal.journal.Journal;
+use slab.core.journal.journal.JournalEntry;
+use slab.core.journal.journal.journal_append;
+use slab.core.journal.journal.journal_close;
+use slab.core.journal.journal.journal_entry_write;
+use slab.core.journal.journal.journal_kind_matches;
+use slab.core.journal.journal.journal_open;
+use slab.core.role.mailbox.mailbox_close;
+use slab.core.role.mailbox.mailbox_post;
+use slab.core.role.role.RoleTable;
+use slab.core.role.role.role_table_drop;
+use slab.core.role.role.role_table_make;
+use slab.util.clock.clock_now;
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.path.path_follow_links;
+use std.collections.vector.Vector;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.mutex;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# the name on the core's own journal entries
+pub val CORE_NAME: str = "slab";
+
+# a running slab
+# ---
+# workspace: the folder it works in, absolute and with its links followed
+# session:   the session's id
+# journal:   the session's journal
+# roles:     the role table
+# running:   every extension, in the order they were added
+# modules:   the modules extensions can import
+# count:     how many modules there are
+# screen:    there is a terminal, so an extension that needs one can be loaded
+# started:   roles can be called
+# lock:      guards over
+# ended:     broadcast once over
+# over:      slab was asked to end
+# farewell:  what to print once the terminal is back, or nil
+pub rec Core {
+    workspace: str;
+    session:   str;
+    journal:   Journal;
+    roles:     RoleTable;
+    running:   Vector[*Instance];
+    modules:   *Module;
+    count:     usize;
+    screen:    bool;
+    started:   bool;
+    lock:      mutex.Mutex;
+    ended:     condition.Condition;
+    over:      bool;
+    farewell:  str;
+}
+
+# what a native function finds with vm.host: the extension that called it, and its core
+# ---
+# core:     the core
+# instance: the extension
+pub rec ExtensionHost {
+    core:     *Core;
+    instance: *Instance;
+}
+
+# open a core on a session
+# ---
+# core:      receives the core, which must not move until core_close
+# workspace: the folder it works in, absolute
+# session:   the session's id
+# file:      the path of the session's file
+# blobs:     the folder file contents are stored in
+# modules:   the modules extensions can import
+# count:     how many modules there are
+# ret:       whether the session could be read
+pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: str, modules: *Module, count: usize) bool {
+    core.workspace = path_follow_links(workspace);
+    core.session   = text_copy(session);
+    core.roles     = role_table_make();
+    core.running   = vector_make[*Instance]();
+
+    core.modules = modules;
+    core.count   = count;
+    core.screen  = false;
+    core.started = false;
+
+    core.lock     = mutex.make();
+    core.ended    = condition.make();
+    core.over     = false;
+    core.farewell = nil;
+
+    if (!journal_open(?core.journal, file, blobs)) { ret false; }
+    core.journal.listener = core_on_entry;
+    core.journal.context  = core;
+    ret true;
+}
+
+# add an extension: read its manifest, apply its settings and load its program. one that needs a
+# terminal is skipped when there is none
+# ---
+# core:  the core, not started yet
+# files: the extension's files
+# given: settings that override its defaults, or nil
+# why:   receives why it was not taken in
+# ret:   whether it was added or skipped
+pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting], why: *Bytes) bool {
+    val file:     *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
+    var manifest: Manifest;
+    if (!manifest_read(file.text, file.len, ?manifest, why)) {
+        manifest_drop(?manifest);
+        ret false;
+    }
+
+    # a setting the manifest does not declare is most likely a typing mistake
+    if (given != nil) {
+        var i: usize = 0;
+        for (i < given.len) {
+            # a setting it does not have is most often one mistyped
+
+            if (setting_list_find(?manifest.settings, given.data[i].name) == nil) {
+                bytes_append_str(why, "it has no setting ");
+                bytes_append_str(why, given.data[i].name);
+                manifest_drop(?manifest);
+                ret false;
+            }
+
+            setting_list_set(?manifest.settings, given.data[i].name, given.data[i].json);
+            i = i + 1;
+        }
+    }
+
+    manifest_resolve_grants(?manifest, core.workspace);
+    if (!core.screen && grant_list_allows(?manifest.grants, GRANT_TERMINAL, "the screen")) {
+        manifest_drop(?manifest);
+        ret true;
+    }
+
+    val instance: *Instance      = instance_make(manifest, files.dir, core_on_fault);
+    val host:     *ExtensionHost = object_make[ExtensionHost]();
+    host.core     = core;
+    host.instance = instance;
+    instance.host = host;
+
+    vector_push[*Instance](?core.running, instance);
+    ret instance_load(instance, files, core.modules, core.count, core_on_print, why);
+}
+
+# start every extension's thread. roles can be called from here on
+# ---
+# core: the core
+# ret:  whether the host gave the threads
+pub fun core_start(core: *Core) bool {
+    core.started = true;
+    var i: usize = 0;
+    for (i < core.running.len) {
+        if (!instance_start(core.running.data[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# ask slab to end
+# ---
+# core: the core
+# said: what to print once the terminal is back, copied, or nil
+pub fun core_quit(core: *Core, said: str) {
+    mutex.lock(?core.lock);
+    if (said != nil) {
+        text_drop(core.farewell);
+        core.farewell = text_copy(said);
+    }
+    core.over = true;
+    condition.broadcast(?core.ended);
+    mutex.unlock(?core.lock);
+}
+
+# how long extensions have to clean up when slab ends
+val CORE_CLOSE_GRACE_MS: i64 = 2000;
+
+# close every mailbox and stop what is being handled
+# ---
+# core: the core
+fun core_stop_extensions(core: *Core) {
+    var i: usize = 0;
+    for (i < core.running.len) {
+        mailbox_close(?core.running.data[i].mailbox);
+        instance_stop(core.running.data[i]);
+        i = i + 1;
+    }
+}
+
+# whether any extension is still handling a message
+# ---
+# core: the core
+# ret:  whether one is
+fun core_is_busy(core: *Core) bool {
+    var i: usize = 0;
+    for (i < core.running.len) {
+        if (atomic.load(?core.running.data[i].mailbox.busy) != 0) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# end every extension and release the core
+# ---
+# core: the core
+pub fun core_close(core: *Core) {
+    # a second stop interrupts whichever ignored the first
+    core_stop_extensions(core);
+    val until: i64 = clock_now() + CORE_CLOSE_GRACE_MS;
+    for (core_is_busy(core) && clock_now() < until) { os.sleep(5000000); }
+    core_stop_extensions(core);
+
+    var i: usize = 0;
+    for (i < core.running.len) {
+        instance_finish(core.running.data[i]);
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < core.running.len) {
+        val instance: *Instance = core.running.data[i];
+        object_drop[ExtensionHost](instance.host);
+        manifest_drop(?instance.about);
+        instance_drop(instance);
+        i = i + 1;
+    }
+
+    vector_drop[*Instance](?core.running);
+    role_table_drop(?core.roles);
+    journal_close(?core.journal);
+    text_drop(core.workspace);
+    text_drop(core.session);
+    text_drop(core.farewell);
+}
+
+# add a journal entry of the core's own
+# ---
+# core: the core
+# kind: its kind
+# data: its payload as json text
+# ret:  its id, or 0 when it could not be written
+pub fun core_note(core: *Core, kind: str, data: str) i64 {
+    ret journal_append(?core.journal, CORE_NAME, kind, data);
+}
+
+# deliver an entry to every extension subscribed to its kind
+# ---
+# core:   the core
+# kind:   the entry's kind
+# data:   the whole entry as json text
+# except: the name of an extension to leave out, or nil
+pub fun core_broadcast(core: *Core, kind: str, data: str, except: str) {
+    var i: usize = 0;
+    for (i < core.running.len) {
+        val instance: *Instance = core.running.data[i];
+        i = i + 1;
+        if (except != nil && str_equals(instance.about.name, except)) { cnt; }
+
+        var n: usize = 0;
+        for (n < instance.subscriptions.len) {
+            if (journal_kind_matches(kind, instance.subscriptions.data[n].kind)) { mailbox_post(?instance.mailbox, instance.subscriptions.data[n].hook, data, nil); }
+            n = n + 1;
+        }
+    }
+}
+
+# the journal's listener: deliver a new entry
+# ---
+# ctx:   the core
+# entry: the journal entry
+fun core_on_entry(ctx: ptr, entry: *JournalEntry) {
+    val core: *Core = ctx;
+    if (!core.started) { ret; }
+
+    var line: Bytes = vector_make[u8]();
+    journal_entry_write(entry, ?line);
+
+    # an extension is not told of its own fault, or a broken listener would fail forever
+    var except: str = nil;
+    var doc:    JsonDoc;
+    if (str_equals(entry.kind, "fault") && json_doc_parse(entry.data, str_len(entry.data), ?doc)) {
+        except = json_value_copy_text(json_value_get(json_doc_root(?doc), "extension"));
+        json_doc_drop(?doc);
+    }
+
+    core_broadcast(core, entry.kind, bytes_str(?line), except);
+    text_drop(except);
+    vector_drop[u8](?line);
+}
+
+# journal the failure of a message nobody waited on
+# ---
+# instance: the extension instance
+fun core_on_fault(instance: *Instance) {
+    val host: *ExtensionHost = instance.host;
+    val why:  View           = instance_failure_reason(instance);
+    var data: Bytes          = vector_make[u8]();
+
+    json_write_open(?data, '{');
+    json_write_key(?data, "extension");
+    json_write_string(?data, instance.about.name);
+    json_write_key(?data, "why");
+    json_write_string_n(?data, why.data, why.len);
+
+    val trace: View = vm.failure(?instance.program);
+    json_write_key(?data, "trace");
+    json_write_string_n(?data, trace.data, trace.len);
+    json_write_close(?data, '}');
+
+    core_note(host.core, "fault", bytes_str(?data));
+    vector_drop[u8](?data);
+}
+
+# journal what an extension printed, since the terminal is not its to print on
+# ---
+# ctx:  the ExtensionHost of the extension
+# text: what it printed
+fun core_on_print(ctx: ptr, text: View) {
+    val host: *ExtensionHost = ctx;
+    var data: Bytes          = vector_make[u8]();
+
+    json_write_open(?data, '{');
+    json_write_key(?data, "text");
+    json_write_string_n(?data, text.data, text.len);
+    json_write_close(?data, '}');
+
+    journal_append(?host.core.journal, host.instance.about.name, "print", bytes_str(?data));
+    vector_drop[u8](?data);
+}

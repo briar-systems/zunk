@@ -1,0 +1,424 @@
+# the conversation as rows
+#
+# each journal entry worth showing becomes a block, which knows its text but not its width.
+# a block is laid out again only when its text or the width changes.
+
+use look
+use markdown
+use slab.json
+use slab.session
+use slab.terminal
+use std.math
+use std.text
+
+# how many lines of a tool's input or output are shown until everything is
+var LINES_SHOWN: int = 6
+
+# a piece of the conversation
+# ---
+# kind:   user, answer, call, note, warn or bad
+# text:   its text. for a call, the tool's name
+# detail: more text below it, which can be cut
+# call:   the id of a call
+# input:  the input of a call
+# result: the message with a call's result, or nil while it runs
+# rows:   its rows as last laid out, or nil
+# width:  the width they were laid out for
+def block as {
+    kind:   str
+    text:   str
+    detail: str
+    call:   str = nil
+    input:  any
+    result: any
+    rows:   []any = nil
+    width:  int
+}
+
+# the whole conversation
+var blocks: []block = []
+
+# the block the model is writing into, or nil
+var streaming: block = nil
+
+# show every block in full
+var is_expanded: bool = false
+
+# add a block
+# ---
+# kind:   its kind
+# said:   its text
+# detail: more text below it
+# ret:    the block
+fun block_add(kind: str, said: str, detail: str = "") block do
+    var b: block = block{ kind: kind, text: said, detail: detail }
+    blocks.push(b)
+    ret b
+end
+
+# show every block in full, or cut long ones again
+fun block_toggle_expanded() do
+    is_expanded = not is_expanded
+    for b in blocks do
+        b.rows = nil
+    end
+end
+
+# find the call that is running
+# ---
+# ret: the name of the oldest tool without a result, or "" when none runs
+fun call_find_running() str do
+    for b in blocks do
+        if b.kind == "call" and b.result == nil do
+            ret b.text
+        end
+    end
+    ret ""
+end
+
+# give calls without a result an end, since their turn has ended
+fun call_close_all() do
+    for b in blocks do
+        if b.kind == "call" and b.result == nil do
+            b.result = { ok: false, text: "stopped" }
+            b.rows = nil
+        end
+    end
+end
+
+# find the model's last answer
+# ---
+# ret: its text, or "" when there is none
+fun answer_find_last() str do
+    var last: str = ""
+    for b in blocks do
+        if b.kind == "answer" do
+            last = b.text
+        end
+    end
+    ret last
+end
+
+# take in a piece of the answer the model is writing
+# ---
+# piece: the piece
+fun answer_append(piece: str) do
+    if streaming == nil do
+        streaming = block_add("answer", "")
+    end
+    streaming.text = streaming.text + piece
+    streaming.rows = nil
+end
+
+# take in a message of the model
+# ---
+# message: the message
+fun answer_take(message: any) do
+    # the whole message replaces the pieces it arrived in
+    if streaming != nil do
+        streaming.text = message.text
+        streaming.rows = nil
+        streaming = nil
+    end
+    or message.text != "" do
+        block_add("answer", message.text)
+    end
+
+    for call in message.calls as []any do
+        var b: block = block_add("call", call.name)
+        b.call = call.id
+        b.input = call.input
+    end
+end
+
+# take in the result of a call
+# ---
+# message: the message with the result
+fun result_take(message: any) do
+    for b in blocks do
+        if b.kind == "call" and b.call == message.call and b.result == nil do
+            b.result = message
+            b.rows = nil
+        end
+    end
+end
+
+# take in a message entry
+# ---
+# message: the message
+fun message_take(message: any) do
+    if message.role == "assistant" do
+        answer_take(message)
+    end
+    or message.role == "tool" do
+        result_take(message)
+    end
+    or message.by == nil do
+        # one with a by is from a check, which has shown its outcome already
+        block_add("user", message.text)
+    end
+end
+
+# take in the end of a turn
+# ---
+# turn: the turn.end entry's payload
+fun turn_take_end(turn: any) do
+    streaming = nil
+    call_close_all()
+    if turn.ended == "stopped" do
+        block_add("warn", "stopped")
+    end
+    or turn.ended == "failed" do
+        block_add("bad", turn.why)
+    end
+end
+
+# take in a journal entry, stored or told
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    var data: any = entry.data
+    if entry.kind == "message.part" do
+        answer_append(data.text)
+    end
+    or entry.kind == "message" do
+        message_take(data)
+    end
+    or entry.kind == "turn.end" do
+        turn_take_end(data)
+    end
+    or entry.kind == "note" or entry.kind == "print" do
+        block_add("note", data.text)
+    end
+    or entry.kind == "refused" do
+        block_add("warn", "refused: {entry.by} may not {data.grant} {data.subject}")
+    end
+    or entry.kind == "fault" do
+        fault_take(data)
+    end
+    or entry.kind == "check" and data.ok do
+        block_add("note", "check passed: {data.command}")
+    end
+    or entry.kind == "check" do
+        block_add("bad", "check failed: {data.command}", data.output or "")
+    end
+end
+
+# take in a fault. undo and other commands fail with a sentence meant for the person, and
+# only a fault of the loop is worth naming its extension
+# ---
+# fault: the fault entry's payload
+fun fault_take(fault: any) do
+    if fault.extension == "loop" do
+        block_add("bad", "the loop failed: {fault.why}")
+        ret
+    end
+    block_add("bad", fault.why)
+end
+
+# shorten paths in the project to be relative to it
+# ---
+# said: a text
+# ret:  the text with the shorter paths
+fun path_shorten(said: str) str do
+    ret text.replace(said, session.folder() + "/", "")
+end
+
+# say what a call is about on one line
+# ---
+# input: the call's input
+# ret:   its command or path, or else all of it as json
+fun input_describe(input: any) str do
+    if not (input is rec) do
+        ret ""
+    end
+    for key in ["command", "path"] do
+        if input[key] is str do
+            ret path_shorten(text.replace(input[key], "\n", " ; "))
+        end
+    end
+    ret json.write(input)
+end
+
+# drop the newline at the end of a text, which would show as an empty row
+# ---
+# said: the text
+# ret:  the text without it
+fun newline_drop(said: str) str do
+    if text.ends(said, "\n") do
+        ret said[..(said.len - 1)]
+    end
+    ret said
+end
+
+# add a text as rows
+# ---
+# rows:    receives the rows
+# said:    the text
+# columns: how wide a row may be
+# margin:  what every row starts with
+# style:   the color, or "dim"
+# cut:     where a long text is cut: "" to show it all, "end" to keep its start, "middle" to
+#          keep its first line and its end
+fun line_append(rows: []any, said: str, columns: int, margin: str, style: str, cut: str = "") do
+    var lines: []any = terminal.wrap(newline_drop(said), columns - terminal.width(margin))
+    var hidden: int = lines.len - LINES_SHOWN
+    # a cut that hides a single line would take as much room as the line
+    if cut == "" or is_expanded or hidden < 2 do
+        hidden = 0
+    end
+
+    # the hidden lines follow this many shown ones
+    var before: int = LINES_SHOWN
+    if cut == "middle" do
+        before = 1
+    end
+    for i, line in lines do
+        if hidden > 0 and i == before + 1 do
+            var blank: str = text.repeat(" ", terminal.width(margin))
+            rows.push([look.dim("{blank}... {hidden} more lines, ctrl+o shows all")])
+        end
+        if hidden > 0 and i > before and i <= before + hidden do
+            cnt
+        end
+
+        if style == "dim" do
+            rows.push([look.dim(margin + line)])
+        end
+        or do
+            rows.push([look.part(margin + line, style)])
+        end
+    end
+end
+
+# add what a call would change in a file
+# ---
+# rows:    receives the rows
+# b:       the call
+# columns: how wide a row may be
+fun change_lay(rows: []any, b: block, columns: int) do
+    if b.text == "edit" and b.input.old is str and b.input.new is str do
+        line_append(rows, b.input.old, columns, "    - ", look.COLOR_BAD, "end")
+        line_append(rows, b.input.new, columns, "    + ", look.COLOR_GOOD, "end")
+    end
+    or b.text == "write" and b.input.text is str do
+        line_append(rows, b.input.text, columns, "    + ", look.COLOR_GOOD, "end")
+    end
+end
+
+# add a call's rows: the tool and what it is about, then what it changed or returned
+# ---
+# rows:    receives the rows
+# b:       the call
+# columns: how wide a row may be
+fun call_lay(rows: []any, b: block, columns: int) do
+    var color: str = look.COLOR_WARN
+    if b.result != nil do
+        color = look.COLOR_BAD
+        if b.result.ok do
+            color = look.COLOR_GOOD
+        end
+    end
+
+    var about: str = input_describe(b.input)
+    var room: int = columns - b.text.len - 6
+    if terminal.width(about) > room and room > 4 do
+        about = terminal.wrap(about, room - 3)[1] + "..."
+    end
+    rows.push([look.part("  * ", color), look.part(b.text, look.COLOR_PLAIN, true), look.dim(" " + about)])
+
+    # a call that failed changed nothing, so only its reason counts. a command says what
+    # went wrong in its exit code, which comes first, and at the end of its output
+    if b.result != nil and not b.result.ok do
+        line_append(rows, path_shorten(text.trim(b.result.text)), columns, "    ", look.COLOR_BAD, "middle")
+        ret
+    end
+    if b.input is rec and (b.text == "edit" or b.text == "write") do
+        change_lay(rows, b, columns)
+        ret
+    end
+    if b.result == nil do
+        ret
+    end
+
+    # a file that was read is on disk to look at
+    if b.text == "read" and not is_expanded do
+        rows.push([look.dim("    {text.split(b.result.text, "\n").len} lines")])
+        ret
+    end
+    line_append(rows, path_shorten(text.trim(b.result.text)), columns, "    ", "dim", "end")
+end
+
+# lay out a block
+# ---
+# b:       the block
+# columns: how wide a row may be
+# ret:     its rows, with an empty one at the end
+fun block_lay(b: block, columns: int) []any do
+    var rows: []any = []
+    if b.kind == "user" do
+        for i, line in terminal.wrap(b.text, columns - 2) do
+            var mark: str = "  "
+            if i == 1 do
+                mark = "> "
+            end
+            rows.push([look.part(mark, look.COLOR_ACCENT, true), look.part(line, look.COLOR_PLAIN, true)])
+        end
+    end
+    or b.kind == "answer" do
+        rows = markdown.markdown_lay(b.text, columns)
+    end
+    or b.kind == "call" do
+        call_lay(rows, b, columns)
+    end
+    or b.kind == "note" do
+        line_append(rows, b.text, columns, "  ", "dim")
+    end
+    or b.kind == "warn" do
+        line_append(rows, b.text, columns, "  ", look.COLOR_WARN)
+    end
+    or do
+        line_append(rows, b.text, columns, "  ", look.COLOR_BAD)
+    end
+
+    if b.detail != "" do
+        line_append(rows, text.trim(b.detail), columns, "    ", "dim", "middle")
+    end
+    rows.push("")
+    ret rows
+end
+
+# lay out every block that needs it
+# ---
+# columns: how wide a row may be
+# ret:     how many rows there are in all
+fun row_count(columns: int) int do
+    var count: int = 0
+    for b in blocks do
+        if b.rows == nil or b.width != columns do
+            b.rows = block_lay(b, columns)
+            b.width = columns
+        end
+        count = count + b.rows.len
+    end
+    ret count
+end
+
+# take a range of rows, after row_count laid them out
+# ---
+# from: the first row, from 1
+# to:   the last row
+# ret:  the rows
+fun row_slice(from: int, to: int) []any do
+    var rows: []any = []
+    var above: int = 0
+    for b in blocks do
+        if above + b.rows.len >= from and above < to do
+            for i in (math.max(from - above, 1) as int)..(math.min(to - above, b.rows.len) as int) do
+                rows.push(b.rows[i])
+            end
+        end
+        above = above + b.rows.len
+    end
+    ret rows
+end

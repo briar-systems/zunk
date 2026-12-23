@@ -1,0 +1,191 @@
+# the messages waiting for one extension
+#
+# an extension handles its messages in order, one at a time. a message names the function to
+# call and carries its argument as json text. when somebody waits for the answer it carries
+# their request too.
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use std.collections.vector.Vector;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# a call somebody waits for
+# ---
+# lock:  guards done
+# ended: broadcast once done
+# done:  it was answered
+# ok:    the call succeeded
+# reply: the result as json text, or the reason it failed
+pub rec Request {
+    lock:  mutex.Mutex;
+    ended: condition.Condition;
+    done:  bool;
+    ok:    bool;
+    reply: Bytes;
+}
+
+# one call to handle
+# ---
+# hook:    the index of the function to call
+# data:    its argument as json text, owned by the message
+# request: who waits for the answer, or nil
+pub rec Message {
+    hook:    usize;
+    data:    str;
+    request: *Request;
+}
+
+# the messages of one extension
+# ---
+# lock:   guards the rest
+# more:   signalled on each message and when the mailbox closes
+# queue:  the messages waiting, oldest first
+# closed: no more messages are accepted
+# busy:   nonzero while a message is handled
+# stop:   nonzero once the message being handled should end
+pub rec Mailbox {
+    lock:   mutex.Mutex;
+    more:   condition.Condition;
+    queue:  Vector[Message];
+    closed: bool;
+    busy:   i64;
+    stop:   i64;
+}
+
+# make an empty mailbox
+# ---
+# ret: the mailbox
+pub fun mailbox_make() Mailbox {
+    ret Mailbox{lock: mutex.make(), more: condition.make(), queue: vector_make[Message](), closed: false, busy: 0, stop: 0};
+}
+
+# make an unanswered request
+# ---
+# ret: the request
+pub fun request_make() Request {
+    ret Request{lock: mutex.make(), ended: condition.make(), done: false, ok: false, reply: vector_make[u8]()};
+}
+
+# answer a request. the waiting thread owns it, so it may be gone once this returns
+# ---
+# request: the request
+# ok:      whether the call succeeded
+pub fun request_answer(request: *Request, ok: bool) {
+    mutex.lock(?request.lock);
+    request.ok   = ok;
+    request.done = true;
+    condition.broadcast(?request.ended);
+    mutex.unlock(?request.lock);
+}
+
+# answer a request with a failure
+# ---
+# request: the request
+# why:     the reason
+pub fun request_refuse(request: *Request, why: str) {
+    request.reply.len = 0;
+    bytes_append_str(?request.reply, why);
+    request_answer(request, false);
+}
+
+# wait until a request is answered
+# ---
+# request: the request
+pub fun request_wait(request: *Request) {
+    mutex.lock(?request.lock);
+    for (!request.done) { condition.wait(?request.ended, ?request.lock); }
+    mutex.unlock(?request.lock);
+}
+
+# add a message
+# ---
+# b:       the mailbox
+# hook:    the index of the function to call
+# data:    its argument as json text, copied
+# request: who waits for the answer, or nil
+# ret:     whether it was accepted, false once the mailbox is closed
+pub fun mailbox_post(b: *Mailbox, hook: usize, data: str, request: *Request) bool {
+    mutex.lock(?b.lock);
+    fin { mutex.unlock(?b.lock); }
+    if (b.closed) { ret false; }
+
+    vector_push[Message](?b.queue, Message{hook: hook, data: text_copy(data), request: request});
+    condition.signal(?b.more);
+    ret true;
+}
+
+# take the oldest message, waiting for one
+# ---
+# mailbox: the mailbox
+# out:     receives the message
+# ret:     false once the mailbox is closed and empty
+pub fun mailbox_take(mailbox: *Mailbox, out: *Message) bool {
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+
+    for (mailbox.queue.len == 0) {
+        if (mailbox.closed) { ret false; }
+        condition.wait(?mailbox.more, ?mailbox.lock);
+    }
+
+    @out = mailbox.queue.data[0];
+    vector_remove[Message](?mailbox.queue, 0, 1);
+    atomic.store(?mailbox.busy, 1);
+    ret true;
+}
+
+# mark the message taken last as handled. this clears a stop, which was meant for that message
+# only
+# ---
+# mailbox: the mailbox
+pub fun mailbox_finish(mailbox: *Mailbox) {
+    mutex.lock(?mailbox.lock);
+    atomic.store(?mailbox.busy, 0);
+    atomic.store(?mailbox.stop, 0);
+    mutex.unlock(?mailbox.lock);
+}
+
+# ask the message being handled, or the next one waiting, to end
+# ---
+# mailbox: the mailbox
+# ret:     whether it had been asked before
+pub fun mailbox_stop(mailbox: *Mailbox) bool {
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+    if (atomic.load(?mailbox.busy) == 0 && mailbox.queue.len == 0) { ret false; }
+    ret atomic.exchange(?mailbox.stop, 1) != 0;
+}
+
+# accept no more messages. the ones already there are still handled
+# ---
+# mailbox: the mailbox
+pub fun mailbox_close(mailbox: *Mailbox) {
+    mutex.lock(?mailbox.lock);
+    mailbox.closed = true;
+    condition.broadcast(?mailbox.more);
+    mutex.unlock(?mailbox.lock);
+}
+
+test mailbox_take__gives_messages_in_order_then_ends {
+    if (!memory_test_init()) { ret 1; }
+    var mailbox: Mailbox = mailbox_make();
+    if (!mailbox_post(?mailbox, 1, "1", nil) || !mailbox_post(?mailbox, 2, "2", nil)) { ret 2; }
+    mailbox_close(?mailbox);
+    if (mailbox_post(?mailbox, 3, "3", nil)) { ret 3; }
+    var message: Message;
+    if (!mailbox_take(?mailbox, ?message) || message.hook != 1) { ret 4; }
+    if (!mailbox_take(?mailbox, ?message) || message.hook != 2) { ret 5; }
+    if (mailbox_take(?mailbox, ?message))                       { ret 6; }
+}

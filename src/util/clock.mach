@@ -1,0 +1,73 @@
+# clocks: a monotonic one to measure and wait by, and the wall clock to date things by
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use std.chrono.date;
+use std.chrono.duration;
+use std.chrono.time;
+use std.types.size.usize;
+
+# read the monotonic clock
+# ---
+# ret: milliseconds, or 0 when the host has no such clock
+pub fun clock_now() i64 {
+    val got: time.InstantClock = time.instant();
+    if (sel got.err) { ret 0; }
+    ret got.ok.sec * 1000 + got.ok.nsec / 1000000;
+}
+
+# the instant some milliseconds from now, as a deadline for a wait
+# ---
+# ms:  how far ahead
+# ret: the instant
+pub fun clock_after(ms: i64) time.Instant {
+    val got: time.InstantClock = time.instant();
+    if (sel got.err) { ret time.Instant{}; }
+    ret time.instant_add(got.ok, ms * duration.MILLISECOND);
+}
+
+# read the wall clock
+# ---
+# ret: unix time in milliseconds, or 0 when the host has no such clock
+pub fun clock_wall() i64 {
+    val got: time.Clock = time.now();
+    if (sel got.err) { ret 0; }
+    ret time.time_unix_msec(got.ok);
+}
+
+# append a number padded with zeros to a fixed width
+# ---
+# out:   receives the digits, appended
+# v:     the number, not negative
+# width: how many digits to write
+fun clock_append_digits(out: *Bytes, v: i64, width: usize) {
+    var div: i64   = 1;
+    var i:   usize = 1;
+    for (i < width) {
+        div = div * 10;
+        i   = i + 1;
+    }
+
+    # write from the highest digit down
+    for (div > 0) {
+        bytes_append_byte(out, '0' + ((v / div) % 10)::u8);
+        div = div / 10;
+    }
+}
+
+# append a unix time in UTC as a name that sorts by time, as 20261223-182233
+# ---
+# out: receives the name, appended
+# ms:  unix time in milliseconds
+pub fun clock_append_stamp(out: *Bytes, ms: i64) {
+    val at: date.Datetime = date.datetime_from_time(time.unix(ms / 1000, 0));
+
+    clock_append_digits(out, at.year::i64, 4);
+    clock_append_digits(out, at.month::i64, 2);
+    clock_append_digits(out, at.day::i64, 2);
+    bytes_append_byte(out, '-');
+
+    clock_append_digits(out, at.hour::i64, 2);
+    clock_append_digits(out, at.minute::i64, 2);
+    clock_append_digits(out, at.second::i64, 2);
+}

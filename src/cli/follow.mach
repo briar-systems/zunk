@@ -1,0 +1,136 @@
+# calling a role from the command line, with its progress on stderr
+
+use slab.cli.line.line_append_progress;
+use slab.core.core.Core;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_last_id;
+use slab.core.role.role.role_call;
+use slab.core.role.role.role_stop;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use io_error: std.io.error;
+use std.print;
+use std.process.events;
+use std.sync.atomic;
+use std.sync.thread;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.string.str;
+
+# a call that runs on its own thread
+# ---
+# core: the core
+# role: the role
+# data: its argument as json text
+# out:  receives the result as json text, or the reason it failed
+# ok:   the call succeeded, once done
+# done: nonzero once the call has ended
+rec FollowedCall {
+    core: *Core;
+    role: str;
+    data: str;
+    out:  *Bytes;
+    ok:   bool;
+    done: i64;
+}
+
+# the call's thread
+# ---
+# arg: the FollowedCall
+fun follow_run_call(arg: *u8) {
+    val c: *FollowedCall = arg::*FollowedCall;
+    c.ok = role_call(?c.core.roles, nil, c.role, c.data, c.out);
+    atomic.store(?c.done, 1);
+}
+
+# call a role with { text } and print progress until it ends. an interrupt stops the role, and a
+# second one cuts it off
+# ---
+# core: the core
+# role: the role
+# text: the argument's text
+# out:  receives the result as json text, or the reason it failed, appended
+# ret:  whether the call succeeded
+pub fun follow_call(core: *Core, role: str, text: str, out: *Bytes) bool {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    json_write_open(?said, '{');
+    json_write_key(?said, "text");
+    json_write_string(?said, text);
+    json_write_close(?said, '}');
+
+    var src:  events.Source;
+    val made: err[io_error.Error] = events.make(?src);
+    if (sel made.err) {
+        bytes_append_str(out, "this host gave no way to be interrupted");
+        ret false;
+    }
+    fin { events.close(?src); }
+
+    # the call waits on its own thread, and this one watches the journal and the keyboard
+    var seen:   i64              = journal_last_id(?core.journal);
+    var c:      FollowedCall     = FollowedCall{core: core, role: role, data: bytes_str(?said), out: out, ok: false, done: 0};
+    var worker: thread.Thread;
+    val began:  thread.Operation = thread.spawn_with(follow_run_call, (?c)::*u8, ?worker);
+    if (sel began.err) {
+        bytes_append_str(out, "this host gave no thread");
+        ret false;
+    }
+
+    # look whether it is done before printing, so entries added last are printed too
+    for {
+        val over: bool = atomic.load(?c.done) != 0;
+        seen = follow_print_entries(core, seen);
+        if (over) { brk; }
+        val woke: res[bool, io_error.Error] = events.wait(?src, 50);
+        if (follow_is_interrupted(?src)) { role_stop(?core.roles, role); }
+    }
+
+    val joined: thread.Operation = thread.join(?worker);
+    ret c.ok;
+}
+
+# print the progress of new journal entries
+# ---
+# core: the core
+# from: the id of the last entry printed
+# ret:  the id of the last entry printed now
+fun follow_print_entries(core: *Core, from: i64) i64 {
+    val last: i64   = journal_last_id(?core.journal);
+    var at:   i64   = from;
+    var out:  Bytes = vector_make[u8]();
+    for (at < last) {
+        at = at + 1;
+        line_append_progress(journal_get(?core.journal, at), ?out);
+    }
+
+    if (out.len > 0) { print.eprint(bytes_str(?out)); }
+    vector_drop[u8](?out);
+    ret at;
+}
+
+# take pending events off a queue
+# ---
+# src: the event source
+# ret: whether there was one. each asks to stop
+fun follow_is_interrupted(src: *events.Source) bool {
+    var any: bool = false;
+    for {
+        val e: res[opt[events.Event], io_error.Error] = events.next(src);
+        if (sel e.err)     { ret any; }
+        if (sel e.ok.none) { ret any; }
+        any = true;
+    }
+    ret any;
+}

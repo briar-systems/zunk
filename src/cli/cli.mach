@@ -1,0 +1,115 @@
+# the command line's commands
+#
+# a word that is not one of these is a command an extension provides: slab undo calls the role
+# command.undo in the newest session.
+
+use slab.cli.chat.chat_main;
+use slab.cli.ext.ext_approve_main;
+use slab.cli.ext.ext_eject_main;
+use slab.cli.ext.ext_list_main;
+use slab.cli.follow.follow_call;
+use slab.cli.log.log_main;
+use slab.cli.options.CliOptions;
+use slab.cli.options.cli_options_append_text;
+use slab.cli.run.run_main;
+use slab.core.core.Core;
+use slab.core.core.core_close;
+use slab.project.assembly.assembly_open;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.print;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# a command
+# ---
+# name:  its name
+# usage: its name and arguments, for the help
+# about: what it does, for the help
+# main:  runs it and returns the exit status
+pub rec CliCommand {
+    name:  str;
+    usage: str;
+    about: str;
+    main:  fun(*CliOptions) i64;
+}
+
+# how many commands there are
+pub val CLI_COMMAND_COUNT: usize = 5;
+# every command, in the order the help lists them
+pub val CLI_COMMANDS: [CLI_COMMAND_COUNT]CliCommand = [CLI_COMMAND_COUNT]CliCommand{
+    CliCommand{name: "run", usage: "run TEXT", about: "take one turn and print the answer", main: run_main},
+    CliCommand{name: "log", usage: "log [SESSION]", about: "show a session's journal", main: log_main},
+    CliCommand{name: "list", usage: "list", about: "show the extensions here and what each may do", main: ext_list_main},
+    CliCommand{name: "approve", usage: "approve", about: "look over what is new here and let it run", main: ext_approve_main},
+    CliCommand{name: "eject", usage: "eject NAME [FOLDER]", about: "copy an extension slab carries out, to change it", main: ext_eject_main}
+};
+
+# run what the command line asks for, a chat when it names no command
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun cli_main(options: *CliOptions) i64 {
+    if (options.command == nil)                                                       { ret chat_main(options); }
+    if (str_equals(options.command, "help") || str_equals(options.command, "--help")) { ret cli_help(); }
+
+    var i: usize = 0;
+    for (i < CLI_COMMAND_COUNT) {
+        if (str_equals(CLI_COMMANDS[i].name, options.command)) { ret CLI_COMMANDS[i].main(options); }
+        i = i + 1;
+    }
+    ret cli_call_extension(options);
+}
+
+# print the help
+# ---
+# ret: the exit status
+fun cli_help() i64 {
+    print.println("usage: slab [-C FOLDER] [-c] [-s EXT.KEY=VALUE]... [COMMAND]\n");
+    print.printlnf("  {:<22}{}", "", "talk, on the terminal");
+
+    var i: usize = 0;
+    for (i < CLI_COMMAND_COUNT) {
+        print.printlnf("  {:<22}{}", CLI_COMMANDS[i].usage, CLI_COMMANDS[i].about);
+        i = i + 1;
+    }
+
+    print.println("\n  -C  the folder to work in\n  -c  go on with the newest session\n  -s  a setting of an extension");
+    print.println("\nany other word is a command an extension provides, as: slab undo");
+    ret 0;
+}
+
+# run a command an extension provides
+# ---
+# options: the parsed command line
+# ret:     the exit status
+fun cli_call_extension(options: *CliOptions) i64 {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    var core: Core;
+    options.slab.resume = true;
+    if (!assembly_open(?core, ?options.slab, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 2;
+    }
+    fin { core_close(?core); }
+
+    var role: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?role); }
+    bytes_append_str(?role, "command.");
+    bytes_append_str(?role, options.command);
+
+    var text: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?text); }
+    cli_options_append_text(options, ?text);
+
+    if (follow_call(?core, bytes_str(?role), bytes_str(?text), ?why)) { ret 0; }
+    print.eprintlnf("slab: {}", bytes_str(?why));
+    ret 1;
+}

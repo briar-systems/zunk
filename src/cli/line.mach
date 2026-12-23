@@ -1,0 +1,138 @@
+# journal entries as lines of text
+
+use slab.core.journal.journal.JournalEntry;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_text;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_bool;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_is_bool;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# the most bytes of a value shown on a line
+val LINE_LENGTH_MAX: usize = 160;
+
+# append the start of a text on one line, control characters replaced by spaces
+# ---
+# out:  receives the text, appended
+# text: the text
+# n:    its byte length
+fun line_append_brief(out: *Bytes, text: *u8, n: usize) {
+    var i: usize = 0;
+    for (i < n && (i < LINE_LENGTH_MAX || (text[i] & 0xC0) == 0x80)) {
+        if (text[i] < ' ' || text[i] == 0x7F) { bytes_append_byte(out, ' '); }
+        or                                    { bytes_append_byte(out, text[i]); }
+        i = i + 1;
+    }
+    if (i < n) { bytes_append_str(out, "..."); }
+}
+
+# append the start of a string member of an object
+# ---
+# out:   receives the text, appended
+# value: the value, or nil
+# key:   the member's key
+fun line_append_field(out: *Bytes, value: *JsonValue, key: str) {
+    var said: Bytes = vector_make[u8]();
+    json_value_append_text(json_value_get(value, key), ?said);
+    line_append_brief(out, said.data, said.len);
+    vector_drop[u8](?said);
+}
+
+# append the start of a value as json
+# ---
+# out:   receives the text, appended
+# value: the value, or nil
+fun line_append_value(out: *Bytes, value: *JsonValue) {
+    var said: Bytes = vector_make[u8]();
+    json_write_value(?said, value);
+    line_append_brief(out, said.data, said.len);
+    vector_drop[u8](?said);
+}
+
+# append what an entry means to a person following a turn
+# ---
+# entry: the journal entry
+# out:   receives ended lines, appended. nothing for an entry that says nothing new
+pub fun line_append_progress(entry: *JournalEntry, out: *Bytes) {
+    var doc: JsonDoc;
+    if (!json_doc_parse(entry.data, str_len(entry.data), ?doc)) { ret; }
+    fin { json_doc_drop(?doc); }
+    val value: *JsonValue = json_doc_root(?doc);
+
+    # an assistant message shows its tool calls, a tool result only its failure
+    if (str_equals(entry.kind, "message")) {
+        val calls: *JsonValue = json_value_get(value, "calls");
+        var i:     usize      = 0;
+        for (i < json_value_count(calls)) {
+            val call: *JsonValue = json_value_at(calls, i);
+            bytes_append_str(out, "> ");
+            line_append_field(out, call, "name");
+            bytes_append_byte(out, ' ');
+            line_append_value(out, json_value_get(call, "input"));
+            bytes_append_byte(out, '\n');
+            i = i + 1;
+        }
+
+        val ok: *JsonValue = json_value_get(value, "ok");
+        if (json_value_is_bool(ok) && !json_value_bool(ok)) { line_append_labeled(out, "  failed: ", value, "text"); }
+        ret;
+    }
+
+    if (str_equals(entry.kind, "effect.write")) { line_append_labeled(out, "  changed ", value, "path"); }
+    or (str_equals(entry.kind, "refused"))      { line_append_labeled(out, "  refused ", value, "subject"); }
+    or (str_equals(entry.kind, "note"))         { line_append_labeled(out, "", value, "text"); }
+    or (str_equals(entry.kind, "print"))        { line_append_labeled(out, "", value, "text"); }
+    or (str_equals(entry.kind, "fault")) {
+        bytes_append_str(out, "the extension ");
+        line_append_field(out, value, "extension");
+        line_append_labeled(out, " failed: ", value, "why");
+    }
+    or (str_equals(entry.kind, "check")) {
+        if (json_value_bool(json_value_get(value, "ok"))) { line_append_labeled(out, "  check passed: ", value, "command"); }
+        or                                                { line_append_labeled(out, "  check failed: ", value, "command"); }
+    }
+}
+
+# append a line with a label and a string member of an object
+# ---
+# out:   receives the line, appended
+# head:  the label
+# value: the value, or nil
+# key:   the member's key
+fun line_append_labeled(out: *Bytes, head: str, value: *JsonValue, key: str) {
+    bytes_append_str(out, head);
+    line_append_field(out, value, key);
+    bytes_append_byte(out, '\n');
+}
+
+# append an entry as one line: id, extension, kind and payload, separated by tabs
+# ---
+# entry: the journal entry
+# out:   receives the line, appended
+pub fun line_append_entry(entry: *JournalEntry, out: *Bytes) {
+    bytes_append_int(out, entry.id);
+    bytes_append_byte(out, '\t');
+    bytes_append_str(out, entry.by);
+    bytes_append_byte(out, '\t');
+
+    bytes_append_str(out, entry.kind);
+    bytes_append_byte(out, '\t');
+    line_append_brief(out, entry.data, str_len(entry.data));
+    bytes_append_byte(out, '\n');
+}

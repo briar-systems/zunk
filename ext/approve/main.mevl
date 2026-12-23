@@ -1,0 +1,107 @@
+# a gate that asks a person before a tool runs
+#
+# it appends an ask entry { tool, by, value, choices }, calls the ask role with the same and
+# the entry's id, and waits for an answer entry { ask, choice }. choices are { id, text }, so
+# whoever shows them needs to know nothing of what they mean.
+
+use slab.journal
+use slab.json
+use slab.role
+use slab.session
+use std.list
+
+# tools allowed for the rest of the session
+var allowed_tools: []str = []
+
+# exact calls allowed for the rest of the session, as call_key gives them
+var allowed_calls: []str = []
+
+# tell one exact call from any other
+# ---
+# tool:  the tool's name
+# value: its input
+# ret:   the same text for the same call
+fun call_key(tool: str, value: any) str do
+    ret "{tool} {json.write(value)}"
+end
+
+# whether a call may go ahead without asking
+# ---
+# tool:  the tool's name
+# value: its input
+# ret:   whether the settings or an earlier answer allow it
+fun call_is_allowed(tool: str, value: any) bool do
+    if session.setting("mode") == "allow" do
+        ret true
+    end
+    if list.find(session.setting("free") as []any, tool) != 0 or list.find(allowed_tools, tool) != 0 do
+        ret true
+    end
+    ret list.find(allowed_calls, call_key(tool, value)) != 0
+end
+
+# wait for the answer to a question. any extension can append an answer entry, so only one
+# from the extension that asked the person counts
+# ---
+# id:  the id of the ask entry
+# by:  the extension that provides the ask role
+# ret: the id of the choice
+fun answer_wait(id: int, by: str) str do
+    var after: int = id
+    for do
+        var answer: any = journal.wait("answer", after)
+        after = answer.id as int
+        if answer.by == by and answer.data.ask == id do
+            ret answer.data.choice
+        end
+    end
+    ret "no"
+end
+
+# the gate role
+# ---
+# call: { role, by, value }, the call of a tool
+# ret:  nil to let it go ahead, or why not
+fun call_gate(call: any) any do
+    var name: str = call.role
+    var tool: str = name[6..]
+    if call_is_allowed(tool, call.value) do
+        ret nil
+    end
+
+    var askers: []any = role.list("ask")
+    if askers.len == 0 do
+        ret "{tool} needs approval and nobody is there to give it. approve.mode = \"allow\" lets every tool run"
+    end
+
+    var question: rec = {
+        tool: tool,
+        by: call.by,
+        value: call.value,
+        choices: [
+            { id: "yes", text: "yes, this once" },
+            { id: "call", text: "yes, and this exact call for the rest of the session" },
+            { id: "tool", text: "yes, and every {tool} call for the rest of the session" },
+            { id: "no", text: "no" }
+        ]
+    }
+    question.id = journal.append("ask", question)
+    role.call("ask", question)
+
+    # only a choice that says yes lets it go ahead
+    var choice: str = answer_wait(question.id as int, askers[1].by)
+    if choice == "tool" do
+        allowed_tools.push(tool)
+        ret nil
+    end
+    if choice == "call" do
+        allowed_calls.push(call_key(tool, call.value))
+        ret nil
+    end
+    if choice == "yes" do
+        ret nil
+    end
+    ret "the user did not allow this"
+end
+
+role.provide("gate.approve", call_gate)

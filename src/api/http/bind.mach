@@ -1,0 +1,261 @@
+# native functions of slab.http, which http.mevl documents
+
+use fetch.events;
+use mevl.vm;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.effect_add_text;
+use slab.api.call.effect_begin;
+use slab.api.call.effect_record;
+use slab.api.http.client.HTTP_STEP_END;
+use slab.api.http.client.HTTP_STEP_FAILED;
+use slab.api.http.client.HTTP_STEP_MORE;
+use slab.api.http.client.HttpHeader;
+use slab.api.http.client.HttpRequest;
+use slab.api.http.client.HttpStep;
+use slab.api.http.client.HttpStream;
+use slab.api.http.client.http_request_drop;
+use slab.api.http.client.http_stream_close;
+use slab.api.http.client.http_stream_next_event;
+use slab.api.http.client.http_stream_open;
+use slab.api.http.client.http_stream_read;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.Resource;
+use slab.core.ext.instance.resource_drop;
+use slab.core.ext.instance.resource_find;
+use slab.core.ext.instance.resource_hold;
+use slab.core.ext.value.value_from_text;
+use slab.core.grant.GRANT_NET;
+use slab.core.grant.url_copy_host;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("http.mevl")]
+pub val HTTP_API_DECLARATIONS: [_]u8;
+
+# the largest answer slab.http.send collects
+val HTTP_API_BODY_MAX: usize = 64 << 20;
+
+# copy a vm string
+# ---
+# v:   the string. anything else reads as empty
+# ret: the copy, released with text_drop
+fun http_api_copy_text(v: vm.Value) str {
+    val text: View = vm.as_str(v);
+    ret text_copy_n(text.data, text.len);
+}
+
+# release a stream an extension left open
+# ---
+# thing: the HttpStream
+fun http_api_drop_stream(thing: ptr) {
+    http_stream_close(thing);
+}
+
+# send the request a call describes and wait for the head of its answer
+# ---
+# call:  the native call
+# whole: the request's seconds limit the whole answer, and not how long the peer may be silent
+# ret:   the stream, released with http_stream_close, or nil when the call failed
+fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
+    val host: *ExtensionHost = vm.host(call);
+    val of:   vm.Value       = vm.arg_some(call, 0);
+    if (call.failed) { ret nil; }
+
+    var request: HttpRequest;
+    request.method  = http_api_copy_text(vm.at(call.vm, of, "method"));
+    request.url     = http_api_copy_text(vm.at(call.vm, of, "url"));
+    request.headers = vector_make[HttpHeader]();
+    request.body    = vector_make[u8]();
+    request.quiet   = (vm.as_num(vm.at(call.vm, of, "seconds")) * 1000.0)::i64;
+    request.whole   = 0;
+
+    if (whole) { request.whole = request.quiet; }
+
+    val body: View = vm.as_str(vm.at(call.vm, of, "body"));
+    bytes_append(?request.body, body.data, body.len);
+
+    val said:  vm.Value = vm.at(call.vm, of, "headers");
+    var place: u64      = 0;
+    var key:   vm.Value = vm.NIL;
+    var held:  vm.Value = vm.NIL;
+    for (vm.is_record(said) && vm.next(call.vm, said, ?place, ?key, ?held)) {
+        vector_push[HttpHeader](?request.headers, HttpHeader{name: http_api_copy_text(key), value: http_api_copy_text(held)});
+    }
+
+    if (!http_api_check_grant(call, ?request)) {
+        http_request_drop(?request);
+        ret nil;
+    }
+
+    var why: Bytes       = vector_make[u8]();
+    val x:   *HttpStream = http_stream_open(request, ?host.instance.mailbox.stop, ?why);
+    if (x == nil) {
+        call_fail(call, ?why);
+        ret nil;
+    }
+    vector_drop[u8](?why);
+    ret x;
+}
+
+# check a request's grant and journal it. the call fails when either does
+# ---
+# call:    the native call
+# request: the request
+# ret:     whether it may be sent
+fun http_api_check_grant(call: *vm.Call, request: *HttpRequest) bool {
+    val host: str = url_copy_host(request.url);
+    fin { text_drop(host); }
+    if (!call_is_granted(call, GRANT_NET, host)) { ret false; }
+
+    # keys travel in headers and in the query, so neither is journaled
+    var shown: usize = 0;
+    for (request.url[shown] != 0 && request.url[shown] != '?') { shown = shown + 1; }
+    val url: str = text_copy_n(request.url, shown);
+    fin { text_drop(url); }
+
+    var data: Bytes = effect_begin();
+    effect_add_text(?data, "method", request.method);
+    effect_add_text(?data, "url", url);
+    ret effect_record(call, "effect.send", ?data) != 0;
+}
+
+# slab.http.send
+# ---
+# call: the native call
+# ret:  { status, body }
+fun http_api_send(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val x:    *HttpStream    = http_api_begin(call, true);
+    if (x == nil) { ret vm.NIL; }
+    fin { http_stream_close(x); }
+
+    var out:   Bytes    = vector_make[u8]();
+    var why:   Bytes    = vector_make[u8]();
+    var piece: View;
+    var step:  HttpStep = http_stream_read(x, ?host.instance.mailbox.stop, ?piece, ?why);
+
+    for (step == HTTP_STEP_MORE) {
+        if (out.len + piece.len > HTTP_API_BODY_MAX) {
+            bytes_append_str(?why, "the answer is too large");
+            step = HTTP_STEP_FAILED;
+            brk;
+        }
+        bytes_append(?out, piece.data, piece.len);
+        step = http_stream_read(x, ?host.instance.mailbox.stop, ?piece, ?why);
+    }
+
+    fin { vector_drop[u8](?out); }
+    if (step == HTTP_STEP_FAILED) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
+    vm.put(call.vm, gave, "body", value_from_text(call.vm, out.data, out.len));
+    ret gave;
+}
+
+# slab.http.open. the stream is a resource of the message being handled
+# ---
+# call: the native call
+# ret:  { id, status }
+fun http_api_open(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val x:    *HttpStream    = http_api_begin(call, false);
+    if (x == nil) { ret vm.NIL; }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "id", vm.int(call.vm, resource_hold(host.instance, x, http_api_drop_stream)));
+    vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
+    ret gave;
+}
+
+# look up the stream a call names. the call fails when it is not open
+# ---
+# call: the native call
+# ret:  the resource with the HttpStream, or nil when the call failed
+fun http_api_find_stream(call: *vm.Call) *Resource {
+    val host: *ExtensionHost = vm.host(call);
+    val of:   vm.Value       = vm.arg_some(call, 0);
+    if (call.failed) { ret nil; }
+
+    val resource: *Resource = resource_find(host.instance, vm.as_int(vm.at(call.vm, of, "id")), http_api_drop_stream);
+    if (resource == nil) { vm.fail(call, "this stream is not open"); }
+    ret resource;
+}
+
+# slab.http.read
+# ---
+# call: the native call
+# ret:  the next piece of the answer, or nil at its end
+fun http_api_read(call: *vm.Call) vm.Value {
+    val host:     *ExtensionHost = vm.host(call);
+    val resource: *Resource      = http_api_find_stream(call);
+    if (resource == nil) { ret vm.NIL; }
+
+    var why:   Bytes    = vector_make[u8]();
+    var piece: View;
+    val step:  HttpStep = http_stream_read(resource.thing, ?host.instance.mailbox.stop, ?piece, ?why);
+
+    if (step == HTTP_STEP_FAILED) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    if (step == HTTP_STEP_END) { ret vm.NIL; }
+    ret value_from_text(call.vm, piece.data, piece.len);
+}
+
+# slab.http.next
+# ---
+# call: the native call
+# ret:  the next server sent event as { name, data }, or nil at the end
+fun http_api_next(call: *vm.Call) vm.Value {
+    val host:     *ExtensionHost = vm.host(call);
+    val resource: *Resource      = http_api_find_stream(call);
+    if (resource == nil) { ret vm.NIL; }
+
+    var why:   Bytes    = vector_make[u8]();
+    var event: events.Event;
+    val step:  HttpStep = http_stream_next_event(resource.thing, ?host.instance.mailbox.stop, ?event, ?why);
+
+    if (step == HTTP_STEP_FAILED) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    if (step == HTTP_STEP_END) { ret vm.NIL; }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "name", value_from_text(call.vm, event.name.data, event.name.len));
+    vm.put(call.vm, gave, "data", value_from_text(call.vm, event.data.data, event.data.len));
+    ret gave;
+}
+
+# slab.http.close
+# ---
+# call: the native call
+# ret:  nil
+fun http_api_close(call: *vm.Call) vm.Value {
+    val resource: *Resource = http_api_find_stream(call);
+    if (resource != nil) { resource_drop(resource); }
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun http_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.http.send", http_api_send);
+    vm.native(program, "slab.http.open", http_api_open);
+    vm.native(program, "slab.http.read", http_api_read);
+    vm.native(program, "slab.http.next", http_api_next);
+    vm.native(program, "slab.http.close", http_api_close);
+}

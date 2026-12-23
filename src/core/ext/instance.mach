@@ -1,0 +1,421 @@
+# a running extension
+#
+# each has its own vm and its own thread, so a slow, stuck or broken one only holds up those
+# who wait for it. it reaches the outside only through the modules it is given, and handles
+# one message of its mailbox at a time.
+
+use mevl.compile;
+use mevl.vm;
+use slab.core.ext.bundle.BUNDLE_MAIN;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.BundleFile;
+use slab.core.ext.bundle.bundle_find;
+use slab.core.ext.manifest.Manifest;
+use slab.core.ext.value.value_read;
+use slab.core.ext.value.value_write;
+use slab.core.role.mailbox.Mailbox;
+use slab.core.role.mailbox.Message;
+use slab.core.role.mailbox.mailbox_close;
+use slab.core.role.mailbox.mailbox_finish;
+use slab.core.role.mailbox.mailbox_make;
+use slab.core.role.mailbox.mailbox_stop;
+use slab.core.role.mailbox.mailbox_take;
+use slab.core.role.mailbox.request_answer;
+use slab.core.role.mailbox.request_refuse;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.sync.thread;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# a module extensions can import as slab.<name>
+# ---
+# name: its name
+# text: its declarations in mevl
+# len:  their byte length
+# bind: registers the native functions behind them with a vm
+pub rec Module {
+    name: str;
+    text: *u8;
+    len:  usize;
+    bind: fun(*vm.Vm);
+}
+
+# the journal entries an extension wants to be told of
+# ---
+# kind: their kind, or one above it
+# hook: the index of the function to call
+pub rec Subscription {
+    kind: str;
+    hook: usize;
+}
+
+# called when a message nobody waits on fails, with the reason
+pub def FaultListener: fun(*Instance);
+
+# something a module opened for the message being handled, such as a connection
+# ---
+# thing: the resource, or nil once it was released
+# drop:  releases it
+pub rec Resource {
+    thing: ptr;
+    drop:  fun(ptr);
+}
+
+# a running extension
+# ---
+# about:         its manifest, with the settings and grants that apply here
+# dir:           the folder it came from, or nil for a carried extension
+# program:       its vm
+# loaded:        its program is in the vm
+# hooks:         the functions it registered, each held in the vm
+# subscriptions: the journal entries it wants to be told of
+# mailbox:       the messages waiting for it
+# resources:     what was opened for the message being handled
+# waiting:       the extension it waits for, guarded by the role table's lock
+# worker:        its thread
+# started:       its thread is running
+# fault:         called when a message nobody waits on fails
+# host:          what native functions get from vm.host
+pub rec Instance {
+    about:         Manifest;
+    dir:           str;
+    program:       vm.Vm;
+    loaded:        bool;
+    hooks:         Vector[vm.Value];
+    subscriptions: Vector[Subscription];
+    mailbox:       Mailbox;
+    resources:     Vector[Resource];
+    waiting:       *Instance;
+    worker:        thread.Thread;
+    started:       bool;
+    fault:         FaultListener;
+    host:          ptr;
+}
+
+# how long a program's top level may run
+val INSTANCE_LOAD_SECONDS: f64 = 5.0;
+
+# the stack of an extension's thread. a TLS handshake keeps large buffers on it
+val INSTANCE_STACK_SIZE: usize = 8 << 20;
+
+# where the compiler looks up what a program imports
+# ---
+# files:   the extension's own files
+# modules: the modules slab gives it
+# count:   how many modules there are
+rec ModuleLibrary {
+    files:   *Bundle;
+    modules: *Module;
+    count:   usize;
+}
+
+# whether a name is a word from an offset on
+# ---
+# name: the name
+# from: the offset
+# word: the word
+# ret:  whether the rest of the name is the word
+fun library_name_matches(name: View, from: usize, word: str) bool {
+    val n: usize = str_len(word);
+    if (name.len - from != n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (name.data[from + i] != word[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# find the source of an import. slab.<name> is always a module of slab, which no file of the
+# extension can shadow, and a.b is the extension's a/b.mevl
+# ---
+# ctx:  the ModuleLibrary
+# name: the import as it is written
+# out:  receives the source
+# ret:  whether there is one
+fun library_find(ctx: ptr, name: View, out: *View) u1 {
+    val library: *ModuleLibrary = ctx;
+    val head:    str            = "slab.";
+
+    # a name that starts with slab. is a module
+    var i: usize = 0;
+    for (i < 5 && i < name.len && name.data[i] == head[i]) { i = i + 1; }
+
+    if (i == 5) {
+        var k: usize = 0;
+        for (k < library.count) {
+            if (library_name_matches(name, 5, library.modules[k].name)) {
+                @out = View{data: library.modules[k].text, len: library.modules[k].len};
+                ret true;
+            }
+            k = k + 1;
+        }
+        ret false;
+    }
+
+    var rel: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?rel); }
+
+    # any other name is a file of the extension
+    i = 0;
+    for (i < name.len) {
+        if (name.data[i] == '.') { bytes_append_byte(?rel, '/'); }
+        or                       { bytes_append_byte(?rel, name.data[i]); }
+        i = i + 1;
+    }
+    bytes_append_str(?rel, ".mevl");
+
+    val file: *BundleFile = bundle_find(library.files, bytes_str(?rel));
+    if (file == nil) { ret false; }
+    @out = View{data: file.text, len: file.len};
+    ret true;
+}
+
+# make an instance whose program is not loaded yet
+# ---
+# about: its manifest, owned by the instance from here
+# dir:   the folder it came from, copied, or nil
+# fault: called when a message nobody waits on fails
+# ret:   the instance, released with instance_drop
+pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance {
+    val instance: *Instance = object_make[Instance]();
+    instance.about = about;
+    if (dir != nil) { instance.dir = text_copy(dir); }
+    instance.hooks         = vector_make[vm.Value]();
+    instance.subscriptions = vector_make[Subscription]();
+    instance.mailbox       = mailbox_make();
+    instance.resources     = vector_make[Resource]();
+    instance.fault         = fault;
+    ret instance;
+}
+
+# compile an extension's program and run its top level, where it registers its functions
+# ---
+# x:       the instance, its seat set
+# files:   the extension's files
+# modules: the modules it can import
+# count:   how many modules there are
+# out:     called with what the program prints and the instance's host
+# why:     receives why it did not load
+# ret:     whether it compiled and ran
+pub fun instance_load(x: *Instance, files: *Bundle, modules: *Module, count: usize, out: vm.Output, why: *Bytes) bool {
+    val main: *BundleFile   = bundle_find(files, BUNDLE_MAIN);
+    var lib:  ModuleLibrary = ModuleLibrary{files: files, modules: modules, count: count};
+    var made: compile.Result;
+    fin { compile.dnit(?made); }
+    if (!compile.text(?made, memory_allocator, compile.Options{level: compile.FULL, find: library_find, ctx: ?lib}, "main", View{data: main.text, len: main.len})) {
+        bytes_append(why, made.problems.data, made.problems.len);
+        ret false;
+    }
+
+    vm.init(?x.program, memory_allocator, vm.Options{threads: 1, ctx: x.host, out: out, err: out, limit: INSTANCE_LOAD_SECONDS});
+    x.loaded = true;
+
+    # these would bypass the grants and the journal
+    vm.forbid(?x.program, "std.file");
+    vm.forbid(?x.program, "std.console.read");
+    vm.forbid(?x.program, "std.time.sleep");
+
+    var i: usize = 0;
+    for (i < count) {
+        modules[i].bind(?x.program);
+        i = i + 1;
+    }
+
+    # the limit is for the top level only. a message may take as long as it needs
+    if (!vm.load(?x.program, made.image)) {
+        val said: View = vm.failure(?x.program);
+        bytes_append(why, said.data, said.len);
+        ret false;
+    }
+    vm.limit(?x.program, 0.0);
+    ret true;
+}
+
+# keep a function the program registered
+# ---
+# instance: the instance
+# f:        the function
+# ret:      its index, which messages refer to it by
+pub fun instance_add_hook(instance: *Instance, f: vm.Value) usize {
+    vm.hold(?instance.program, f);
+    vector_push[vm.Value](?instance.hooks, f);
+    ret instance.hooks.len - 1;
+}
+
+# start an extension's thread
+# ---
+# instance: the instance, loaded
+# ret:      whether the host gave a thread
+pub fun instance_start(instance: *Instance) bool {
+    var c: thread.Config;
+    thread.config_default(?c);
+    c.stack_reserve = INSTANCE_STACK_SIZE;
+    c.name          = "extension";
+
+    val began: thread.Operation = thread.spawn_with_config(instance_run, instance::*u8, ?c, ?instance.worker);
+    if (sel began.err) { ret false; }
+    instance.started = true;
+    ret true;
+}
+
+# an extension's thread: handle messages until the mailbox is closed
+# ---
+# arg: the instance
+fun instance_run(arg: *u8) {
+    val instance: *Instance = arg::*Instance;
+    var message:  Message;
+    for (mailbox_take(?instance.mailbox, ?message)) {
+        instance_handle(instance, ?message);
+        instance_drop_resources(instance);
+        mailbox_finish(?instance.mailbox);
+        text_drop(message.data);
+    }
+}
+
+# keep a resource for the message being handled. it is released with the message at the latest,
+# so a program that forgets one leaks nothing
+# ---
+# instance: the extension instance
+# thing:    the resource
+# drop_:    releases it
+# ret:      its number, from 1
+pub fun resource_hold(instance: *Instance, thing: ptr, drop_: fun(ptr)) i64 {
+    vector_push[Resource](?instance.resources, Resource{thing: thing, drop: drop_});
+    ret instance.resources.len::i64;
+}
+
+# look up a resource the program names by its number
+# ---
+# instance: the extension instance
+# n:        the number
+# drop_:    the release function it was held with, which tells one kind of resource from another
+# ret:      the resource, or nil when it is released or of another kind
+pub fun resource_find(instance: *Instance, n: i64, drop_: fun(ptr)) *Resource {
+    if (n < 1 || n > instance.resources.len::i64) { ret nil; }
+    val resource: *Resource = ?instance.resources.data[(n - 1)::usize];
+    if (resource.thing == nil || resource.drop != drop_) { ret nil; }
+    ret resource;
+}
+
+# release a resource before its message ends
+# ---
+# resource: the resource
+pub fun resource_drop(resource: *Resource) {
+    val thing: ptr = resource.thing;
+    resource.thing = nil;
+    resource.drop(thing);
+}
+
+# release every resource of the message that was handled
+# ---
+# instance: the extension instance
+fun instance_drop_resources(instance: *Instance) {
+    var i: usize = 0;
+    for (i < instance.resources.len) {
+        if (instance.resources.data[i].thing != nil) { resource_drop(?instance.resources.data[i]); }
+        i = i + 1;
+    }
+    instance.resources.len = 0;
+}
+
+# the reason the last call into an extension's program failed
+# ---
+# instance: the extension instance
+# ret:      the message it failed with, or the vm's own when it was cut off
+pub fun instance_failure_reason(instance: *Instance) View {
+    val p:      *vm.Vm   = ?instance.program;
+    val thrown: vm.Value = vm.thrown(p);
+    if (vm.is_nil(thrown)) { ret vm.failure(p); }
+    ret vm.as_str(vm.at(p, thrown, "message"));
+}
+
+# run the function a message is for, and answer whoever waits
+# ---
+# instance: the extension instance
+# message:  the message
+fun instance_handle(instance: *Instance, message: *Message) {
+    val p:    *vm.Vm   = ?instance.program;
+    val arg:  vm.Value = value_read(p, message.data, str_len(message.data));
+    var gave: vm.Value = vm.NIL;
+
+    # nobody waits, so a failure goes to the fault listener
+    if (message.request == nil) {
+        if (!vm.call(p, instance.hooks.data[message.hook], nil, arg)) { instance.fault(instance); }
+        ret;
+    }
+
+    # the caller is told the reason without the stack trace
+    if (!vm.call(p, instance.hooks.data[message.hook], ?gave, arg)) {
+        val said: View = instance_failure_reason(instance);
+        message.request.reply.len = 0;
+        bytes_append(?message.request.reply, said.data, said.len);
+        request_answer(message.request, false);
+        ret;
+    }
+
+    val why: str = value_write(p, gave, ?message.request.reply);
+    if (why != nil) {
+        request_refuse(message.request, why);
+        ret;
+    }
+    request_answer(message.request, true);
+}
+
+# tell an extension to end what it is doing. the first time whatever it waits for fails, so it
+# can still clean up. the second time its program is interrupted
+# ---
+# instance: the extension instance
+pub fun instance_stop(instance: *Instance) {
+    if (mailbox_stop(?instance.mailbox)) { vm.interrupt(?instance.program); }
+}
+
+# let an extension handle the messages it has, then end its thread
+# ---
+# instance: the extension instance
+pub fun instance_finish(instance: *Instance) {
+    mailbox_close(?instance.mailbox);
+    if (!instance.started) { ret; }
+    val joined: thread.Operation = thread.join(?instance.worker);
+    instance.started = false;
+}
+
+# release an instance whose thread has ended
+# ---
+# instance: the extension instance
+pub fun instance_drop(instance: *Instance) {
+    instance_drop_resources(instance);
+    vector_drop[Resource](?instance.resources);
+
+    if (instance.loaded) { vm.dnit(?instance.program); }
+    var i: usize = 0;
+    for (i < instance.subscriptions.len) {
+        text_drop(instance.subscriptions.data[i].kind);
+        i = i + 1;
+    }
+
+    vector_drop[Subscription](?instance.subscriptions);
+    vector_drop[vm.Value](?instance.hooks);
+    vector_drop[Message](?instance.mailbox.queue);
+
+    text_drop(instance.dir);
+    object_drop[Instance](instance);
+}

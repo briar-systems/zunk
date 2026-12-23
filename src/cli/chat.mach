@@ -1,0 +1,63 @@
+# slab without a command: a conversation on the terminal, drawn by the extension that opens it
+
+use slab.api.terminal.screen.screen_is_open;
+use slab.api.terminal.screen.screen_run;
+use slab.cli.options.CliOptions;
+use slab.core.core.Core;
+use slab.core.core.core_close;
+use slab.project.assembly.assembly_open;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.print;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.true;
+use std.types.string.str;
+
+# whether slab was not asked to end yet, for screen_run
+# ---
+# ctx: the core
+# ret: whether it goes on
+fun chat_is_running(ctx: ptr) bool {
+    val core: *Core = ctx;
+    mutex.lock(?core.lock);
+    val on: bool = !core.over;
+    mutex.unlock(?core.lock);
+    ret on;
+}
+
+# run a conversation until it ends
+# ---
+# options: the parsed command line
+# ret:     the exit status
+pub fun chat_main(options: *CliOptions) i64 {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    var core: Core;
+    options.slab.screen = true;
+    if (!assembly_open(?core, ?options.slab, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 2;
+    }
+
+    # an extension took the terminal while it loaded, or none will
+    var said: str = "no extension draws on the terminal";
+    if (screen_is_open()) { said = screen_run(chat_is_running, ?core); }
+
+    # the farewell belongs to the core, so it is taken before the core goes
+    val farewell: str = core.farewell;
+    core.farewell = nil;
+    core_close(?core);
+    fin { text_drop(farewell); }
+
+    if (said != nil) {
+        print.eprintlnf("slab: {}", said);
+        ret 2;
+    }
+    if (farewell != nil) { print.println(farewell); }
+    ret 0;
+}

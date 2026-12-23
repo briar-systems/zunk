@@ -1,0 +1,223 @@
+# putting a slab together: a workspace, its config, and a core with every extension in it
+
+use slab.core.core.Core;
+use slab.core.core.core_add_extension;
+use slab.core.core.core_close;
+use slab.core.core.core_open;
+use slab.core.core.core_start;
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.bundle.bundle_open;
+use slab.core.ext.instance.Module;
+use slab.core.role.role.RoleChoice;
+use slab.project.builtin.BUILTIN_COUNT;
+use slab.project.builtin.BUILTIN_NAMES;
+use slab.project.builtin.builtin_exists;
+use slab.project.builtin.builtin_open;
+use slab.project.config.Config;
+use slab.project.config.ExtensionConfig;
+use slab.project.config.config_drop;
+use slab.project.config.config_find_extension;
+use slab.project.config.config_home_path;
+use slab.project.config.config_make;
+use slab.project.config.config_read;
+use slab.project.config.config_set;
+use slab.project.workspace.WORKSPACE_CONFIG_NAME;
+use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_drop;
+use slab.project.workspace.workspace_find;
+use slab.project.workspace.workspace_make_session_id;
+use slab.project.workspace.workspace_newest_session_id;
+use slab.project.workspace.workspace_prepare;
+use slab.project.workspace.workspace_session_path;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# how to put a slab together
+# ---
+# dir:      the folder it is started in, absolute
+# settings: settings from the command line, each as ext.key=value
+# resume:   continue the newest session
+# screen:   there is a terminal to draw on
+# modules:  the modules extensions can import
+# count:    how many modules there are
+pub rec AssemblyOptions {
+    dir:      str;
+    settings: Vector[str];
+    resume:   bool;
+    screen:   bool;
+    modules:  *Module;
+    count:    usize;
+}
+
+# read the person's config, then the project's, then the command line's settings
+# ---
+# config:    receives the config, released with config_drop whatever is returned
+# workspace: the workspace
+# options:   the assembly options
+# held:      the project's slab.toml has to be approved
+# why:       receives what is wrong
+# ret:       whether all of it is valid
+pub fun assembly_read_config(config: *Config, workspace: *Workspace, options: *AssemblyOptions, held: bool, why: *Bytes) bool {
+    @config = config_make();
+
+    val home: str = config_home_path();
+    if (home != nil) {
+        val ok: bool = config_read(config, home, false, why);
+        text_drop(home);
+        if (!ok) { ret false; }
+    }
+
+    val file: str  = path_resolve(workspace.root, WORKSPACE_CONFIG_NAME);
+    val ok:   bool = config_read(config, file, held, why);
+    text_drop(file);
+    if (!ok) { ret false; }
+
+    var i: usize = 0;
+    for (i < options.settings.len) {
+        if (!config_set(config, options.settings.data[i], why)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# read an extension's files, carried or from its folder
+# ---
+# extension: what the config says about it
+# out:       receives the bundle, released with bundle_drop
+# held:      one from a folder has to be approved
+# why:       receives why there are none
+# ret:       whether there is one that may run
+pub fun assembly_open_bundle(extension: *ExtensionConfig, out: *Bundle, held: bool, why: *Bytes) bool {
+    if (extension.dir == nil) {
+        if (!builtin_exists(extension.name)) {
+            bytes_append_str(why, "slab carries no extension of this name, and no folder is given for it");
+            ret false;
+        }
+        @out = builtin_open(extension.name);
+        ret true;
+    }
+
+    if (!bundle_open(extension.dir, out, why)) { ret false; }
+    if (!held)                                 { ret true; }
+
+    var h: Bytes = vector_make[u8]();
+    bundle_hash(out, ?h);
+    val ok: bool = approval_exists(bytes_str(?h));
+    vector_drop[u8](?h);
+
+    if (ok) { ret true; }
+    bytes_append_str(why, "it is new or has changed. see what it asks for and approve it with: slab approve");
+    bundle_drop(out);
+    ret false;
+}
+
+# add an extension to a core, unless the config leaves it out
+# ---
+# core:      the core
+# extension: what the config says about it
+# why:       receives the reason on failure, appended
+# ret:       whether it was added or left out
+fun assembly_add_extension(core: *Core, extension: *ExtensionConfig, why: *Bytes) bool {
+    if (extension.off) { ret true; }
+    var said:  Bytes = vector_make[u8]();
+    var files: Bundle;
+    fin { vector_drop[u8](?said); }
+
+    var ok: bool = assembly_open_bundle(extension, ?files, true, ?said);
+    if (ok) {
+        ok = core_add_extension(core, ?files, ?extension.settings, ?said);
+        bundle_drop(?files);
+    }
+
+    if (ok) { ret true; }
+    bytes_append_str(why, "the extension ");
+    bytes_append_str(why, extension.name);
+    bytes_append_str(why, " cannot run: ");
+    bytes_append(why, said.data, said.len);
+    ret false;
+}
+
+# put a slab together and start it
+# ---
+# core:    receives the core, released with core_close
+# options: the assembly options
+# why:     receives why it could not be
+# ret:     whether it runs
+pub fun assembly_open(core: *Core, options: *AssemblyOptions, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(options.dir);
+    fin { workspace_drop(?workspace); }
+
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!assembly_read_config(?config, ?workspace, options, true, why)) { ret false; }
+
+    if (!workspace_prepare(?workspace)) {
+        bytes_append_str(why, "slab cannot keep its sessions in ");
+        bytes_append_str(why, workspace.root);
+        ret false;
+    }
+
+    var id: str = nil;
+    if (options.resume) { id = workspace_newest_session_id(?workspace); }
+    if (id == nil)      { id = workspace_make_session_id(?workspace); }
+    val file: str = workspace_session_path(?workspace, id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+
+    if (!core_open(core, workspace.root, id, file, workspace.blobs, options.modules, options.count)) {
+        bytes_append_str(why, "the session cannot be read: ");
+        bytes_append_str(why, file);
+        ret false;
+    }
+
+    core.screen = options.screen;
+    var i: usize = 0;
+    for (i < config.choices.len) {
+        val one: RoleChoice = config.choices.data[i];
+        vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name)});
+        i = i + 1;
+    }
+
+    # carried extensions load first, so any other can take a role from them
+    i = 0;
+    for (i < BUILTIN_COUNT) {
+        if (!assembly_add_extension(core, config_find_extension(?config, BUILTIN_NAMES[i]), why)) {
+            core_close(core);
+            ret false;
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < config.all.len) {
+        if (!builtin_exists(config.all.data[i].name) && !assembly_add_extension(core, ?config.all.data[i], why)) {
+            core_close(core);
+            ret false;
+        }
+        i = i + 1;
+    }
+
+    if (core_start(core)) { ret true; }
+    bytes_append_str(why, "this host gave no threads");
+    core_close(core);
+    ret false;
+}

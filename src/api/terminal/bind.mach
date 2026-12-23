@@ -1,0 +1,235 @@
+# native functions of slab.terminal, which terminal.mevl documents
+
+use loom.core.buffer;
+use loom.core.cell;
+use columns: loom.core.width;
+use mevl.vm;
+use slab.api.call.call_is_granted;
+use slab.api.terminal.screen.color_find;
+use slab.api.terminal.screen.screen_begin_frame;
+use slab.api.terminal.screen.screen_end_frame;
+use slab.api.terminal.screen.screen_open;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.instance.instance_add_hook;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.core.grant.GRANT_TERMINAL;
+use slab.core.role.mailbox.mailbox_post;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.text.utf8;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("terminal.mevl")]
+pub val TERMINAL_API_DECLARATIONS: [_]u8;
+
+# the function that receives terminal events
+# ---
+# instance: the extension it belongs to
+# hook:     the function's index in that extension
+rec TerminalListener {
+    instance: *Instance;
+    hook:     usize;
+}
+
+# who has the terminal, once slab.terminal.open succeeded
+var terminal_api_listener: TerminalListener;
+
+# post a terminal event to the extension that has the terminal
+# ---
+# ctx:  not used
+# data: the event as json text
+fun terminal_api_on_event(ctx: ptr, data: str) {
+    mailbox_post(?terminal_api_listener.instance.mailbox, terminal_api_listener.hook, data, nil);
+}
+
+# slab.terminal.open
+# ---
+# call: the native call
+# ret:  nil. the call fails when another extension has the terminal
+fun terminal_api_open(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val f:    vm.Value       = vm.arg_some(call, 0);
+    if (call.failed || !call_is_granted(call, GRANT_TERMINAL, "the screen")) { ret vm.NIL; }
+
+    terminal_api_listener = TerminalListener{instance: host.instance, hook: instance_add_hook(host.instance, f)};
+    if (!screen_open(terminal_api_on_event, nil, vm.as_bool(vm.arg(call, 1)))) { ret vm.fail(call, "another extension has the terminal"); }
+    ret vm.NIL;
+}
+
+# read one flag of a styled part
+# ---
+# call: the native call
+# part: the part, a record
+# name: the flag's name
+# attr: the attribute it stands for
+# ret:  the attribute, or 0 when the flag is not set
+fun terminal_api_style_flag(call: *vm.Call, part: vm.Value, name: str, attr: u8) u8 {
+    if (vm.as_bool(vm.at(call.vm, part, name))) { ret attr; }
+    ret 0;
+}
+
+# draw one part of a row
+# ---
+# call: the native call
+# b:    the frame
+# x:    the column it starts in
+# y:    the row
+# part: a string, or a record with text and its style
+# ret:  the column after it
+fun terminal_api_draw_part(call: *vm.Call, b: *buffer.Buffer, x: i32, y: i32, part: vm.Value) i32 {
+    if (vm.is_str(part)) {
+        val plain: View = vm.as_str(part);
+        ret buffer.text_to(b, x, y, plain.data, plain.len, cell.Style{}, b.w);
+    }
+    if (!vm.is_record(part)) { ret x; }
+
+    val text: View = vm.as_str(vm.at(call.vm, part, "text"));
+    val fg:   View = vm.as_str(vm.at(call.vm, part, "fg"));
+    val bg:   View = vm.as_str(vm.at(call.vm, part, "bg"));
+
+    val attrs: u8 = terminal_api_style_flag(call, part, "bold", cell.BOLD) | terminal_api_style_flag(call, part, "dim", cell.DIM) | terminal_api_style_flag(call, part, "italic", cell.ITALIC)
+        | terminal_api_style_flag(call, part, "underline", cell.UNDERLINE) | terminal_api_style_flag(call, part, "reverse", cell.REVERSE);
+
+    val style: cell.Style = cell.style(color_find(fg.data, fg.len), color_find(bg.data, bg.len), attrs);
+    ret buffer.text_to(b, x, y, text.data, text.len, style, b.w);
+}
+
+# slab.terminal.draw
+# ---
+# call: the native call
+# ret:  nil
+fun terminal_api_draw(call: *vm.Call) vm.Value {
+    val rows: vm.Value = vm.arg_some(call, 0);
+    val x:    i64      = vm.arg_int(call, 1);
+    val y:    i64      = vm.arg_int(call, 2);
+    if (call.failed || !call_is_granted(call, GRANT_TERMINAL, "the screen")) { ret vm.NIL; }
+
+    val b: *buffer.Buffer = screen_begin_frame();
+    if (b == nil) { ret vm.NIL; }
+
+    # a row is one part or an array of parts
+    var i: u64 = 0;
+    for (i < vm.len(rows) && i < b.h::u64) {
+        val row: vm.Value = vm.item(call.vm, rows, i);
+        if (vm.is_array(row)) {
+            var at: i32 = 0;
+            var k:  u64 = 0;
+            for (k < vm.len(row)) {
+                at = terminal_api_draw_part(call, b, at, i::i32, vm.item(call.vm, row, k));
+                k  = k + 1;
+            }
+        }
+        or { terminal_api_draw_part(call, b, 0, i::i32, row); }
+        i = i + 1;
+    }
+
+    screen_end_frame(x, y);
+    ret vm.NIL;
+}
+
+# slab.terminal.width
+# ---
+# call: the native call
+# ret:  how many columns the text takes
+fun terminal_api_width(call: *vm.Call) vm.Value {
+    val text: View = vm.arg_text(call, 0);
+    ret vm.int(call.vm, columns.text(text.data, text.len)::i64);
+}
+
+# add part of a text to an array of lines, without the spaces it was broken at
+# ---
+# call: the native call
+# all:  the array
+# text: the text
+# from: where the line starts
+# to:   where it ends
+fun terminal_api_push_line(call: *vm.Call, all: vm.Value, text: *Bytes, from: usize, to: usize) {
+    var end: usize = to;
+    for (end > from && text.data[end - 1] == ' ') { end = end - 1; }
+    # a line that is only spaces is kept as an empty one
+    if (from == end) {
+        vm.push(call.vm, all, value_from_str(call.vm, ""));
+        ret;
+    }
+    vm.push(call.vm, all, value_from_text(call.vm, ?text.data[from], end - from));
+}
+
+# slab.terminal.wrap
+# ---
+# call: the native call
+# ret:  an array of lines, each no wider than asked
+fun terminal_api_wrap(call: *vm.Call) vm.Value {
+    val said: View = vm.arg_text(call, 0);
+    val wide: i64  = vm.arg_int(call, 1);
+    if (call.failed) { ret vm.NIL; }
+
+    # tabs become spaces, since a tab has no width of its own
+    val all:  vm.Value = vm.array(call.vm);
+    var text: Bytes    = vector_make[u8]();
+    fin { vector_drop[u8](?text); }
+    var i: usize = 0;
+    for (i < said.len) {
+        if (said.data[i] == '\t') { bytes_append_str(?text, "    "); }
+        or (said.data[i] != '\r') { bytes_append_byte(?text, said.data[i]); }
+        i = i + 1;
+    }
+
+    var from:  usize = 0;
+    var at:    usize = 0;
+    var used:  i64   = 0;
+    var space: usize = 0;
+    for (at < text.len) {
+        if (text.data[at] == '\n') {
+            terminal_api_push_line(call, all, ?text, from, at);
+            at    = at + 1;
+            from  = at;
+            space = at;
+            used  = 0;
+            cnt;
+        }
+
+        var cp:   u32   = 0;
+        var took: usize = utf8.decode(?text.data[at], text.len - at, ?cp);
+        if (took == 0) { took = 1; }
+
+        val w: i64 = columns.of(cp)::i64;
+        if (used + w > wide && at > from) {
+            # break after the last space, or here when the line is one long word
+            var cut: usize = at;
+            if (space > from && text.data[at] != ' ') { cut = space; }
+            terminal_api_push_line(call, all, ?text, from, cut);
+            for (cut < text.len && text.data[cut] == ' ') { cut = cut + 1; }
+
+            from  = cut;
+            space = cut;
+            at    = cut;
+            used  = 0;
+            cnt;
+        }
+
+        used = used + w;
+        if (text.data[at] == ' ') { space = at + 1; }
+        at = at + took;
+    }
+
+    terminal_api_push_line(call, all, ?text, from, text.len);
+    ret all;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun terminal_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.terminal.open", terminal_api_open);
+    vm.native(program, "slab.terminal.draw", terminal_api_draw);
+    vm.native(program, "slab.terminal.width", terminal_api_width);
+    vm.native(program, "slab.terminal.wrap", terminal_api_wrap);
+}
