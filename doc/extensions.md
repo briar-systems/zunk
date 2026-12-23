@@ -148,6 +148,7 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `context` | nothing | `{ system, messages, tools }` |
 | `model` | what `context` returns | `{ text, calls, usage, model }`, each call `{ id, name, input }` |
 | `model.name` | nothing | the name of the model that would be asked now |
+| `context.model` | nothing | nothing. which model is asked is a `model` entry |
 | `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
 | `gate.*` | `{ role, by, value }` | nil to allow it, or the reason not to |
@@ -172,6 +173,8 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `message.part` | `{ text }`, told and not stored |
 | `process.part` | `{ text }`, the newest output of a running program, told and not stored |
 | `ask`, `answer` | a question and its answer |
+| `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
+| `model` | `{ name, why }`, the model that is asked, or why that is not known, told and not stored |
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files }` |
 | `note` | `{ text }`, for the person |

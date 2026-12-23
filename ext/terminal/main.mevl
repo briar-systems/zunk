@@ -12,6 +12,7 @@ use menu.layer
 use menu.menu
 use menu.modal
 use page.panel
+use page.settings
 use slab.journal
 use slab.role
 use slab.session
@@ -30,11 +31,17 @@ var draft_lines: int = 0
 var beside_from: int = 0
 var bar_is_shown: bool = true
 
+# how much of its first message stands in for the name of a session
+var NAME_START_COLUMNS: int = 40
+
 # how many queued messages are shown at once
 var QUEUED_SHOWN: int = 3
 
 # how many commands are offered at once
 var COMMANDS_OFFERED: int = 6
+
+# whether the first event has come
+var is_begun: bool = false
 
 # the terminal's size
 var screen_width: int = 0
@@ -60,9 +67,21 @@ var kept: any = nil
 # messages to send once the turn has ended
 var messages_queued: []str = []
 
-# the model that answered last, and how many tokens it was shown
+# the model that is asked, and why it is not known, "" when it is or nobody said yet
 var model_name: str = ""
+var model_problem: str = ""
+
+# how many tokens the model was shown last
 var model_tokens: num = nil
+
+# the name a person gave the session, and the start of its first message
+var session_name: str = ""
+var session_start: str = ""
+
+# the free rows of the message box as last drawn, with the name and the model, "" while the box
+# has none
+var draft_above: any = ""
+var draft_below: any = ""
 
 # the least and the most columns the panel takes beside the conversation
 var SIDE_LEAST: int = 44
@@ -161,6 +180,66 @@ fun turn_finish(is_done: bool) do
     editor.draft.set(message)
 end
 
+# name the session, or ask for the name
+# ---
+# said: the name, or "" to ask for it
+fun name_change(said: str) do
+    var item: any = {
+        kind: "text", id: "name", label: "session name", value: session_name, is_loose: true,
+        about: "what this session is called. empty, it is the start of its first message",
+        apply: fun(wanted: any) do
+            journal.append("name", { text: text.trim(text.replace(wanted, "\n", " ")) })
+        end
+    }
+    if said != "" do
+        item.apply(said)
+        ret
+    end
+    layer.layer_open(item)
+end
+
+# find the setting that says which model is asked
+# ---
+# ret: its item, or nil when the extension that answers for the model has none
+fun model_setting() any do
+    for provided in role.list("model") do
+        if provided.name == "model" do
+            for item in settings.setting_items(provided.by) do
+                if item.id == provided.by + ".model" do
+                    item.label = "model"
+                    item.is_loose = true
+                    ret item
+                end
+            end
+        end
+    end
+    ret nil
+end
+
+# ask another model from now on, or ask for one
+# ---
+# said: the model, or "" to choose one
+fun model_change(said: str) do
+    var item: any = model_setting()
+    if item == nil do
+        transcript.block_add("warn", "the extension that answers for the model has no setting for it")
+        ret
+    end
+    if said == "" do
+        layer.layer_open(item)
+        ret
+    end
+    item.apply(said)
+end
+
+# have whoever builds the context tell which model is asked. finding that out can take a while,
+# so it comes as an entry
+fun model_ask() do
+    if role.list("context.model").len > 0 do
+        role.send("context.model", {})
+    end
+end
+
 # run a command
 # ---
 # line: the command without its /
@@ -182,6 +261,15 @@ fun command_run(line: str) bool do
     end
 
     var full: str = found[1].name
+    var rest: str = text.trim(line[(name.len + 1)..])
+    if full == "rename" do
+        name_change(rest)
+        ret true
+    end
+    if full == "model" do
+        model_change(rest)
+        ret true
+    end
     if full == "help" or full == "settings" do
         panel.panel_open(full)
         ret true
@@ -194,7 +282,7 @@ fun command_run(line: str) bool do
         transcript.block_add("warn", "/{full} has to wait for the turn to end. {key.key_show(key.keys.stop)} stops it")
         ret false
     end
-    role.send("command." + full, { text: text.trim(line[(name.len + 1)..]) })
+    role.send("command." + full, { text: rest })
     ret true
 end
 
@@ -415,6 +503,12 @@ end
 fun click_take_under(x: int, y: int, clicks: int) do
     if y == view_height_under() do
         panel.panel_open(panel.page_name)
+        ret
+    end
+    if y == view_draft - 1 and look.row_click(draft_above, x) do
+        ret
+    end
+    if y == view_height_under() - 1 and look.row_click(draft_below, x) do
         ret
     end
     if view_draft >= 0 and y >= view_draft - 1 do
@@ -745,7 +839,11 @@ fun event_take(event: any) do
         screen_width = event.width as int
         screen_height = event.height as int
         # nothing can be called before the first event
-        screen_restore()
+        if not is_begun do
+            is_begun = true
+            screen_restore()
+            model_ask()
+        end
     end
     or event.kind == "key" do
         key_take(event)
@@ -785,19 +883,39 @@ fun setting_take(extension: str) do
         screen_load()
         transcript.block_refresh()
     end
+    or do
+        # any other can change which model that is
+        model_ask()
+    end
     if panel.is_open do
         panel.page_load()
     end
 end
 
-# note which model answered, for the status
+# note what the session is called and which model is asked
 # ---
 # entry: a journal entry
-fun model_take(entry: any) do
+fun session_take(entry: any) do
+    if entry.kind == "name" do
+        session_name = entry.data.text
+        ret
+    end
+    if entry.kind == "model" do
+        model_name = entry.data.name
+        model_problem = entry.data.why or ""
+        ret
+    end
+    if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil and session_start == "" do
+        session_start = text.split(text.trim(entry.data.text), "\n")[1]
+        ret
+    end
     if entry.kind != "message" or entry.data.role != "assistant" do
         ret
     end
-    model_name = entry.data.model or model_name
+    if entry.data.model != nil do
+        model_name = entry.data.model
+        model_problem = ""
+    end
     if entry.data.usage != nil do
         model_tokens = entry.data.usage.input
     end
@@ -808,7 +926,7 @@ end
 # entry: the entry
 fun entry_take(entry: any) do
     transcript.entry_take(entry)
-    model_take(entry)
+    session_take(entry)
     if entry.kind == "turn.end" do
         turn_finish(entry.data.ended == "done")
     end
@@ -923,6 +1041,11 @@ fun state_describe() []any do
     if turn_is_running do
         ret [look.chip(turn_describe(), look.color.accent), look.dim("  {duration_write(time.now() - turn_started)}")]
     end
+
+    # a small window has no room for the name in the message box
+    if draft_above == "" and name_show(1) != "" and session_name != "" do
+        ret [look.chip("ready"), look.dim("  " + session_name)]
+    end
     ret [look.chip("ready"), look.dim("  " + folder_name())]
 end
 
@@ -970,6 +1093,42 @@ fun able_find() any do
     ret nil
 end
 
+# show the session's name, which a click changes
+# ---
+# columns: how wide it may be
+# ret:     the part, "" when there is nothing to show
+fun name_show(columns: int) any do
+    if list.find(session.setting("corners"), "name") == 0 or session_name + session_start == "" do
+        ret ""
+    end
+    var shown: any = look.dim(plain.line_cut(session_start, math.min(columns, NAME_START_COLUMNS) as int))
+    if session_name != "" do
+        shown = look.part(plain.line_cut(session_name, columns))
+    end
+    shown.act = fun(_: int) do
+        name_change("")
+    end
+    ret shown
+end
+
+# show which model is asked, which a click changes
+# ---
+# columns: how wide it may be
+# ret:     the part, "" when there is nothing to show
+fun model_show(columns: int) any do
+    if list.find(session.setting("corners"), "model") == 0 or model_name + model_problem == "" do
+        ret ""
+    end
+    var shown: any = look.dim(plain.line_cut(model_name, columns))
+    if model_problem != "" do
+        shown = look.part("no model", look.color.warn)
+    end
+    shown.act = fun(_: int) do
+        model_change("")
+    end
+    ret shown
+end
+
 # lay out the band at the bottom: what goes on, and the model or how far something is
 # scrolled
 # ---
@@ -977,23 +1136,27 @@ end
 # columns:   how wide the screen is
 # draft_cut: which part of the draft is in sight, "" when all of it is
 fun status_lay(rows: []any, columns: int, draft_cut: str) do
-    var right: any = look.dim(model_name)
+    # the model is here while the message box has no room for it
+    var right: []any = []
+    if draft_below == "" do
+        right.push(model_show(columns // 2))
+    end
     if model_tokens != nil do
-        right = look.dim("{model_name}  {model_tokens / 1000:.1}k tokens")
+        right.push(look.dim("  {model_tokens / 1000:.1}k tokens"))
     end
     if notice != "" do
-        right = look.part(notice, look.color.accent)
+        right = [look.part(notice, look.color.accent)]
     end
     or draft_cut != "" do
-        right = look.part(draft_cut, look.color.accent)
+        right = [look.part(draft_cut, look.color.accent)]
     end
     or scroll_back > 0 and scroll_unseen > 0 do
-        right = look.part("{scroll_unseen} new rows below", look.color.accent)
+        right = [look.part("{scroll_unseen} new rows below", look.color.accent)]
     end
     or scroll_back > 0 do
-        right = look.dim("scrolled back")
+        right = [look.dim("scrolled back")]
     end
-    look.band_lay(rows, [look.row_split(state_describe(), [right], look.band_room(columns))], columns, look.color.panel)
+    look.band_lay(rows, [look.row_split(state_describe(), right, look.band_room(columns))], columns, look.color.panel)
 end
 
 # name the project
@@ -1042,7 +1205,12 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
         end
         inner = [[look.dim(plain.line_cut(hint, room))]]
     end
-    look.band_lay(rows, inner, columns, look.color.inset, is_padded)
+    var first: int = rows.len + 1
+    look.band_lay(rows, inner, columns, look.color.inset, is_padded, name_show(room), model_show(room))
+    if is_padded do
+        draft_above = rows[first]
+        draft_below = rows[rows.len]
+    end
     ret place
 end
 
@@ -1137,6 +1305,8 @@ end
 fun main_lay(columns: int) any do
     # free space is the first thing a small window goes without
     var is_padded: bool = view_height() >= 20
+    draft_above = ""
+    draft_below = ""
     view_columns = columns
     view_draft = -1
     view_offered = -1
@@ -1193,6 +1363,7 @@ fun screen_draw() do
     # the status stays below a panel that covers the rest
     if panel_is_covering() do
         var covered: []any = panel.panel_lay(screen_width, view_height() - 1)[..]
+        draft_below = ""
         status_lay(covered, screen_width, "")
         screen_show(covered)
         ret
@@ -1227,7 +1398,7 @@ terminal.open(screen_on_event)
 # a session that is continued is shown from its start
 for entry in journal.read(1) do
     transcript.entry_take(entry)
-    model_take(entry)
+    session_take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
         editor.history.push(entry.data.text)
         editor.history_at = editor.history.len + 1

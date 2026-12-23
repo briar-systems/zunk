@@ -44,6 +44,7 @@ An extension provides a role by name, and others call the name.
 |---|---|---|
 | `loop` | takes one turn | `loop` |
 | `context` | builds what the model is shown | `context` |
+| `context.model` | tells which model is asked | `context` |
 | `model` | answers it | `openai` |
 | `model.name`, `model.list` | which model is asked, and which there are | `openai` |
 | `tool.*` | a tool the model can call | `files`, `shell` |
