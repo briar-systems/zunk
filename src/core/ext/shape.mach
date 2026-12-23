@@ -1,0 +1,525 @@
+# the shape of a setting: what values it takes, as its manifest declares it
+#
+# a shape is a table with any of these, and is kept as a json object:
+#
+#     kind    = "number"        # one of SHAPE_KINDS. told by the default, choices, item or
+#                               # fields when it is left out
+#     about   = "what it is for"
+#     default = "a"             # what a setting is, or a field of a table is when the table
+#                               # does not have it
+#     choices = ["a", "b"]      # the only values it can have
+#     min, max, step            # of a number
+#     unit    = "seconds"       # what a number counts
+#     key     = "a model"       # what the names in a table are
+#     item    = { ... }         # the shape of each item of a list, or of each value of a table
+#                               # whose names are not known ahead
+#     fields  = { name = {..} } # the shape of each value of a table by its name
+#
+# whoever shows settings builds its editors from this alone, so a new kind belongs here first.
+
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_key;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_float;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_is_array;
+use slab.util.json.json_value_is_bool;
+use slab.util.json.json_value_is_null;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_value_is_string;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_float;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.option.opt;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_contains;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use toml.lookup;
+use toml.value;
+
+# how many kinds of values there are
+val SHAPE_KIND_COUNT: usize = 11;
+# every kind. prose is text of several lines, path a file or folder, key a key on the keyboard,
+# and any whatever json can say
+val SHAPE_KINDS: [SHAPE_KIND_COUNT]str = [SHAPE_KIND_COUNT]str{"switch", "choice", "number", "text", "prose", "color", "path", "key", "list", "table", "any"};
+
+# how many things a shape can say
+val SHAPE_PART_COUNT: usize = 11;
+# everything it can say
+val SHAPE_PARTS: [SHAPE_PART_COUNT]str = [SHAPE_PART_COUNT]str{"kind", "about", "default", "choices", "min", "max", "step", "unit", "key", "item", "fields"};
+
+# whether a name is in a list of names
+# ---
+# all:   the names
+# count: how many there are
+# name:  the name
+# ret:   whether it is
+fun shape_name_exists(all: *str, count: usize, name: str) bool {
+    var i: usize = 0;
+    for (i < count) {
+        if (str_equals(all[i], name)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# write a toml value as json. a date has no json form and is written as null
+# ---
+# out: receives the json, appended
+# v:   the toml value
+pub fun shape_write_toml(out: *Bytes, v: *value.Value) {
+    if (v.tag == value.TYPE_STRING)  { json_write_string(out, v.data.string); }
+    or (v.tag == value.TYPE_INTEGER) { json_write_int(out, v.data.integer); }
+    or (v.tag == value.TYPE_FLOAT)   { json_write_float(out, v.data.float); }
+    or (v.tag == value.TYPE_BOOL)    { json_write_bool(out, v.data.boolean); }
+
+    or (v.tag == value.TYPE_ARRAY) {
+        json_write_open(out, '[');
+        var i: usize = 0;
+        for (i < lookup.array_len(?v.data.array)) {
+            val one: opt[*value.Value] = lookup.array_get(?v.data.array, i);
+            if (sel one.some) { shape_write_toml(out, one.some); }
+            i = i + 1;
+        }
+        json_write_close(out, ']');
+    }
+    or (v.tag == value.TYPE_TABLE) {
+        val t: *value.Table = ?v.data.table;
+        json_write_open(out, '{');
+        var i: usize = 0;
+        for (i < lookup.table_len(t)) {
+            val k:   opt[str]          = lookup.table_key(t, i);
+            val one: opt[*value.Value] = lookup.table_value(t, i);
+            i = i + 1;
+            if (sel k.none)   { cnt; }
+            if (sel one.none) { cnt; }
+            json_write_key(out, k.some);
+            shape_write_toml(out, one.some);
+        }
+        json_write_close(out, '}');
+    }
+    or { json_write_raw(out, "null"); }
+}
+
+# the kind of a shape that does not say it
+# ---
+# t:   the shape's table
+# ret: the kind, or nil when nothing in it tells
+fun shape_guess_kind(t: *value.Table) str {
+    val choices: opt[*value.Value] = lookup.get(t, "choices");
+    if (sel choices.some) { ret "choice"; }
+    val fields: opt[*value.Value] = lookup.get(t, "fields");
+    if (sel fields.some) { ret "table"; }
+
+    val base: opt[*value.Value] = lookup.get(t, "default");
+    if (sel base.none) { ret nil; }
+    val v: *value.Value = base.some;
+    if (v.tag == value.TYPE_BOOL)                                 { ret "switch"; }
+    if (v.tag == value.TYPE_STRING)                               { ret "text"; }
+    if (v.tag == value.TYPE_ARRAY)                                { ret "list"; }
+    if (v.tag == value.TYPE_TABLE)                                { ret "table"; }
+    if (v.tag == value.TYPE_INTEGER || v.tag == value.TYPE_FLOAT) { ret "number"; }
+    ret nil;
+}
+
+# say that a declaration is wrong
+# ---
+# why:  receives the reason, appended
+# name: what is declared
+# said: what is wrong with it, from the space after the name
+# ret:  false
+fun shape_refuse(why: *Bytes, name: str, said: str) bool {
+    bytes_append_str(why, name);
+    bytes_append_str(why, said);
+    ret false;
+}
+
+# write a declared shape as json, with its kind, and those of the shapes in it
+# ---
+# out:  receives the json, appended
+# t:    the shape's table
+# name: what it is the shape of, for the reason
+# why:  receives the reason on failure, appended
+# ret:  whether it is a shape
+pub fun shape_write(out: *Bytes, t: *value.Table, name: str, why: *Bytes) bool {
+    var kind: str      = shape_guess_kind(t);
+    val said: opt[str] = lookup.get_str(t, "kind");
+    if (sel said.some)                                               { kind = said.some; }
+    if (kind == nil)                                                 { ret shape_refuse(why, name, " needs a kind, as nothing else tells it"); }
+    if (!shape_name_exists(?SHAPE_KINDS[0], SHAPE_KIND_COUNT, kind)) { ret shape_refuse(why, name, " has a kind slab does not know"); }
+
+    json_write_open(out, '{');
+    json_write_key(out, "kind");
+    json_write_string(out, kind);
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val k:   opt[str]          = lookup.table_key(t, i);
+        val one: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel k.none)   { cnt; }
+        if (sel one.none) { cnt; }
+        val v: *value.Value = one.some;
+
+        # what no shape can say is most likely mistyped
+        if (!shape_name_exists(?SHAPE_PARTS[0], SHAPE_PART_COUNT, k.some)) {
+            bytes_append_str(why, name);
+            bytes_append_str(why, " says ");
+            ret shape_refuse(why, k.some, ", which is nothing a setting can say");
+        }
+        if (str_equals(k.some, "kind")) { cnt; }
+
+        json_write_key(out, k.some);
+        if (str_equals(k.some, "item")) {
+            if (v.tag != value.TYPE_TABLE)                   { ret shape_refuse(why, name, " has an item that is no table"); }
+            if (!shape_write(out, ?v.data.table, name, why)) { ret false; }
+        }
+        or (str_equals(k.some, "fields")) {
+            if (v.tag != value.TYPE_TABLE)                    { ret shape_refuse(why, name, " has fields that are no table"); }
+            if (!shape_write_fields(out, ?v.data.table, why)) { ret false; }
+        }
+        or { shape_write_toml(out, v); }
+    }
+    json_write_close(out, '}');
+    ret true;
+}
+
+# write the shapes of a table's fields
+# ---
+# out: receives a json object, appended
+# t:   the shapes by name
+# why: receives the reason on failure, appended
+# ret: whether each is a shape
+fun shape_write_fields(out: *Bytes, t: *value.Table, why: *Bytes) bool {
+    json_write_open(out, '{');
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val k:   opt[str]          = lookup.table_key(t, i);
+        val one: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel k.none)   { cnt; }
+        if (sel one.none) { cnt; }
+        val v: *value.Value = one.some;
+
+        json_write_key(out, k.some);
+        if (v.tag != value.TYPE_TABLE)                     { ret shape_refuse(why, k.some, " is a field without a shape"); }
+        if (!shape_write(out, ?v.data.table, k.some, why)) { ret false; }
+    }
+    json_write_close(out, '}');
+    ret true;
+}
+
+# write a value with the defaults of the fields it leaves out
+# ---
+# out:   receives the json, appended
+# shape: the value's shape
+# v:     the value
+pub fun shape_write_filled(out: *Bytes, shape: *JsonValue, v: *JsonValue) {
+    val fields: *JsonValue = json_value_get(shape, "fields");
+    if (!json_value_is_object(v) || fields == nil) {
+        json_write_value(out, v);
+        ret;
+    }
+
+    var key: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?key); }
+    json_write_open(out, '{');
+    var i: usize = 0;
+    for (i < json_value_count(v)) {
+        key.len = 0;
+        json_value_append_key(v, i, ?key);
+        json_write_key(out, bytes_str(?key));
+        shape_write_filled(out, json_value_get(fields, bytes_str(?key)), json_value_at(v, i));
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < json_value_count(fields)) {
+        key.len = 0;
+        json_value_append_key(fields, i, ?key);
+        val field: *JsonValue = json_value_at(fields, i);
+        val base:  *JsonValue = json_value_get(field, "default");
+        i = i + 1;
+        if (base == nil || json_value_get(v, bytes_str(?key)) != nil) { cnt; }
+        json_write_key(out, bytes_str(?key));
+        shape_write_filled(out, field, base);
+    }
+    json_write_close(out, '}');
+}
+
+# whether a value fits a shape
+# ---
+# shape: the shape
+# v:     the value
+# name:  what the value is of, for the reason
+# why:   receives what it has to be instead, appended
+# ret:   whether it does
+pub fun shape_accepts(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes) bool {
+    val kind: str = json_value_copy_text(json_value_get(shape, "kind"));
+    fin { text_drop(kind); }
+
+    if (str_equals(kind, "choice")) { ret shape_accepts_choice(json_value_get(shape, "choices"), v, name, why); }
+    if (str_equals(kind, "number")) { ret shape_accepts_number(shape, v, name, why); }
+    if (str_equals(kind, "list"))   { ret shape_accepts_list(shape, v, name, why); }
+    if (str_equals(kind, "table"))  { ret shape_accepts_table(shape, v, name, why); }
+    if (str_equals(kind, "any"))    { ret true; }
+
+    if (str_equals(kind, "switch")) {
+        if (json_value_is_bool(v)) { ret true; }
+        ret shape_refuse(why, name, " must be true or false");
+    }
+    if (!json_value_is_string(v))   { ret shape_refuse(why, name, " must be a text"); }
+    if (!str_equals(kind, "color")) { ret true; }
+
+    val color: str = json_value_copy_text(v);
+    fin { text_drop(color); }
+    if (shape_is_color(color)) { ret true; }
+    ret shape_refuse(why, name, " must be a color, as #ff00ff");
+}
+
+# whether a text is a color: # and six hex digits, a name, or nothing for none
+# ---
+# said: the text
+# ret:  whether it is
+fun shape_is_color(said: str) bool {
+    val is_hex: bool  = said[0] == '#';
+    var i:      usize = is_hex::usize;
+    for (said[i] != 0) {
+        val c:        u8   = said[i];
+        val is_digit: bool = c >= '0' && c <= '9';
+        val is_low:   bool = c >= 'a' && c <= 'z';
+        if (is_hex && !is_digit && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F')) { ret false; }
+        if (!is_hex && !is_digit && !is_low && c != '-' && c != '_')                   { ret false; }
+        i = i + 1;
+    }
+    ret !is_hex || i == 7;
+}
+
+# whether a value is one of some choices
+# ---
+# choices: the choices, a json array
+# v:       the value
+# name:    what the value is of, for the reason
+# why:     receives the choices when it is none, appended
+# ret:     whether it is
+fun shape_accepts_choice(choices: *JsonValue, v: *JsonValue, name: str, why: *Bytes) bool {
+    var given: Bytes = vector_make[u8]();
+    var one:   Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?given);
+        vector_drop[u8](?one);
+    }
+    json_write_value(?given, v);
+
+    var i: usize = 0;
+    for (i < json_value_count(choices)) {
+        one.len = 0;
+        json_write_value(?one, json_value_at(choices, i));
+        if (str_equals(bytes_str(?one), bytes_str(?given))) { ret true; }
+        i = i + 1;
+    }
+
+    one.len = 0;
+    json_write_value(?one, choices);
+    bytes_append_str(why, name);
+    bytes_append_str(why, " must be one of ");
+    bytes_append(why, one.data, one.len);
+    ret false;
+}
+
+# whether a value is a number between the shape's ends
+# ---
+# shape: the shape
+# v:     the value
+# name:  what the value is of, for the reason
+# why:   receives what it has to be instead, appended
+# ret:   whether it is
+fun shape_accepts_number(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes) bool {
+    if (json_value_is_null(v) || json_value_is_bool(v) || json_value_is_string(v) || json_value_is_array(v) || json_value_is_object(v)) {
+        ret shape_refuse(why, name, " must be a number");
+    }
+
+    val least: *JsonValue = json_value_get(shape, "min");
+    val most:  *JsonValue = json_value_get(shape, "max");
+    var end:   *JsonValue = nil;
+    var said:  str        = " must be at least ";
+    if (least != nil && json_value_float(v) < json_value_float(least)) { end = least; }
+    if (most != nil && json_value_float(v) > json_value_float(most)) {
+        end  = most;
+        said = " must be at most ";
+    }
+    if (end == nil) { ret true; }
+
+    var shown: Bytes = vector_make[u8]();
+    json_write_value(?shown, end);
+    bytes_append_str(why, name);
+    bytes_append_str(why, said);
+    bytes_append(why, shown.data, shown.len);
+    vector_drop[u8](?shown);
+    ret false;
+}
+
+# whether a value is a list, and each of its items fits
+# ---
+# shape: the shape
+# v:     the value
+# name:  what the value is of, for the reason
+# why:   receives what it has to be instead, appended
+# ret:   whether it is
+fun shape_accepts_list(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes) bool {
+    if (!json_value_is_array(v)) { ret shape_refuse(why, name, " must be a list"); }
+    val item: *JsonValue = json_value_get(shape, "item");
+    if (item == nil) { ret true; }
+
+    var i: usize = 0;
+    for (i < json_value_count(v)) {
+        if (!shape_accepts(item, json_value_at(v, i), name, why)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether a value is a table, with only names the shape knows when it has no item, and each of
+# its values fits
+# ---
+# shape: the shape
+# v:     the value
+# name:  what the value is of, for the reason
+# why:   receives what it has to be instead, appended
+# ret:   whether it is
+fun shape_accepts_table(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes) bool {
+    if (!json_value_is_object(v)) { ret shape_refuse(why, name, " must be a table"); }
+    val item:   *JsonValue = json_value_get(shape, "item");
+    val fields: *JsonValue = json_value_get(shape, "fields");
+    if (item == nil && fields == nil) { ret true; }
+
+    var whole: Bytes = vector_make[u8]();
+    var key:   Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?whole);
+        vector_drop[u8](?key);
+    }
+    var i: usize = 0;
+    for (i < json_value_count(v)) {
+        key.len   = 0;
+        whole.len = 0;
+        json_value_append_key(v, i, ?key);
+        bytes_append_str(?whole, name);
+        bytes_append_byte(?whole, '.');
+        bytes_append(?whole, key.data, key.len);
+
+        # a known name has its own shape, and any other that of an item
+        var one: *JsonValue = json_value_get(fields, bytes_str(?key));
+        if (one == nil)                                                       { one = item; }
+        if (one == nil)                                                       { ret shape_refuse(why, bytes_str(?whole), " is not a name this can have"); }
+        if (!shape_accepts(one, json_value_at(v, i), bytes_str(?whole), why)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# whether a value fits a shape, both as json text
+# ---
+# shape: the shape's text
+# text:  the value's text
+# name:  what the value is of, for the reason
+# why:   receives what it has to be instead, appended
+# ret:   whether it does
+pub fun shape_accepts_text(shape: str, text: str, name: str, why: *Bytes) bool {
+    var of:    JsonDoc;
+    var given: JsonDoc;
+    if (!json_doc_parse(shape, str_len(shape), ?of)) { ret shape_refuse(why, name, " has no shape"); }
+    fin { json_doc_drop(?of); }
+    if (!json_doc_parse(text, str_len(text), ?given)) { ret shape_refuse(why, name, " must be json"); }
+    fin { json_doc_drop(?given); }
+    ret shape_accepts(json_doc_root(?of), json_doc_root(?given), name, why);
+}
+
+# check a value against a shape
+# ---
+# shape: the shape's text
+# text:  the value's text
+# ret:   whether it fits
+#[testing]
+fun shape_test(shape: str, text: str) bool {
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    val ok: bool = shape_accepts_text(shape, text, "it", ?why);
+    ret ok == (why.len == 0) && ok;
+}
+
+test shape_accepts__goes_by_the_kind {
+    if (!memory_test_init())                                                { ret 1; }
+    if (!shape_test("{\"kind\":\"number\",\"min\":0,\"max\":2}", "0.5"))    { ret 2; }
+    if (shape_test("{\"kind\":\"number\",\"min\":0,\"max\":2}", "3"))       { ret 3; }
+    if (shape_test("{\"kind\":\"number\",\"min\":0}", "-1"))                { ret 4; }
+    if (shape_test("{\"kind\":\"number\"}", "\"5\""))                       { ret 5; }
+    if (shape_test("{\"kind\":\"number\"}", "null"))                        { ret 6; }
+    if (!shape_test("{\"kind\":\"choice\",\"choices\":[\"a\",2]}", "2"))    { ret 7; }
+    if (shape_test("{\"kind\":\"choice\",\"choices\":[\"a\",2]}", "\"b\"")) { ret 8; }
+    if (!shape_test("{\"kind\":\"color\"}", "\"#fF00ff\""))                 { ret 9; }
+    if (shape_test("{\"kind\":\"color\"}", "\"#ff00f\""))                   { ret 10; }
+    if (!shape_test("{\"kind\":\"color\"}", "\"red\""))                     { ret 11; }
+}
+
+test shape_accepts__looks_into_lists_and_tables {
+    if (!memory_test_init()) { ret 1; }
+    val models: str = "{\"kind\":\"table\",\"item\":{\"kind\":\"table\",\"fields\":{\"system\":{\"kind\":\"prose\"},\"limit\":{\"kind\":\"number\"}}}}";
+    if (!shape_test(models, "{\"qwen*\":{\"system\":\"x\",\"limit\":5},\"other\":{}}")) { ret 2; }
+    if (shape_test(models, "{\"qwen*\":{\"limit\":\"x\"}}"))                            { ret 3; }
+    if (shape_test(models, "{\"qwen*\":{\"sytem\":\"x\"}}"))                            { ret 4; }
+    if (!shape_test("{\"kind\":\"list\",\"item\":{\"kind\":\"text\"}}", "[\"a\"]"))     { ret 5; }
+    if (shape_test("{\"kind\":\"list\",\"item\":{\"kind\":\"text\"}}", "[1]"))          { ret 6; }
+
+    # the reason names the place
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    if (shape_accepts_text(models, "{\"a\":{\"limit\":true}}", "models", ?why)) { ret 7; }
+    if (!str_contains(bytes_str(?why), "models.a.limit must be a number"))      { ret 8; }
+}
+
+test shape_write_filled__adds_only_what_is_left_out {
+    if (!memory_test_init()) { ret 1; }
+    var shape: JsonDoc;
+    var v:     JsonDoc;
+    val of:    str = "{\"kind\":\"table\",\"fields\":{\"a\":{\"kind\":\"text\",\"default\":\"x\"},\"b\":{\"kind\":\"text\",\"default\":\"y\"},\"c\":{\"kind\":\"text\"}}}";
+    val said:  str = "{\"b\":\"mine\"}";
+    if (!json_doc_parse(of, str_len(of), ?shape)) { ret 2; }
+    if (!json_doc_parse(said, str_len(said), ?v)) { ret 3; }
+
+    var out: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?out);
+        json_doc_drop(?shape);
+        json_doc_drop(?v);
+    }
+    shape_write_filled(?out, json_doc_root(?shape), json_doc_root(?v));
+    if (!str_equals(bytes_str(?out), "{\"b\":\"mine\",\"a\":\"x\"}")) { ret 4; }
+}

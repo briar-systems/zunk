@@ -1,0 +1,122 @@
+# what is open over the menus: one item each, the newest on top
+#
+# an editor changes the value of the item on top, and may open another layer for a part of it.
+# a change is made when it is kept, down to the setting it belongs to, so nothing waits for a
+# layer below to be kept too.
+
+use slab.role
+
+# one item that is open
+# ---
+# item:    the item
+# state:   what its editor keeps about it, nil until that is first shown
+# problem: why its last change was refused
+def layer as {
+    item:    any
+    state:   any
+    problem: str
+}
+
+# what is open, the newest last
+var layers: []layer = []
+
+# open an item
+# ---
+# item: the item
+fun layer_open(item: any) do
+    layers.push(layer{ item: item })
+
+    # somebody may know which values there are, and tells them as an entry
+    if item.offer != nil and item.offered == nil do
+        role.send("choice." + item.offer, {})
+    end
+end
+
+# find the layer on top
+# ---
+# ret: the layer, or nil when none is open
+fun layer_find() layer do
+    if layers.len == 0 do
+        ret nil
+    end
+    ret layers[layers.len]
+end
+
+# close the layer on top
+fun layer_close() do
+    layers.pop()
+end
+
+# close every layer
+fun layer_close_all() do
+    layers = []
+end
+
+# give the item of a layer a value, and leave the layer open
+# ---
+# on:    the layer
+# value: the value
+# ret:   whether it was taken. else problem says why not
+fun layer_apply(on: layer, value: any) bool do
+    on.problem = ""
+    var failure: err = try do
+        on.item.apply(value)
+    end
+    if failure != nil do
+        on.problem = failure.message
+        ret false
+    end
+    on.item.value = value
+    ret true
+end
+
+# give the item of a layer a value, and close that layer
+# ---
+# on:    the layer
+# value: the value
+fun layer_keep(on: layer, value: any) do
+    if not layer_apply(on, value) do
+        ret
+    end
+    var left: []layer = []
+    for one in layers do
+        if one != on do
+            left.push(one)
+        end
+    end
+    layers = left
+end
+
+# take in the values somebody offers for a setting
+# ---
+# told: the choice entry's payload, { setting, choices, why }
+fun layer_take_offer(told: any) do
+    for one in layers do
+        if one.item.offer == told.setting do
+            one.item.offered = told.choices
+            one.item.offered_why = told.why or ""
+            one.item.changes = (one.item.changes or 0) + 1
+        end
+    end
+end
+
+# put a newer item in the place of an open one, after somebody told the items again
+# ---
+# id:   the id of the item the first layer has
+# item: the item as it is now, or nil when it is gone
+fun layer_replace(id: str, item: any) do
+    if layers.len == 0 or layers[1].item.id != id do
+        ret
+    end
+    if item == nil do
+        layer_close_all()
+        ret
+    end
+
+    # what was offered still is
+    var before: any = layers[1].item
+    item.offered = before.offered
+    item.offered_why = before.offered_why
+    item.changes = (before.changes or 0) + 1
+    layers[1].item = item
+end

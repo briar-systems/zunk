@@ -4,87 +4,35 @@
 # is somebody's: the person's, a question's, the draft's. a well is set into what is around
 # it and holds something quoted: output, code, a command. a chip is a word that has a state.
 
+use draw.rgb
 use slab.session
 use slab.terminal
 use std.text
 
-# what each color is for
-# ---
-# text:    what is read
-# muted:   what matters less
-# page:    the shade behind everything
-# panel:   the shade of a well
-# inset:   the shade of the draft, and of a chip
-# person:  the shade of what the person said
-# ask:     the shade of a question
-# accent:  a running turn, and marks in an answer
-# good:    lines that were added
-# warn:    what waits for the person, or was stopped
-# bad:     what failed, and lines that were removed
-# added:   the shade behind added lines
-# removed: the shade behind removed lines
-def theme as {
-    text:    str
-    muted:   str
-    page:    str
-    panel:   str
-    inset:   str
-    person:  str
-    ask:     str
-    accent:  str
-    good:    str
-    warn:    str
-    bad:     str
-    added:   str
-    removed: str
-}
-
-# the themes the setting can name
-var THEMES: any = {
-    dark: {
-        text: "#e4e4e4", muted: "#949494", page: "#111111", panel: "#1a1a1a", inset: "#272727",
-        person: "#303030", ask: "#2c2c2c",
-        accent: "#d2d2d2", good: "#9ccc7c", warn: "#eab35c", bad: "#ec8175",
-        added: "#1b2a17", removed: "#361d1a"
-    },
-    light: {
-        text: "#24211d", muted: "#655f56", page: "#fbfaf7", panel: "#f1eee9", inset: "#e5e1da",
-        person: "#d3ebe5", ask: "#fbe8c2",
-        accent: "#0f6f62", good: "#37691a", warn: "#8a5200", bad: "#b2372b",
-        added: "#e0efd5", removed: "#fadcd7"
-    }
-}
+# the colors in use, by what they are for. the manifest says what each is, and faint is what a
+# screen below a modal is written in
+var color: any = color_make()
 
 # how far text is from the edges of the screen
-var MARGIN: str = "   "
+var margin: str = text.repeat(" ", session.setting("margin") as int)
 
-# the colors in use
-var color: theme = theme_make(session.setting("theme"), session.setting("color"))
-
-# take the colors from the settings again
-fun color_load() do
-    color = theme_make(session.setting("theme"), session.setting("color"))
-end
-
-# make a theme
+# get the colors of the theme in use
 # ---
-# name: one of THEMES, dark when there is none of that name
-# own:  a record of colors that replace the theme's
-# ret:  the theme
-fun theme_make(name: str, own: any) theme do
-    var colors: any = {}
-    for use_, value in THEMES[name] or THEMES.dark do
-        colors[use_] = (own or {})[use_] or value
-    end
-    ret theme{
-        text: colors.text, muted: colors.muted, page: colors.page, panel: colors.panel, inset: colors.inset,
-        person: colors.person, ask: colors.ask,
-        accent: colors.accent, good: colors.good, warn: colors.warn, bad: colors.bad,
-        added: colors.added, removed: colors.removed
-    }
+# ret: the colors, each #rrggbb or a name
+fun color_make() any do
+    var colors: any = session.setting(session.setting("theme"))
+    colors.faint = rgb.rgb_mix(colors.muted, colors.page, 0.6)
+    ret colors
 end
 
-# a part of a row
+# take the colors and the margin from the settings again
+fun look_load() do
+    color = color_make()
+    margin = text.repeat(" ", session.setting("margin") as int)
+end
+
+# a part of a row. it can have more: act is a function that a click on it calls, with how many
+# columns into the part it was, and at is the column it is drawn in, over what is there
 # ---
 # said: its text
 # fg:   its color, "" for that of text
@@ -143,7 +91,9 @@ fun row_shade(row: any, columns: int, shade: str) []any do
                 parts.push(p)
             end
             or do
-                parts.push(part(p.text, p.fg, p.bold, shade))
+                var shaded: any = part(p.text, p.fg, p.bold, shade)
+                shaded.act = p.act
+                parts.push(shaded)
             end
         end
     end
@@ -152,6 +102,122 @@ fun row_shade(row: any, columns: int, shade: str) []any do
         parts.push(part(text.repeat(" ", rest), "", false, shade))
     end
     ret parts
+end
+
+# have a click on a row do something, where none of its parts does something else
+# ---
+# row: the row
+# act: what the click calls, or nil for nothing
+# ret: the row
+fun row_act(row: []any, act: any) []any do
+    if act == nil do
+        ret row
+    end
+    var parts: []any = []
+    for p in row do
+        var one: any = p
+        if p is str do
+            one = part(p)
+        end
+        if one.act == nil do
+            one.act = act
+        end
+        parts.push(one)
+    end
+    ret parts
+end
+
+# do what a click on a row is for
+# ---
+# row: the row as it was shown
+# x:   the column, from 0
+# ret: whether the row does anything there
+fun row_click(row: any, x: int) bool do
+    if row is str do
+        ret false
+    end
+
+    # a part that is drawn over others comes after them
+    var found: any = nil
+    var from: int = 0
+    var at: int = 0
+    for p in row as []any do
+        var wide: int = 0
+        if p is str do
+            wide = terminal.width(p)
+        end
+        or do
+            if p.at != nil do
+                at = p.at as int
+            end
+            wide = terminal.width(p.text)
+        end
+        if x >= at and x < at + wide do
+            found = p
+            from = at
+        end
+        at = at + wide
+    end
+    if found == nil or found is str or found.act == nil do
+        ret false
+    end
+    found.act(x - from)
+    ret true
+end
+
+# make rows recede, so what is drawn over them stands out
+# ---
+# rows: the rows
+# ret:  them without anything bright, and without anything to click on
+fun rows_fade(rows: []any) []any do
+    var faded: []any = []
+    for row in rows do
+        var parts: []any = []
+        if row is str do
+            parts.push(part(row, color.faint))
+        end
+        or do
+            for p in row as []any do
+                if p is str do
+                    parts.push(part(p, color.faint))
+                end
+                or do
+                    var behind: str = p.bg or ""
+                    if behind == color.accent or behind == color.warn or behind == color.bad or behind == color.good do
+                        behind = color.inset
+                    end
+                    parts.push(part(p.text, color.faint, false, behind))
+                end
+            end
+        end
+        faded.push(parts)
+    end
+    ret faded
+end
+
+# draw rows over others
+# ---
+# rows: the rows below, which receive the others
+# over: the rows on top
+# x:    the column they start in, from 0
+# y:    the row they start in, from 0
+fun rows_cover(rows: []any, over: []any, x: int, y: int) do
+    for i, row in over do
+        if y + i <= rows.len do
+            var under: []any = row_join([], rows[y + i])
+            for k, p in row as []any do
+                var one: any = p
+                if p is str do
+                    one = part(p)
+                end
+                if k == 1 do
+                    one.at = x
+                end
+                under.push(one)
+            end
+            rows[y + i] = under
+        end
+    end
 end
 
 # put a row side by side with another, as far apart as the width allows
@@ -200,7 +266,7 @@ fun band_lay(rows: []any, inner: []any, columns: int, shade: str, is_padded: boo
         rows.push(row_shade("", columns, shade))
     end
     for row in inner do
-        rows.push(row_shade(row_join([MARGIN], row), columns, shade))
+        rows.push(row_shade(row_join([margin], row), columns, shade))
     end
     if is_padded do
         rows.push(row_shade("", columns, shade))
@@ -212,7 +278,7 @@ end
 # columns: how wide the screen is
 # ret:     how wide a row on it may be
 fun band_room(columns: int) int do
-    ret columns - 2 * MARGIN.len
+    ret columns - 2 * margin.len
 end
 
 # add rows as a well, as wide as a row on a band
@@ -228,7 +294,7 @@ fun well_lay(rows: []any, inner: []any, columns: int, shade: str) do
         if row is []any and row.len > 0 and row[1] is rec and row[1].bg != "" do
             behind = row[1].bg
         end
-        rows.push(row_join([MARGIN], row_shade(row_join([" "], row), band_room(columns), behind)))
+        rows.push(row_join([margin], row_shade(row_join([" "], row), band_room(columns), behind)))
     end
 end
 

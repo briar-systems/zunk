@@ -3,21 +3,23 @@
 # each journal entry worth showing becomes a block, which knows its text but not its width.
 # a block is laid out again only when its text or the width changes.
 
-use look
-use markdown
-use plain
+use draw.look
+use draw.plain
+use input.key
 use slab.json
 use slab.session
 use slab.terminal
 use std.math
 use std.text
+use talk.markdown
 
-# how many lines of a tool's input or output are shown until everything is
-var LINES_SHOWN: int = 6
+# how many lines of a tool's input or output are shown until everything is, and how many of a
+# running program's
+var lines_shown: int = session.setting("lines")
+var lines_live: int = session.setting("live")
 
-# how much of a running program's output is kept, and how many lines of it are shown
+# how much of a running program's output is kept
 var LIVE_BYTES: int = 4000
-var LIVE_LINES: int = 4
 
 # tools whose result is only counted, since it is on disk to look at, and what is counted
 var TOOL_COUNTS: any = { read: "lines", list: "entries" }
@@ -77,8 +79,10 @@ fun block_toggle_all() do
     block_refresh()
 end
 
-# have every block laid out again
+# have every block laid out again, with the settings as they are now
 fun block_refresh() do
+    lines_shown = session.setting("lines")
+    lines_live = session.setting("live")
     for b in blocks do
         b.rows = nil
     end
@@ -323,20 +327,20 @@ end
 # shade:   the shade behind it, "" for that of where it is
 fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut: str = "", shade: str = "") do
     var lines: []any = terminal.wrap(newline_drop(said), columns - terminal.width(margin))
-    var hidden: int = lines.len - LINES_SHOWN
+    var hidden: int = lines.len - lines_shown
     # a cut that hides a single line would take as much room as the line
     if cut == "" or is_expanded or hidden < 2 do
         hidden = 0
     end
 
     # the hidden lines follow this many shown ones
-    var before: int = LINES_SHOWN
+    var before: int = lines_shown
     if cut == "start" do
         before = 0
     end
     for i, line in lines do
         if hidden > 0 and i == before + 1 do
-            rows.push([look.dim("... {hidden} more lines, ctrl+o shows all")])
+            rows.push([look.dim("... {hidden} more lines, {key.key_show(key.keys.expand)} shows all")])
         end
         if hidden > 0 and i > before and i <= before + hidden do
             cnt
@@ -397,7 +401,7 @@ fun call_lay_body(b: block, columns: int) []any do
     if b.result == nil do
         if b.live != "" do
             var lines: []any = terminal.wrap(newline_drop(plain.output_clean(b.live)), columns)
-            for i in (math.max(lines.len - LIVE_LINES + 1, 1) as int)..lines.len do
+            for i in (math.max(lines.len - lines_live + 1, 1) as int)..lines.len do
                 rows.push([look.dim(lines[i])])
             end
         end
@@ -463,7 +467,7 @@ fun call_lay(rows: []any, b: block, columns: int) do
         command = b.input.command
         var lines: int = text.split(command, "\n").len
         if lines > 1 do
-            more = "  +{lines - 1} lines, ctrl+o"
+            more = "  +{lines - 1} lines"
         end
     end
 
@@ -473,15 +477,15 @@ fun call_lay(rows: []any, b: block, columns: int) do
     if is_expanded and command != "" and (more != "" or title != about) do
         for i, line in terminal.wrap(plain.hidden_reveal(command), room) do
             if i == 1 do
-                rows.push([look.MARGIN, chip, "  ", line])
+                rows.push([look.margin, chip, "  ", line])
             end
             or do
-                rows.push([look.MARGIN + text.repeat(" ", terminal.width(chip.text) + 2) + line])
+                rows.push([look.margin + text.repeat(" ", terminal.width(chip.text) + 2) + line])
             end
         end
     end
     or do
-        rows.push([look.MARGIN, chip, "  ", title, look.dim(more)])
+        rows.push([look.margin, chip, "  ", title, look.dim(more)])
     end
 
     # a short result fits on the line of the title
@@ -500,7 +504,7 @@ end
 # columns: how wide the screen is
 # fg:      its color
 fun saying_lay(rows: []any, b: block, columns: int, fg: str) do
-    line_append(rows, b.text, columns - look.MARGIN.len, look.MARGIN, fg)
+    line_append(rows, b.text, columns - look.margin.len, look.margin, fg)
     if b.detail == "" do
         ret
     end

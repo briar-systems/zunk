@@ -1,0 +1,241 @@
+# the box over the screen in which one item is open
+#
+# which editor an item gets depends on its kind alone. an editor has
+#
+#     open(on) any                    its state for a layer
+#     key(on, event) bool             take a key, and say whether it was used
+#     lay(on, columns, room) any      { rows, x, y }, with no more rows than there is room for
+#     field(on) any                   the box that is written in, or nil
+#     place                           where the keyboard is, for the bar
+
+use draw.look
+use draw.plain
+use input.box
+use input.key
+use menu.layer
+use menu.menu
+use menu.option
+use menu.palette
+use menu.parts
+use menu.press
+use menu.value
+use menu.view
+use menu.write
+use slab.terminal
+use std.math
+
+# how wide a box is at most
+var MODAL_COLUMNS: int = 78
+
+# an editor that has no box to write in
+# ---
+# on:  the layer
+# ret: nil
+fun field_none(on: layer.layer) any do
+    ret nil
+end
+
+# the box of an editor that has one
+# ---
+# on:  the layer
+# ret: the box
+fun field_find(on: layer.layer) any do
+    ret on.state.field
+end
+
+# what picks one of several values
+var EDITOR_OPTION: any = { open: option.option_open, key: option.option_key_take, lay: option.option_lay, field: field_find, place: "options" }
+
+# what has more items in it
+var EDITOR_PARTS: any = { open: parts.parts_open, key: parts.parts_key_take, lay: parts.parts_lay, field: field_none, place: "menu" }
+
+# the editor of each kind
+var EDITORS: any = {
+    switch:  EDITOR_OPTION,
+    choice:  EDITOR_OPTION,
+    number:  { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "number" },
+    text:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "line" },
+    path:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "line" },
+    prose:   { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "prose" },
+    any:     { open: write.write_open, key: write.write_key_take, lay: write.write_lay, field: field_find, place: "prose" },
+    key:     { open: press.press_open, key: press.press_key_take, lay: press.press_lay, field: field_none, place: "press" },
+    color:   { open: palette.palette_open, key: palette.palette_key_take, lay: palette.palette_lay, field: field_none, place: "palette" },
+    view:    { open: view.view_open, key: view.view_key_take, lay: view.view_lay, field: field_none, place: "view" },
+    list:    EDITOR_PARTS,
+    table:   EDITOR_PARTS,
+    menu:    EDITOR_PARTS
+}
+
+# the box as last drawn: its first column and row, and its rows
+var box_x: int = 0
+var box_y: int = 0
+var box_rows: []any = []
+
+# find the editor of a layer, and begin with it when that was not done yet
+# ---
+# on:  the layer
+# ret: the editor
+fun editor_find(on: layer.layer) any do
+    var editor: any = EDITORS[on.item.kind]
+    if on.item.offer != nil and on.item.kind == "text" do
+        editor = EDITOR_OPTION
+    end
+    if on.state == nil do
+        on.state = editor.open(on)
+    end
+    ret editor
+end
+
+# say where the keyboard is, for the bar
+# ---
+# ret: a name in key.BARS
+fun modal_place() str do
+    var on: layer.layer = layer.layer_find()
+    var place: str = editor_find(on).place
+    if place == "menu" and on.item.kind == "list" do
+        if parts.check_list(on.item) != nil do
+            ret "checks"
+        end
+        ret "list"
+    end
+    ret place
+end
+
+# take a key
+# ---
+# event: the key event
+fun modal_key_take(event: any) do
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+
+    # a search inside ends before its box closes
+    var is_searching: bool = editor.place == "menu" and on.state.menu.filter != ""
+    if key.key_name(event) == "escape" and not is_searching do
+        layer.layer_close()
+        ret
+    end
+    if key.key_does(event, "reset") and editor.place != "menu" and editor.field(on) == nil and on.item.reset != nil do
+        layer.layer_close()
+        on.item.reset()
+        ret
+    end
+    editor.key(on, event)
+end
+
+# take pasted text
+# ---
+# said: the text
+fun modal_paste_take(said: str) do
+    var on: layer.layer = layer.layer_find()
+    var field: any = editor_find(on).field(on)
+    if field != nil do
+        (field as box.textbox).insert(said)
+    end
+end
+
+# take a turn of the wheel
+# ---
+# rows: by how much, negative for up
+fun modal_scroll(rows: int) do
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+    if editor.place == "menu" do
+        on.state.menu.scroll(rows)
+    end
+    or editor.place == "view" do
+        view.view_scroll(on, rows)
+    end
+end
+
+# take a click. one beside the box closes it
+# ---
+# x: the column, from 0
+# y: the row, from 0
+fun modal_click(x: int, y: int) do
+    var row: int = y - box_y + 1
+    if row < 1 or row > box_rows.len or x < box_x or x >= box_x + look.row_width(box_rows[1]) do
+        layer.layer_close()
+        ret
+    end
+    look.row_click(box_rows[row], x - box_x)
+end
+
+# name the item on top with the ones it is a part of
+# ---
+# columns: how much room there is
+# ret:     the parts
+fun title_describe(columns: int) []any do
+    var path: str = ""
+    for i, on in layer.layers do
+        if i < layer.layers.len do
+            path = path + "{on.item.label} › "
+        end
+    end
+    var name: str = plain.line_cut(layer.layer_find().item.label, columns)
+    if terminal.width(path + name) > columns do
+        path = ""
+    end
+    ret [look.dim(path), look.part(name, "", true)]
+end
+
+# draw the box over the screen
+# ---
+# rows:    the rows of the screen, which receive the box
+# columns: how wide the screen is
+# ret:     { x, y }, the cursor's place on the screen, x being -1 when there is none
+fun modal_draw(rows: []any, columns: int) any do
+    var on: layer.layer = layer.layer_find()
+    var editor: any = editor_find(on)
+    var shade: str = look.color.inset
+    var wide: int = math.min(columns - 2, MODAL_COLUMNS) as int
+    var most: int = math.max(rows.len - 2, 3) as int
+    var is_padded: bool = most >= 14
+
+    var head: []any = []
+    if is_padded do
+        menu.row_add(head, "", wide, shade)
+    end
+    var close: any = look.dim(" ×")
+    close.act = fun(_: int) do
+        layer.layer_close()
+    end
+    menu.row_add(head, look.row_split(title_describe(look.band_room(wide) - 4), [close], look.band_room(wide)), wide, shade)
+    if most >= 10 do
+        if (on.item.about or "") != "" do
+            menu.text_add(head, on.item.about, wide, shade)
+        end
+        if (on.item.note or "") != "" do
+            menu.text_add(head, on.item.note, wide, shade)
+        end
+    end
+    if is_padded do
+        menu.row_add(head, "", wide, shade)
+    end
+
+    var foot: []any = []
+    if on.problem != "" do
+        menu.text_add(foot, on.problem, wide, shade, nil, look.color.bad)
+    end
+    if is_padded do
+        menu.row_add(foot, "", wide, shade)
+    end
+
+    var laid: any = editor.lay(on, wide, math.max(most - head.len - foot.len, 1) as int)
+    box_rows = head
+    var above: int = head.len
+    for row in laid.rows as []any do
+        box_rows.push(row)
+    end
+    for row in foot do
+        box_rows.push(row)
+    end
+
+    # a box stays where it is while what is in it grows a little
+    box_x = (columns - wide) // 2
+    box_y = math.max((rows.len - box_rows.len) // 3, 0) as int
+    look.rows_cover(rows, box_rows, box_x, box_y)
+    if laid.x == -1 do
+        ret { x: -1, y: -1 }
+    end
+    ret { x: box_x + laid.x, y: box_y + above + laid.y }
+end

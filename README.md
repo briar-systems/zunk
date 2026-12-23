@@ -29,7 +29,7 @@ slab log                  # the session's journal
 slab list                 # the extensions here and what each may do
 ```
 
-On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
+On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
 
 slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
@@ -44,8 +44,8 @@ model = "qwen/qwen3-coder"
 command = "make test"          # a turn that changed something has to pass this
 
 [setting.terminal]
-theme = "light"                # or dark
-color = { accent = "#d98a4e" } # any of the theme's colors
+theme = "dark"                 # or light
+dark  = { accent = "#d98a4e" } # any of the theme's colors
 ```
 
 There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.

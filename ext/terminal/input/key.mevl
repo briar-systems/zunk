@@ -1,0 +1,159 @@
+# keys: which one does what, and the bar that shows the ones that work now
+#
+# what a person can bind has a name in the keys setting, whose manifest entry says what it does
+# and which key it is at first. everything else asks key_does with that name. the bar has a
+# list for each place the keyboard can be at, of names and of keys that are always the same.
+
+use draw.look
+use slab.session
+use std.text
+
+# the key of each name
+var keys: any = session.setting("keys")
+
+# what the bar shows for each place, the most useful first, since what does not fit is left out
+var BARS: any = {
+    draft: [
+        { does: "send", label: "send" }, { does: "newline", label: "new line" }, { does: "panel", label: "panel" },
+        { does: "settings", label: "settings" }, { does: "help", label: "help" },
+        { does: "expand", label: "full output" }, { does: "leave", label: "leave" }
+    ],
+    turn: [
+        { does: "stop", label: "stop" }, { does: "send", label: "send next" }, { does: "expand", label: "full output" },
+        { does: "panel", label: "panel" }, { does: "settings", label: "settings" }
+    ],
+    command: [{ does: "send", label: "run" }, { does: "panel", label: "finish the name" }, { does: "cancel", label: "clear" }],
+    question: [
+        { key: "down", shown: "↑↓", label: "pick" }, { key: "enter", label: "answer" }, { does: "panel", label: "write instead" },
+        { does: "stop", label: "stop the turn" }, { does: "forward", label: "read on" }
+    ],
+    waiting: [{ does: "panel", label: "answer the question" }, { does: "send", label: "send next" }, { does: "stop", label: "stop the turn" }],
+    panel: [
+        { key: "enter", label: "open" }, { key: "escape", label: "close" }, { key: "right", shown: "←→", label: "change" },
+        { does: "reset", label: "reset" }, { key: "tab", label: "next page" }, { shown: "letters", label: "search" },
+        { key: "down", shown: "↑↓", label: "move" }
+    ],
+    menu: [
+        { key: "enter", label: "open" }, { key: "escape", label: "back" }, { key: "right", shown: "←→", label: "change" },
+        { does: "reset", label: "reset" }, { shown: "letters", label: "search" }, { key: "down", shown: "↑↓", label: "move" }
+    ],
+    list: [
+        { key: "enter", label: "change" }, { key: "escape", label: "back" }, { does: "reset", label: "remove" },
+        { key: "alt+up", shown: "alt+↑↓", label: "move it" }, { key: "down", shown: "↑↓", label: "move" }
+    ],
+    checks: [{ key: "enter", label: "on or off" }, { key: "down", shown: "↑↓", label: "move" }, { key: "escape", label: "back" }],
+    options: [{ key: "enter", label: "pick" }, { key: "escape", label: "back" }, { key: "down", shown: "↑↓", label: "move" }, { shown: "letters", label: "search" }],
+    line: [{ key: "enter", label: "keep" }, { key: "escape", label: "back" }],
+    number: [{ key: "enter", label: "keep" }, { key: "up", shown: "↑↓", label: "more or less" }, { key: "escape", label: "back" }],
+    prose: [{ does: "keep", label: "keep" }, { key: "enter", label: "new line" }, { key: "escape", label: "drop the change" }],
+    press: [{ shown: "any key", label: "take it" }, { key: "escape", label: "back" }],
+    palette: [
+        { key: "enter", label: "keep" }, { key: "escape", label: "back" }, { key: "right", shown: "↑↓←→", label: "pick" },
+        { key: "tab", label: "field or slider" }, { shown: "0-9 a-f", label: "write it" }
+    ],
+    view: [{ key: "down", shown: "↑↓", label: "scroll" }, { key: "escape", label: "back" }]
+}
+
+# the keys that have another name on the screen
+var SHOWN: any = { escape: "esc", pageup: "page up", pagedown: "page down", delete: "del", up: "↑", down: "↓", left: "←", right: "→" }
+
+# take the keys from the settings again
+fun key_load() do
+    keys = session.setting("keys")
+end
+
+# name a key the way the settings do
+# ---
+# key: the key event
+# ret: its name with what is held, as ctrl+o
+fun key_name(key: any) str do
+    var name: str = key.key
+    if name == " " do
+        name = "space"
+    end
+
+    # a character already says that shift was held
+    if key.shift and name.len > 1 do
+        name = "shift+" + name
+    end
+    if key.alt do
+        name = "alt+" + name
+    end
+    if key.ctrl do
+        name = "ctrl+" + name
+    end
+    ret name
+end
+
+# whether a key does something
+# ---
+# key:  the key event
+# does: a name in the keys setting
+# ret:  whether it is the key for it
+fun key_does(key: any, does: str) bool do
+    ret key_name(key) == keys[does]
+end
+
+# make the event of a key
+# ---
+# name: the key's name, as key_name gives it
+# ret:  the event
+fun key_make(name: str) any do
+    var event: any = { kind: "key", ctrl: false, alt: false, shift: false }
+    for text.starts(name, "ctrl+") or text.starts(name, "alt+") or text.starts(name, "shift+") do
+        var held: int = text.find(name, "+")
+        event[name[..(held - 1)]] = true
+        name = name[(held + 1)..]
+    end
+    if name == "space" do
+        name = " "
+    end
+    event.key = name
+    if name.len == 1 and not event.ctrl and not event.alt do
+        event.text = name
+    end
+    ret event
+end
+
+# show a key's name
+# ---
+# name: the name, as key_name gives it
+# ret:  it as a person would read it
+fun key_show(name: str) str do
+    for from, to in SHOWN do
+        if name == from or text.ends(name, "+" + from) do
+            ret name[..(name.len - from.len)] + to
+        end
+    end
+    ret name
+end
+
+# lay out the bar
+# ---
+# place:   where the keyboard is, a name in BARS
+# columns: how wide the bar is
+# press:   what a click on a key calls, with the key's event
+# ret:     the row
+fun bar_lay(place: str, columns: int, press: fun(any)) []any do
+    var row: []any = [look.margin]
+    var used: int = look.margin.len
+    for one in BARS[place] as []any do
+        var name: str = one.key or keys[one.does] or ""
+        var act: any = nil
+        if name != "" do
+            act = fun(_: int) do
+                press(key_make(name))
+            end
+        end
+
+        var parts: []any = look.row_act([look.part(one.shown or key_show(name), "", true), look.dim(" " + one.label)], act)
+        var wide: int = look.row_width(parts)
+        if used + wide + look.margin.len > columns do
+            brk
+        end
+        row = look.row_join(row, parts)
+        row.push("   ")
+        used = used + wide + 3
+    end
+    ret look.row_shade(row, columns, look.color.panel)
+end

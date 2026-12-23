@@ -1,0 +1,294 @@
+# lists and tables: what is in one, as items of a menu, each changed on its own
+#
+# a list whose items can only be some values is shown as all of them, on or off. a table shows
+# the names its shape knows, whether they are set or not, and then the others.
+
+use draw.look
+use input.key
+use menu.layer
+use menu.menu
+use menu.value
+use std.text
+
+# make an item for a part of a value
+# ---
+# shape: the part's shape, or nil for whatever json can say
+# label: its name
+# held:  its value, or nil when it has none
+# ret:   the item, without apply and reset
+fun part_make(shape: any, label: str, held: any) any do
+    var made: any = { kind: "any" }
+    for name, said in shape or {} do
+        made[name] = said
+    end
+    made.id = label
+    made.label = label
+    made.value = held
+    ret made
+end
+
+# list the values a list can only have, if there are such
+# ---
+# one: the list's item
+# ret: the values, or nil
+fun check_list(one: any) any do
+    if one.offered != nil and (one.offered as []any).len > 0 do
+        ret one.offered
+    end
+    ret (one.item or {}).choices
+end
+
+# list what a list has in it as switches, one for each value it can have
+# ---
+# on:     the layer of the list
+# values: the values
+# ret:    the items
+fun check_items(on: layer.layer, values: []any) []any do
+    var held: []any = on.item.value or []
+    var all: []any = []
+    for known in values do
+        all.push(known)
+    end
+
+    # what is on stays in sight when nobody offers it now
+    for one in held do
+        var is_known: bool = false
+        for known in all do
+            is_known = is_known or known == one
+        end
+        if not is_known do
+            all.push(one)
+        end
+    end
+
+    var items: []any = []
+    for known in all do
+        var is_on: bool = false
+        for one in held do
+            is_on = is_on or one == known
+        end
+        items.push({ kind: "switch", id: "{known}", label: "{known}", value: is_on, is_changed: is_on, apply: fun(wanted: any) do
+            var next: []any = []
+            for one in held do
+                if one != known do
+                    next.push(one)
+                end
+            end
+            if wanted do
+                next.push(known)
+            end
+            part_apply(on, next)
+        end })
+    end
+    ret items
+end
+
+# give the value a part belongs to another value, and fail when that is refused
+# ---
+# on:   the layer of the value
+# next: the value
+fun part_apply(on: layer.layer, next: any) do
+    if not layer.layer_apply(on, next) do
+        var why: str = on.problem
+        on.problem = ""
+        fail why
+    end
+    on.state.menu.set(part_items(on))
+end
+
+# list what a list has in it
+# ---
+# on:  the layer of the list
+# ret: the items, and one that adds another
+fun entry_items(on: layer.layer) []any do
+    var held: []any = on.item.value or []
+    var shape: any = on.item.item or { kind: "text" }
+    var items: []any = []
+    for i, one in held do
+        var item: any = part_make(shape, value.value_describe(shape, one), one)
+        item.id = i
+        item.about = ""
+        item.is_entry = true
+        item.apply = fun(wanted: any) do
+            var next: []any = held[..]
+            next[i] = wanted
+            part_apply(on, next)
+        end
+        item.reset = fun() do
+            var next: []any = held[..(i - 1)]
+            for later in held[(i + 1)..] do
+                next.push(later)
+            end
+            part_apply(on, next)
+        end
+        items.push(item)
+    end
+
+    items.push({ kind: "action", id: "add", label: "+ add", about: shape.about, act: fun() do
+        var item: any = part_make(shape, "add to {on.item.label}", value.value_make(shape))
+        item.apply = fun(wanted: any) do
+            var next: []any = held[..]
+            next.push(wanted)
+            part_apply(on, next)
+        end
+        layer.layer_open(item)
+    end })
+    ret items
+end
+
+# list what a table has in it
+# ---
+# on:  the layer of the table
+# ret: the items, and one that adds another when the table can have any name
+fun name_items(on: layer.layer) []any do
+    var held: any = on.item.value or {}
+    var fields: any = on.item.fields or {}
+    var items: []any = []
+    for name, shape in fields do
+        items.push(name_item(on, shape, name, held[name]))
+    end
+    for name, one in held do
+        if fields[name] == nil do
+            items.push(name_item(on, on.item.item, name, one))
+        end
+    end
+    if on.item.item == nil and on.item.fields != nil do
+        ret items
+    end
+
+    # a new name is asked for first, and then its value
+    var kind: str = on.item.key or "a name"
+    items.push({ kind: "action", id: "+add", label: "+ add", about: kind, act: fun() do
+        layer.layer_open({
+            kind: "text", label: "add to {on.item.label}", about: "write {kind}", value: "", offer: on.item.offer, offered: on.item.offered,
+            apply: fun(name: any) do
+                if text.trim(name) == "" do
+                    fail "write {kind}"
+                end
+                var shape: any = on.item.item or { kind: "any" }
+                var next: any = value.value_make(shape)
+                part_apply(on, value.table_with(on.item.value, name, next))
+                layer.layer_open(name_item(on, shape, name, next))
+            end
+        })
+    end })
+    ret items
+end
+
+# make an item for a name of a table
+# ---
+# on:    the layer of the table
+# shape: the shape of its value, or nil
+# name:  the name
+# held:  its value, or nil when it is not set
+# ret:   the item
+fun name_item(on: layer.layer, shape: any, name: str, held: any) any do
+    var item: any = part_make(shape, name, held)
+    item.is_changed = held != nil
+    if held == nil do
+        item.value = item.default
+    end
+    item.apply = fun(wanted: any) do
+        part_apply(on, value.table_with(on.item.value, name, wanted))
+    end
+    if held != nil do
+        item.reset = fun() do
+            part_apply(on, value.table_without(on.item.value, name))
+        end
+        item.note = "changed" + value.default_describe(item, item.default)
+    end
+    ret item
+end
+
+# list what is in the value of a layer
+# ---
+# on:  the layer
+# ret: the items
+fun part_items(on: layer.layer) []any do
+    if on.item.kind == "menu" do
+        ret on.item.items
+    end
+    if on.item.kind == "table" do
+        ret name_items(on)
+    end
+    var known: any = check_list(on.item)
+    if known != nil do
+        ret check_items(on, known)
+    end
+    ret entry_items(on)
+end
+
+# begin
+# ---
+# on:  the layer
+# ret: its state, { menu, changes }
+fun parts_open(on: layer.layer) any do
+    ret { menu: menu.menu_make(part_items(on)), changes: on.item.changes }
+end
+
+# bring the menu up to date when the item was told again
+# ---
+# on:  the layer
+# ret: the menu
+fun parts_find(on: layer.layer) menu.menu do
+    var held: menu.menu = on.state.menu
+    if on.state.changes != on.item.changes do
+        on.state.changes = on.item.changes
+        held.set(part_items(on))
+    end
+    ret held
+end
+
+# move an entry of a list
+# ---
+# on:   the layer of the list
+# at:   the entry
+# step: 1 for further down, -1 for up
+fun entry_move(on: layer.layer, at: int, step: int) do
+    var next: []any = (on.item.value as []any)[..]
+    if at + step < 1 or at + step > next.len do
+        ret
+    end
+    var one: any = next[at]
+    next[at] = next[at + step]
+    next[at + step] = one
+    on.state.menu.marked = at + step
+    layer.layer_apply(on, next)
+    on.state.menu.items = part_items(on)
+end
+
+# take a key
+# ---
+# on:    the layer
+# event: the key event
+# ret:   whether it was used
+fun parts_key_take(on: layer.layer, event: any) bool do
+    var held: menu.menu = parts_find(on)
+    var name: str = key.key_name(event)
+    var one: any = held.find()
+    if (name == "alt+up" or name == "alt+down") and one != nil and one.is_entry do
+        var step: int = 1
+        if name == "alt+up" do
+            step = -1
+        end
+        entry_move(on, held.marked, step)
+        ret true
+    end
+    if name == "space" and one != nil and one.kind == "switch" do
+        held.enter()
+        ret true
+    end
+    ret held.key_take(event, true)
+end
+
+# lay it out
+# ---
+# on:      the layer
+# columns: how wide it is
+# room:    the most rows it can have
+# ret:     { rows, x, y }, without a cursor
+fun parts_lay(on: layer.layer, columns: int, room: int) any do
+    var held: menu.menu = parts_find(on)
+    var rows: []any = held.lay(columns, room, look.color.inset)
+    ret { rows: rows, x: -1, y: -1 }
+end
