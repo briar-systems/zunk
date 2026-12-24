@@ -10,7 +10,6 @@
 - Terminal interface with full-screen pages, a sidebar, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add pages and sidebar sections.
 - Approval prompts spell out characters a terminal would hide and warn about them.
 - The choices of an approval prompt are dim until a keypress counts.
-- shift+enter inserts a new line in terminals that report it (the kitty keyboard protocol).
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
 - Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.
