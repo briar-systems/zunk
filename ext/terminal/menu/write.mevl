@@ -19,9 +19,10 @@ end
 # begin
 # ---
 # on:  the layer
-# ret: its state, { field, top }
+# ret: its state, { field, top, last, is_following }: how many lines are above the first one that
+#      is shown, how many can be, and whether the cursor stays in sight
 fun write_open(on: layer.layer) any do
-    var field: box.textbox = box.textbox{}
+    var field: box.textbox = box.textbox{ is_line: not write_is_long(on.item.kind) }
     field.set(value.value_write(on.item, on.item.value))
 
     # a number is written anew more often than it is mended
@@ -33,7 +34,16 @@ fun write_open(on: layer.layer) any do
     if write_is_long(on.item.kind) do
         field.cursor = 0
     end
-    ret { field: field, top: 0 }
+    ret { field: field, top: 0, last: 0, is_following: true }
+end
+
+# scroll a text that is longer than its box
+# ---
+# on:   the layer
+# rows: by how much, negative for up
+fun write_scroll(on: layer.layer, rows: int) do
+    on.state.is_following = false
+    on.state.top = math.clamp(on.state.top + rows, 0, on.state.last)
 end
 
 # whether closing the box would lose more than a line
@@ -68,6 +78,7 @@ end
 fun write_key_take(on: layer.layer, event: any) bool do
     var name: str = key.key_name(event)
     var field: box.textbox = on.state.field
+    on.state.is_following = true
     if key.key_does(event, "save") or (name == "enter" and not write_is_long(on.item.kind)) do
         write_keep(on)
         ret true
@@ -101,6 +112,7 @@ end
 # clicks: how often it was clicked, 0 when it is moved with its button held
 fun write_drag(on: layer.layer, x: int, y: int, clicks: int) do
     var field: box.textbox = on.state.field
+    on.state.is_following = true
     var row: int = (on.state.top as int) + y + 1
     if clicks == 0 do
         field.drag(row, x - look.margin.len - 1)
@@ -147,8 +159,12 @@ fun write_lay(on: layer.layer, columns: int, room: int) any do
     if write_is_long(on.item.kind) do
         shown = math.clamp(lines.len + 1, math.min(6, most), most) as int
     end
-    var top: int = math.clamp(on.state.top, laid.y - shown + 1, laid.y) as int
-    top = math.clamp(top, 0, math.max(lines.len - shown, 0)) as int
+    var top: int = on.state.top as int
+    if on.state.is_following do
+        top = math.clamp(top, laid.y - shown + 1, laid.y) as int
+    end
+    on.state.last = math.max(lines.len - shown, 0)
+    top = math.clamp(top, 0, on.state.last) as int
     on.state.top = top
 
     var rows: []any = []
@@ -165,5 +181,9 @@ fun write_lay(on: layer.layer, columns: int, room: int) any do
     if hint != "" do
         menu.row_add(rows, [look.dim(hint)], columns, shade)
     end
-    ret { rows: rows, x: laid.x + look.margin.len + 1, y: laid.y - top }
+    var y: int = (laid.y as int) - top
+    if y < 0 or y >= shown do
+        ret { rows: rows, x: -1, y: -1 }
+    end
+    ret { rows: rows, x: laid.x + look.margin.len + 1, y: y }
 end

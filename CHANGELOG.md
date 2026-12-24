@@ -8,6 +8,8 @@
 - 21 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
 - Terminal interface with full-screen pages, a sidebar, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add pages and sidebar sections.
+- Approval prompts spell out characters a terminal would hide and warn about them.
+- The choices of an approval prompt are dim until a keypress counts.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
 - Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.
@@ -27,5 +29,5 @@
 - Extensions can require other extensions.
 - File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer` and `slab.turn`.
+- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn` and `slab.utf8`.
 - Examples: `atomic`, `check`, `clock` and `provider`.

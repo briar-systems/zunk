@@ -6,6 +6,7 @@
 #     key(on, event) bool             take a key, and say whether it was used
 #     lay(on, columns, room) any      { rows, x, y }, with no more rows than there is room for
 #     field(on) any                   the box that is written in, or nil
+#     scroll(on, rows)                take a turn of the wheel. nil when nothing scrolls
 #     drag(on, x, y, clicks)          take the mouse in its rows, clicks being 0 while it is
 #                                     moved with its button held. nil when its parts can only
 #                                     be clicked
@@ -47,23 +48,31 @@ fun field_find(on: layer.layer) any do
 end
 
 # what picks one of several values
-var EDITOR_OPTION: any = { open: option.option_open, key: option.option_key_take, lay: option.option_lay, drag: option.option_drag, field: field_find, place: "options" }
+var EDITOR_OPTION: any = { open: option.option_open, key: option.option_key_take, lay: option.option_lay, drag: option.option_drag, scroll: option.option_scroll, field: field_find, place: "options" }
 
 # what has more items in it
-var EDITOR_PARTS: any = { open: parts.parts_open, key: parts.parts_key_take, lay: parts.parts_lay, drag: nil, field: field_none, place: "menu" }
+var EDITOR_PARTS: any = { open: parts.parts_open, key: parts.parts_key_take, lay: parts.parts_lay, drag: nil, scroll: parts.parts_scroll, field: field_none, place: "menu" }
+
+# what writes a value
+# ---
+# place: where the keyboard is, for the bar
+# ret:   the editor
+fun editor_write(place: str) any do
+    ret { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, scroll: write.write_scroll, field: field_find, place: place }
+end
 
 # the editor of each kind
 var EDITORS: any = {
     switch:  EDITOR_OPTION,
     choice:  EDITOR_OPTION,
-    number:  { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "number" },
-    text:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "line" },
-    path:    { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "line" },
-    prose:   { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "prose" },
-    any:     { open: write.write_open, key: write.write_key_take, lay: write.write_lay, drag: write.write_drag, field: field_find, place: "prose" },
+    number:  editor_write("number"),
+    text:    editor_write("line"),
+    path:    editor_write("line"),
+    prose:   editor_write("prose"),
+    any:     editor_write("prose"),
     key:     { open: press.press_open, key: press.press_key_take, lay: press.press_lay, drag: nil, field: field_none, place: "press" },
     color:   { open: palette.palette_open, key: palette.palette_key_take, lay: palette.palette_lay, drag: palette.palette_drag, field: field_none, place: "palette" },
-    view:    { open: view.view_open, key: view.view_key_take, lay: view.view_lay, drag: view.view_drag, field: field_none, place: "view" },
+    view:    { open: view.view_open, key: view.view_key_take, lay: view.view_lay, drag: view.view_drag, scroll: view.view_scroll, field: field_none, place: "view" },
     list:    EDITOR_PARTS,
     table:   EDITOR_PARTS,
     menu:    EDITOR_PARTS
@@ -106,8 +115,8 @@ fun modal_place() str do
     ret place
 end
 
-# ask before what was written is lost. it is asked once, and a key other than esc takes the
-# question back
+# ask before what was written is lost. it is asked once, and a key other than esc or a press in
+# the box takes the question back
 # ---
 # ret: whether it is, and the box has to stay
 fun modal_ask() bool do
@@ -116,6 +125,7 @@ fun modal_ask() bool do
         ret false
     end
     on.problem = "Unsaved changes. Press {key.key_show(key.keys.save)} to save or esc to discard"
+    on.asked = true
     ret true
 end
 
@@ -140,15 +150,15 @@ fun modal_key_take(event: any) do
     # a search inside ends before its box closes
     var is_searching: bool = editor.place == "menu" and on.state.menu.filter != ""
     if key.key_name(event) == "escape" and not is_searching do
-        if modal_ask() do
-            on.asked = true
-            ret
+        if not modal_ask() do
+            layer.layer_close()
         end
-        layer.layer_close()
         ret
     end
     on.asked = false
-    if key.key_does(event, "reset") and editor.place != "menu" and editor.field(on) == nil and on.item.reset != nil do
+
+    # a shortcut that is recorded can be any key, that of reset too
+    if key.key_does(event, "reset") and editor.place != "menu" and editor.place != "press" and editor.field(on) == nil and on.item.reset != nil do
         layer.layer_close()
         on.item.reset()
         ret
@@ -163,6 +173,8 @@ fun modal_paste_take(said: str) do
     var on: layer.layer = layer.layer_find()
     var field: any = editor_find(on).field(on)
     if field != nil do
+        on.asked = false
+        on.state.is_following = true
         (field as box.textbox).insert(said)
     end
 end
@@ -173,11 +185,8 @@ end
 fun modal_scroll(rows: int) do
     var on: layer.layer = layer.layer_find()
     var editor: any = editor_find(on)
-    if editor.place == "menu" do
-        on.state.menu.scroll(rows)
-    end
-    or editor.place == "view" do
-        view.view_scroll(on, rows)
+    if editor.scroll != nil do
+        editor.scroll(on, rows)
     end
 end
 
@@ -195,12 +204,18 @@ fun modal_press(x: int, y: int, clicks: int) bool do
         end
         ret false
     end
-    if look.row_click(box_rows[row], x - box_x) and modal_place() != "palette" do
-        ret false
-    end
-
     var on: layer.layer = layer.layer_find()
     var editor: any = editor_find(on)
+    if look.row_click(box_rows[row], x - box_x) do
+        # what was clicked can have closed the box. a palette goes on picking while it is moved
+        if layer.layer_find() != on or editor.place != "palette" do
+            ret false
+        end
+    end
+    or on.asked do
+        on.asked = false
+        on.problem = ""
+    end
     if editor.drag == nil or row <= box_above do
         ret false
     end
