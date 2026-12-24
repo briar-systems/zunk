@@ -1,9 +1,15 @@
 # a tool to run shell commands
+#
+# one that goes on in the background is a work.start entry, and is looked after by the jobs
+# extension from then on. a person sends the one that runs there with a work.detach entry.
 
+use slab.journal
 use slab.process
 use slab.role
 use slab.session
+use std.list
 use std.math
+use std.time
 
 # shorten output to the limit setting. the start and the end are kept, since that is where
 # errors and results are
@@ -19,14 +25,71 @@ fun output_clip(output: str) str do
     ret output[..half] + "\n[{output.len - half * 2} characters left out]\n" + output[(output.len - half + 1)..]
 end
 
+# the ids of the work.start entries of what goes on in the background
+var works: []int = []
+
+# whether there is somebody to look after a command in the background
+# ---
+# ret: whether there is
+fun job_can() bool do
+    ret role.list("tool.job").len > 0
+end
+
+# let a command go on in the background
+# ---
+# job:     its number
+# command: the command
+# started: when it was started, in unix seconds
+# ret:     what the model calls it
+fun job_keep(job: int, command: str, started: num) int do
+    # it can have ended already, and whoever hears of that has to know it by then
+    var work: int = journal.append("work.start", { kind: "job", title: command, job: job, started: started })
+    works.push(work)
+    process.keep(job)
+    ret work
+end
+
+# start a command in the background
+# ---
+# command: the command
+# ret:     what the model is told
+fun job_start(command: str) str do
+    if not job_can() do
+        fail "nothing can run in the background, since the jobs extension is off"
+    end
+    if works.len >= session.setting("jobs") do
+        fail "{works.len} commands run in the background already, which is the most there can be. stop one first"
+    end
+    var work: int = job_keep(process.start(command), command, time.now())
+    ret "runs in the background as job {work}. you are told when it ends, so do not wait for it"
+end
+
 # tool.shell
 # ---
-# input: { command, seconds }
+# input: { command, seconds, background }
 # ret:   the output. fails with the exit code and the output when the command does
 fun command_run(input: any) any do
+    if input.background == true do
+        ret job_start(input.command)
+    end
     var seconds: num = math.min(input.seconds or session.setting("seconds"), session.setting("most"))
-    var result: rec = process.shell(input.command, seconds)
+    var started: num = time.now()
+    var job: int = process.start(input.command, seconds)
+    var until: str = ""
+    if job_can() do
+        until = "work.detach"
+        journal.tell("work.held")
+    end
+    var result: rec = process.wait(job, until)
     var output: str = output_clip(result.output)
+
+    if result.ended == "running" do
+        var work: int = job_keep(job, input.command, started)
+        ret "the user sent it to the background, where it goes on as job {work}. you are told when it ends. so far it wrote:\n" + output
+    end
+    if result.ended == "flooded" do
+        fail "ended, since it wrote more than 64 MB\n" + output
+    end
 
     if result.ended == "time" do
         fail "ended after {seconds} seconds\n" + output
@@ -52,8 +115,15 @@ role.provide("tool.shell", command_run, {
         type: "object",
         properties: {
             command: { type: "string", description: "the command" },
-            seconds: { type: "integer", description: "how long it may run" }
+            seconds: { type: "integer", description: "how long it may run" },
+            background: { type: "boolean", description: "do not wait for it, and let it run as long as it wants. for a server, or for something slow while you do other work. you are told when it ends, and the job tool shows what it wrote and stops it" }
         },
         required: ["command"]
     }
 })
+journal.on("work.end", fun(entry: any) do
+    var at: int = list.find(works, entry.data.work)
+    if at != 0 do
+        list.remove(works, at)
+    end
+end)

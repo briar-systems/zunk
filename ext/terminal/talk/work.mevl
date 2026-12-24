@@ -1,0 +1,96 @@
+# what goes on in the background, by the work entries of whoever looks after it
+
+use slab.journal
+use slab.role
+use std.text
+
+# what runs, oldest first, each { id, kind }
+var works: []any = []
+
+# whether the turn waits for something that can go on in the background
+var is_held: bool = false
+
+# take in a journal entry, stored or told
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    if entry.kind == "work.start" do
+        works.push({ id: entry.id, kind: entry.data.kind })
+    end
+    or entry.kind == "work.end" do
+        var kept: []any = []
+        for one in works do
+            if one.id != entry.data.work do
+                kept.push(one)
+            end
+        end
+        works = kept
+    end
+    or entry.kind == "work.held" do
+        is_held = true
+    end
+
+    # whatever it waited for has an outcome with these
+    if entry.kind == "message" or entry.kind == "turn.end" or entry.kind == "work.detach" do
+        is_held = false
+    end
+end
+
+# let the turn go on without what it waits for
+fun work_detach() do
+    journal.append("work.detach")
+end
+
+# list the kinds there are
+# ---
+# ret: each { kind, count }, in the order they first began
+fun kind_list() []any do
+    var kinds: []any = []
+    for one in works do
+        var found: any = nil
+        for held in kinds do
+            if held.kind == one.kind do
+                found = held
+            end
+        end
+        if found == nil do
+            found = { kind: one.kind, count: 0 }
+            kinds.push(found)
+        end
+        found.count = found.count + 1
+    end
+    ret kinds
+end
+
+# say how many there are of a kind
+# ---
+# held: the kind with its count, as kind_list gives it
+# ret:  as 2 jobs
+fun kind_describe(held: any) str do
+    if held.count == 1 do
+        ret "1 {held.kind}"
+    end
+    ret "{held.count} {held.kind}s"
+end
+
+# find the page of a kind
+# ---
+# kind: the kind
+# ret:  the page's name, or "" when nobody provides one
+fun kind_page(kind: str) str do
+    if role.list("panel.{kind}s").len > 0 do
+        ret kind + "s"
+    end
+    ret ""
+end
+
+# say all that goes on
+# ---
+# ret: as "2 jobs and 1 agent", or "" when nothing does
+fun work_describe() str do
+    var said: []str = []
+    for held in kind_list() do
+        said.push(kind_describe(held))
+    end
+    ret text.join(said, " and ")
+end

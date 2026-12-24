@@ -18,12 +18,14 @@ use slab.core.journal.journal.journal_kind_matches;
 use slab.core.journal.journal.journal_last_id;
 use slab.core.journal.journal.journal_wait;
 use slab.core.role.role.ROLE_STOPPED;
+use slab.util.clock.clock_now;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_str;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
+use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.string.str;
 
@@ -139,14 +141,21 @@ fun journal_api_last(call: *vm.Call) vm.Value {
 # slab.journal.wait
 # ---
 # call: the native call
-# ret:  the entry. the call fails when the extension is told to stop
+# ret:  the entry, or nil when none came in time. the call fails when the extension is told to
+#       stop
 fun journal_api_wait(call: *vm.Call) vm.Value {
     val host: *ExtensionHost = vm.host(call);
     val kind: str            = call_copy_text(call, 0);
     fin { text_drop(kind); }
 
-    val entry: *JournalEntry = journal_wait(?host.core.journal, kind, vm.arg_int(call, 1), ?host.instance.mailbox.stop);
-    if (entry == nil) { ret vm.fail(call, ROLE_STOPPED); }
+    val after:   i64 = vm.arg_int(call, 1);
+    val seconds: f64 = vm.arg_num(call, 2);
+    if (call.failed) { ret vm.NIL; }
+
+    var until: i64 = 0;
+    if (seconds > 0.0) { until = clock_now() + (seconds * 1000.0)::i64; }
+    val entry: *JournalEntry = journal_wait(?host.core.journal, kind, after, until, ?host.instance.mailbox.stop);
+    if (entry == nil && atomic.load(?host.instance.mailbox.stop) != 0) { ret vm.fail(call, ROLE_STOPPED); }
     ret journal_api_entry(call, entry);
 }
 

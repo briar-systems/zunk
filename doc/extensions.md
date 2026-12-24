@@ -135,7 +135,7 @@ Grants are everything the extension may do outside slab:
 | `slab.setting` | the settings of every extension, to show and change |
 | `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled, finding them by name and searching in them |
-| `slab.process` | programs and shell commands |
+| `slab.process` | programs and shell commands, waited for or in the background |
 | `slab.http` | requests, streams and server sent events |
 | `slab.terminal` | the screen, the keyboard, the mouse, the clipboard, and any color or background |
 | `slab.json` | json text |
@@ -146,7 +146,7 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 
 | Role | Takes | Returns |
 |---|---|---|
-| `loop` | `{ text }`, empty when all there is to say is in `say` entries | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
+| `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
 | `context` | nothing | `{ system, messages, tools }` |
 | `model` | what `context` returns | `{ text, calls, usage, model }`, each call `{ id, name, input }` |
 | `model.name` | nothing | the name of the model that would be asked now |
@@ -174,10 +174,15 @@ These are the kinds the carried extensions append or tell. Append your own with 
 |---|---|
 | `turn.start`, `turn.end` | nothing, and what `loop` returns |
 | `message` | a message |
-| `say` | `{ text, from, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one |
+| `say` | `{ text, from, by, work, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one. `by` is the extension when it is not the words of a person, and `work` the id of the `work.start` entry it is about |
 | `say.back` | `{ say }`: the `say` entry of this id is not to be told after all |
+| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `panel.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds |
+| `work.end` | `{ work, kind, title, ended, ok, output }`: it ended, `work` being the id of its `work.start` entry and `ended` a few words on how. tell the model first, with a `say` entry |
+| `work.held` | nothing. a tool that runs can go on in the background, told and not stored |
+| `work.detach` | nothing. the person wants it to |
 | `mail` | `{ from, data }`: what another session sent, written by slab. `from` is `{ id, folder, about }` |
 | `message.part` | `{ text }`, told and not stored |
+| `process.end` | `{ job }`, a program that ended in the background, told by slab and not stored |
 | `process.part` | `{ text }`, the newest output of a running program, told and not stored |
 | `ask`, `answer` | a question and its answer |
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
