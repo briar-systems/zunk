@@ -62,8 +62,8 @@ Extensions provide roles by name, and other extensions call them.
 | `check.*` | Can prevent a turn from ending | `check` |
 | `ask` | Prompts the user | `terminal` |
 | `command.*` | A command, such as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
-| `page.*` | A full-screen page | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, `git`, `github`, and two in `terminal` |
-| `side.*` | A sidebar section | `context`, `usage`, `agents`, `jobs`, `check`, `undo`, `git` |
+| `view.*` | A list in the sidebar or the conversation area, with details and actions | `context`, `usage`, `agents`, `jobs`, `check`, `undo`, `git` |
+| `page.*` | A full-screen page for configuration | `provider`, `compact`, `context`, `extensions`, `github`, and two in `terminal` |
 | `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
 | `choice.*` | Possible values of a setting | `models`, `chatgpt`, `context`, `summary`, `approve`, `terminal` |
 
@@ -131,7 +131,7 @@ A `slab.peer` thread watches the inbox and journals messages as `mail`. The `ses
 
 `git` and `github` are optional built-ins: part of the binary, but disabled until slab.toml or an extension that requires them enables them.
 
-`git` contains everything that is independent of the host: the log, the pages, the tools and watching. It reads the rest through the `forge.*` roles, so supporting another host takes one extension and no change to `git`.
+`git` contains everything that is independent of the host: the views, the tools and watching. It reads the rest through the `forge.*` roles, so supporting another host takes one extension and no change to `git`.
 
 Nothing is polled unless something is watched or shown. A single timer reads every repository in use, more often while CI is running and less often after failures. `github` sends conditional requests, which do not count toward the rate limit if nothing changed, and only loads issues and pull requests again after one of them did.
 

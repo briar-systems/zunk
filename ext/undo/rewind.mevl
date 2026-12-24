@@ -1,0 +1,83 @@
+# the view with the messages of the session, to go back to before one
+
+use history
+use slab.file
+use slab.utf8
+use slab.view
+use std.text
+
+# how much of a message is shown in the list
+var SAID_COLUMNS: int = 60
+
+# say how many files there are
+# ---
+# count: how many
+# ret:   the count and the word
+fun files_describe(count: int) str do
+    if count == 1 do
+        ret "1 file"
+    end
+    ret "{count} files"
+end
+
+# list what can be done to go back to before a turn
+# ---
+# paths: the files that it and those after it changed
+# lost:  those of them that something else changed too
+# ret:   the actions, "files" to put files back, "over" to do so even when something else changed
+#        them, and "talk" to leave them
+fun action_list(paths: []str, lost: []str) []any do
+    if paths.len == 0 do
+        ret [{ id: "talk", label: "Rewind", about: "No files were changed since" }]
+    end
+    var put: any = { id: "files", label: "Rewind and restore {files_describe(paths.len)}", about: text.join(paths, ", ") }
+    if lost.len > 0 do
+        put.id = "over"
+        put.about = "Also modified outside of slab, those changes will be lost: " + text.join(lost, ", ")
+        put.confirm = "Those changes will be lost."
+    end
+    ret [put, { id: "talk", label: "Rewind conversation only", about: "Files stay as they are" }]
+end
+
+# list the messages, the newest first
+# ---
+# ret: the items
+fun turn_list() any do
+    var items: []any = []
+
+    # from the last one back, each turn adds to what has to be put back
+    var turns: []history.turn = history.turn_read()
+    var changes: rec = {}
+    var held: rec = {}
+    var is_run: bool = false
+    for i in 1..turns.len do
+        var t: history.turn = turns[turns.len + 1 - i]
+        history.change_add(changes, t)
+        if t.is_gone do
+            cnt
+        end
+
+        var paths: []str = []
+        var lost: []str = []
+        for path, c in changes do
+            if held[path] == nil do
+                held[path] = { hash: file.hash(path) }
+            end
+            paths.push(path)
+            if history.change_is_lost(c as history.change, held[path].hash) do
+                lost.push(path)
+            end
+        end
+
+        var item: any = { id: "{t.id}", label: utf8.text_cut(text.split(text.trim(t.said), "\n")[1], SAID_COLUMNS), value: "", actions: action_list(paths, lost) }
+        if paths.len > 0 do
+            item.value = files_describe(paths.len)
+        end
+        is_run = is_run or t.is_run
+        if is_run do
+            item.about = "Changes made by shell commands are not reverted"
+        end
+        items.push(item)
+    end
+    ret { sum: "The message goes back to the input box", items: items }
+end

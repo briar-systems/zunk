@@ -1,0 +1,136 @@
+# a view: a list of things a person can look at and act on, for an extension that has some
+#
+# the interface decides where it is shown. here is what is the same for all of them: the role, who
+# looks at what, and what is said when something fails. doc/extensions.md has what items and
+# details can have.
+#
+#     var bells: view.view = view.view{ name: "bells", list: bell_list, details: bell_details, act: bell_act }
+#     bells.provide({ title: "Bells" })
+#
+# and bells.tell() whenever something about them has changed.
+
+use slab.journal
+use slab.role
+use std.list
+
+# a view
+# ---
+# name:     its name, which its role and its command have
+# list:     lists what is in it: the items, or { sum, items }
+# details:  tells all about an item by its id, { title, items, actions, mention, is_tail }, or nil
+#           when there is no such item any more. nil for a view without details
+# act:      does an action, with the item's id, the action's id, and what was written for one of
+#           the kind text. nil for a view without actions
+# shown:    called right before the view is listed for the first time, or nil
+# is_shown: whether it was asked for
+# opened:   the ids of the items whose details are open
+def view as {
+    name:     str
+    list:     fun() any
+    details:  any
+    act:      any
+    shown:    any
+    is_shown: bool
+    opened:   []str
+}
+
+# provide the role of the view, while the extension loads
+# ---
+# about: { title, about, place, page, empty }: what it is called, what its command says, "main" for
+#        one that is not meant for the sidebar, the page that configures it, and what to say
+#        when nothing is in it
+fun view.provide(about: any) do
+    role.provide("view." + this.name, fun(sent: any) any do
+        this.take(sent)
+        ret nil
+    end, about)
+end
+
+# take what a person did
+# ---
+# sent: {} when the view is shown first, { id, open } when details are opened or closed, or
+#       { id, act, value } for an action
+fun view.take(sent: any) do
+    if not this.is_shown do
+        this.is_shown = true
+        if this.shown != nil do
+            this.shown()
+        end
+    end
+    if sent.act != nil do
+        var failure: err = try do
+            this.act(sent.id, sent.act, sent.value)
+        end
+        if failure != nil do
+            journal.append("note", { text: failure.message })
+        end
+        this.tell()
+        ret
+    end
+    if sent.id == nil do
+        this.list_tell()
+        ret
+    end
+
+    var at: int = list.find(this.opened, sent.id)
+    if at != 0 do
+        list.remove(this.opened, at)
+    end
+    if sent.open do
+        this.opened.push(sent.id)
+        this.details_tell(sent.id)
+    end
+end
+
+# tell what is in the view and in the details that are open, as far as somebody looks
+fun view.tell() do
+    this.list_tell()
+    for id in this.opened[..] do
+        this.details_tell(id)
+    end
+end
+
+# tell what is in the view, unless nobody looks
+fun view.list_tell() do
+    if not this.is_shown do
+        ret
+    end
+    var told: any = this.list()
+    if told is []any do
+        told = { items: told }
+    end
+    journal.tell("view", { name: this.name, sum: told.sum or "", items: told.items })
+end
+
+# tell the details of an item, unless they are not open
+# ---
+# id: the item's id
+fun view.details_tell(id: str) do
+    if list.find(this.opened, id) == 0 or this.details == nil do
+        ret
+    end
+    var told: any = nil
+    var failure: err = try do
+        told = this.details(id)
+    end
+    if failure != nil do
+        told = { items: [{ kind: "fact", label: "Error", value: failure.message, fg: "bad" }] }
+    end
+    or told == nil do
+        told = { items: [{ kind: "fact", label: "", value: "No longer available" }] }
+    end
+    journal.tell("details", {
+        view: this.name, id: id, title: told.title, items: told.items, actions: told.actions or [], mention: told.mention, is_tail: told.is_tail == true
+    })
+end
+
+# whether the details of an item are open
+# ---
+# id:  the item's id, or "" for any item
+# ret: whether they are
+fun view.is_open(id: str = "") bool do
+    if id == "" do
+        ret this.opened.len > 0
+    end
+    ret list.find(this.opened, id) != 0
+end

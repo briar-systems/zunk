@@ -2,12 +2,13 @@
 #
 # when a file was changed by something else since, nothing is touched unless the person says so.
 
+use changed
 use history
-use page
-use side
+use rewind
 use slab.file
 use slab.journal
 use slab.role
+use slab.view
 use std.list
 use std.text
 
@@ -16,6 +17,9 @@ var is_running: bool = false
 
 # the agents that work, by the ids of their work.start entries, since they change files too
 var agents: []int = []
+
+# the view with the messages
+var rewinds: view.view = view.view{ name: "rewind", list: rewind.turn_list, act: turn_choose }
 
 # go back to before a turn
 # ---
@@ -73,7 +77,7 @@ fun turn_rewind(turns: []history.turn, to: history.turn, how: str) do
         summary = summary + ", files unchanged"
     end
     or do
-        summary = summary + ", {page.files_describe(files)} restored"
+        summary = summary + ", {rewind.files_describe(files)} restored"
     end
     if is_run do
         summary = summary + ". Changes made by shell commands were not reverted"
@@ -99,44 +103,39 @@ fun turn_undo(_: any) any do
         fail "nothing to undo"
     end
     turn_rewind(turns, last, "files")
-    page.page_tell()
+    rewinds.tell()
     ret nil
 end
 
-# page.rewind
+# go back to before a turn that a person chose
 # ---
-# sent: {} when the page opens, or { id } for what a person chose, how and the turn's id
-# ret:  nil
-fun page_take(sent: any) any do
-    page.is_shown = true
-    if sent.id is str do
-        var parts: []str = text.split(sent.id, ".")
-        var turns: []history.turn = history.turn_read()
-        for t in turns do
-            if "{t.id}" == parts[2] and not t.is_gone do
-                turn_rewind(turns, t, parts[1])
-            end
+# id:  the turn's id
+# how: what turn_rewind takes
+# _:   not used
+fun turn_choose(id: str, how: str, _: any) do
+    var turns: []history.turn = history.turn_read()
+    for t in turns do
+        if "{t.id}" == id and not t.is_gone do
+            turn_rewind(turns, t, how)
         end
     end
-    page.page_tell()
-    ret nil
 end
 
 role.provide("command.undo", turn_undo, { about: "Undo the last turn and its file changes" })
-role.provide("page.rewind", page_take, { title: "Rewind", about: "Rewind to an earlier message" })
-role.provide("side.changes", side.side_ask, { title: "Changes", page: "rewind" })
+rewinds.provide({ title: "Rewind", about: "Rewind to an earlier message", place: "main", empty: "No messages yet" })
+changed.shown.provide({ title: "Changes", about: "Show the files changed in this session", empty: "No files changed" })
 journal.on("effect.write", fun(_: any) do
-    side.side_tell()
+    changed.shown.tell()
 end)
 journal.on("undo", fun(_: any) do
-    side.side_tell()
+    changed.shown.tell()
 end)
 journal.on("turn.start", fun(_: any) do
     is_running = true
 end)
 journal.on("turn.end", fun(_: any) do
     is_running = false
-    page.page_tell()
+    rewinds.tell()
 end)
 journal.on("fault", fun(entry: any) do
     if entry.data.extension == "loop" do
@@ -152,6 +151,6 @@ journal.on("work.end", fun(entry: any) do
     var at: int = list.find(agents, entry.data.work)
     if at != 0 do
         list.remove(agents, at)
-        page.page_tell()
+        rewinds.tell()
     end
 end)

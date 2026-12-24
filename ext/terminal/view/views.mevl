@@ -1,0 +1,175 @@
+# the views: lists of what extensions have to work with, wherever the screen puts them
+#
+# every role that starts with view. is one. it is sent {} once, when it is first shown, and from
+# then on it tells its list as a view entry { name, sum, items } whenever that changes. it never
+# knows where it is shown. what a person does with an item is sent to the role too: { id, open }
+# when its details are opened or closed, and { id, act, value } for one of its actions.
+
+use menu.layer
+use slab.role
+use slab.session
+use std.list
+
+# what each view told last, and the names of those that were asked for it
+var told: any = {}
+var asked: any = {}
+
+# list the views
+# ---
+# ret: the views, each { name, title, page, place, empty }: the page about it, where it wants to
+#      be, "sidebar" or "main", and what to say when nothing is in it
+fun view_list() []any do
+    var found: []any = []
+    for provided in role.list("view.") do
+        var about: any = provided.about or {}
+        var name: str = provided.name[6..]
+        found.push({ name: name, title: about.title or name, page: about.page, place: about.place or "sidebar", empty: about.empty or "Empty" })
+    end
+    ret found
+end
+
+# find a view
+# ---
+# name: its name
+# ret:  the view as view_list gives it, or nil
+fun view_find(name: str) any do
+    for one in view_list() do
+        if one.name == name do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# list the views of the sidebar, in the order the person wants. what they put into that order is
+# there even when it asks to be somewhere else
+# ---
+# ret: the views
+fun view_list_beside() []any do
+    var all: []any = view_list()
+    var first: []any = session.setting("sidebar_order")
+    var hidden: []any = session.setting("sidebar_hidden")
+    var chosen: []any = []
+    for name in first do
+        for one in all do
+            if one.name == name and list.find(hidden, name) == 0 do
+                chosen.push(one)
+            end
+        end
+    end
+    for one in all do
+        if one.place == "sidebar" and list.find(first, one.name) == 0 and list.find(hidden, one.name) == 0 do
+            chosen.push(one)
+        end
+    end
+    ret chosen
+end
+
+# whether a view is in the sidebar when that is shown
+# ---
+# name: its name
+# ret:  whether it is
+fun view_is_beside(name: str) bool do
+    for one in view_list_beside() do
+        if one.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# have a view tell what is in it, the first time it is wanted
+# ---
+# name: its name
+fun view_ask(name: str) do
+    if asked[name] do
+        ret
+    end
+    asked[name] = true
+    role.send("view." + name, {})
+end
+
+# take in what a view told
+# ---
+# said: the payload of the view entry
+fun view_take(said: any) do
+    told[said.name] = said
+end
+
+# get what is in a view
+# ---
+# name: its name
+# ret:  the items, none before it told any
+fun view_items(name: str) []any do
+    if told[name] == nil do
+        ret []
+    end
+    ret told[name].items
+end
+
+# whether an item has something a person can do with it
+# ---
+# item: the item
+# ret:  whether it has details, a page, actions or a mention
+fun item_is_active(item: any) bool do
+    ret item.has_details == true or item.page != nil or item.mention != nil or (item.actions or []).len > 0
+end
+
+# list what can be done with an item, as the items of a menu
+# ---
+# name:    the view it is in
+# item:    the item, or its details, { id, actions, mention }
+# mention: puts a text into the message box
+# ret:     the items of the menu
+fun action_list(name: str, item: any, mention: fun(str)) []any do
+    var items: []any = []
+    for one in item.actions or [] do
+        var made: any = { kind: "action", id: one.id, label: one.label, about: one.about, confirm: one.confirm }
+        made.act = fun() do
+            layer.layer_close_all()
+            role.send("view." + name, { id: item.id, act: one.id })
+        end
+
+        # one that needs a text has a box to write it in
+        if one.kind == "text" do
+            made = { kind: "text", id: one.id, label: one.label, about: one.about, value: "", sum: "", is_loose: true }
+            made.apply = fun(said: any) do
+                layer.layer_close_all()
+                role.send("view." + name, { id: item.id, act: one.id, value: said })
+            end
+        end
+        items.push(made)
+    end
+    if item.mention != nil do
+        items.push({ kind: "action", id: "mention", label: "Mention in message", about: "Adds {item.mention} to the input box", act: fun() do
+            layer.layer_close_all()
+            mention(item.mention)
+        end })
+    end
+    ret items
+end
+
+# do an action right away, unless it has to be confirmed or needs a text
+# ---
+# one: the action, as action_list gives it
+fun action_run(one: any) do
+    if one.kind == "action" and one.confirm == nil do
+        one.act()
+        ret
+    end
+    if one.kind == "action" do
+        action_open(one.label, [one])
+        ret
+    end
+    layer.layer_open(one)
+end
+
+# open the menu with what can be done
+# ---
+# title: what it is about
+# items: the actions, as action_list gives them
+fun action_open(title: str, items: []any) do
+    if items.len > 0 do
+        layer.layer_open({ kind: "menu", label: title, items: items, is_loose: true })
+    end
+end

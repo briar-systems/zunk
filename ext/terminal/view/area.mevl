@@ -1,0 +1,476 @@
+# what is shown besides the conversation, and which of it has the keyboard
+#
+# the views are in the sidebar, or one of them is in place of the conversation. the details of an
+# item are in place of the conversation too, so the list they are from and the message box stay in
+# sight. the keyboard goes from the message box to the views, to the details and back.
+
+use input.key
+use view.board
+use view.details
+use view.views
+
+# how much of the height one key scrolls
+var PAGE_PART: int = 2
+
+# whether the sidebar is switched on
+var is_on: bool = false
+
+# what has the keyboard: "input" for the message box, "views" or "details"
+var focus: str = "input"
+
+# where it was before the details got it, and goes back to
+var focus_before: str = "input"
+
+# the sidebar, and the view that is shown in place of the conversation, or nil
+var side: board.board = board.board_make()
+var main: board.board = nil
+
+# whether the window has room for the sidebar, which the screen sets before it asks for anything
+var has_room: bool = true
+
+# opens a page, and puts a text into the message box, which the screen sets
+var page_open: fun(str, any) = nil
+var mention: fun(str) = nil
+
+# find the board that has the keyboard, or would get it
+# ---
+# ret: the board
+fun board_find() board.board do
+    if main != nil do
+        ret main
+    end
+    ret side
+end
+
+# whether the sidebar is in sight
+# ---
+# ret: whether it is
+fun side_is_shown() bool do
+    ret is_on and has_room and side.has_any()
+end
+
+# whether something is in place of the conversation. in a window without room for the sidebar that
+# is where its views are, while they have the keyboard
+# ---
+# ret: "details", "views" or "" for the conversation
+fun main_describe() str do
+    if details.details_find() != nil do
+        ret "details"
+    end
+    if main != nil or (focus == "views" and not side_is_shown()) do
+        ret "views"
+    end
+    ret ""
+end
+
+# switch the sidebar on or off
+# ---
+# wanted: whether it is to be on
+fun side_switch(wanted: bool) do
+    is_on = wanted
+    if is_on do
+        side.ask()
+    end
+end
+
+# give the keyboard to the views of the sidebar
+fun side_focus() do
+    side_switch(true)
+    main = nil
+    focus = "views"
+    side.is_following = true
+end
+
+# show a view and give it the keyboard, wherever it is
+# ---
+# name: its name
+fun view_focus(name: str) do
+    if views.view_is_beside(name) do
+        side_focus()
+        side.want(name)
+        ret
+    end
+    details.details_close_all()
+    main = board.board_make(name)
+    main.ask()
+    main.want(name)
+    focus = "views"
+end
+
+# go back to the message box
+fun input_focus() do
+    focus = "input"
+end
+
+# go back to the conversation, and leave the sidebar as it is
+fun area_leave() do
+    details.details_close_all()
+    main = nil
+    focus = "input"
+end
+
+# close what is in place of the conversation, the newest first
+# ---
+# ret: whether anything was
+fun main_close() bool do
+    if details.details_find() != nil do
+        details.details_close()
+        if details.details_find() == nil and focus == "details" do
+            focus = focus_before
+        end
+        ret true
+    end
+    if main != nil do
+        main = nil
+        focus = "input"
+        ret true
+    end
+    ret false
+end
+
+# close the details, for a click on where they lead back to
+fun details_leave() do
+    main_close()
+end
+
+# go on to the next place the keyboard can be at
+# ---
+# step: 1 for the next one, -1 for the one before
+fun focus_turn(step: int) do
+    var places: []str = ["input"]
+    if main != nil or is_on do
+        places.push("views")
+    end
+    if details.details_find() != nil do
+        places.push("details")
+    end
+    var at: int = 1
+    for i, one in places do
+        if one == focus do
+            at = i
+        end
+    end
+    if places.len == 1 do
+        side_focus()
+        ret
+    end
+    focus_set(places[(at - 1 + step + places.len) % places.len + 1])
+end
+
+# give the keyboard to one of the places
+# ---
+# to: the place
+fun focus_set(to: str) do
+    if to == "details" and focus != "details" do
+        focus_before = focus
+    end
+    focus = to
+    if to == "views" do
+        board_find().is_following = true
+    end
+end
+
+# do what a key does to the sidebar: show it and go there, or hide it when the keyboard is there
+fun side_key() do
+    if focus == "views" and main == nil do
+        is_on = false
+        focus = "input"
+        if details.details_find() != nil do
+            details.details_close_all()
+        end
+        ret
+    end
+    side_focus()
+end
+
+# open what is marked: its details, its page, or else what can be done with it
+# ---
+# entry: the entry
+fun entry_open(entry: any) do
+    var on: board.board = board_find()
+    if entry.kind == "heading" do
+        on.fold(entry.view.name, not on.folded[entry.view.name])
+        ret
+    end
+    if entry.kind == "more" do
+        on.lengthen(entry.view.name)
+        ret
+    end
+    if entry.item.has_details do
+        details.details_open(entry.view.name, entry.item.id, entry.item.label or "")
+        if not has_room do
+            # they cover the list, so there is nothing else to use the keys for
+            focus_set("details")
+        end
+    end
+    or entry.item.page != nil do
+        page_open(entry.item.page, entry.item.id)
+    end
+    or do
+        entry_act(entry)
+    end
+end
+
+# open the menu with what can be done with an item
+# ---
+# entry: its entry
+fun entry_act(entry: any) do
+    if entry.kind == "item" do
+        views.action_open(entry.item.label or "", views.action_list(entry.view.name, entry.item, mention))
+    end
+end
+
+# have open details follow the mark, so a list can be read through
+fun details_follow_mark() do
+    var entry: any = board_find().find()
+    if details.details_find() != nil and entry != nil and entry.kind == "item" and entry.item.has_details do
+        details.details_open(entry.view.name, entry.item.id, entry.item.label or "")
+    end
+end
+
+# take a key while the views have the keyboard
+# ---
+# event: the key event
+# ret:   whether it was used
+fun views_key_take(event: any) bool do
+    var on: board.board = board_find()
+    var entry: any = on.find()
+    var name: str = key.key_name(event)
+    var filter: str = on.filter
+    if on.key_take(event) do
+        # a search marks something with each letter, and nobody chose that
+        if on.filter == filter do
+            details_follow_mark()
+        end
+        ret true
+    end
+
+    if name == "enter" and entry != nil do
+        # a second time it is about what was opened
+        var shown: details.details = details.details_find()
+        if shown != nil and entry.kind == "item" and shown.view == entry.view.name and shown.id == entry.item.id do
+            focus_set("details")
+        end
+        or do
+            entry_open(entry)
+        end
+    end
+    or name == "right" and entry != nil do
+        if entry.kind == "heading" do
+            on.fold(entry.view.name, false)
+        end
+        or do
+            entry_act(entry)
+        end
+    end
+    or name == "left" and entry != nil do
+        on.fold(entry.view.name, true)
+    end
+    or name == "escape" do
+        if not main_close() do
+            focus = "input"
+        end
+    end
+    or name != "enter" and name != "right" and name != "left" do
+        ret false
+    end
+    ret true
+end
+
+# take a key while the details have the keyboard
+# ---
+# event: the key event
+# ret:   whether it was used
+fun details_key_take(event: any) bool do
+    var name: str = key.key_name(event)
+    if name == "up" do
+        details.details_scroll(-1)
+    end
+    or name == "down" do
+        details.details_scroll(1)
+    end
+    or name == "home" do
+        details.details_scroll(-1000000)
+    end
+    or name == "end" do
+        details.details_scroll(1000000)
+    end
+    or name == "space" do
+        details.details_scroll(details.page_rows // PAGE_PART)
+    end
+    or name == "right" or name == "enter" do
+        views.action_open(details.details_find().title, details.action_list())
+    end
+    or name == "left" or name == "escape" do
+        main_close()
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# take a key while the keyboard is not at the message box
+# ---
+# event: the key event
+# ret:   whether it was used
+fun area_key_take(event: any) bool do
+    if focus == "input" do
+        ret false
+    end
+    if key.key_does(event, "focus") do
+        focus_turn(1)
+        ret true
+    end
+    if key.key_does_back(event, "focus") do
+        focus_turn(-1)
+        ret true
+    end
+    if focus == "details" and details.details_find() != nil do
+        ret details_key_take(event)
+    end
+    ret views_key_take(event)
+end
+
+# scroll what is in place of the conversation
+# ---
+# rows: by how much, negative for up
+# ret:  whether anything is
+fun main_scroll(rows: int) bool do
+    var shown: str = main_describe()
+    if shown == "details" do
+        details.details_scroll(rows)
+    end
+    or shown == "views" do
+        board_find().scroll(rows)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# take a click on the views, wherever they are
+# ---
+# y:         the row on their board, from 0
+# is_beside: whether it was in the sidebar
+# is_right:  whether it was the right button, which opens what can be done
+fun views_click(y: int, is_beside: bool, is_right: bool) do
+    if is_beside do
+        main = nil
+    end
+    var on: board.board = board_find()
+    var entry: any = on.entry_at(y)
+    focus = "views"
+    if entry == nil or not entry.is_stop and (entry.kind != "heading" or on.only != "") do
+        ret
+    end
+
+    # what is clicked is in sight, so nothing has to move
+    on.mark(entry.key)
+    on.is_following = false
+    if is_right do
+        entry_act(entry)
+    end
+    or do
+        entry_open(entry)
+    end
+end
+
+# find the key of the item whose details are open
+# ---
+# ret: the key as a board has it, or ""
+fun open_key() str do
+    if details.opened.len == 0 do
+        ret ""
+    end
+    ret "{details.opened[1].view}/{details.opened[1].id}"
+end
+
+# lay out the sidebar
+# ---
+# columns: how wide it is
+# height:  how many rows it has
+# ret:     exactly that many rows
+fun side_lay(columns: int, height: int) []any do
+    ret side.lay(columns, height, focus == "views" and main == nil, open_key())
+end
+
+# lay out the views in place of the conversation
+# ---
+# columns: how wide a row may be
+# height:  how many rows there are
+# ret:     exactly that many rows
+fun main_lay(columns: int, height: int) []any do
+    ret board_find().lay(columns, height, focus == "views")
+end
+
+# say what the keys do with what is marked, for the bar
+# ---
+# ret: { enter, act, fold }: what enter is called, "" when it does nothing, and whether there are
+#      actions and something to fold
+fun able_find() any do
+    if focus == "details" and details.details_find() != nil do
+        ret { act: details.action_list().len > 0 }
+    end
+    var entry: any = board_find().find()
+    if entry == nil do
+        ret { enter: "", act: false, fold: false }
+    end
+    if entry.kind == "heading" do
+        var said: str = "collapse"
+        if board_find().folded[entry.view.name] do
+            said = "expand"
+        end
+        ret { enter: said, act: false, fold: false }
+    end
+    if entry.kind == "more" do
+        ret { enter: "show", act: false, fold: true }
+    end
+    var shown: str = "open"
+    var can_act: bool = (entry.item.actions or []).len > 0 or entry.item.mention != nil
+    if not entry.item.has_details and entry.item.page == nil do
+        # there is only one thing enter can do then
+        shown = "actions"
+        can_act = false
+    end
+    or open_key() == entry.key do
+        shown = "focus details"
+    end
+    ret { enter: shown, act: can_act, fold: main == nil }
+end
+
+# say what is shown, to show it again after slab opened the session anew
+# ---
+# ret: what area_restore takes
+fun area_keep() any do
+    var held: any = { is_on: is_on, folded: side.folded, whole: side.whole, marked: side.marked, focus: focus }
+    if main != nil do
+        held.main = { name: main.only, marked: main.marked }
+    end
+    if details.opened.len > 0 do
+        var on: details.details = details.opened[1]
+        held.details = { view: on.view, id: on.id, title: on.title }
+    end
+    ret held
+end
+
+# show again what was shown
+# ---
+# held: what area_keep gave
+fun area_restore(held: any) do
+    side_switch(held.is_on)
+    side.folded = held.folded
+    side.whole = held.whole
+    side.marked = held.marked
+    if held.main != nil and views.view_find(held.main.name) != nil do
+        view_focus(held.main.name)
+        if main != nil do
+            main.mark(held.main.marked)
+        end
+    end
+    if held.details != nil and views.view_find(held.details.view) != nil do
+        details.details_open(held.details.view, held.details.id, held.details.title)
+    end
+    focus = held.focus
+end

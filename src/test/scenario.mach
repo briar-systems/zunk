@@ -167,6 +167,10 @@ val TERMINAL_TEXT_TEST: [_]u8;
 #[testing]
 #[embed("../../test/terminal/input.mevl")]
 val TERMINAL_INPUT_TEST: [_]u8;
+# tests of the views in the sidebar and of details, appended to it
+#[testing]
+#[embed("../../test/terminal/view.mevl")]
+val TERMINAL_VIEW_TEST: [_]u8;
 # tests of a question's guard, appended to it
 #[testing]
 #[embed("../../test/terminal/question.mevl")]
@@ -239,7 +243,7 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
 # the test does. it has a screen it never enters, so nothing is shown
 # ---
 # scenario: the session
-# test:     what is appended
+# test_:    what is appended
 # n:        its length
 # ret:      whether the test passed
 #[testing]
@@ -334,11 +338,11 @@ fun scenario_rewind(scenario: *Scenario, how: str, nth: usize) bool {
     var data: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?data); }
     bytes_append_str(?data, "{\"id\":\"");
-    bytes_append_str(?data, how);
-    bytes_append_str(?data, ".");
     bytes_append_int(?data, id);
+    bytes_append_str(?data, "\",\"act\":\"");
+    bytes_append_str(?data, how);
     bytes_append_str(?data, "\"}");
-    ret scenario_call(scenario, "page.rewind", bytes_str(?data));
+    ret scenario_call(scenario, "view.rewind", bytes_str(?data));
 }
 
 # put a file into the workspace
@@ -529,8 +533,8 @@ test undo__goes_back_more_than_one_turn {
     if (!scenario_said(?s, "beta"))                                                 { ret 8; }
 
     # what something else wrote is only lost when that was asked for
-    if (!scenario_write(?s, "a.txt", "mine"))                                                                      { ret 9; }
-    if (scenario_rewind(?s, "files", 1) || !scenario_said(?s, "a.txt") || !scenario_file_is(?s, "b.txt", "three")) { ret 10; }
+    if (!scenario_write(?s, "a.txt", "mine"))                                                                                    { ret 9; }
+    if (!scenario_rewind(?s, "files", 1) || !scenario_has_entry(?s, "note", "a.txt") || !scenario_file_is(?s, "b.txt", "three")) { ret 10; }
 
     # the file that was left belongs to what comes after the first turn
     if (!scenario_rewind(?s, "over", 1))                                            { ret 11; }
@@ -731,10 +735,10 @@ test job__is_a_command_that_was_sent_there_and_can_be_stopped {
     if (!scenario_gets_entry(?s, "work.start", "beta")) { ret 7; }
     var id: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?id); }
-    bytes_append_str(?id, "{\"id\":\"stop.");
+    bytes_append_str(?id, "{\"id\":\"");
     bytes_append_int(?id, scenario_find_entry(?s, "work.start", "beta"));
-    bytes_append_str(?id, "\"}");
-    if (!scenario_call(?s, "page.jobs", bytes_str(?id)))       { ret 8; }
+    bytes_append_str(?id, "\",\"act\":\"stop\"}");
+    if (!scenario_call(?s, "view.jobs", bytes_str(?id)))       { ret 8; }
     if (!scenario_gets_entry(?s, "work.end", "stopped after")) { ret 9; }
     if (!scenario_has_entry(?s, "say", "\"quiet\":true"))      { ret 10; }
 }
@@ -1291,24 +1295,25 @@ test usage__counts_what_is_told_and_guesses_nothing {
     # what nobody knows the price of is said to be unknown
     if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":3000000,\\\"output\\\":100000,\\\"cached\\\":2000000}\"", ?s.why)) { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"a\"}"))                                                                                              { ret 3; }
-    if (!scenario_call(?s, "side.usage", "{}") || !scenario_gets_entry(?s, "seen", "unknown cost"))                                                  { ret 4; }
+    if (!scenario_call(?s, "view.usage", "{\"id\":\"session\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "unknown cost"))                  { ret 4; }
 
     # the price a person set counts from then on, and a budget goes by it
-    if (!core_change_setting(?s.core, "usage", "budget", "4", ?s.why))                                                                         { ret 5; }
-    if (!core_change_setting(?s.core, "usage", "prices", "{\"x*\":{\"input\":1,\"output\":10,\"cached\":0.1}}", ?s.why))                       { ret 6; }
-    if (!scenario_call(?s, "loop", "{\"text\":\"b\"}") || !scenario_gets_entry(?s, "seen", "at least $2.20"))                                  { ret 7; }
-    if (!scenario_call(?s, "page.usage", "{}") || !scenario_gets_entry(?s, "seen", "55% used, $1.80 left"))                                    { ret 8; }
-    if (!scenario_gets_entry(?s, "seen", "excluding 1 response with unknown cost") || !scenario_gets_entry(?s, "seen", "\"label\":\"one/x\"")) { ret 9; }
+    if (!core_change_setting(?s.core, "usage", "budget", "4", ?s.why))                                                                      { ret 5; }
+    if (!core_change_setting(?s.core, "usage", "prices", "{\"x*\":{\"input\":1,\"output\":10,\"cached\":0.1}}", ?s.why))                    { ret 6; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"b\"}") || !scenario_gets_entry(?s, "seen", "at least $2.20"))                               { ret 7; }
+    if (!scenario_call(?s, "view.usage", "{\"id\":\"session\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "55% used, $1.80 left")) { ret 8; }
+    if (!scenario_gets_entry(?s, "seen", "excluding 1 response with unknown cost"))                                                         { ret 9; }
+    if (!scenario_call(?s, "view.usage", "{\"id\":\"month\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "\"label\":\"one/x\""))    { ret 10; }
 }
 
 test usage__of_a_plan_costs_nothing {
     var s: Scenario;
     if (!scenario_open_usage(?s, "\"plan\"")) { ret 1; }
     fin { scenario_close(?s); }
-    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":2000,\\\"output\\\":100}\"", ?s.why)) { ret 2; }
-    if (!core_change_setting(?s.core, "usage", "prices", "{\"*\":{\"input\":1,\"output\":10}}", ?s.why))                { ret 3; }
-    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_call(?s, "page.usage", "{}"))                       { ret 4; }
-    if (!scenario_gets_entry(?s, "seen", "included in plan"))                                                           { ret 5; }
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":2000,\\\"output\\\":100}\"", ?s.why))           { ret 2; }
+    if (!core_change_setting(?s.core, "usage", "prices", "{\"*\":{\"input\":1,\"output\":10}}", ?s.why))                          { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_call(?s, "view.usage", "{\"id\":\"session\",\"open\":true}")) { ret 4; }
+    if (!scenario_gets_entry(?s, "seen", "included in plan"))                                                                     { ret 5; }
 }
 
 test models__gives_back_only_what_a_model_kept_itself {
@@ -1347,9 +1352,9 @@ test browser__takes_the_answer_of_its_address {
     if (!scenario_call(?s, "browser", "null") || !scenario_said(?s, "404 200 a+b &c s true true")) { ret 2; }
 }
 
-# keeps what is told of the sidebar, pages and providers, so a test can find it
+# keeps what is told of views, pages and providers, so a test can find it
 #[testing]
-val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"side\", \"page\", \"provider\", \"models\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
+val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"view\", \"details\", \"page\", \"provider\", \"models\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
 # its manifest
 #[testing]
 val WATCHER_MANIFEST: [_]u8 = "name = \"watcher\"\nversion = \"1\"\nabout = \"\"\n";
@@ -1506,7 +1511,7 @@ test compact__can_be_done_by_another_extension {
     if (scenario_said(?s, "alpha") || scenario_has_entry(?s, "compact", "the gist")) { ret 6; }
 }
 
-test side__shows_what_the_carried_extensions_know {
+test view__shows_what_the_carried_extensions_know {
     var s: Scenario;
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\\ntwo\\n\"}},{\"id\":\"2\",\"name\":\"shell\",\"input\":{\"command\":\"exit 3\",\"background\":true}}]},{\"text\":\"done\",\"usage\":{\"input\":30000,\"output\":4000,\"window\":272000}}]")) { ret 1; }
     fin { scenario_close(?s); }
@@ -1516,14 +1521,14 @@ test side__shows_what_the_carried_extensions_know {
     if (!core_start(?s.core))                                                                                                        { ret 5; }
 
     # nothing is told before somebody asks
-    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))                                       { ret 6; }
-    if (scenario_has_entry(?s, "seen", ""))                                                                  { ret 7; }
-    if (!scenario_call(?s, "side.context", "{}") || !scenario_gets_entry(?s, "seen", "34k of 272k"))         { ret 8; }
-    if (!scenario_call(?s, "side.changes", "{}") || !scenario_gets_entry(?s, "seen", "a.txt"))               { ret 9; }
-    if (!scenario_call(?s, "side.jobs", "{}") || !scenario_gets_entry(?s, "seen", "exit 3"))                 { ret 10; }
-    if (!scenario_call(?s, "side.check", "{}") || !scenario_gets_entry(?s, "seen", "passed"))                { ret 11; }
-    if (!scenario_call(?s, "side.clock", "{}") || !scenario_gets_entry(?s, "seen", "since"))                 { ret 12; }
-    if (!scenario_call(?s, "page.clock", "{\"id\":\"again\"}") || !scenario_gets_entry(?s, "seen", "Reset")) { ret 13; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))                                                          { ret 6; }
+    if (scenario_has_entry(?s, "seen", ""))                                                                                     { ret 7; }
+    if (!scenario_call(?s, "view.context", "{}") || !scenario_gets_entry(?s, "seen", "34k of 272k"))                            { ret 8; }
+    if (!scenario_call(?s, "view.changes", "{}") || !scenario_gets_entry(?s, "seen", "a.txt"))                                  { ret 9; }
+    if (!scenario_call(?s, "view.jobs", "{}") || !scenario_gets_entry(?s, "seen", "exit 3"))                                    { ret 10; }
+    if (!scenario_call(?s, "view.check", "{}") || !scenario_gets_entry(?s, "seen", "passed"))                                   { ret 11; }
+    if (!scenario_call(?s, "view.clock", "{}") || !scenario_gets_entry(?s, "seen", "since"))                                    { ret 12; }
+    if (!scenario_call(?s, "view.clock", "{\"id\":\"session\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "Open for")) { ret 13; }
 
     # what is taken back is no change any more, and a part without items is not shown
     if (!scenario_call(?s, "command.undo", "{}"))                                           { ret 14; }
@@ -1613,6 +1618,17 @@ test terminal__takes_keys_and_the_mouse_in_dialogs {
 
     # the settings can only be listed once every extension has loaded
     if (!scenario_call(?s, "test.shortcuts", "{}")) { ret 4; }
+}
+
+test terminal__goes_through_views_with_keys {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_terminal(?s, ?TERMINAL_VIEW_TEST[0], $length_of(TERMINAL_VIEW_TEST))) { ret 2; }
+    if (!core_start(?s.core))                                                               { ret 3; }
+
+    # a view is only known once every extension has loaded
+    if (!scenario_call(?s, "test.views", "{}")) { ret 4; }
 }
 
 test terminal__guards_a_question_and_draws_again_when_it_counts {

@@ -1,0 +1,447 @@
+# the details of an item, in place of the conversation: what is known of it, and its texts
+#
+# a view is sent { id, open: true } for them and tells them as a details entry { view, id, title,
+# items, actions, mention, is_tail }, again whenever something about them changes, until it is sent
+# { id, open: false }. what is in them can lead to the details of something else in the same view,
+# and closing these leads back.
+
+use draw.clock
+use draw.look
+use draw.plain
+use menu.layer
+use menu.menu
+use slab.role
+use slab.terminal
+use slab.timer
+use std.math
+use std.text
+use std.time
+use talk.markdown
+use view.board
+use view.views
+
+# how long an item has to stay the one that is wanted before its view is asked, so that going
+# through a list asks for nothing on the way
+var REST_SECONDS: num = 0.15
+
+# how wide the names of facts are at least
+var LABEL_COLUMNS: int = 12
+
+# the most rows a title takes
+var TITLE_ROWS: int = 3
+
+# details that are open
+# ---
+# view:     the name of the view they are of
+# id:       the id of the item
+# title:    what they are called
+# from:     what the ones they were opened from are called, or that view
+# told:     what the view told, nil until it did
+# is_asked: whether the view was sent for them
+# top:      the first row that is shown
+# is_end:   whether their end is kept in sight, for what is written while it is read
+# rows:     the rows as last laid out, nil when they have to be again
+# width:    how wide these are
+# is_timed: whether something in them says for how long it goes on
+def details as {
+    view:     str
+    id:       str
+    title:    str
+    from:     str
+    told:     any
+    is_asked: bool
+    top:      int
+    is_end:   bool
+    rows:     any
+    width:    int
+    is_timed: bool
+}
+
+# what is open, each opened from the one before
+var opened: []details = []
+
+# the first row that can be at the top, and how many are in sight, as last laid out
+var top_last: int = 1
+var page_rows: int = 1
+
+# the rows of the head as last laid out
+var head: []any = []
+
+# puts a text into the message box, which the screen sets
+var mention: fun(str) = nil
+
+# asks for the details that are wanted once nothing else was for a moment
+var rest: int = timer.make(fun() do
+    details_ask()
+end)
+
+# find what is shown
+# ---
+# ret: the details, or nil when none are open
+fun details_find() details do
+    if opened.len == 0 do
+        ret nil
+    end
+    ret opened[opened.len]
+end
+
+# ask the view for the details that are shown
+fun details_ask() do
+    var on: details = details_find()
+    if on != nil and not on.is_asked do
+        on.is_asked = true
+        role.send("view." + on.view, { id: on.id, open: true })
+    end
+end
+
+# open the details of an item in place of all that are open
+# ---
+# name:  the view it is in
+# id:    its id
+# title: what it is called
+fun details_open(name: str, id: str, title: str) do
+    var on: details = details_find()
+    if on != nil and opened.len == 1 and on.view == name and on.id == id do
+        ret
+    end
+    details_close_all()
+    opened.push(details{ view: name, id: id, title: title, from: (views.view_find(name) or {}).title or name, top: 1 })
+    timer.set(rest, REST_SECONDS)
+end
+
+# open the details of something these lead to
+# ---
+# id:    its id
+# title: what it is called
+fun details_follow(id: str, title: str) do
+    var on: details = details_find()
+    opened.push(details{ view: on.view, id: id, title: title, from: on.title, top: 1 })
+    details_ask()
+end
+
+# close what is shown, and go back to what it was opened from
+fun details_close() do
+    var on: details = details_find()
+    if on == nil do
+        ret
+    end
+    opened.pop()
+    if on.is_asked do
+        role.send("view." + on.view, { id: on.id, open: false })
+    end
+end
+
+# close all that are open
+fun details_close_all() do
+    for opened.len > 0 do
+        details_close()
+    end
+end
+
+# take in the details a view told
+# ---
+# told: the payload of the details entry
+fun details_take(told: any) do
+    for on in opened do
+        if on.view == told.view and on.id == told.id do
+            on.is_end = told.is_tail == true and (on.told == nil or on.is_end)
+            on.told = told
+            on.title = told.title or on.title
+            on.rows = nil
+        end
+    end
+end
+
+# have them laid out again, after a color or a margin has changed
+fun details_refresh() do
+    for on in opened do
+        on.rows = nil
+    end
+end
+
+# scroll
+# ---
+# rows: by how much, negative for up
+fun details_scroll(rows: int) do
+    var on: details = details_find()
+    on.top = math.clamp(on.top + rows, 1, top_last) as int
+    on.is_end = on.told != nil and on.told.is_tail == true and on.top == top_last
+end
+
+# list what can be done here: the actions, and what the details lead to
+# ---
+# ret: the items of a menu
+fun action_list() []any do
+    var on: details = details_find()
+    if on.told == nil do
+        ret []
+    end
+    var items: []any = views.action_list(on.view, on.told, mention)
+    for one in on.told.items as []any do
+        if one.kind == "link" do
+            items.push({ kind: "action", id: one.id, label: "Open " + one.label, about: one.value, is_link: true, act: fun() do
+                layer.layer_close_all()
+                details_follow(one.id, one.label)
+            end })
+        end
+    end
+    ret items
+end
+
+# color a text that says what was added and removed
+# ---
+# said:    the text
+# columns: how wide a row may be
+# ret:     the rows
+fun diff_lay(said: str, columns: int) []any do
+    var rows: []any = []
+    for line in text.split(text.replace(said, "\r", ""), "\n") do
+        var fg: str = ""
+        var shade: str = ""
+        if text.starts(line, "+++") or text.starts(line, "---") or text.starts(line, "diff ") or text.starts(line, "index ") do
+            fg = look.color.muted
+        end
+        or text.starts(line, "@@") do
+            fg = look.color.accent
+        end
+        or text.starts(line, "+") do
+            fg = look.color.good
+            shade = look.color.added
+        end
+        or text.starts(line, "-") do
+            fg = look.color.bad
+            shade = look.color.removed
+        end
+        for row in look.text_lay(line, columns, fg) do
+            if shade != "" do
+                row = look.row_shade(row, columns, shade)
+            end
+            rows.push(row)
+        end
+    end
+    ret rows
+end
+
+# lay out a text
+# ---
+# rows:    receives the rows
+# one:     the item, { value, format }, format being markdown, diff or nothing
+# columns: how wide the screen is
+fun body_lay(rows: []any, one: any, columns: int) do
+    var said: str = plain.hidden_reveal(text.replace(one.value or "", "\r", ""))
+    var room: int = look.band_room(columns)
+    if one.format == "markdown" do
+        for row in markdown.markdown_lay(said, columns) do
+            rows.push(row)
+        end
+        ret
+    end
+    var lines: []any = []
+    if one.format == "diff" do
+        lines = diff_lay(said, room)
+    end
+    or do
+        lines = look.text_lay(said, room)
+    end
+    for line in lines do
+        rows.push(look.row_join([look.quiet(look.margin)], line))
+    end
+end
+
+# lay out a name with its value beside it
+# ---
+# rows:    receives the rows
+# one:     the item, { label, value, fg, since }, since adding how long ago that was
+# wide:    how wide the names are
+# columns: how wide the screen is
+fun fact_lay(rows: []any, one: any, wide: int, columns: int) do
+    var label: str = plain.line_cut(one.label or "", wide - 2)
+    label = label + text.repeat(" ", wide - terminal.width(label))
+    var said: str = plain.hidden_reveal("{one.value or ""}")
+    if one.since != nil do
+        said = text.trim("{said} {clock.duration_write(time.now() - one.since)}")
+    end
+    for i, line in terminal.wrap(said, math.max(look.band_room(columns) - wide, 8) as int) do
+        if i > 1 do
+            label = text.repeat(" ", wide)
+        end
+        rows.push([look.quiet(look.margin), look.dim(label), look.part(line, look.color[one.fg or ""] or "")])
+    end
+end
+
+# lay out what leads to something else
+# ---
+# rows:    receives the rows
+# one:     the item, { id, label, value, fg }
+# columns: how wide the screen is
+fun link_lay(rows: []any, one: any, columns: int) do
+    var room: int = look.band_room(columns)
+    var right: []any = [look.part("{one.value or ""}", look.color[one.fg or ""] or look.color.muted), look.dim(" ›")]
+    var left: []any = [look.part(plain.line_cut(one.label, math.max(room - look.row_width(right) - 2, 8) as int))]
+    rows.push(look.row_act(look.row_join([look.quiet(look.margin)], look.row_split(left, right, room)), fun(_: int) do
+        details_follow(one.id, one.label)
+    end))
+end
+
+# lay out what is known, below the head
+# ---
+# on:      the details
+# columns: how wide the screen is
+# ret:     the rows
+fun rows_lay(on: details, columns: int) []any do
+    if on.told == nil do
+        ret [[look.margin, look.dim("Loading...")]]
+    end
+
+    # names line up with each other, up to a width
+    var wide: int = LABEL_COLUMNS
+    on.is_timed = false
+    for one in on.told.items as []any do
+        if one.kind == "fact" do
+            on.is_timed = on.is_timed or one.since != nil
+            wide = math.clamp(terminal.width(one.label or "") + 2, wide, look.band_room(columns) // 3) as int
+        end
+    end
+
+    var rows: []any = []
+    var above: str = ""
+    for one in on.told.items as []any do
+        # what is of another kind than what is above it stands apart, and what is below a name does not
+        if above != "" and above != "title" and (one.kind != above or one.kind == "text" or one.kind == "title") do
+            rows.push("")
+        end
+        if one.kind == "title" do
+            var room: int = look.band_room(columns)
+            var right: []any = [look.dim(plain.line_cut(one.about or "", room // 2))]
+            var left: []any = [look.part(plain.line_cut(one.label, room - look.row_width(right) - 2), "", true)]
+            rows.push(look.row_join([look.quiet(look.margin)], look.row_split(left, right, room)))
+        end
+        or one.kind == "fact" do
+            fact_lay(rows, one, wide, columns)
+        end
+        or one.kind == "link" do
+            link_lay(rows, one, columns)
+        end
+        or do
+            body_lay(rows, one, columns)
+        end
+        above = one.kind
+    end
+    ret rows
+end
+
+# lay out the head: where this leads back to, what can be done, and the title
+# ---
+# on:      the details
+# columns: how wide the screen is
+# fg:      the color of the title, "" for that of text
+# leave:   closes them, for a click
+# ret:     the rows
+fun head_lay(on: details, columns: int, fg: str, leave: fun()) []any do
+    var room: int = look.band_room(columns)
+    var right: []any = []
+    for one in action_list() do
+        # what these lead to is below, where it can be clicked
+        if one.is_link do
+            cnt
+        end
+        var chip: any = look.part(" {one.label} ", look.color.text, false, look.color.marked)
+        chip.act = fun(_: int) do
+            views.action_run(one)
+        end
+        if look.row_width(right) + terminal.width(chip.text) + 1 > room - 12 do
+            brk
+        end
+        if right.len > 0 do
+            right.push(" ")
+        end
+        right.push(chip)
+    end
+    var back: any = look.dim("‹ " + plain.line_cut(on.from, math.max(room - look.row_width(right) - 4, 6) as int))
+    back.act = fun(_: int) do
+        leave()
+    end
+
+    var rows: []any = []
+    var inner: []any = [look.row_split([back], right, room)]
+    var lines: []any = terminal.wrap(plain.hidden_reveal(on.title), room)
+    for i, line in lines do
+        if i <= TITLE_ROWS do
+            inner.push([look.part(line, fg, true)])
+        end
+    end
+    menu.row_add(rows, "", columns, look.color.panel)
+    for row in inner do
+        menu.row_add(rows, row, columns, look.color.panel)
+    end
+    menu.row_add(rows, "", columns, look.color.panel)
+    rows.push("")
+    ret rows
+end
+
+# lay it out
+# ---
+# columns:    how wide it is
+# room:       how many rows there are
+# is_focused: whether they have the keyboard, which the accent says
+# leave:      closes them, for a click
+# ret:        { head, rows, first }: the rows that stay, exactly as many below them as there are left,
+#             and which of all rows the first of these is
+fun details_lay(columns: int, room: int, is_focused: bool, leave: fun()) any do
+    var on: details = details_find()
+    if on.rows == nil or on.width != columns or on.is_timed do
+        on.rows = rows_lay(on, columns)
+        on.width = columns
+    end
+    board.is_counting = board.is_counting or on.is_timed
+
+    # a low window has no room for the head
+    head = []
+    if room >= 10 do
+        var fg: str = ""
+        if is_focused do
+            fg = look.color.accent
+        end
+        head = head_lay(on, columns, fg, leave)
+    end
+    page_rows = math.max(room - head.len, 1) as int
+    top_last = math.max((on.rows as []any).len - page_rows + 1, 1) as int
+    if on.is_end do
+        on.top = top_last
+    end
+    on.top = math.clamp(on.top, 1, top_last) as int
+
+    var rows: []any = row_slice(on.top, on.top + page_rows - 1)
+    for rows.len < room - head.len do
+        rows.push("")
+    end
+    ret { head: head, rows: rows, first: on.top }
+end
+
+# take a range of the rows below the head
+# ---
+# from: the first row, from 1
+# to:   the last row
+# ret:  the rows, copies that can be painted on
+fun row_slice(from: int, to: int) []any do
+    var on: details = details_find()
+    var found: []any = []
+    if on == nil or on.rows == nil do
+        ret found
+    end
+    for row in (on.rows as []any)[from..to] do
+        found.push(row)
+    end
+    ret found
+end
+
+# say which part of them is in sight
+# ---
+# ret: the lines, "" when all of them are
+fun part_describe() str do
+    var on: details = details_find()
+    if on == nil or on.rows == nil or top_last == 1 do
+        ret ""
+    end
+    ret "Lines {on.top}-{on.top + page_rows - 1} of {(on.rows as []any).len}"
+end

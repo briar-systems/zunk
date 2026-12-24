@@ -7,12 +7,14 @@ use slab.journal
 use slab.process
 use slab.role
 use slab.session
+use slab.timer
+use slab.view
 use std.text
 use std.time
 
 # a command
 # ---
-# id:       the id of its work.start entry, which is what the model and the page call it
+# id:       the id of its work.start entry, which is what the model and the view call it
 # job:      its number in slab.process, 0 when it ran before slab was started
 # title:    the command
 # started:  when it did, in unix seconds
@@ -34,11 +36,8 @@ def work as {
 # every command, oldest first
 var works: []work = []
 
-# whether the page was opened, so it is told again when something changes
-var is_shown: bool = false
-
-# whether the sidebar wants to know too
-var is_beside: bool = false
+# how often the output of a command that is open is read again, in seconds
+var OUTPUT_SECONDS: num = 1
 
 # find a command
 # ---
@@ -149,7 +148,7 @@ fun work_end(one: work, output: str, is_ok: bool) do
 
     # whoever waits for this one has to find the say entry before it
     journal.append("work.end", { work: one.id, kind: "job", title: one.title, ended: state_describe(one), ok: is_ok, output: output })
-    page_tell()
+    shown.tell()
 end
 
 # take in that a job has ended
@@ -176,7 +175,7 @@ end
 fun work_take(entry: any) do
     if entry.data.kind == "job" do
         works.push(work{ id: entry.id as int, job: entry.data.job as int, title: entry.data.title, started: entry.data.started })
-        page_tell()
+        shown.tell()
     end
 end
 
@@ -216,42 +215,34 @@ fun job_read(input: any) any do
     ret "{state_describe(one)}\n{output_read(one, session.setting("output_limit"))}"
 end
 
-# list what the page shows of a command
+# how many that have ended the list still shows
+var ENDED_SHOWN: int = 5
+
+# say what can be done with a command
 # ---
 # one: the command
-# ret: its item
-fun work_item(one: work) any do
-    var items: []any = [
-        { kind: "fact", id: "state.{one.id}", label: "State", value: state_describe(one) },
-        { kind: "view", id: "title.{one.id}", label: "Command", value: one.title }
-    ]
-    if one.job != 0 do
-        items.push({ kind: "view", id: "output.{one.id}", label: "Output", sum: "View", value: output_read(one, session.setting("display_limit")), is_loaded: false })
+# ret: the actions
+fun action_list(one: work) []any do
+    if one.ended != "" do
+        ret []
     end
-    if one.ended == "" do
-        items.push({ kind: "action", id: "stop.{one.id}", label: "Stop", about: "Stops it and all processes it started" })
-    end
-    ret { kind: "menu", id: "work.{one.id}", label: text.split(one.title, "\n")[1], value: state_describe(one), items: items }
+    ret [{ id: "stop", label: "Stop", about: "Stops it and all processes it started" }]
 end
 
-# how many that have ended the sidebar still shows
-var SIDE_ENDED: int = 3
-
-# tell what is in the sidebar, if it was ever asked for: what runs, and what ended last
-fun side_tell() do
-    if not is_beside do
-        ret
-    end
+# list the commands: what runs, and what ended last
+# ---
+# ret: the items
+fun work_list() any do
     var items: []any = []
     var ended: []any = []
     for i in 1..works.len do
         var one: work = works[works.len + 1 - i]
-        var item: any = { label: text.split(one.title, "\n")[1], id: "work.{one.id}" }
+        var item: any = { id: "{one.id}", label: text.split(one.title, "\n")[1], has_details: true, actions: action_list(one) }
         if one.ended == "" do
             item.since = one.started
             items.push(item)
         end
-        or one.job != 0 and ended.len < SIDE_ENDED do
+        or one.job != 0 and ended.len < ENDED_SHOWN do
             item.value = one.ended
             if one.is_bad do
                 item.fg = "bad"
@@ -262,69 +253,54 @@ fun side_tell() do
     for item in ended do
         items.push(item)
     end
-    journal.tell("side", { name: "jobs", items: items })
+    ret items
 end
 
-# side.jobs
+# tell all about a command
 # ---
-# _:   not used
-# ret: nil
-fun side_ask(_: any) any do
-    is_beside = true
-    side_tell()
-    ret nil
-end
-
-# tell what is on the page, if it was ever opened
-fun page_tell() do
-    side_tell()
-    if not is_shown do
-        ret
+# id:  its id
+# ret: its details, which go on as it writes, or nil when there is none
+fun work_details(id: str) any do
+    var one: work = work_find(id)
+    if one == nil do
+        ret nil
     end
-    var items: []any = []
-    for is_running in [true, false] do
-        var listed: []any = []
-        for i in 1..works.len do
-            var one: work = works[works.len + 1 - i]
-            if (one.ended == "") == is_running do
-                listed.push(work_item(one))
-            end
-        end
-        if listed.len > 0 and is_running do
-            items.push({ kind: "title", label: "Running", about: "Stopped when slab exits" })
-        end
-        or listed.len > 0 do
-            items.push({ kind: "title", label: "Finished", about: "" })
-        end
-        for item in listed do
-            items.push(item)
-        end
+    var state: any = { kind: "fact", label: "State", value: state_describe(one) }
+    if one.ended == "" do
+        timer.set(clock, OUTPUT_SECONDS)
+        state = { kind: "fact", label: "State", value: "running for", since: one.started }
     end
-    if items.len == 0 do
-        items = [
-            { kind: "title", label: "Jobs", about: "Background commands" },
-            { kind: "fact", id: "none", label: "", value: "No background jobs" }
+    ret {
+        title: one.title, actions: action_list(one), is_tail: one.ended == "",
+        items: [
+            state,
+            { kind: "text", value: output_read(one, session.setting("display_limit")) }
         ]
-    end
-    journal.tell("page", { name: "jobs", items: items })
+    }
 end
 
-# page.jobs
+# do what a person chose
 # ---
-# sent: {} when the page opens, or { id } for what a person chose or opened
-# ret:  nil
-fun page_take(sent: any) any do
-    is_shown = true
-    if sent.id is str and text.starts(sent.id, "stop.") do
-        var one: work = work_find(sent.id[6..])
-        if one != nil and one.ended == "" do
-            one.stopped = "person"
-            process.stop(one.job)
-        end
+# id:  the command's id
+# act: stop
+# _:   not used
+fun work_act(id: str, act: str, _: any) do
+    var one: work = work_find(id)
+    if one != nil and act == "stop" and one.ended == "" do
+        one.stopped = "person"
+        process.stop(one.job)
     end
-    page_tell()
-    ret nil
 end
+
+# the view with the commands
+var shown: view.view = view.view{ name: "jobs", list: work_list, details: work_details, act: work_act }
+
+# reads the output of what is open again
+var clock: int = timer.make(fun() do
+    for id in shown.opened[..] do
+        shown.details_tell(id)
+    end
+end)
 
 role.provide("tool.job", job_read, {
     about: "List, inspect or stop background jobs. Without an id, lists all jobs. With an id, returns its status and recent output. With stop, stops it. You are notified when a job finishes, so do not poll.",
@@ -336,8 +312,7 @@ role.provide("tool.job", job_read, {
         }
     }
 })
-role.provide("side.jobs", side_ask, { title: "Jobs", page: "jobs" })
-role.provide("page.jobs", page_take, { title: "Jobs", about: "Show background jobs" })
+shown.provide({ title: "Jobs", about: "Show background jobs", empty: "No background jobs" })
 journal.on("process.end", job_take_end)
 journal.on("work.start", work_take)
 

@@ -7,7 +7,7 @@
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
 - 21 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
-- Terminal interface with full-screen pages, a sidebar, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add pages and sidebar sections.
+- Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - shift+enter inserts a new line in terminals that report it (the kitty keyboard protocol).
 - Emoji made of several code points, flags and letters with marks are one character to the cursor, to a cut and to a line break.
 - Approval prompts spell out characters a terminal would hide and warn about them.
@@ -19,17 +19,17 @@
 - Context page with the complete system prompt, instruction files and tools. Prompts, limits and tools can be overridden per model.
 - Automatic and manual compaction with `/compact`, including in the middle of a turn. User messages are kept verbatim, and `/summary` allows viewing, editing and undoing it.
 - The context window is read from Ollama and LM Studio, which often use a smaller one than the model supports.
-- Usage page with tokens, cache hits, cost, rate, provider limits and an optional budget, per session and across all sessions.
+- Usage view with tokens, cache hits, cost, rate, provider limits and an optional budget, per session and across all sessions.
 - Undo and `/rewind` with file restoration.
 - `/clear` and `/open` to start and resume sessions, `/rename` to name them, and `/model` to switch models. A session can only be open in one process at a time.
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
 - Subagents with configurable types, instructions, models and tools.
 - Messages between agents in different sessions.
-- Git extension with pages for issues, pull requests and the commit graph, CI status in the sidebar, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
+- Git extension with views for the branch, issues, pull requests with CI status, and the commit graph, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
 - Tools that declare themselves as read-only run without approval, which can be changed in the settings.
 - Extensions can require other extensions.
 - File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn` and `slab.utf8`.
+- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
