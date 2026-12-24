@@ -68,6 +68,7 @@ use toml.value;
 # name:     the extension's name
 # version:  its version, shown to a person
 # about:    what it is, in one line
+# requires: the names of extensions it cannot do without
 # settings: every setting it has, at its default
 # asks:     what it asks for, with the scopes as they are written
 # grants:   what it asks for, with the scopes as they were written until manifest_resolve_grants
@@ -75,6 +76,7 @@ pub rec Manifest {
     name:     str;
     version:  str;
     about:    str;
+    requires: Vector[str];
     settings: Vector[Setting];
     asks:     Vector[Grant];
     grants:   Vector[Grant];
@@ -117,6 +119,7 @@ pub fun manifest_read(text: *u8, n: usize, out: *Manifest, why: *Bytes) bool {
     out.name     = nil;
     out.version  = nil;
     out.about    = nil;
+    out.requires = vector_make[str]();
     out.settings = vector_make[Setting]();
     out.asks     = vector_make[Grant]();
     out.grants   = vector_make[Grant]();
@@ -138,12 +141,30 @@ pub fun manifest_read(text: *u8, n: usize, out: *Manifest, why: *Bytes) bool {
         ret false;
     }
 
+    val requires: opt[*value.Array] = lookup.get_array(t, "requires");
+    if (sel requires.some) { manifest_take_texts(requires.some, ?out.requires); }
+
     val settings: opt[*value.Table] = lookup.get_table(t, "setting");
     if (sel settings.some && !setting_list_declare(?out.settings, settings.some, why)) { ret false; }
 
     val grants: opt[*value.Table] = lookup.get_table(t, "grant");
     if (sel grants.none) { ret true; }
     ret manifest_take_grants(grants.some, out, why);
+}
+
+# read a list of texts
+# ---
+# list: the list
+# out:  receives a copy of every text in it, each owned
+fun manifest_take_texts(list: *value.Array, out: *Vector[str]) {
+    var i: usize = 0;
+    for (i < lookup.array_len(list)) {
+        val one: opt[*value.Value] = lookup.array_get(list, i);
+        i = i + 1;
+        if (sel one.none) { cnt; }
+        val s: *value.Value = one.some;
+        if (s.tag == value.TYPE_STRING) { vector_push[str](out, text_copy(s.data.string)); }
+    }
 }
 
 # read the grants a manifest asks for
@@ -171,15 +192,7 @@ fun manifest_take_grants(t: *value.Table, out: *Manifest, why: *Bytes) bool {
 
         # keep the scopes as they are written
         var grant: Grant = Grant{kind: kind, scopes: vector_make[str]()};
-        var n:     usize = 0;
-        for (n < lookup.array_len(?v.data.array)) {
-            val one: opt[*value.Value] = lookup.array_get(?v.data.array, n);
-            n = n + 1;
-            if (sel one.none) { cnt; }
-            val s: *value.Value = one.some;
-            if (s.tag == value.TYPE_STRING) { vector_push[str](?grant.scopes, text_copy(s.data.string)); }
-        }
-
+        manifest_take_texts(?v.data.array, ?grant.scopes);
         vector_push[Grant](?out.asks, grant);
     }
     ret true;
@@ -273,6 +286,12 @@ pub fun manifest_drop(manifest: *Manifest) {
     text_drop(manifest.name);
     text_drop(manifest.version);
     text_drop(manifest.about);
+    var i: usize = 0;
+    for (i < manifest.requires.len) {
+        text_drop(manifest.requires.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?manifest.requires);
     setting_list_drop(?manifest.settings);
     grant_list_drop(?manifest.asks);
     grant_list_drop(?manifest.grants);
