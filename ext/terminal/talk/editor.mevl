@@ -1,6 +1,8 @@
 # the message a person is writing, and the ones sent before
 
+use input.attach
 use input.box
+use std.text
 
 # what is being written
 var draft: box.textbox = box.textbox{}
@@ -16,13 +18,66 @@ var history_draft: str = ""
 
 # take the draft to send it, and add it to the history
 # ---
-# ret: the draft
-fun draft_take() str do
+# ret: the message, { text, attachments }
+fun draft_take() any do
     var said: str = draft.said
-    history.push(said)
-    history_at = history.len + 1
+    history_add(said)
     draft.set("")
-    ret said
+    ret { text: text.trim(said), attachments: attach.files_take() }
+end
+
+# add a message to the history
+# ---
+# said: its text. files are not kept there, so one with nothing else is left out
+fun history_add(said: str) do
+    if text.trim(said) != "" do
+        history.push(said)
+    end
+    history_at = history.len + 1
+end
+
+# whether there is no message
+# ---
+# ret: whether there is neither a text nor a file
+fun draft_is_empty() bool do
+    ret draft.said == "" and attach.files.len == 0
+end
+
+# throw the draft away
+fun draft_clear() do
+    draft.set("")
+    attach.files_take()
+end
+
+# find what the draft is with a message before it
+# ---
+# message: the message, { text, attachments }
+# ret:     both as one, in the same form
+fun draft_join(message: any) any do
+    var said: str = message.text
+    if said != "" and draft.said != "" do
+        said = said + "\n"
+    end
+    var files: []any = []
+    for one in (message.attachments or []) as []any do
+        files.push(one)
+    end
+    for one in attach.files do
+        files.push(one)
+    end
+    ret { text: said + draft.said, attachments: files }
+end
+
+# put a message back, before what is written now
+# ---
+# message: the message, { text, attachments }
+fun draft_give(message: any) do
+    var joined: any = draft_join(message)
+    if message.text != "" do
+        draft.set(joined.text)
+    end
+    attach.files_take()
+    attach.files_add(joined.attachments)
 end
 
 # show another message of the history
@@ -49,6 +104,11 @@ end
 # ---
 # key: the key event
 fun key_take(key: any) do
+    # with nothing before the cursor, a backspace is about the files above it
+    if key.key == "backspace" and draft.cursor == 0 and not draft.is_selected() and attach.files.len > 0 do
+        attach.file_remove(attach.files.len)
+        ret
+    end
     if draft.key_take(key) do
         ret
     end

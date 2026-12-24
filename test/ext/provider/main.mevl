@@ -1,8 +1,10 @@
 # two providers with models of their own, a secret, and a browser's answer, for the tests
 
+use slab.attachment
 use slab.browser
 use slab.file
 use slab.http
+use slab.journal
 use slab.json
 use slab.provider
 use slab.role
@@ -17,13 +19,23 @@ use std.time
 # ret:   { text, calls, model, kept }
 fun provider_answer(asked: any) any do
     var backs: []str = []
+    var files: []str = []
     for message in asked.messages as []any do
+        for one in (message.attachments or []) as []any do
+            files.push("{message.role} {one.name} {attachment.kind(one)} {attachment.encode(one.hash)}")
+        end
+        if message.role != "assistant" and text.find(message.text, "[attached") != 0 do
+            files.push(message.text)
+        end
         if message.role == "assistant" do
             var kept: any = message.kept or { of: "nothing" }
             backs.push(kept.of)
         end
     end
     var answer: any = { text: "{asked.model} got back [{text.join(backs, " ")}]", calls: [], model: asked.model, kept: { of: asked.model } }
+    if files.len > 0 do
+        answer.text = text.join(files, "; ")
+    end
     if session.setting("usage") != "" do
         answer.usage = json.parse(session.setting("usage"))
     end
@@ -37,7 +49,7 @@ role.provide("provider.one.models", fun(_: any) any do
     end
     var models: []any = []
     for name in session.setting("names") do
-        models.push({ name: name })
+        models.push({ name: name, inputs: json.parse(session.setting("inputs")) })
     end
     ret { models: models, why: "nobody signed in" }
 end)
@@ -95,4 +107,13 @@ role.provide("browser", fun(_: any) any do
         is_gone = browser.take(place.id) == nil
     end
     ret "{other.status} {got.status} {values.code} {values.state} {is_empty} {is_gone}"
+end)
+
+# say something with files, for the next turn
+role.provide("show", fun(paths: any) any do
+    var files: []any = []
+    for path in paths as []any do
+        files.push(attachment.add(path))
+    end
+    ret journal.append("say", { text: "look", attachments: files })
 end)

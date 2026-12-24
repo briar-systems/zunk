@@ -1,0 +1,277 @@
+# the files that go with the message being written
+
+use draw.look
+use draw.plain
+use slab.attachment
+use slab.role
+use slab.terminal
+use std.list
+use std.text
+
+# what each kind is called
+var TITLES: any = { image: "Image", audio: "Audio", video: "Video", pdf: "PDF", text: "Text" }
+
+# the attachments, in the order they were added
+var files: []any = []
+
+# which kinds the model that is asked takes, nil when nobody knows, and what it is called
+var inputs: any = nil
+var model: str = ""
+
+# how many images were pasted, which have no name of their own
+var pasted: int = 0
+
+# add files
+# ---
+# added: the attachments
+fun files_add(added: []any) do
+    for one in added do
+        files.push(one)
+    end
+    inputs_ask()
+end
+
+# take out a file
+# ---
+# at: which one, from 1
+fun file_remove(at: int) do
+    var kept: []any = []
+    for i, one in files do
+        if i != at do
+            kept.push(one)
+        end
+    end
+    files = kept
+end
+
+# take all of them, to send them
+# ---
+# ret: the attachments
+fun files_take() []any do
+    var taken: []any = files
+    files = []
+    ret taken
+end
+
+# ask what the model takes, when there is something to know it for
+fun inputs_ask() do
+    if files.len > 0 and role.list("model.inputs").len > 0 do
+        role.send("model.inputs", {})
+    end
+end
+
+# whether the model is known not to take a file. a text it always takes, as a part of the message
+# ---
+# one: the attachment
+# ret: whether it is
+fun file_is_refused(one: any) bool do
+    var kind: str = attachment.kind(one)
+    ret inputs != nil and kind != "text" and list.find(inputs, kind) == 0
+end
+
+# add an image that was copied
+# ---
+# data: what is in it
+fun image_paste(data: str) do
+    pasted = pasted + 1
+    files_add([attachment.make(data, "pasted-{pasted}.png")])
+end
+
+# read a path the way a shell would, where a terminal quotes a file that is dropped on it
+# ---
+# said: the text
+# ret:  each path in it
+fun path_split(said: str) []str do
+    var paths: []str = []
+    var path: str = ""
+    var quote: str = ""
+
+    # a windows path has a \ between folders, and none before a space
+    var is_escaping: bool = text.find(said, ":\\") == 0
+    var at: int = 1
+    for at <= said.len do
+        var letter: str = said[at..at]
+        if letter == "\\" and is_escaping and quote != "'" and at < said.len do
+            at = at + 1
+            path = path + said[at..at]
+        end
+        or quote != "" and letter == quote do
+            quote = ""
+        end
+        or quote == "" and (letter == "'" or letter == "\"") do
+            quote = letter
+        end
+        or quote == "" and (letter == " " or letter == "\n") do
+            if path != "" do
+                paths.push(path)
+            end
+            path = ""
+        end
+        or do
+            path = path + letter
+        end
+        at = at + 1
+    end
+    if path != "" do
+        paths.push(path)
+    end
+    ret paths
+end
+
+# read the path of a file url, as a file manager copies it
+# ---
+# said: the url, or a path
+# ret:  the path
+fun path_read(said: str) str do
+    said = text.trim(said)
+    if not text.starts(said, "file://") do
+        ret said
+    end
+    said = said[8..]
+    var digits: str = "0123456789abcdef"
+    var pieces: []str = text.split(said, "%")
+    for i in 2..pieces.len do
+        var high: int = text.find(digits, text.lower(pieces[i][1..1]))
+        var low: int = text.find(digits, text.lower(pieces[i][2..2]))
+        if pieces[i].len < 2 or high == 0 or low == 0 do
+            pieces[i] = "%" + pieces[i]
+        end
+        or do
+            pieces[i] = text.char((high - 1) * 16 + low - 1) + pieces[i][3..]
+        end
+    end
+    var path: str = text.join(pieces)
+
+    # on windows it is /C:/folder
+    if path.len > 2 and path[3..3] == ":" do
+        ret path[2..]
+    end
+    ret path
+end
+
+# attach files by their paths, when each of them is one that a model could be shown
+# ---
+# paths: the paths
+# ret:   whether they were attached
+fun path_attach_all(paths: []str) bool do
+    if paths.len == 0 do
+        ret false
+    end
+    var added: []any = []
+    for path in paths do
+        var one: any = attachment.look(path_read(path))
+        if one == nil or attachment.kind(one) == "" or attachment.kind(one) == "text" do
+            ret false
+        end
+    end
+    for path in paths do
+        added.push(attachment.add(path_read(path)))
+    end
+    files_add(added)
+    ret true
+end
+
+# attach what a pasted text names, when it is nothing but the paths of files. a terminal pastes the
+# path of a file that is dropped on it. a text file is not attached, since its path does as well
+# ---
+# said: the text
+# ret:  whether it was attached, so there is no text to insert
+fun paste_attach(said: str) bool do
+    if said.len > 8000 or text.find(said, "/") == 0 and text.find(said, "\\") == 0 do
+        ret false
+    end
+    ret path_attach_all(text.split(text.trim(said), "\n")) or path_attach_all(path_split(said))
+end
+
+# attach a file, whatever it is
+# ---
+# said: its path as a person writes it
+# ret:  why it cannot be, or ""
+fun path_attach(said: str) str do
+    var failure: err = try do
+        var path: str = path_read(said)
+        if attachment.look(path) == nil and path_split(path).len == 1 do
+            path = path_split(path)[1]
+        end
+        files_add([attachment.add(path)])
+    end
+    if failure != nil do
+        ret failure.message
+    end
+    ret ""
+end
+
+# show a file as it is known to be: its kind, its name and its size
+# ---
+# one:     the attachment
+# columns: how wide it may be
+# ret:     the parts
+fun file_show(one: any, columns: int) []any do
+    var kind: str = TITLES[attachment.kind(one)] or "File"
+    var size: str = attachment.measure(one)
+
+    # kinds of up to five letters line up with each other
+    kind = "{kind:<5}"
+    var room: int = columns - kind.len - size.len - 4
+    ret [look.dim(kind), look.part("  " + plain.line_cut(plain.hidden_reveal(one.name), room)), look.dim("  " + size)]
+end
+
+# show all files of the draft in one row
+# ---
+# columns: how wide it may be
+# ret:     the parts
+fun files_sum(columns: int) []any do
+    var names: []str = []
+    var refused: int = 0
+    for one in files do
+        names.push(plain.hidden_reveal(one.name))
+        if file_is_refused(one) do
+            refused = refused + 1
+        end
+    end
+    var note: str = ""
+    if refused > 0 do
+        note = "  {refused} not supported"
+    end
+    var count: str = "{files.len} attachments  "
+    ret [look.dim(count), look.part(plain.line_cut(text.join(names, ", "), columns - count.len - note.len)), look.part(note, look.color.warn)]
+end
+
+# lay out the files of the draft, each with a way to take it out
+# ---
+# rows:    receives the rows
+# columns: how wide one may be
+# most:    how many rows there is room for
+fun files_lay(rows: []any, columns: int, most: int) do
+    if most == 1 and files.len > 1 do
+        rows.push(files_sum(columns))
+        ret
+    end
+    for i, one in files do
+        if i == most and files.len > most do
+            rows.push([look.dim("and {files.len - most + 1} more")])
+            ret
+        end
+        var remove: any = look.dim("  × ")
+        remove.act = fun(_: int) do
+            file_remove(i)
+        end
+        var note: str = ""
+        if file_is_refused(one) do
+            note = "  not supported by {model}"
+        end
+        var room: int = columns - terminal.width(remove.text) - terminal.width(note)
+
+        # its name matters more than why
+        if room < 30 and note != "" do
+            note = "  not supported"
+            room = columns - terminal.width(remove.text) - note.len
+        end
+        var row: []any = file_show(one, room)
+        if note != "" do
+            row.push(look.part(note, look.color.warn))
+        end
+        row.push(remove)
+        rows.push(row)
+    end
+end

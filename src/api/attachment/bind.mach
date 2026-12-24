@@ -1,0 +1,134 @@
+# native functions of slab.attachment, which attachment.mevl documents
+
+use encoding.base64;
+use mevl.vm;
+use slab.api.attachment.store.attachment_look;
+use slab.api.attachment.store.attachment_store;
+use slab.api.attachment.store.attachment_store_file;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.file.reach.reach_allow_read;
+use slab.api.file.reach.reach_can_read;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_text;
+use slab.core.ext.value.value_read;
+use slab.core.journal.blob.blob_read;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_reserve;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_follow_links;
+use slab.util.path.path_resolve_written;
+use std.types.bool.bool;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("attachment.mevl")]
+pub val ATTACHMENT_API_DECLARATIONS: [_]u8;
+
+# the real path of the first argument
+# ---
+# call: the native call
+# ret:  the path, released with text_drop
+fun attachment_api_path(call: *vm.Call) str {
+    val host:  *ExtensionHost = vm.host(call);
+    val said:  str            = call_copy_text(call, 0);
+    val whole: str            = path_resolve_written(host.core.workspace, said);
+    val real:  str            = path_follow_links(whole);
+    text_drop(said);
+    text_drop(whole);
+    ret real;
+}
+
+# give back an attachment, or fail with why there is none
+# ---
+# call: the native call
+# ok:   whether there is one
+# said: the attachment as json text or the reason, released here
+# ret:  what the native function returns
+fun attachment_api_result(call: *vm.Call, ok: bool, said: *Bytes) vm.Value {
+    if (!ok) { ret call_fail(call, said); }
+    val got: vm.Value = value_read(call.vm, said.data, said.len);
+    vector_drop[u8](said);
+    ret got;
+}
+
+# slab.attachment.look
+# ---
+# call: the native call
+# ret:  the attachment the file would be, or nil
+fun attachment_api_look(call: *vm.Call) vm.Value {
+    val p: str = attachment_api_path(call);
+    fin { text_drop(p); }
+    if (call.failed || !reach_can_read(call, p)) { ret vm.NIL; }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    if (!attachment_look(p, ?said)) { ret vm.NIL; }
+    ret value_read(call.vm, said.data, said.len);
+}
+
+# slab.attachment.add
+# ---
+# call: the native call
+# ret:  the attachment
+fun attachment_api_add(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val p:    str            = attachment_api_path(call);
+    fin { text_drop(p); }
+    if (!reach_allow_read(call, p)) { ret vm.NIL; }
+
+    var said: Bytes = vector_make[u8]();
+    val ok:   bool  = attachment_store_file(host.core, p, ?said);
+    ret attachment_api_result(call, ok, ?said);
+}
+
+# slab.attachment.make
+# ---
+# call: the native call
+# ret:  the attachment
+fun attachment_api_make(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val data: View           = vm.arg_text(call, 0);
+    val name: str            = call_copy_text(call, 1);
+    fin { text_drop(name); }
+    if (call.failed) { ret vm.NIL; }
+
+    var said: Bytes = vector_make[u8]();
+    val ok:   bool  = attachment_store(host.core, data, name, nil, ?said);
+    ret attachment_api_result(call, ok, ?said);
+}
+
+# slab.attachment.encode
+# ---
+# call: the native call
+# ret:  what is stored under the hash, as base64
+fun attachment_api_encode(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val hash: str            = call_copy_text(call, 0);
+    fin { text_drop(hash); }
+
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    if (!blob_read(host.core.journal.blobs, hash, ?data)) { ret vm.fail(call, "the attachment is not stored anymore"); }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    val room: usize = base64.encoded_len(data.len);
+    val to:   *u8   = bytes_reserve(?out, room);
+    val n:    usize = base64.encode(data.data, data.len, to, room);
+    ret value_from_text(call.vm, to, n);
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun attachment_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.attachment.look", attachment_api_look);
+    vm.native(program, "slab.attachment.add", attachment_api_add);
+    vm.native(program, "slab.attachment.make", attachment_api_make);
+    vm.native(program, "slab.attachment.encode", attachment_api_encode);
+}

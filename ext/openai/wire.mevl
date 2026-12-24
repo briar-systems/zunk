@@ -1,10 +1,54 @@
 # what is sent to a chat completions api, and what comes back
 
+use slab.attachment
 use slab.http
 use slab.journal
 use slab.json
 use slab.provider
 use std.text
+
+# what the api calls the format of a sound, where it is not the end of its media type
+var SOUNDS: any = { mpeg: "mp3", mp4: "m4a" }
+
+# turn an attachment into the api's form
+# ---
+# one: the attachment
+# ret: the part of a message
+fun part_convert(one: any) any do
+    var kind: str = attachment.kind(one)
+    if kind == "image" do
+        ret { type: "image_url", image_url: { url: attachment.url(one) } }
+    end
+    if kind == "audio" do
+        var format: str = text.replace(one.type, "audio/", "")
+        format = SOUNDS[format] or format
+        ret { type: "input_audio", input_audio: { data: attachment.encode(one.hash), format: format } }
+    end
+    if kind == "video" do
+        var url: str = attachment.url(one)
+        if one.type == "video/quicktime" do
+            url = "data:video/mov" + url[("data:video/quicktime".len + 1)..]
+        end
+        ret { type: "video_url", video_url: { url: url } }
+    end
+    ret { type: "file", file: { filename: one.name, file_data: attachment.url(one) } }
+end
+
+# turn a text and attachments into the api's form
+# ---
+# said:        the text
+# attachments: the attachments, or nil
+# ret:         the content of a message. it is a text without any, which every api takes
+fun content_convert(said: str, attachments: any) any do
+    if attachments == nil do
+        ret said
+    end
+    var parts: []any = [{ type: "text", text: said }]
+    for one in attachments as []any do
+        parts.push(part_convert(one))
+    end
+    ret parts
+end
 
 # turn a message into the api's form
 # ---
@@ -15,7 +59,7 @@ fun message_convert(message: any) any do
         ret { role: "tool", tool_call_id: message.call, content: message.text }
     end
     if message.role != "assistant" or (message.calls as []any).len == 0 do
-        ret { role: message.role, content: message.text }
+        ret { role: message.role, content: content_convert(message.text, message.attachments) }
     end
 
     var calls: []any = []
@@ -26,6 +70,9 @@ fun message_convert(message: any) any do
     ret { role: "assistant", content: message.text, tool_calls: calls }
 end
 
+# what stands before the attachments of tool results
+var HELD: str = "[files returned by the tools above]"
+
 # build the body of a chat request
 # ---
 # asked: { model, system, messages, tools }
@@ -33,8 +80,23 @@ end
 # ret:   the body
 fun request_build(asked: any, extra: rec) str do
     var messages: []any = [{ role: "system", content: asked.system }]
+    var held: []any = []
     for message in asked.messages as []any do
+        # the result of a tool can only be a text here, and all results of an answer come before anything
+        # else. so what they have goes into a message after the last one
+        if message.role != "tool" and held.len > 0 do
+            messages.push({ role: "user", content: content_convert(HELD, held) })
+            held = []
+        end
+        if message.role == "tool" do
+            for one in (message.attachments or []) as []any do
+                held.push(one)
+            end
+        end
         messages.push(message_convert(message))
+    end
+    if held.len > 0 do
+        messages.push({ role: "user", content: content_convert(HELD, held) })
     end
     var body: rec = {
         model: asked.model,

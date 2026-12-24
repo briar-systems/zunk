@@ -5,10 +5,13 @@
 
 use draw.look
 use draw.plain
+use input.attach
 use input.key
+use slab.attachment
 use slab.json
 use slab.session
 use slab.terminal
+use std.list
 use std.math
 use std.text
 use std.time
@@ -41,6 +44,9 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 # is_whole: show it in full
 # turn:   the id of the turn it came in, 0 between turns
 # from:   the session a message is from, { id, name, folder }
+# attachments: the files that went with a message, or nil
+# omitted: the hashes of those the model could not be shown when it was asked last, or nil
+# model:  which model that was
 def block as {
     kind:   str
     text:   str
@@ -55,6 +61,9 @@ def block as {
     is_whole: bool
     turn:   int
     from:   any
+    attachments: any
+    omitted: any
+    model:  str
 }
 
 # how much of a session's name is shown over its message
@@ -144,17 +153,17 @@ fun call_close_all() do
     end
 end
 
-# find the first message of a person
+# find the message of the person that a turn began with
 # ---
-# turn: the turn it was in, or 0 for any
-# ret:  its text, or "" when there is none
-fun message_find(turn: int = 0) str do
+# turn: the turn's id, or 0 for the first message there is
+# ret:  its block, or nil when there is none
+fun message_find(turn: int = 0) block do
     for b in blocks do
         if b.kind == "user" and (turn == 0 or b.turn == turn) do
-            ret b.text
+            ret b
         end
     end
-    ret ""
+    ret nil
 end
 
 # take out a turn that was undone, and all that came after it
@@ -196,10 +205,49 @@ fun answer_append(piece: str) do
     streaming.rows = nil
 end
 
+# find the attachments a block has, of the message or of the result of a call
+# ---
+# b:   the block
+# ret: the attachments, or nil
+fun block_attachments(b: block) any do
+    if b.kind == "call" and b.result != nil do
+        ret b.result.attachments
+    end
+    ret b.attachments
+end
+
+# note which attachments the model was not shown. it is asked with the whole conversation, so this
+# is about every message, and another model may take what the last one did not
+# ---
+# message: the answer
+fun omitted_take(message: any) do
+    for b in blocks do
+        if block_attachments(b) != nil and (b.omitted != nil or message.omitted != nil) do
+            b.omitted = message.omitted
+            b.model = message.model or "this model"
+            b.rows = nil
+        end
+    end
+end
+
+# say of an attachment that the model was not shown it
+# ---
+# b:   the block it is in
+# one: the attachment
+# ret: that, or "" when it was
+fun omitted_describe(b: block, one: any) str do
+    if b.omitted == nil or list.find(b.omitted, one.hash) == 0 do
+        ret ""
+    end
+    ret "  not sent, not supported by {b.model}"
+end
+
 # take in a message of the model
 # ---
 # message: the message
 fun answer_take(message: any) do
+    omitted_take(message)
+
     # the whole message replaces the pieces it arrived in
     if streaming != nil do
         streaming.text = message.text
@@ -262,7 +310,7 @@ fun message_take(message: any) do
     end
     or message.by == nil do
         # one with a by is from a check, which has shown its outcome already
-        block_add("user", message.text)
+        block_add("user", message.text).attachments = message.attachments
     end
 end
 
@@ -571,6 +619,13 @@ fun result_describe(b: block) str do
     if b.result == nil or not b.result.ok or b.text == "edit" or b.text == "write" do
         ret ""
     end
+    if b.result.attachments != nil do
+        var said: []str = []
+        for one in b.result.attachments as []any do
+            said.push(attachment.measure(one) + omitted_describe(b, one))
+        end
+        ret text.join(said, ", ")
+    end
     var said: str = path_shorten(text.trim(b.result.text))
     var lines: int = text.split(said, "\n").len
     if result_is_counted(b, said) do
@@ -733,7 +788,22 @@ fun block_lay(b: block, columns: int) []any do
         title_lay(rows, columns)
     end
     or b.kind == "user" do
-        look.band_lay(rows, look.text_lay(b.text, look.band_room(columns)), columns, look.color.person)
+        var inner: []any = []
+        for one in (b.attachments or []) as []any do
+            var note: str = omitted_describe(b, one)
+            var row: []any = attach.file_show(one, look.band_room(columns) - terminal.width(note))
+            row.push(look.part(note, look.color.warn))
+            inner.push(row)
+        end
+        if b.text != "" and inner.len > 0 do
+            inner.push("")
+        end
+        if b.text != "" or inner.len == 0 do
+            for row in look.text_lay(b.text, look.band_room(columns)) do
+                inner.push(row)
+            end
+        end
+        look.band_lay(rows, inner, columns, look.color.person)
     end
     or b.kind == "peer" do
         var inner: []any = [[look.part("from {from_describe(b.from)}", look.color.accent), look.dim("  " + b.from.folder)]]

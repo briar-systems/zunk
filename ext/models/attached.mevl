@@ -1,0 +1,57 @@
+# files that go to a model with a message, as a provider is given them
+
+use slab.attachment
+use std.list
+use std.text
+
+# what a model that does not take a file is told of it
+var REFUSED: str = "the current model does not accept this type of file, so its content is not available to you"
+
+# say which file something is about
+# ---
+# one: the attachment
+# ret: its kind, and its path or name
+fun file_describe(one: any) str do
+    ret "{attachment.kind(one)} {one.path or one.name}"
+end
+
+# get a message ready for a provider: a text file becomes a part of the text, and what the model does
+# not take is only mentioned there
+# ---
+# message: the message, with attachments
+# inputs:  the kinds of attachments the model takes, or nil when nobody knows
+# omitted: receives the hash of each attachment it does not take
+# ret:     the message for the provider
+fun message_fill(message: any, inputs: any, omitted: []any) any do
+    var kept: []any = []
+    var said: []str = []
+    for one in message.attachments as []any do
+        var kind: str = attachment.kind(one)
+        if kind == "text" do
+            said.push("[attached {file_describe(one)}]\n{attachment.read(one)}\n[end of {one.name}]")
+        end
+        or inputs == nil or list.find(inputs, kind) != 0 do
+            kept.push(one)
+            said.push("[attached {file_describe(one)}]")
+        end
+        or do
+            omitted.push(one.hash)
+            said.push("[attached {file_describe(one)}: {REFUSED}]")
+        end
+    end
+
+    # the question comes after what it is about
+    if message.text != "" do
+        said.push(message.text)
+    end
+    var filled: any = {}
+    for name, value in message do
+        filled[name] = value
+    end
+    filled.text = text.join(said, "\n\n")
+    filled.attachments = kept
+    if kept.len == 0 do
+        filled.attachments = nil
+    end
+    ret filled
+end
