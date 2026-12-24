@@ -53,7 +53,8 @@ An extension provides a role by name, and others call the name.
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
-| `panel.*` | a page of the panel at the side of the terminal | `chatgpt`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `page.*` | a page over the whole terminal | `chatgpt`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `side.*` | a part of the side view, with what goes on now | `context`, `agents`, `jobs`, `check`, `undo` |
 | `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.

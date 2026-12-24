@@ -1,10 +1,11 @@
-# the panel at the side: pages of items to look at and change
+# the pages: items to look at and change, over the whole screen
 #
-# settings and help are pages of the screen's own. every role that starts with panel. is one
+# settings and help are pages of the screen's own. every role that starts with page. is one
 # more. it is sent {} when its page opens, and { id, value } when a person acts on an item, and
-# it tells what is on its page as a panel entry { name, items }, as often as that changes.
+# it tells what is on its page as a page entry { name, items }, as often as that changes.
 
 use draw.look
+use draw.plain
 use input.key
 use menu.layer
 use menu.menu
@@ -12,10 +13,16 @@ use menu.value
 use page.help
 use page.settings
 use slab.role
+use std.math
 
-# the panel is open, and has the keyboard
+# a page is open, and has the keyboard
 var is_open: bool = false
-var is_focused: bool = false
+
+# how wide the names of the pages at the left are, how wide the screen has to be for them, since
+# they are above the page otherwise, and how wide a page gets at most
+var RAIL_COLUMNS: int = 24
+var RAIL_FROM: int = 90
+var PAGE_COLUMNS: int = 100
 
 # the page that is shown, its menu, and the items each extension told last
 var page_name: str = "settings"
@@ -36,9 +43,9 @@ var command_run: fun(str) = nil
 # ret: the pages, each { name, title }
 fun page_list() []any do
     var pages: []any = [{ name: "settings", title: "settings" }]
-    for provided in role.list("panel.") do
+    for provided in role.list("page.") do
         var name: str = provided.name
-        pages.push({ name: name[7..], title: (provided.about or {}).title or name[7..] })
+        pages.push({ name: name[6..], title: (provided.about or {}).title or name[6..] })
     end
     pages.push({ name: "help", title: "help" })
     ret pages
@@ -62,39 +69,37 @@ fun page_items() []any do
     ret settings.setting_place(items_told[page_name] as []any)
 end
 
-# open the panel on a page
+# open a page
 # ---
 # name: the page's name
-fun panel_open(name: str) do
+# mark: the id of the item to go to, or nil
+fun page_open(name: str, mark: any = nil) do
     is_open = true
-    is_focused = true
     page_name = name
-    mark_wanted = nil
+    mark_wanted = mark
     layer.layer_close_all()
     if name != "settings" and name != "help" do
-        role.send("panel." + name, {})
+        role.send("page." + name, {})
     end
     page = menu.menu_make(page_items())
+    mark_find()
 end
 
 # say what is shown, to show it again after slab opened the session anew
 # ---
-# ret: { name, id, is_focused }: the page and its marked item, or nil when the panel is closed
-fun panel_keep() any do
+# ret: { name, id }: the page and its marked item, or nil when none is open
+fun page_keep() any do
     if not is_open do
         ret nil
     end
-    ret { name: page_name, id: (page.find() or {}).id, is_focused: is_focused }
+    ret { name: page_name, id: (page.find() or {}).id }
 end
 
 # show again what was shown
 # ---
-# kept: what panel_keep gave
-fun panel_restore(kept: any) do
-    panel_open(kept.name)
-    is_focused = kept.is_focused
-    mark_wanted = kept.id
-    page_load()
+# kept: what page_keep gave
+fun page_restore(kept: any) do
+    page_open(kept.name, kept.id)
 end
 
 # mark the item that is wanted, once the page has it. a search could hide it, and so could a menu
@@ -120,10 +125,9 @@ fun mark_find() do
     end
 end
 
-# close the panel
-fun panel_close() do
+# close the page
+fun page_close() do
     is_open = false
-    is_focused = false
     layer.layer_close_all()
 end
 
@@ -138,7 +142,7 @@ fun page_turn(step: int) do
             at = i
         end
     end
-    panel_open(pages[(at - 1 + step + pages.len) % pages.len + 1].name)
+    page_open(pages[(at - 1 + step + pages.len) % pages.len + 1].name)
 end
 
 # take the items of the page again, after something changed
@@ -172,21 +176,21 @@ fun items_bind(name: str, items: []any) do
         end
         or one.kind == "view" and one.is_loaded == false do
             one.load = fun() do
-                role.send("panel." + name, { id: id, open: true })
+                role.send("page." + name, { id: id, open: true })
             end
         end
         or one.kind == "action" do
             one.act = fun() do
-                role.send("panel." + name, { id: id })
+                role.send("page." + name, { id: id })
             end
         end
         or value.value_exists(one) and not one.is_fixed do
             one.apply = fun(wanted: any) do
-                role.send("panel." + name, { id: id, value: wanted })
+                role.send("page." + name, { id: id, value: wanted })
             end
             if one.is_changed do
                 one.reset = fun() do
-                    role.send("panel." + name, { id: id, reset: true })
+                    role.send("page." + name, { id: id, reset: true })
                 end
             end
         end
@@ -195,7 +199,7 @@ end
 
 # take in the items an extension told for its page
 # ---
-# told: the panel entry's payload
+# told: the page entry's payload
 fun page_take(told: any) do
     var items: []any = told.items
     items_bind(told.name, items)
@@ -212,13 +216,13 @@ end
 # ---
 # event: the key event
 # ret:   whether it was used
-fun panel_key_take(event: any) bool do
+fun page_key_take(event: any) bool do
     if page.key_take(event, true) do
         ret true
     end
     var name: str = key.key_name(event)
     if name == "escape" do
-        panel_close()
+        page_close()
     end
     or name == "shift+tab" do
         page_turn(-1)
@@ -234,10 +238,9 @@ end
 
 # take a click
 # ---
-# x: the column in the panel, from 0
+# x: the column, from 0
 # y: the row, from 0
-fun panel_click(x: int, y: int) do
-    is_focused = true
+fun page_click(x: int, y: int) do
     if y < rows_shown.len do
         look.row_click(rows_shown[y + 1], x)
     end
@@ -246,8 +249,8 @@ end
 # lay out the row with the pages: as many as there is room for, the one that is shown among them
 # ---
 # rows:    receives the row
-# columns: how wide the panel is
-fun page_lay(rows: []any, columns: int) do
+# columns: how wide the page is
+fun tab_lay(rows: []any, columns: int) do
     var tabs: []any = []
     var shown: int = 1
     for one in page_list() do
@@ -257,7 +260,7 @@ fun page_lay(rows: []any, columns: int) do
             shown = tabs.len + 1
         end
         name.act = fun(_: int) do
-            panel_open(one.name)
+            page_open(one.name)
         end
         tabs.push(name)
     end
@@ -274,13 +277,13 @@ fun page_lay(rows: []any, columns: int) do
     end
     var row: []any = []
     if first > 1 do
-        row.push(page_arrow("‹ ", -1))
+        row.push(tab_arrow("‹ ", -1))
     end
     for one in tabs[first..last] do
         row.push(one)
     end
     if last < tabs.len do
-        row.push(page_arrow(" ›", 1))
+        row.push(tab_arrow(" ›", 1))
     end
     menu.row_add(rows, row, columns, look.color.panel)
 end
@@ -290,7 +293,7 @@ end
 # said: the arrow
 # step: 1 for the next one, -1 for the one before
 # ret:  the part
-fun page_arrow(said: str, step: int) any do
+fun tab_arrow(said: str, step: int) any do
     var arrow: any = look.dim(said)
     arrow.act = fun(_: int) do
         page_turn(step)
@@ -298,24 +301,124 @@ fun page_arrow(said: str, step: int) any do
     ret arrow
 end
 
-# lay the panel out
+# make a row of the names at the left
 # ---
-# columns: how wide it is
-# height:  how many rows it has
+# said:  the name, a part
+# act:   what a click calls
+# shade: the shade behind it
+# ret:   the row
+fun rail_row(said: any, act: any, shade: str) []any do
+    ret look.row_shade(look.row_act([look.quiet(look.margin), said], act), RAIL_COLUMNS, shade)
+end
+
+# lay out the names of the pages at the left, and under the one that is shown what is on it
+# ---
+# height: how many rows there are
+# ret:    exactly that many rows
+fun rail_lay(height: int) []any do
+    var shade: str = look.color.inset
+    var all: []any = page_list()
+
+    # the title above the marked item is where the person is
+    var name: str = ""
+    for one in all do
+        if one.name == page_name do
+            name = one.title
+        end
+    end
+    var titles: []int = []
+    var here: int = 0
+    for i, one in page.items do
+        # a first title with the name of the page says nothing new
+        if one.kind == "title" and one.label != name do
+            titles.push(i)
+            if i <= page.marked do
+                here = i
+            end
+        end
+    end
+    if titles.len < 2 or all.len + titles.len + 4 > height do
+        titles = []
+    end
+
+    var rows: []any = [rail_row("", nil, shade)]
+    for one in all do
+        var act: any = fun(_: int) do
+            page_open(one.name)
+        end
+        if one.name != page_name do
+            rows.push(rail_row(look.dim(plain.line_cut(one.title, RAIL_COLUMNS - look.margin.len - 1)), act, shade))
+            cnt
+        end
+        rows.push(rail_row(look.part(one.title, look.color.page, true, look.color.accent), act, look.color.accent))
+        for i in titles do
+            var fg: str = look.color.muted
+            if i == here do
+                fg = look.color.text
+            end
+            var said: str = plain.line_cut(page.items[i].label, RAIL_COLUMNS - look.margin.len - 3)
+            rows.push(rail_row(look.part("  " + said, fg), fun(_: int) do
+                title_open(i)
+            end, shade))
+        end
+    end
+    for rows.len < height do
+        rows.push(rail_row("", nil, shade))
+    end
+    ret rows[..height]
+end
+
+# go to what is under a title
+# ---
+# at: the title's place in the items
+fun title_open(at: int) do
+    page.search("")
+    page.marked = page.items.len
+    for i in (at + 1)..page.items.len do
+        if page.items[i].kind != "title" and page.items[i].kind != "fact" do
+            page.marked = i
+            brk
+        end
+    end
+
+    # the title is at the top then, as far as there is enough below it
+    page.is_following = false
+    page.top = page.row_find(at)
+end
+
+# lay the page out
+# ---
+# columns: how wide the screen is
+# height:  how many rows there are
 # ret:     exactly that many rows
-fun panel_lay(columns: int, height: int) []any do
+fun page_lay(columns: int, height: int) []any do
     var shade: str = look.color.panel
+    var is_railed: bool = columns >= RAIL_FROM
+    var wide: int = columns
+    if is_railed do
+        wide = math.min(columns - RAIL_COLUMNS, PAGE_COLUMNS) as int
+    end
+
     var rows: []any = []
-    menu.row_add(rows, "", columns, shade)
-    page_lay(rows, columns)
-    menu.row_add(rows, "", columns, shade)
-    for row in page.lay(columns, height - rows.len - 1, shade) do
+    menu.row_add(rows, "", wide, shade)
+    if not is_railed do
+        tab_lay(rows, wide)
+        menu.row_add(rows, "", wide, shade)
+    end
+    for row in page.lay(wide, height - rows.len - 1, shade) do
         rows.push(row)
     end
     for rows.len < height - 1 do
-        menu.row_add(rows, "", columns, shade)
+        menu.row_add(rows, "", wide, shade)
     end
-    menu.row_add(rows, look.row_split([], [look.dim(page.more_describe())], look.band_room(columns)), columns, shade)
+    menu.row_add(rows, look.row_split([], [look.dim(page.more_describe())], look.band_room(wide)), wide, shade)
+
+    if is_railed do
+        var names: []any = rail_lay(height)
+        for i in 1..rows.len do
+            rows[i] = look.row_shade(look.row_join(names[i], rows[i]), columns, shade)
+        end
+    end
     rows_shown = rows
     ret rows
 end

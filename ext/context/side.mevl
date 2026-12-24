@@ -1,0 +1,84 @@
+# the part of the side view with the model, and how much of what it can take is used
+
+use slab.journal
+use std.math
+use std.text
+
+# the model that is asked, as context.model tells it
+var model: any = { name: "" }
+
+# what the last answer took, { input, output, window }, or nil
+var usage: any = nil
+
+# whether somebody wants to know
+var is_shown: bool = false
+
+# write how many tokens there are
+# ---
+# count: how many
+# ret:   as 940, 34.1k, 272k or 1.2M
+fun count_write(count: num) str do
+    if count < 1000 do
+        ret "{count as int}"
+    end
+    if count < 1000000 do
+        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+    end
+    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+end
+
+# tell what is in the part
+fun side_tell() do
+    if not is_shown do
+        ret
+    end
+    var items: []any = []
+    if model.why != nil do
+        items.push({ label: "no model", fg: "warn", about: model.why })
+    end
+    or model.name != "" do
+        items.push({ label: model.name, about: model.note })
+    end
+
+    # the answer is part of what is sent next
+    if usage != nil and usage.input != nil do
+        var used: num = usage.input + (usage.output or 0)
+        var item: any = { label: "{count_write(used)} tokens" }
+        if usage.window != nil and usage.window > 0 do
+            item.label = "{count_write(used)} of {count_write(usage.window)}"
+            item.value = "{math.round(used * 100 / usage.window) as int}%"
+            item.part = used / usage.window
+        end
+        items.push(item)
+    end
+    journal.tell("side", { name: "context", items: items })
+end
+
+# take in what the journal says of the model and what it took
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    if entry.kind == "model" do
+        model = entry.data
+    end
+    or entry.kind == "undo" do
+        usage = nil
+    end
+    or entry.kind == "message" and entry.data.role == "assistant" and entry.data.usage != nil do
+        usage = entry.data.usage
+    end
+    or do
+        ret
+    end
+    side_tell()
+end
+
+# side.context
+# ---
+# _:   not used
+# ret: nil
+fun side_ask(_: any) any do
+    is_shown = true
+    side_tell()
+    ret nil
+end
