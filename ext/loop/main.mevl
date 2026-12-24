@@ -2,12 +2,45 @@
 #
 # loop { text } takes one turn and returns { turn, ended, text, why }, where ended is "done",
 # "stopped" or "failed". everything goes into the journal as it happens: turn.start, a
-# message entry for each thing that is said, and turn.end.
+# message entry for each thing that is said, and turn.end. what anyone appends as a say entry is
+# told to the model with the next thing it is asked, in this turn or the next.
 
 use slab.journal
 use slab.role
 use slab.session
 use std.text
+
+# the say entries no turn took yet, and the id of the last entry that was looked at
+var says: []any = []
+var last_read: int = 0
+
+# read the journal's new entries for what is to be told to the model
+fun say_read() do
+    for entry in journal.read(last_read + 1) do
+        last_read = entry.id as int
+        if entry.kind == "say" do
+            says.push(entry)
+        end
+        or entry.kind == "say.back" or entry.kind == "message" and entry.data.say != nil do
+            var kept: []any = []
+            for say in says do
+                if say.id != entry.data.say do
+                    kept.push(say)
+                end
+            end
+            says = kept
+        end
+    end
+end
+
+# tell the model what waits to be told
+fun say_take() do
+    say_read()
+    for say in says do
+        journal.append("message", { role: "user", text: say.data.text, from: say.data.from, say: say.id })
+    end
+    says = []
+end
 
 # do one call the model asked for
 # ---
@@ -63,6 +96,7 @@ end
 fun turn_run(turn: int) str do
     var tries: int = 0
     for _ in 1..(session.setting("steps") as int) do
+        say_take()
         var shown: any = role.call("context")
         var answer: any = role.call("model", shown)
         journal.append("message", {
@@ -82,6 +116,12 @@ fun turn_run(turn: int) str do
             cnt
         end
 
+        # it did not hear all of it yet
+        say_read()
+        if says.len > 0 do
+            cnt
+        end
+
         # the model thinks it is done, and the checks decide whether it is
         var problem: str = check_call_all(turn)
         if problem == "" do
@@ -98,11 +138,14 @@ end
 
 # the loop role: take one turn
 # ---
-# request: { text }, what the person asks
+# request: { text }, what the person asks, "" when all there is to it waits as say entries
 # ret:     { turn, ended, text, why }
 fun turn_take(request: any) any do
     var turn: int = journal.append("turn.start")
-    journal.append("message", { role: "user", text: request.text })
+    say_take()
+    if request.text != "" do
+        journal.append("message", { role: "user", text: request.text })
+    end
 
     var result: any = { turn: turn, ended: "done", text: "" }
     var failure: err = try do

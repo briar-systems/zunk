@@ -1,0 +1,186 @@
+# the messages that wait to be told to the model
+#
+# one that was written while a turn runs goes out after it. one that was said is a say entry,
+# which the loop takes with the next thing it asks the model, and which any extension can add.
+
+use slab.journal
+use std.text
+
+# a message that waits
+# ---
+# text:     the message
+# say:      the id of its say entry, 0 while it was not said
+# from:     the session it is from, { id, name, folder }, or nil for the person at this one
+# is_quiet: it waits for a turn that something else begins
+def waiting as {
+    text:     str
+    say:      int
+    from:     any
+    is_quiet: bool
+}
+
+# every message that waits, oldest first
+var queue: []waiting = []
+
+# add a message to send after the turn
+# ---
+# said: the message
+fun queue_add(said: str) do
+    queue.push(waiting{ text: said })
+end
+
+# whether a message that was not said waits
+# ---
+# ret: whether one does
+fun queue_can_say() bool do
+    for one in queue do
+        if one.say == 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+# whether a message of the person was said and not taken yet
+# ---
+# ret: whether one was
+fun queue_is_said() bool do
+    for one in queue do
+        if one.say != 0 and one.from == nil do
+            ret true
+        end
+    end
+    ret false
+end
+
+# whether a turn is to begin for what waits
+# ---
+# ret: whether it is
+fun queue_is_wanted() bool do
+    for one in queue do
+        if not one.is_quiet do
+            ret true
+        end
+    end
+    ret false
+end
+
+# take the messages that were not said, to send them or say them
+# ---
+# ret: the messages as one, "" when there is none
+fun queue_drain() str do
+    var said: []str = []
+    var kept: []waiting = []
+    for one in queue do
+        if one.say == 0 do
+            said.push(one.text)
+        end
+        or do
+            kept.push(one)
+        end
+    end
+    queue = kept
+    ret text.join(said, "\n")
+end
+
+# say the messages that were not said, so the turn that runs takes them
+fun queue_say() do
+    var said: str = queue_drain()
+    if said != "" do
+        journal.append("say", { text: said })
+    end
+end
+
+# take the last message of the person back, or the one at a place
+# ---
+# at:  which one, 0 for the last
+# ret: the message, or "" when it is not theirs
+fun queue_take(at: int = 0) str do
+    if at == 0 do
+        at = queue_find_last()
+    end
+    if at == 0 or queue[at].from != nil do
+        ret ""
+    end
+    var one: waiting = queue[at]
+    queue_remove(at)
+    if one.say != 0 do
+        journal.append("say.back", { say: one.say })
+    end
+    ret one.text
+end
+
+# find the last message of the person
+# ---
+# ret: which one it is, 0 for none
+fun queue_find_last() int do
+    var last: int = 0
+    for i, one in queue do
+        if one.from == nil do
+            last = i as int
+        end
+    end
+    ret last
+end
+
+# take every message of the person back
+# ---
+# ret: the messages as one, "" when there is none
+fun queue_take_all() str do
+    var said: str = queue_describe()
+    for queue_find_last() != 0 do
+        queue_take()
+    end
+    ret said
+end
+
+# show the messages of the person as they would be sent
+# ---
+# ret: the messages as one, "" when there is none
+fun queue_describe() str do
+    var said: []str = []
+    for one in queue do
+        if one.from == nil do
+            said.push(one.text)
+        end
+    end
+    ret text.join(said, "\n")
+end
+
+# take a message out
+# ---
+# at: which one
+fun queue_remove(at: int) do
+    var kept: []waiting = []
+    for i, one in queue do
+        if i != at do
+            kept.push(one)
+        end
+    end
+    queue = kept
+end
+
+# take in a journal entry
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    if entry.kind == "say" do
+        queue.push(waiting{ text: entry.data.text, say: entry.id as int, from: entry.data.from, is_quiet: entry.data.quiet == true })
+        ret
+    end
+
+    # the loop took it, or it was taken back
+    var id: any = nil
+    if entry.kind == "say.back" or entry.kind == "message" do
+        id = entry.data.say
+    end
+    if id == nil do
+        ret
+    end
+    for i, one in queue do
+        if one.say == id do
+            queue_remove(i as int)
+            ret
+        end
+    end
+end

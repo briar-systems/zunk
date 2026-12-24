@@ -17,6 +17,7 @@
 - Names for sessions, with `/rename`, and `/model` to choose the model. The message box shows both in its corners, where a click changes them.
 - Going back to an earlier message, with `/rewind` or esc twice, with the files changed since put back or left. A turn that is undone is gone from the screen too, and its message is handed back.
 - A message that waits for the turn to end can be taken back, with up or a click.
+- A message that waits can be sent into the turn that runs, or in its place, with enter. `say` entries do the same for any extension.
 - Every page of the panel can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
