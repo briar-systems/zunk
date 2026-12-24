@@ -66,6 +66,7 @@ val JOB_POLL_NS: i64 = 4000000;
 # held:     the number of the resource that ends it with its message
 # args:     the program and its arguments ended by nil, or only the command line
 # is_shell: it is a command line for the shell
+# is_quiet: what it writes is not told
 # kept:     the file it writes to
 # until:    when its time is up, 0 for never
 # stop:     nonzero once it should end
@@ -82,6 +83,7 @@ pub rec Job {
     held:     i64;
     args:     Vector[str];
     is_shell: bool;
+    is_quiet: bool;
     kept:     fs.TempFile;
     until:    i64;
     stop:     i64;
@@ -118,10 +120,11 @@ pub fun job_drop_args(args: *Vector[str]) {
 # args:     the program and its arguments ended by nil, or only the command line. owned by the job
 #           from here, whatever is returned
 # is_shell: it is a command line for the shell
+# is_quiet: what it writes is not told
 # ms:       how many milliseconds it may run, 0 for as long as it wants
 # why:      receives the reason on failure, appended
 # ret:      the job, or nil when there is no thread or file for it
-pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, ms: i64, why: *Bytes) *Job {
+pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_quiet: bool, ms: i64, why: *Bytes) *Job {
     val file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
     if (sel file.err) {
         job_drop_args(?args);
@@ -134,6 +137,7 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, ms: i
     job.began    = journal_last_id(?host.core.journal);
     job.args     = args;
     job.is_shell = is_shell;
+    job.is_quiet = is_quiet;
     job.kept     = file.ok;
     job.why      = vector_make[u8]();
     job.lock     = mutex.make();
@@ -208,7 +212,7 @@ fun job_on_output(context: ptr, piece: View) {
     mutex.lock(?job.lock);
     val is_kept: bool = job.is_kept;
     mutex.unlock(?job.lock);
-    if (is_kept) { ret; }
+    if (is_kept || job.is_quiet) { ret; }
 
     var data: Bytes = vector_make[u8]();
     json_write_open(?data, '{');

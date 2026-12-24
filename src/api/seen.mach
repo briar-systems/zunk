@@ -1,0 +1,93 @@
+# the effects that repeat, as those of an extension that polls something
+#
+# the journal has the first of each. another one of the same is only told, or a session that is
+# left open would be full of them.
+
+use mevl.vm;
+use slab.api.call.effect_record;
+use slab.api.call.effect_tell;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.Instance;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use std.collections.vector.Vector;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+
+# an effect the journal has
+# ---
+# instance: the extension it is of
+# kind:     its kind
+# data:     its payload
+rec Seen {
+    instance: *Instance;
+    kind:     str;
+    data:     str;
+}
+
+# guards seen_all
+var seen_lock: mutex.Mutex;
+# every effect that can repeat
+var seen_all: Vector[Seen];
+
+# note an effect
+# ---
+# instance: the extension it is of
+# kind:     its kind
+# data:     its payload
+# ret:      whether it was noted before
+fun seen_note(instance: *Instance, kind: str, data: str) bool {
+    mutex.lock(?seen_lock);
+    fin { mutex.unlock(?seen_lock); }
+    if (seen_all.data == nil) { seen_all = vector_make[Seen](); }
+    var i: usize = 0;
+    for (i < seen_all.len) {
+        val one: *Seen = ?seen_all.data[i];
+        if (one.instance == instance && str_equals(one.kind, kind) && str_equals(one.data, data)) { ret true; }
+        i = i + 1;
+    }
+    vector_push[Seen](?seen_all, Seen{instance: instance, kind: text_copy(kind), data: text_copy(data)});
+    ret false;
+}
+
+# journal an effect that changes nothing, or only tell it when the journal has the same one. the
+# call fails when the journal cannot be written
+# ---
+# call: the native call
+# kind: the entry's kind
+# data: the payload from effect_begin, released here
+# ret:  whether it may go on
+pub fun seen_record(call: *vm.Call, kind: str, data: *Bytes) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (!seen_note(host.instance, kind, bytes_str(data))) { ret effect_record(call, kind, data) != 0; }
+    effect_tell(call, kind, data);
+    ret true;
+}
+
+# forget the effects of an extension that is gone, for Module.drop
+# ---
+# instance: the extension
+pub fun seen_drop(instance: *Instance) {
+    mutex.lock(?seen_lock);
+    fin { mutex.unlock(?seen_lock); }
+    var i: usize = 0;
+    for (i < seen_all.len) {
+        if (seen_all.data[i].instance != instance) {
+            i = i + 1;
+            cnt;
+        }
+        text_drop(seen_all.data[i].kind);
+        text_drop(seen_all.data[i].data);
+        vector_remove[Seen](?seen_all, i, 1);
+    }
+}
