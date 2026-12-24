@@ -1,0 +1,212 @@
+# asking GitHub, with whatever lets the person in
+
+use slab.account
+use slab.http
+use slab.json
+use slab.login
+use slab.process
+use slab.service
+use slab.session
+use std.math
+use std.parse
+use std.text
+use std.time
+
+# where it is
+var URL: str = "https://api.github.com"
+
+# how long one answer may take
+var SECONDS: num = 30
+
+# how the person signs in
+var hub: service.service = service.service{
+    name: "github", title: "GitHub", page: "/github", key_name: "access token", variable: "GITHUB_TOKEN",
+    ways: [login.way{
+        kind: "key", label: "Enter access token", page: "https://github.com/settings/personal-access-tokens/new", variable: "GITHUB_TOKEN",
+        about: "Read access to contents, issues, pull requests, actions, checks and commit statuses is enough"
+    }],
+    trouble: nil
+}
+
+# the token of gh, "" when it has none, or nil while nobody asked
+var gh_token: str = nil
+
+# until when nothing is asked, in unix seconds, since the limit is used up
+var blocked_until: num = 0
+
+# answers that were read before, by their address, each { etag, status, body, links }
+var kept: rec = {}
+
+# ask gh for its token
+# ---
+# ret: the token, "" when gh is not there or nobody signed in with it
+fun gh_ask() str do
+    if not session.setting("use_github_cli") do
+        ret ""
+    end
+    if gh_token == nil do
+        gh_token = ""
+        try do
+            var got: rec = process.read(["gh", "auth", "token", "--hostname", "github.com"], 10)
+            if got.ended == "exit" and got.code == 0 do
+                gh_token = text.trim(got.output)
+            end
+        end
+    end
+    ret gh_token
+end
+
+# forget what was found out about the token, as somebody signed in or a setting changed
+fun token_forget() do
+    gh_token = nil
+    blocked_until = 0
+    kept = {}
+end
+
+# get what lets the person in
+# ---
+# ret: a token. fails when there is none
+fun token_find() str do
+    var on: account.store = service.store_of(hub)
+    if account.is_open(account.active(on)) do
+        ret account.token_of(account.open(on))
+    end
+    var token: str = gh_ask()
+    if token == "" do
+        fail "not signed in to GitHub. sign in with gh auth login, or add an access token with /github"
+    end
+    ret token
+end
+
+# say why GitHub did not do what it was asked
+# ---
+# got: its answer
+# ret: a sentence
+fun failure_describe(got: rec) str do
+    var said: str = ""
+    try do
+        said = json.parse(got.body).message
+    end
+    if got.status == 401 do
+        ret "GitHub rejected the access token. sign in again with gh auth login or /github"
+    end
+    if got.status == 404 do
+        ret "not found on GitHub, or your account has no access to it"
+    end
+    ret "GitHub returned {got.status}: {said or "no reason given"}"
+end
+
+# note when GitHub wants to be left alone, and fail then
+# ---
+# got: its answer
+fun limit_check(got: rec) do
+    if got.status != 403 and got.status != 429 do
+        ret
+    end
+    var wait: num = parse.num(got.headers["retry-after"] or "") or 0
+    if got.headers["x-ratelimit-remaining"] == "0" do
+        wait = math.max(wait, (parse.num(got.headers["x-ratelimit-reset"] or "") or 0) - time.now())
+    end
+    if wait > 0 or got.status == 429 do
+        blocked_until = time.now() + math.max(wait, 60)
+        fail limit_describe()
+    end
+end
+
+# say that the limit is used up
+# ---
+# ret: a sentence
+fun limit_describe() str do
+    ret "GitHub rate limit reached. it resets in {math.ceil((blocked_until - time.now()) / 60)} minutes"
+end
+
+# send a request
+# ---
+# method: GET or POST
+# url:    the address
+# body:   the body
+# more:   more headers
+# ret:    the answer, whatever its status is. fails while the limit is used up
+fun request_send(method: str, url: str, body: str = "", more: rec = nil) rec do
+    if blocked_until > time.now() do
+        fail limit_describe()
+    end
+    var headers: rec = { accept: "application/vnd.github+json" }
+    headers["user-agent"] = "slab"
+    headers["x-github-api-version"] = "2022-11-28"
+    headers["authorization"] = "Bearer " + token_find()
+    for name, value in more or {} do
+        headers[name] = value
+    end
+    var got: rec = http.send(http.request{ method: method, url: url, headers: headers, body: body, seconds: SECONDS })
+    if got.status == 401 do
+        # gh may have another one by now
+        gh_token = nil
+    end
+    limit_check(got)
+    ret got
+end
+
+# get something. what did not change since costs nothing of the limit
+# ---
+# path: its path, with its query
+# ret:  { value, is_same }
+fun get(path: str) any do
+    var had: any = kept[path]
+    var more: rec = {}
+    if had != nil do
+        more["if-none-match"] = had.etag
+    end
+    var got: rec = request_send("GET", URL + path, "", more)
+    if got.status == 304 and had != nil do
+        ret { value: had.value, is_same: true }
+    end
+    if got.status != 200 do
+        fail failure_describe(got)
+    end
+    var value: any = json.parse(got.body)
+    if got.headers.etag != nil do
+        kept[path] = { etag: got.headers.etag, value: value }
+    end
+    ret { value: value, is_same: false }
+end
+
+# get a text that is somewhere else, as the log of a job. the token stays here
+# ---
+# path: its path
+# ret:  the text
+fun text_get(path: str) str do
+    var got: rec = request_send("GET", URL + path)
+    if got.status == 302 and got.headers.location != nil do
+        got = http.send(http.request{ url: got.headers.location, seconds: SECONDS * 2 })
+    end
+    if got.status == 410 do
+        fail "the log is no longer available"
+    end
+    if got.status != 200 do
+        fail failure_describe(got)
+    end
+    ret got.body
+end
+
+# ask a GraphQL query
+# ---
+# asked:  the query
+# values: its variables
+# ret:    its data
+fun query(asked: str, values: rec) any do
+    var got: rec = request_send("POST", URL + "/graphql", json.write({ query: asked, variables: values }))
+    if got.status != 200 do
+        fail failure_describe(got)
+    end
+    var said: any = json.parse(got.body)
+    if said.data == nil or said.data.repository == nil do
+        var why: str = "no data"
+        for one in said.errors or [] do
+            why = one.message
+            brk
+        end
+        fail "GitHub returned: {why}"
+    end
+    ret said.data
+end

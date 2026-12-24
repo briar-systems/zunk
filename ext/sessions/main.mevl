@@ -7,6 +7,7 @@ use slab.journal
 use slab.peer
 use slab.role
 use slab.session
+use slab.turn
 use std.text
 
 # how much of a session's first message stands in for a name
@@ -16,13 +17,13 @@ var START_COLUMNS: int = 60
 var name: str = ""
 var start: str = ""
 
-# whether a turn runs, and whether it is still to be seen who began it
+# whether a turn runs
 var is_working: bool = false
-var is_new: bool = false
 
-# how many turns in a row other sessions began, and whether the person was told that it is enough
-var rounds: int = 0
-var is_told: bool = false
+# the turns in a row that other sessions began
+var rounds: turn.counter = turn.counter{ is_mine: fun(said: any) bool do
+    ret said.from != nil
+end }
 
 # why this session cannot be open to the others, or ""
 var problem: str = ""
@@ -117,15 +118,14 @@ fun mail_take(entry: any) do
         ret
     end
     var from: any = entry.data.from
-    var is_quiet: bool = rounds >= session.setting("max_auto_turns")
+    var is_quiet: bool = rounds.is_spent(session.setting("max_auto_turns"))
     journal.append("say", {
         text: entry.data.data.text,
         from: { id: from.id, name: from.about.name, folder: from.folder },
         quiet: is_quiet
     })
-    if is_quiet and not is_told do
-        is_told = true
-        journal.append("note", { text: "Other sessions have started {rounds} turns in a row. Further messages from them wait until you reply." })
+    if rounds.is_news(session.setting("max_auto_turns")) do
+        journal.append("note", { text: "Other sessions have started {rounds.rounds} turns in a row. Further messages from them wait until you reply." })
     end
 end
 
@@ -136,26 +136,19 @@ fun message_take(message: any) do
     if message.role != "user" or message.by != nil do
         ret
     end
-    if message.from == nil do
-        rounds = 0
-        is_told = false
-        if start == "" do
-            start = text.split(text.trim(message.text), "\n")[1]
-            if start.len > START_COLUMNS do
-                start = start[..START_COLUMNS] + "…"
-            end
+    if message.from == nil and start == "" do
+        start = text.split(text.trim(message.text), "\n")[1]
+        if start.len > START_COLUMNS do
+            start = start[..START_COLUMNS] + "…"
         end
     end
-    or is_new do
-        rounds = rounds + 1
-    end
-    is_new = false
 end
 
 # take in a journal entry
 # ---
 # entry: the entry
 fun entry_take(entry: any) do
+    rounds.take(entry)
     if entry.kind == "message" do
         message_take(entry.data)
     end
@@ -164,7 +157,6 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "turn.start" do
         is_working = true
-        is_new = true
     end
     or entry.kind == "turn.end" do
         is_working = false
@@ -208,6 +200,7 @@ if problem == "" do
     role.provide("tool.sessions", fun(_: any) any do
         ret peer_describe_all()
     end, {
+        is_read_only: true,
         about: "List the user's other open sessions on this machine, across all projects, with id, status, name and folder.",
         input: { type: "object", properties: {} }
     })

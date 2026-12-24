@@ -1,0 +1,192 @@
+# what GitHub answers, in the words every forge uses, which doc/extensions.md has
+
+use moment
+use std.text
+
+# read who somebody is
+# ---
+# said: { login, __typename } or { login, type }, or nil for an account that is gone
+# ret:  { name, is_bot }
+fun author(said: any) any do
+    if said == nil do
+        ret { name: "ghost", is_bot: false }
+    end
+    ret { name: said.login, is_bot: (said.__typename or said.type) == "Bot" }
+end
+
+# read how far something is that runs
+# ---
+# status: what GitHub calls its status
+# ended:  what it calls its conclusion, or nil
+# ret:    queued, running, passed, failed, cancelled or skipped
+fun state(status: any, ended: any) str do
+    var said: str = text.lower(status or "")
+    if said == "in_progress" do
+        ret "running"
+    end
+    if said != "completed" do
+        ret "queued"
+    end
+    said = text.lower(ended or "")
+    if said == "success" or said == "neutral" do
+        ret "passed"
+    end
+    if said == "skipped" or said == "cancelled" do
+        ret said
+    end
+    ret "failed"
+end
+
+# read the sum of all checks
+# ---
+# said: what GitHub calls it, or nil
+# ret:  pending, passed, failed, or "" when there are none
+fun ci(said: any) str do
+    if said == nil do
+        ret ""
+    end
+    if said == "SUCCESS" do
+        ret "passed"
+    end
+    if said == "PENDING" or said == "EXPECTED" do
+        ret "pending"
+    end
+    ret "failed"
+end
+
+# read a check, of either kind GitHub has
+# ---
+# said: the check
+# ret:  { name, state, url, job }, job being the number its log is found by, or nil
+fun check(said: any) any do
+    if said.__typename == "StatusContext" do
+        var states: rec = { SUCCESS: "passed", PENDING: "running", EXPECTED: "queued" }
+        ret { name: said.context, state: states[said.state] or "failed", url: said.targetUrl }
+    end
+    var suite: any = said.checkSuite or {}
+    var one: any = { name: said.name, state: state(said.status, said.conclusion), url: said.detailsUrl }
+    if suite.workflowRun != nil do
+        one.name = "{suite.workflowRun.workflow.name} / {said.name}"
+        one.job = said.databaseId
+        one.run = suite.workflowRun.databaseId
+        one.group = suite.workflowRun.workflow.name
+    end
+    ret one
+end
+
+# leave out the checks of runs that were started again, whose results still hang on the commit
+# ---
+# checks: the checks
+# ret:    those that count
+fun check_filter(checks: []any) []any do
+    var newest: rec = {}
+    for one in checks do
+        if one.run != nil and one.run > (newest[one.group] or 0) do
+            newest[one.group] = one.run
+        end
+    end
+    var kept: []any = []
+    for one in checks do
+        if one.run == nil or one.run == newest[one.group] do
+            kept.push(one)
+        end
+    end
+    ret kept
+end
+
+# list the names of labels
+# ---
+# said: { nodes }
+# ret:  the names
+fun labels(said: any) []str do
+    var names: []str = []
+    for one in (said or {}).nodes or [] do
+        names.push(one.name)
+    end
+    ret names
+end
+
+# read an issue or a pull request, as far as every query asks for it
+# ---
+# said: what GitHub has
+# kind: issue or pull
+# ret:  the item
+fun item(said: any, kind: str) any do
+    var one: any = {
+        kind: kind, number: said.number, title: said.title, url: said.url, state: text.lower(said.state),
+        author: author(said.author), labels: labels(said.labels), comments: said.comments.totalCount,
+        created: moment.read(said.createdAt), updated: moment.read(said.updatedAt), closed: moment.read(said.closedAt)
+    }
+    if kind == "pull" do
+        one.is_draft = said.isDraft
+        one.branch = said.headRefName
+        one.head = said.headRefOid
+        one.base = said.baseRefName
+        one.review = text.lower(said.reviewDecision or "")
+        one.ci = ""
+        for commit in (said.commits or {}).nodes or [] do
+            one.ci = ci((commit.commit.statusCheckRollup or {}).state)
+        end
+    end
+    ret one
+end
+
+# read a run of a workflow
+# ---
+# said: what GitHub has
+# ret:  the run
+fun workflow_run(said: any) any do
+    ret {
+        id: said.id, name: said.name or "workflow", title: said.display_title or "", branch: said.head_branch or "", head: said.head_sha,
+        event: said.event, state: state(said.status, said.conclusion), url: said.html_url, started: moment.read(said.run_started_at),
+        attempt: said.run_attempt or 1
+    }
+end
+
+# read a job of a run
+# ---
+# said: what GitHub has
+# ret:  { id, name, state, url, steps }
+fun job(said: any) any do
+    var steps: []any = []
+    for one in said.steps or [] do
+        steps.push({ name: one.name, state: state(one.status, one.conclusion) })
+    end
+    ret { id: said.id, name: said.name, state: state(said.status, said.conclusion), url: said.html_url, steps: steps }
+end
+
+# read a release
+# ---
+# said: what GitHub has
+# ret:  the release
+fun release(said: any) any do
+    ret { tag: said.tag_name, title: said.name or said.tag_name, url: said.html_url, is_early: said.prerelease, at: moment.read(said.published_at) }
+end
+
+# take the parts of a log that say what went wrong: the errors GitHub marks, with the lines before
+# them, or all of it when there are none
+# ---
+# said: the log
+# ret:  the lines, without their times
+fun log(said: str) str do
+    var lines: []str = []
+    var marks: []int = []
+    for line in text.split(said, "\n") do
+        # each begins with 2026-12-24T09:30:00.1234567Z
+        var at: int = text.find(line[..40], "Z ")
+        if at > 20 do
+            line = line[(at + 2)..]
+        end
+        if text.starts(line, "##[error]") do
+            marks.push(lines.len + 1)
+        end
+        line = text.replace(text.replace(line, "##[error]", "error: "), "##[group]", "> ")
+        if not text.starts(line, "##[endgroup]") do
+            lines.push(text.replace(line, "\r", ""))
+        end
+    end
+    if marks.len == 0 do
+        ret text.join(lines, "\n")
+    end
+    ret text.join(lines[..marks[marks.len]], "\n")
+end

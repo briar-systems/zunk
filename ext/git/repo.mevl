@@ -1,0 +1,166 @@
+# the repository on this computer, as the git program tells of it. nothing here changes it
+
+use slab.process
+use std.parse
+use std.text
+
+# what is known of it
+# ---
+# is_there: the project is in a repository
+# branch:   the branch, "" when none is checked out
+# head:     the commit, "" before the first one
+# upstream: the branch it follows, as origin/main, or ""
+# ahead:    how many commits that one does not have
+# behind:   how many of that one are missing
+# changes:  how many files are not committed
+# remotes:  the addresses of the remotes, by their names
+def state as {
+    is_there: bool
+    branch:   str
+    head:     str
+    upstream: str
+    ahead:    int
+    behind:   int
+    changes:  int
+    remotes:  rec
+}
+
+# what separates the fields of a commit, and its end
+var FIELD: str = text.char(31)
+var RECORD: str = text.char(30)
+
+# run git
+# ---
+# args: its arguments
+# ret:  what it wrote. fails with that when git does
+fun git_run(args: []str) str do
+    # a repository can name programs that status runs, and the index stays as it is
+    var all: []str = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+    for one in args do
+        all.push(one)
+    end
+    var got: rec = process.read(all)
+    if got.ended != "exit" do
+        fail "git took too long"
+    end
+    if got.code != 0 do
+        fail text.trim(got.output)
+    end
+    ret got.output
+end
+
+# read the state
+# ---
+# ret: the state
+fun state_read() state do
+    var now: state = state{}
+    var said: str = ""
+    var failure: err = try do
+        said = git_run(["status", "--porcelain=v2", "--branch"])
+    end
+    if failure != nil do
+        ret now
+    end
+    now.is_there = true
+    for line in text.split(text.trim(said), "\n") do
+        var parts: []str = text.split(line, " ")
+        if parts[1] != "#" do
+            now.changes = now.changes + 1
+            cnt
+        end
+        if parts[2] == "branch.head" and parts[3] != "(detached)" do
+            now.branch = parts[3]
+        end
+        or parts[2] == "branch.oid" and parts[3] != "(initial)" do
+            now.head = parts[3]
+        end
+        or parts[2] == "branch.upstream" do
+            now.upstream = parts[3]
+        end
+        or parts[2] == "branch.ab" do
+            now.ahead = parse.int(parts[3][2..]) as int
+            now.behind = parse.int(parts[4][2..]) as int
+        end
+    end
+
+    try do
+        for line in text.split(text.trim(git_run(["remote", "-v"])), "\n") do
+            var parts: []str = text.split(text.replace(line, "\t", " "), " ")
+            if parts.len >= 3 and parts[3] == "(fetch)" do
+                now.remotes[parts[1]] = parts[2]
+            end
+        end
+    end
+    ret now
+end
+
+# whether two states say the same
+# ---
+# a:   one
+# b:   the other
+# ret: whether they do
+fun state_is_same(a: state, b: state) bool do
+    ret "{a}" == "{b}"
+end
+
+# read what a name of a commit is
+# ---
+# said: as HEAD -> refs/heads/main, tag: refs/tags/v1.0.0 or refs/remotes/origin/main
+# ret:  { name, kind }, kind being head for the branch that is checked out, branch, tag or remote
+fun ref_read(said: str) any do
+    var kind: str = "branch"
+    if text.starts(said, "HEAD") do
+        kind = "head"
+    end
+    or text.starts(said, "tag: ") do
+        kind = "tag"
+    end
+    or text.starts(said, "refs/remotes/") do
+        kind = "remote"
+    end
+    if kind == "head" do
+        ret { name: text.replace(said, "refs/heads/", ""), kind: kind }
+    end
+    for start in ["tag: ", "refs/heads/", "refs/tags/", "refs/remotes/"] do
+        if text.starts(said, start) do
+            said = said[(start.len + 1)..]
+        end
+    end
+    ret { name: said, kind: kind }
+end
+
+# read the newest commits of every branch
+# ---
+# most: how many
+# ret:  the commits, children first, each { oid, parents, author, at, refs, title }, each of
+#       refs as ref_read gives it
+fun log_read(most: int) []any do
+    var commits: []any = []
+    var format: str = "--format=%H%x1f%P%x1f%an%x1f%ct%x1f%D%x1f%s%x1e"
+    for said in text.split(git_run(["log", "--decorate=full", "--topo-order", "--branches", "--remotes", "--tags", "HEAD", "-n", "{most}", format]), RECORD) do
+        var parts: []str = text.split(text.replace(said, "\n", ""), FIELD)
+        if parts.len < 6 do
+            cnt
+        end
+        var parents: []str = []
+        if parts[2] != "" do
+            parents = text.split(parts[2], " ")
+        end
+        var refs: []any = []
+        for ref in text.split(parts[5], ", ") do
+            if ref != "" do
+                refs.push(ref_read(ref))
+            end
+        end
+        commits.push({ oid: parts[1], parents: parents, author: parts[3], at: parse.num(parts[4]), refs: refs, title: parts[6] })
+    end
+    ret commits
+end
+
+# read a commit
+# ---
+# oid: its id
+# ret: its message and the files it changed
+fun commit_read(oid: str) str do
+    ret git_run(["show", "--stat", "--format=commit %H%nAuthor: %an%nDate: %ad%n%n%B", "--date=iso", oid])
+end

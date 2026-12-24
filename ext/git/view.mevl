@@ -1,0 +1,247 @@
+# what is on a forge, as the model reads it
+
+use forge
+use slab.session
+use std.text
+use watch
+use words
+
+# how many runs and ended items a list has
+var MOST_LISTED: int = 30
+
+# name who wrote something
+# ---
+# by:        { name, is_bot }
+# is_writer: whether they can write to the repository
+# ret:       their name with what there is to know
+fun author_describe(by: any, is_writer: bool) str do
+    if by.is_bot do
+        ret by.name + " (bot)"
+    end
+    if not is_writer do
+        ret by.name + " (no write access)"
+    end
+    ret by.name
+end
+
+# write an issue or a pull request with everything that was written on it
+# ---
+# one: the item, as forge.NAME.item gives it
+# ret: the text, for the model
+fun item_describe(one: any) str do
+    var state: str = one.state
+    if one.is_draft do
+        state = "draft"
+    end
+    var lines: []str = [
+        "{words.item_name(one.kind, one.number)} ({state}): {quote(words.line(one.title), one.author.name, one.is_writer, true)}",
+        one.url,
+        "Author: {author_describe(one.author, one.is_writer)}, {words.ago(one.created)}, updated {words.ago(one.updated)}"
+    ]
+    if one.labels.len > 0 do
+        lines.push("Labels: " + words.line(text.join(one.labels, ", ")))
+    end
+    if one.kind == "pull" do
+        lines.push("Branch: {one.branch} into {one.base}, {words.count(one.files, "file")}, +{one.added as int} -{one.removed as int}")
+        lines.push(pull_state(one))
+        if one.checks.len > 0 do
+            lines.push("Checks:\n" + check_list(one.checks))
+        end
+    end
+    ret "{text.join(lines, "\n")}\n\n{talk_describe(one, true)}"
+end
+
+# write the description of an issue or a pull request and what was said about it
+# ---
+# one:    the item, as forge.NAME.item gives it
+# is_for: whether it is for the model
+# ret:    the text
+fun talk_describe(one: any, is_for: bool) str do
+    var most: int = session.setting("output_limit")
+    var lines: []str = []
+    lines.push(quote(words.cut(text.trim(one.text or "") or "(no description)", most // 2), one.author.name, one.is_writer, is_for))
+
+    # the newest comments count most, so those before them go first
+    var notes: []str = []
+    var left: int = most // 2
+    var missing: int = 0
+    for i in 1..one.notes.len do
+        var note: any = one.notes[one.notes.len + 1 - i]
+        var said: str = note_describe(note, is_for)
+        if left < said.len and notes.len > 0 do
+            missing = one.notes.len as int - notes.len
+            brk
+        end
+        left = left - said.len
+        notes.push(said)
+    end
+    if missing > 0 do
+        lines.push("\n[{missing} earlier comments omitted]")
+    end
+    for i in 1..notes.len do
+        lines.push(notes[notes.len + 1 - i])
+    end
+    ret text.join(lines, "\n")
+end
+
+# say how ready a pull request is
+# ---
+# one: the pull request
+# ret: a line
+fun pull_state(one: any) str do
+    var said: []str = []
+    if one.has_conflicts do
+        said.push("has conflicts")
+    end
+    or one.is_mergeable do
+        said.push("no conflicts")
+    end
+    if one.review != "" do
+        said.push(text.replace(one.review, "_", " "))
+    end
+    if one.ci == "" do
+        said.push("no CI checks")
+    end
+    or do
+        said.push("CI " + words.CI[one.ci].said)
+    end
+    ret "Status: " + text.join(said, ", ")
+end
+
+# list checks for the model, which finds the log of a job by its id
+# ---
+# checks: the checks
+# ret:    a line for each
+fun check_list(checks: []any) str do
+    var lines: []str = []
+    for one in checks do
+        var said: str = "- {words.line(one.name)}: {words.CI[one.state].said}"
+        if one.job != nil do
+            said = "{said} (job {one.job as int})"
+        end
+        lines.push(said)
+    end
+    ret text.join(lines, "\n")
+end
+
+# show checks to the person, those that failed first
+# ---
+# checks: the checks
+# ret:    how many there are of each kind, and a line for each
+fun check_show(checks: []any) str do
+    var sums: []str = []
+    var lines: []str = []
+    for state in ["failed", "cancelled", "running", "queued", "passed", "skipped"] do
+        var most: int = 0
+        for one in checks do
+            if one.state == state do
+                most = most + 1
+                lines.push("{state}{text.repeat(" ", (11 - state.len) as int)}{words.line(one.name)}")
+            end
+        end
+        if most > 0 do
+            sums.push("{most} {state}")
+        end
+    end
+    if lines.len == 0 do
+        ret "No checks"
+    end
+    ret "{text.join(sums, ", ")}\n\n{text.join(lines, "\n")}"
+end
+
+# mark the words of somebody who cannot write to the repository, when they are for the model
+# ---
+# said:      the words
+# who:       whose they are
+# is_writer: whether they can write to it
+# is_for:    whether they are for the model
+# ret:       the words
+fun quote(said: str, who: str, is_writer: bool, is_for: bool) str do
+    ret watch.quote(said, who, is_for and not is_writer)
+end
+
+# write a comment
+# ---
+# note:   the comment
+# is_for: whether it is for the model
+# ret:    the text
+fun note_describe(note: any, is_for: bool) str do
+    var what: str = "commented"
+    if note.kind == "review" do
+        var verbs: rec = { approved: "approved", changes_requested: "requested changes" }
+        what = verbs[note.state] or "reviewed"
+    end
+    if note.place != nil do
+        what = "commented on " + note.place
+        if note.is_resolved do
+            what = what + " (resolved)"
+        end
+    end
+    var said: str = "\n--- {author_describe(note.author, note.is_writer)} {what}, {words.ago(note.at)}"
+    if text.trim(note.text) == "" do
+        ret said
+    end
+    ret "{said}\n{quote(text.trim(note.text), note.author.name, note.is_writer, is_for)}"
+end
+
+# list issues or pull requests
+# ---
+# items: the items
+# ret:   a line for each open one. titles are left as they are, so who wrote one is said
+fun item_list(items: []any) str do
+    var lines: []str = []
+    for one in items do
+        if one.state != "open" do
+            cnt
+        end
+        var said: str = "#{one.number as int} {words.line(one.title)} ({one.author.name}, updated {words.ago(one.updated)}"
+        if one.labels.len > 0 do
+            said = "{said}, {words.line(text.join(one.labels, ", "))}"
+        end
+        if one.is_draft do
+            said = said + ", draft"
+        end
+        if (one.ci or "") != "" do
+            said = "{said}, CI {words.CI[one.ci].said}"
+        end
+        lines.push(said + ")")
+    end
+    if lines.len == 0 do
+        ret "none open"
+    end
+    ret words.cut(text.join(lines, "\n"), session.setting("output_limit"))
+end
+
+# list runs
+# ---
+# runs: the runs
+# ret:  a line for each
+fun run_list(runs: []any) str do
+    var lines: []str = []
+    for one in runs do
+        if lines.len < MOST_LISTED do
+            lines.push("{one.id as int} {words.line(one.name)} on {words.line(one.branch)} at {words.head(one.head)}: {words.CI[one.state].said}, {words.ago(one.started)}")
+        end
+    end
+    if lines.len == 0 do
+        ret "no CI runs"
+    end
+    ret text.join(lines, "\n")
+end
+
+# write a run
+# ---
+# one: the run, as forge.NAME.run gives it
+# ret: the text
+fun run_describe(one: any) str do
+    var lines: []str = ["CI run {one.id as int}, {words.line(one.name)} on {words.line(one.branch)} at {words.head(one.head)}: {words.CI[one.state].said}", one.url]
+    for job in one.jobs do
+        lines.push("- {words.line(job.name)}: {words.CI[job.state].said} (job {job.id as int})")
+        for step in job.steps do
+            if step.state == "failed" do
+                lines.push("  failed step: {words.line(step.name)}")
+            end
+        end
+    end
+    ret text.join(lines, "\n")
+end

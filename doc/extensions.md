@@ -61,6 +61,8 @@ net = ["$url"]
 env = ["$key"]
 ```
 
+`requires = ["weather-data"]` lists extensions this one cannot work without. Enabling it also enables the built-in ones among them, unless the user disabled them. If one is missing, the extension does not load.
+
 ### Settings
 
 Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in slab.toml or with `slab -s weather.unit=fahrenheit`. An unknown setting in slab.toml is ignored with a warning, so renaming one does not break existing setups.
@@ -144,6 +146,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.file` | Read, write, find and search files. All changes are journaled |
 | `slab.process` | Run programs and shell commands, in the foreground or background |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
+| `slab.turn` | Count turns started by an extension, to limit how many follow each other |
 | `slab.http` | HTTP requests, response headers, streaming, server-sent events and forms |
 | `slab.browser` | Open a page in the user's browser and receive the callback |
 | `slab.secret` | Store credentials in files only the user can read |
@@ -176,7 +179,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model |
+| `tool.*` | Tool input from the model | Text returned to the model. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. The response is an `answer` entry `{ ask, choice }`. An `ask.end` entry withdraws the question |
@@ -184,6 +187,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `side.*` | `{}`, once | none. Responds with a `side` entry, and again on every change |
 | `choice.*` | none | none. Responds with a `choice` entry |
+| `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, calls, call, name, kept }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
 
@@ -224,6 +228,9 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `usage.total` | `{ days, providers }`. Usage of each provider over this many days, as text. Transient |
 | `login.wait` | `{ login }`. Waiting for a device code sign-in. Used internally by `slab.login`. Transient |
 | `browser.answer` | `{ id }`. A callback to a `slab.browser` address was received. Sent by slab. Transient |
+| `watch.start` | `{ kind, ref, forge, repo, until, by, seen }`. Something on a forge is being watched. `seen` is its state at that time. Used internally by `git` |
+| `watch.seen`, `watch.end` | `{ watch, seen }`, `{ watch }`. Its new state, and the end of the watch. Used internally by `git` |
+| `forge.change` | `{ forge }`. The account of a forge changed, so everything read from it is outdated. Transient |
 | `check` | `{ command, ok, code, output }`. Result of the project check |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `note` | `{ text }`. A message for the user |
@@ -284,7 +291,7 @@ Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 | `setting` | A setting of any extension. `setting` is its name, such as `"bell.volume"`. `at` is the path to a nested value, such as `["night", "volume"]`, with `base` as its default |
 | any setting kind | An editable `value`, with the same keys as a setting |
 
-`note` adds details about the value, `sum` replaces the value shown in the row, and `is_fixed` makes it read-only.
+`note` adds details about the value, `sum` replaces the value shown in the row, and `is_fixed` makes it read-only. `lead` is a list of `{ text, fg }` shown before the label, for example as a marker.
 
 ### Sidebar sections
 
@@ -316,6 +323,36 @@ journal.tell("side", { name: "bell", sum: "2 today", items: [
 | `page`, `id` | Page and item opened on click, if different from the section's page |
 
 Users can hide the sidebar, reorder or hide sections, and it is hidden in narrow windows. Do not show anything there that is not available elsewhere.
+
+## Forges
+
+The built-in `git` extension provides the pages, the sidebar section, the tools and watching. It reads issues, pull requests and CI from a forge extension, such as `github`. To support another forge, provide these roles, with its name in place of `example`:
+
+| Role | Input | Result |
+|---|---|---|
+| `forge.example` | `{ remote }` | ID of the repository, or nil. Its metadata is `{ title, page }`, where `page` is the page with its account |
+| `forge.example.look` | `{ repo, wants, fresh }`. `wants` lists what is needed: `items`, `runs`, `releases` and `tags` | `{ url, branch, issues, pulls, runs, releases, tags }`, or `{ is_same: true }` if nothing changed since the last call and `fresh` is not set. `branch` is the default branch |
+| `forge.example.item` | `{ repo, number }` | An issue or pull request with all details |
+| `forge.example.run` | `{ repo, run }` | A run with `jobs` |
+| `forge.example.log` | `{ repo, job }` | Log of a job as text |
+
+`look` is called repeatedly while something is shown or watched, so it should use as few requests as possible. If it fails, `git` shows the error and waits longer each time. Times are Unix timestamps, and lists are sorted by the most recent change.
+
+| Value | Fields |
+|---|---|
+| Issue | `kind` (`issue`), `number`, `title`, `url`, `state` (`open` or `closed`), `author`, `labels`, `comments`, `created`, `updated`, `closed` |
+| Pull request | The same with `kind` as `pull` and `state` also `merged`, and `is_draft`, `branch`, `head`, `base`, `review` (`approved`, `changes_requested`, `review_required` or empty), `ci` (`pending`, `passed`, `failed` or empty) |
+| With details | `text`, `is_writer`, `notes`, and for pull requests `is_mergeable`, `has_conflicts`, `added`, `removed`, `files` and `checks` |
+| Note | `kind` (`comment`, `review` or `thread`), `author`, `text`, `at`, `is_writer`, `state` of a review, `place` and `is_resolved` of a comment on a line. Sorted by time |
+| Author | `name`, `is_bot` |
+| Check | `name`, `state`, `job` if it has a log |
+| Run | `id`, `name`, `branch`, `head`, `state`, `url`, `started` |
+| Job | `id`, `name`, `state`, `steps`, each `{ name, state }` |
+| Release, tag | `tag` |
+
+The `state` of runs, jobs and checks is `queued`, `running`, `passed`, `failed`, `cancelled` or `skipped`.
+
+`is_writer` states whether the author can write to the repository. `git` uses it to decide whose text reaches the model unmarked, so verify it with the forge, and leave it false if that is not possible.
 
 ## Providers
 

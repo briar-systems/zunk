@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 19 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
+- 21 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
 - Terminal interface with full-screen pages, a sidebar, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add pages and sidebar sections.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
@@ -22,7 +22,10 @@
 - Background jobs, started by the model or with ctrl+b.
 - Subagents with configurable types, instructions, models and tools.
 - Messages between agents in different sessions.
+- Git extension with pages for issues, pull requests and the commit graph, CI status in the sidebar, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
+- Tools that declare themselves as read-only run without approval, which can be changed in the settings.
+- Extensions can require other extensions.
 - File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal` and `slab.timer`.
+- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer` and `slab.turn`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
