@@ -64,6 +64,9 @@ var turn_is_stopping: bool = false
 # leaving was asked for while something runs, and is done when it is asked for again
 var quit_is_asked: bool = false
 
+# the command that was held back since it ends what runs, until it is given once more, or ""
+var leave_asked: str = ""
+
 # the key to go back to an earlier message was pressed, and opens the page when it is pressed
 # again right away
 var rewind_is_asked: bool = false
@@ -286,6 +289,12 @@ fun command_run(line: str) bool do
     end
     if turn_is_running do
         transcript.block_add("warn", "/{full} has to wait for the turn to end. {key.key_show(key.keys.stop)} stops it")
+        ret false
+    end
+    if found[1].is_leaving and work.works.len > 0 and leave_asked != line do
+        leave_asked = line
+        notice = "enter again ends what still runs"
+        editor.draft.set("/" + line)
         ret false
     end
     role.send("command." + full, { text: rest })
@@ -511,6 +520,9 @@ end
 # event: the key event
 fun key_take(event: any) do
     notice = ""
+    if key.key_name(event) != "enter" do
+        leave_asked = ""
+    end
     if key_take_clipboard(event) do
         ret
     end
@@ -896,13 +908,22 @@ fun wheel_take(event: any) do
     screen_scroll(rows)
 end
 
-# keep what is not in the journal, since slab opens the session again
-fun screen_keep() do
+# keep what is not in the journal, since slab opens this session again or another one
+# ---
+# is_other: whether it is another
+fun screen_keep(is_other: bool) do
     var said: str = queue.queue_drain()
     if said != "" and editor.draft.said != "" do
         said = said + "\n"
     end
-    session.keep({ draft: said + editor.draft.said, page: pages.page_keep(), side: side.is_on })
+    var held: any = { draft: said + editor.draft.said, side: side.is_on }
+    if not is_other do
+        held.page = pages.page_keep()
+    end
+    or transcript.blocks.len > 1 do
+        held.from = session.id()
+    end
+    session.keep(held)
 end
 
 # show again what was kept
@@ -916,6 +937,9 @@ fun screen_restore() do
     end
     if kept.page != nil do
         pages.page_restore(kept.page)
+    end
+    if kept.from != nil and role.list("command.open").len > 0 do
+        transcript.block_add("note", "the last conversation is kept. /open {kept.from} goes back to it")
     end
     kept = nil
 end
@@ -1061,7 +1085,7 @@ fun entry_take(entry: any) do
         question.question_close()
     end
     or entry.kind == "reopen" do
-        screen_keep()
+        screen_keep(entry.data.is_other)
     end
     or entry.kind == "page" do
         pages.page_take(entry.data)

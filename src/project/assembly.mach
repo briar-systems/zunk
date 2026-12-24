@@ -52,6 +52,8 @@ use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
 use std.process.env;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -190,8 +192,9 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
 # ret:     the store
 fun assembly_make_store(sources: ConfigSources) Store {
     var store: Store = store_make(sources);
-    store.agent_open = assembly_open_agent;
-    store.agent_file = assembly_find_agent_file;
+    store.agent_open     = assembly_open_agent;
+    store.agent_file     = assembly_find_agent_file;
+    store.session_exists = assembly_has_session;
     ret store;
 }
 
@@ -274,6 +277,27 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
         text_drop(session);
     }
     ret workspace_agent_path(?workspace, session);
+}
+
+# whether a project has a session, for Store.session_exists
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# ret:     whether there is a session of that id, which is never a path to another folder
+fun assembly_has_session(context: ptr, core: *Core, id: str) bool {
+    var i: usize = 0;
+    for (id[i] != 0) {
+        val c: u8 = id[i];
+        if (c != '-' && (c < '0' || c > '9')) { ret false; }
+        i = i + 1;
+    }
+    var workspace: Workspace                 = workspace_find(core.workspace);
+    val file:      str                       = workspace_session_path(?workspace, id);
+    val had:       res[bool, io_error.Error] = fs.exists(file);
+    text_drop(file);
+    workspace_drop(?workspace);
+    ret sel had.ok && had.ok;
 }
 
 # add the extensions the config asks for and start them. the core is released when that fails

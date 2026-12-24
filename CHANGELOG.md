@@ -14,6 +14,7 @@
 - A page with every extension: its state, what it may do, the roles it answers, its settings and its files. One is added from a folder or a git repository, approved, turned on and off, copied out, removed, and chosen for a role, without leaving the conversation. `slab.extension` is the same for any extension.
 - An extension that cannot run no longer keeps slab from starting on the terminal. No tool runs until it is put right.
 - Tools to find files by name and to search them for a regular expression, on every system and without a shell. They follow `.gitignore`, and what they pass over and how much they give are settings. `slab.file` has both for any extension.
+- `/clear` to begin a new conversation and `/open` to go back to one, with `session.open` for any extension.
 - Names for sessions, with `/rename`, and `/model` to choose the model. The message box shows both in its corners, where a click changes them.
 - Going back to an earlier message, with `/rewind` or esc twice, with the files changed since put back or left. A turn that is undone is gone from the screen too, and its message is handed back.
 - A message that waits for the turn to end can be taken back, with up or a click.

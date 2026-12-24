@@ -134,7 +134,7 @@ Grants are everything the extension may do outside slab:
 |---|---|
 | `slab.role` | providing and calling roles |
 | `slab.journal` | reading, appending and listening to entries |
-| `slab.session` | its own settings, the project folder, sleeping, leaving, and keeping something over a reopen |
+| `slab.session` | its own settings, the project folder, sleeping, leaving, opening another one, and keeping something over a reopen |
 | `slab.peer` | the other sessions that are open on this machine, to list them and send them something |
 | `slab.agent` | agents: sessions that work for this one, to start, write to, read and stop them |
 | `slab.setting` | the settings of every extension, to show and change |
@@ -166,7 +166,7 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `gate.*` | `{ role, by, agent, value }`, `agent` being the name of the agent the call is for, if any. the gates of an agent are those of the session it works for | nil to allow it, or the reason not to |
 | `check.*` | `{ turn }` | nil when it passes, or what to fix |
 | `ask` | `{ id, tool, agent, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }`, and an `ask.end` entry takes the question back |
-| `command.*` | `{ text }` | nothing |
+| `command.*` | `{ text }` | nothing. `about` in its about is what it does, and `is_leaving` says that it leaves the session, so the person is asked when something still runs |
 | `page.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `page` entry |
 | `side.*` | `{}`, once | nothing. what is in this part of the side view is a `side` entry, told again whenever it changes |
 | `choice.*` | nothing | nothing. the values are a `choice` entry |
@@ -211,7 +211,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |
 | `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
 | `extension` | what `slab.extension.look` found, told by slab and not stored |
-| `reopen` | nothing. slab is about to open the session again, so keep what is not in the journal. told and not stored |
+| `reopen` | `{ is_other }`: slab is about to open this session again, or another one, so keep what is not in the journal. told and not stored |
 | `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab. `agent` is the number of the agent that did it, if one did |
 | `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
 

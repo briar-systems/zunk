@@ -35,6 +35,8 @@ Beside the conversation is a view of what goes on: the model and how much of wha
 
 The message box shows the session's name at its top right and the model at its bottom right. A click on one changes it, and so do `/rename` and `/model`, with the new name after them if you like. Until a session has a name the start of its first message is there.
 
+`/clear` begins a new conversation in the same window. The one before is kept, and the new one says how to get back to it with `/open`.
+
 To go back further than `/undo` does, press esc twice or write `/rewind`. It lists your messages. Going back to one takes it and all that came after out of the conversation, puts back the files changed since or leaves them, and hands you the message to change. A message sent while a turn runs waits for it to end. Enter once more sends it into the turn, where the model reads it with the next thing it is asked, and enter after that stops the turn to send it right away. Up or a click takes it back. The setting `queue` has every message go into the turn.
 
 Agents in different sessions can write to each other, in any project on this machine. Name the sessions with `/rename` and tell one to ask the other. The message is read at the next step of a turn that runs, and begins one when none does. Sending asks for approval like any tool. After ten turns in a row that other sessions began, what they send waits until you say something. The settings of `sessions` change that number, and which projects can be reached.

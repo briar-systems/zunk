@@ -52,7 +52,7 @@ An extension provides a role by name, and others call the name.
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
-| `command.*` | a command, as `slab undo` and `/undo` | `undo` |
+| `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions` |
 | `page.*` | a page over the whole terminal | `chatgpt`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
 | `side.*` | a part of the side view, with what goes on now | `context`, `agents`, `jobs`, `check`, `undo` |
 | `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
@@ -75,7 +75,7 @@ A change goes through the core: it is checked against the manifest, kept, applie
 
 Which extensions there are is in slab.toml, and which files a person approved is beside it, by hash. `slab.extension` lists, adds, switches, approves and removes them, for whoever has an `extension` grant, which of the carried ones is only `extensions`. The core passes this on to the store that `src/project` gives it, so it still knows nothing of files.
 
-Extensions are not swapped while they run. The core is closed once no turn runs, and a new one is opened on the same session, whose journal has everything that matters. What is not in there, such as a half written message, an extension keeps with `session.keep` when it hears a `reopen` entry, and gets back with `session.kept`.
+Extensions are not swapped while they run. The core is closed once no turn runs, and a new one is opened on the same session, whose journal has everything that matters. What is not in there, such as a half written message, an extension keeps with `session.keep` when it hears a `reopen` entry, and gets back with `session.kept`. `session.open` goes to another session of the project the same way, or to a new one.
 
 An extension is found by looking at it first: its files are read, or cloned into a folder of slab's own, and shown with their hash. Only that hash can be added. slab deletes no extension's files. A copy it made and replaces or forgets stays there as `name.old`, or `name.old2` and so on.
 
