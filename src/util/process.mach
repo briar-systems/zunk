@@ -17,6 +17,8 @@ use std.io.stream;
 use std.process.exec;
 use std.sync.atomic;
 use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.bool.true;
 use std.types.option.opt;
 use std.types.result.res;
@@ -94,6 +96,42 @@ fun process_spawn_result(got: res[exec.Child, exec.Error], why: *Bytes) opt[exec
     if (sel got.ok)  { ret opt[exec.Child].some{got.ok}; }
     if (sel got.err) { bytes_append_str(why, exec.message(got.err)); }
     ret opt[exec.Child].none{};
+}
+
+# how long a program that is to outlive slab is watched for failing right away
+val PROCESS_LAUNCH_MS: i64 = 1500;
+
+# start a program that goes on without slab, as one that opens a window
+# ---
+# args: the program and its arguments, ended by nil
+# why:  receives why it was not started, appended
+# ret:  whether it was, and did not fail right away
+pub fun process_launch(args: *str, why: *Bytes) bool {
+    val opened: res[stream.File, io_error.Error] = fs.open(PROCESS_NULL_DEVICE);
+    val sink:   res[stream.File, io_error.Error] = fs.open_append(PROCESS_NULL_DEVICE, 0);
+    fin {
+        if (sel opened.ok) { stream.close(?opened.ok); }
+        if (sel sink.ok)   { stream.close(?sink.ok); }
+    }
+    if (sel opened.err) { ret false; }
+    if (sel sink.err)   { ret false; }
+
+    var options: exec.SpawnOptions = exec.spawn_options();
+    options.stdin    = opened.ok.handle.value;
+    options.stdout   = sink.ok.handle.value;
+    options.stderr   = sink.ok.handle.value;
+    options.detached = true;
+    val began: opt[exec.Child] = process_spawn(ProcessCommand.args{args}, options, why);
+    if (sel began.none) { ret false; }
+
+    val until: i64 = clock_now() + PROCESS_LAUNCH_MS;
+    for (clock_now() < until) {
+        val seen: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(began.some);
+        if (sel seen.err)     { ret true; }
+        if (sel seen.ok.some) { ret exec.code(seen.ok.some) == 0; }
+        os.sleep(PROCESS_POLL_NS);
+    }
+    ret true;
 }
 
 # run a command and wait for its end

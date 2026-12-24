@@ -5,7 +5,7 @@
 ### Added
 
 - The core: a journal, grants, roles and extensions in their own vms.
-- Thirteen carried extensions: loop, context, openai, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
+- Fifteen carried extensions: loop, context, models, chatgpt, openai, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
@@ -21,6 +21,8 @@
 - Agents can list the other sessions that are open and write to them, in any project. `slab.peer` is the same for any extension, with a grant for the projects it may reach.
 - Commands in the background. The model starts one there, or ctrl+b sends the one that runs, and the model is told when it ends. A page shows their output and stops them. `slab.process` can start, look at, wait for, keep and stop a program for any extension.
 - Agents. The model gives tasks to agents of its own, several at once, each with its own conversation and only its answer coming back. They are held to the same approvals, undo takes back what they changed, and a page shows what they do, writes to them and stops them. Their kinds are settings, with instructions, a model and tools for each. `slab.agent` is the same for any extension.
+- Signing in with ChatGPT, to use the models of your plan. `/model` offers the models of every service there is, and an extension can add one with a `service.*` role.
+- `slab.browser`, `slab.secret` and `slab.crypto`, for any extension that signs in to something, and forms in `slab.http`.
 - Every page of the panel can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.

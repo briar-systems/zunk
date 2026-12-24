@@ -1,0 +1,66 @@
+# opening a page in the person's browser
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.process.process_launch;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# how many arguments a program below has at most, with its name and the nil at the end
+val BROWSER_ARG_MAX: usize = 4;
+
+# a program that opens a page
+# ---
+# args: its name and arguments, the page coming behind them
+rec BrowserProgram {
+    args: [BROWSER_ARG_MAX]str;
+}
+
+# the programs of the host, the first that works is used
+$if ($mach.build.sys == $mach.sys.windows) {
+    val BROWSER_PROGRAM_COUNT: usize                                 = 1;
+    val BROWSER_PROGRAMS:      [BROWSER_PROGRAM_COUNT]BrowserProgram = [BROWSER_PROGRAM_COUNT]BrowserProgram{
+        BrowserProgram{args: [BROWSER_ARG_MAX]str{"rundll32", "url.dll,FileProtocolHandler", nil, nil}}
+    };
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    val BROWSER_PROGRAM_COUNT: usize                                 = 1;
+    val BROWSER_PROGRAMS:      [BROWSER_PROGRAM_COUNT]BrowserProgram = [BROWSER_PROGRAM_COUNT]BrowserProgram{
+        BrowserProgram{args: [BROWSER_ARG_MAX]str{"open", nil, nil, nil}}
+    };
+}
+$or {
+    # wslview is for a linux inside of windows
+    val BROWSER_PROGRAM_COUNT: usize                                 = 2;
+    val BROWSER_PROGRAMS:      [BROWSER_PROGRAM_COUNT]BrowserProgram = [BROWSER_PROGRAM_COUNT]BrowserProgram{
+        BrowserProgram{args: [BROWSER_ARG_MAX]str{"xdg-open", nil, nil, nil}},
+        BrowserProgram{args: [BROWSER_ARG_MAX]str{"wslview", nil, nil, nil}}
+    };
+}
+
+# open a page
+# ---
+# url: the page, http or https
+# why: receives why it could not be, appended
+# ret: whether a program took it
+pub fun browser_open(url: str, why: *Bytes) bool {
+    var i: usize = 0;
+    for (i < BROWSER_PROGRAM_COUNT) {
+        var args: [BROWSER_ARG_MAX]str = BROWSER_PROGRAMS[i].args;
+        var last: usize                = 0;
+        for (args[last] != nil) { last = last + 1; }
+        args[last] = url;
+
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        if (process_launch(?args[0], ?said)) { ret true; }
+        i = i + 1;
+    }
+    bytes_append_str(why, "no browser could be opened");
+    ret false;
+}

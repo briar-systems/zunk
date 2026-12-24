@@ -1,0 +1,190 @@
+# the page of the panel where a person signs in, and sees which account is used
+
+use account
+use login
+use slab.browser
+use slab.journal
+
+# where a person sees how much of their plan was used
+var USAGE: str = "https://chatgpt.com/settings/usage"
+
+# what the person has to know about the last thing they did, or ""
+var notice: str = ""
+
+# describe an account
+# ---
+# one: the account
+# ret: its address, or what else there is
+fun account_name(one: any) str do
+    if (one.email or "") != "" do
+        ret one.email
+    end
+    ret "account " + one.client
+end
+
+# list what is shown while the browser is awaited
+# ---
+# ret: the items
+fun wait_items() []any do
+    ret [
+        { kind: "fact", id: "wait", label: "", value: "go on in your browser. this page changes once you are done there", fg: "text" },
+        { kind: "action", id: "open", label: "open the browser again" },
+        { kind: "view", id: "address", label: "the address", about: "to open it yourself. it is only good for this sign-in", sum: "", value: login.attempt.url },
+        { kind: "text", id: "paste", label: "paste the last address", value: "", sum: "", about: "for a browser on another computer, whose last page cannot be shown. slab needs the address it ended on, http://127.0.0.1 and so on" },
+        { kind: "action", id: "cancel", label: "cancel" }
+    ]
+end
+
+# list what is shown of the account that is used
+# ---
+# one: the account
+# ret: the items
+fun open_items(one: any) []any do
+    var items: []any = [{ kind: "fact", id: "account", label: "account", value: account_name(one), fg: "text" }]
+    if not one.plan do
+        items.push({ kind: "fact", id: "plan", label: "plan", value: "slab may not use it yet", fg: "warn" })
+        items.push({ kind: "action", id: "consent", label: "Allow the use of your ChatGPT plan", about: "opens your browser" })
+    end
+    or do
+        items.push({ kind: "fact", id: "plan", label: "plan", value: "Using ChatGPT plan" })
+        items.push({ kind: "setting", setting: "models.model" })
+        items.push({ kind: "setting", setting: "chatgpt.effort" })
+    end
+    items.push({ kind: "action", id: "usage", label: "Manage usage", about: "opens the settings of ChatGPT, where you see what was used and set a limit for slab" })
+    items.push({ kind: "action", id: "close/" + one.client, label: "sign out", confirm: "slab forgets its tokens and OpenAI takes them back." })
+    ret items
+end
+
+# list the accounts that are not used now
+# ---
+# accounts: every account
+# used:     the client of the one that is
+# ret:      the items
+fun other_items(accounts: []any, used: str) []any do
+    var items: []any = []
+    for one in accounts do
+        if one.client == used do
+            cnt
+        end
+        if account.account_is_open(one) do
+            items.push({ kind: "action", id: "use/" + one.client, label: "use " + account_name(one) })
+            items.push({ kind: "action", id: "close/" + one.client, label: "sign out " + account_name(one), confirm: "slab forgets its tokens and OpenAI takes them back." })
+        end
+        or do
+            items.push({ kind: "action", id: "again/" + one.client, label: "sign in again as " + account_name(one), about: "opens your browser" })
+        end
+    end
+    items.push({ kind: "action", id: "add", label: "add another account", about: "opens your browser" })
+    ret items
+end
+
+# tell what is on the page
+fun page_tell() do
+    var accounts: []any = account.account_list()
+    var one: any = account.account_active()
+    if not account.account_is_open(one) do
+        one = nil
+    end
+
+    var items: []any = [{ kind: "title", label: "ChatGPT", about: "ask the models of your ChatGPT plan" }]
+    if login.problem != "" do
+        items.push({ kind: "fact", id: "problem", label: "not signed in", value: login.problem, fg: "bad" })
+    end
+    if notice != "" do
+        items.push({ kind: "fact", id: "notice", label: "", value: notice, fg: "warn" })
+    end
+
+    if login.attempt != nil do
+        for item in wait_items() do
+            items.push(item)
+        end
+    end
+    or one != nil do
+        for item in open_items(one) do
+            items.push(item)
+        end
+    end
+    or accounts.len == 0 do
+        items.push({ kind: "action", id: "add", label: "Continue with ChatGPT", about: "opens your browser, where you allow slab to use your plan. slab never sees your password" })
+    end
+    or do
+        # whoever was the last one here
+        one = accounts[1]
+        if one.has_ended == true do
+            items.push({ kind: "fact", id: "ended", label: "", value: "your sign-in has ended", fg: "warn" })
+        end
+        items.push({ kind: "action", id: "again/" + one.client, label: "Continue with ChatGPT", about: "as {account_name(one)}. opens your browser" })
+    end
+
+    if accounts.len > 0 and login.attempt == nil do
+        items.push({ kind: "title", label: "accounts", about: "everyone who signed in here" })
+        for item in other_items(accounts, one.client) do
+            items.push(item)
+        end
+    end
+    journal.tell("panel", { name: "chatgpt", items: items })
+end
+
+# find an account by its client
+# ---
+# client: the client
+# ret:    the account, or nil
+fun account_find(client: str) any do
+    for one in account.account_list() do
+        if one.client == client do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# do what the person chose on the page
+# ---
+# id:    what it is
+# value: what they wrote
+# ret:   whether another account may be used now
+fun page_act(id: str, value: any) bool do
+    notice = ""
+    if id == "usage" do
+        notice = browser.open(USAGE) or ""
+        ret false
+    end
+    if id == "open" and login.attempt != nil do
+        login.login_open()
+        ret false
+    end
+    if id == "paste" do
+        ret login.login_take(login.address_read(value as str))
+    end
+    if id == "cancel" do
+        login.problem = ""
+        login.login_cancel()
+        ret false
+    end
+    if id == "add" do
+        login.login_begin(nil, false)
+        ret false
+    end
+    if id == "consent" do
+        login.login_begin(account.account_active(), true)
+        ret false
+    end
+
+    for what in ["use/", "close/", "again/"] do
+        if id.len <= what.len or id[1..what.len] != what do
+            cnt
+        end
+        var client: str = id[(what.len + 1)..]
+        if what == "use/" do
+            account.account_choose(client)
+            ret true
+        end
+        if what == "close/" do
+            notice = account.account_close(client)
+            ret true
+        end
+        login.login_begin(account_find(client), false)
+        ret false
+    end
+    ret false
+end

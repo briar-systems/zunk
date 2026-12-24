@@ -1,0 +1,122 @@
+# urls: names and values in a query or a form
+
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
+use std.types.view.View;
+
+# the digits of a byte that is written as a number
+val URL_DIGITS: str = "0123456789ABCDEF";
+
+# write a name or a value so that it can be in a query, a form or a path
+# ---
+# said: the text
+# out:  receives it, appended
+pub fun url_write_part(said: View, out: *Bytes) {
+    var i: usize = 0;
+    for (i < said.len) {
+        val c: u8 = said.data[i];
+        i = i + 1;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
+            bytes_append_byte(out, c);
+            cnt;
+        }
+        bytes_append_byte(out, '%');
+        bytes_append_byte(out, URL_DIGITS[c >> 4]);
+        bytes_append_byte(out, URL_DIGITS[c & 15]);
+    }
+}
+
+# read a hexadecimal digit
+# ---
+# c:   the digit
+# ret: its value, or 16 when it is none
+fun url_read_digit(c: u8) u8 {
+    if (c >= '0' && c <= '9') { ret c - '0'; }
+    if (c >= 'a' && c <= 'f') { ret c - 'a' + 10; }
+    if (c >= 'A' && c <= 'F') { ret c - 'A' + 10; }
+    ret 16;
+}
+
+# read a name or a value of a query or a form. what is not written right is kept as it is
+# ---
+# said: the text
+# out:  receives it, appended
+pub fun url_read_part(said: View, out: *Bytes) {
+    var i: usize = 0;
+    for (i < said.len) {
+        var c: u8 = said.data[i];
+        if (c == '+') { c = ' '; }
+        if (c == '%' && i + 2 < said.len && url_read_digit(said.data[i + 1]) < 16 && url_read_digit(said.data[i + 2]) < 16) {
+            c = url_read_digit(said.data[i + 1]) * 16 + url_read_digit(said.data[i + 2]);
+            i = i + 2;
+        }
+        bytes_append_byte(out, c);
+        i = i + 1;
+    }
+}
+
+# read a query or a form
+# ---
+# said: the text, without the ? before it
+# out:  receives its values by their names as a json object, appended
+pub fun url_read_form(said: View, out: *Bytes) {
+    json_write_open(out, '{');
+    var at: usize = 0;
+    for (at < said.len) {
+        var end:   usize = at;
+        var equal: usize = said.len;
+        for (end < said.len && said.data[end] != '&') {
+            if (said.data[end] == '=' && equal == said.len) { equal = end; }
+            end = end + 1;
+        }
+        if (equal > end) { equal = end; }
+
+        var name:  Bytes = vector_make[u8]();
+        var value: Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?name);
+            vector_drop[u8](?value);
+        }
+        url_read_part(View{data: ?said.data[at], len: equal - at}, ?name);
+        if (equal < end) { url_read_part(View{data: ?said.data[equal + 1], len: end - equal - 1}, ?value); }
+        if (name.len > 0) {
+            json_write_key(out, bytes_str(?name));
+            json_write_string_n(out, bytes_str(?value), value.len);
+        }
+        at = end + 1;
+    }
+    json_write_close(out, '}');
+}
+
+test url_write_part__comes_back_as_it_was {
+    if (!memory_test_init()) { ret 1; }
+    var said: Bytes = vector_make[u8]();
+    var back: Bytes = vector_make[u8]();
+    url_write_part(View{data: "a b&c=ü/~", len: 10}, ?said);
+    if (!str_equals(bytes_str(?said), "a%20b%26c%3D%C3%BC%2F~")) { ret 2; }
+    url_read_part(View{data: said.data, len: said.len}, ?back);
+    if (!str_equals(bytes_str(?back), "a b&c=ü/~")) { ret 3; }
+}
+
+test url_read_form__takes_what_it_gets {
+    if (!memory_test_init()) { ret 1; }
+    var out:  Bytes = vector_make[u8]();
+    val said: str   = "code=a%2Bb&scope=one+two&&empty=&bare&odd=%2&x=1=2";
+    url_read_form(View{data: said, len: str_len(said)}, ?out);
+    if (!str_equals(bytes_str(?out), "{\"code\":\"a+b\",\"scope\":\"one two\",\"empty\":\"\",\"bare\":\"\",\"odd\":\"%2\",\"x\":\"1=2\"}")) { ret 2; }
+}

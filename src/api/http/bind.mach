@@ -25,16 +25,21 @@ use slab.core.ext.instance.resource_drop;
 use slab.core.ext.instance.resource_find;
 use slab.core.ext.instance.resource_hold;
 use slab.core.ext.value.value_from_text;
+use slab.core.ext.value.value_read;
 use slab.core.grant.GRANT_NET;
 use slab.core.grant.url_copy_host;
+use slab.core.grant.url_copy_shown;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
+use slab.util.url.url_read_form;
+use slab.util.url.url_write_part;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -65,14 +70,26 @@ fun http_api_drop_stream(thing: ptr) {
     http_stream_close(thing);
 }
 
+# never set, for a request that goes on when its extension is told to stop
+var http_api_never: i64 = 0;
+
+# what ends the wait for a request before its time
+# ---
+# call: the native call, whose first argument is the request
+# ret:  a flag that is nonzero then
+fun http_api_find_stop(call: *vm.Call) *i64 {
+    val host: *ExtensionHost = vm.host(call);
+    if (vm.as_bool(vm.at(call.vm, vm.arg(call, 0), "finish"))) { ret ?http_api_never; }
+    ret ?host.instance.mailbox.stop;
+}
+
 # send the request a call describes and wait for the head of its answer
 # ---
 # call:  the native call
 # whole: the request's seconds limit the whole answer, and not how long the peer may be silent
 # ret:   the stream, released with http_stream_close, or nil when the call failed
 fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
-    val host: *ExtensionHost = vm.host(call);
-    val of:   vm.Value       = vm.arg_some(call, 0);
+    val of: vm.Value = vm.arg_some(call, 0);
     if (call.failed) { ret nil; }
 
     var request: HttpRequest;
@@ -102,7 +119,7 @@ fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
     }
 
     var why: Bytes       = vector_make[u8]();
-    val x:   *HttpStream = http_stream_open(request, ?host.instance.mailbox.stop, ?why);
+    val x:   *HttpStream = http_stream_open(request, http_api_find_stop(call), ?why);
     if (x == nil) {
         call_fail(call, ?why);
         ret nil;
@@ -122,9 +139,7 @@ fun http_api_check_grant(call: *vm.Call, request: *HttpRequest) bool {
     if (!call_is_granted(call, GRANT_NET, host)) { ret false; }
 
     # keys travel in headers and in the query, so neither is journaled
-    var shown: usize = 0;
-    for (request.url[shown] != 0 && request.url[shown] != '?') { shown = shown + 1; }
-    val url: str = text_copy_n(request.url, shown);
+    val url: str = url_copy_shown(request.url);
     fin { text_drop(url); }
 
     var data: Bytes = effect_begin();
@@ -138,15 +153,15 @@ fun http_api_check_grant(call: *vm.Call, request: *HttpRequest) bool {
 # call: the native call
 # ret:  { status, body }
 fun http_api_send(call: *vm.Call) vm.Value {
-    val host: *ExtensionHost = vm.host(call);
-    val x:    *HttpStream    = http_api_begin(call, true);
+    val x: *HttpStream = http_api_begin(call, true);
     if (x == nil) { ret vm.NIL; }
+    val stop: *i64 = http_api_find_stop(call);
     fin { http_stream_close(x); }
 
     var out:   Bytes    = vector_make[u8]();
     var why:   Bytes    = vector_make[u8]();
     var piece: View;
-    var step:  HttpStep = http_stream_read(x, ?host.instance.mailbox.stop, ?piece, ?why);
+    var step:  HttpStep = http_stream_read(x, stop, ?piece, ?why);
 
     for (step == HTTP_STEP_MORE) {
         if (out.len + piece.len > HTTP_API_BODY_MAX) {
@@ -155,7 +170,7 @@ fun http_api_send(call: *vm.Call) vm.Value {
             brk;
         }
         bytes_append(?out, piece.data, piece.len);
-        step = http_stream_read(x, ?host.instance.mailbox.stop, ?piece, ?why);
+        step = http_stream_read(x, stop, ?piece, ?why);
     }
 
     fin { vector_drop[u8](?out); }
@@ -249,6 +264,43 @@ fun http_api_close(call: *vm.Call) vm.Value {
     ret vm.NIL;
 }
 
+# slab.http.form
+# ---
+# call: the native call
+# ret:  the text
+fun http_api_form(call: *vm.Call) vm.Value {
+    val fields: vm.Value = vm.arg_some(call, 0);
+    if (call.failed) { ret vm.NIL; }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    var place: u64      = 0;
+    var key:   vm.Value = vm.NIL;
+    var held:  vm.Value = vm.NIL;
+    for (vm.is_record(fields) && vm.next(call.vm, fields, ?place, ?key, ?held)) {
+        if (vm.is_nil(held))                     { cnt; }
+        if (!vm.is_str(key) || !vm.is_str(held)) { ret vm.fail(call, "a form has only texts"); }
+        if (out.len > 0)                         { bytes_append_byte(?out, '&'); }
+        url_write_part(vm.as_str(key), ?out);
+        bytes_append_byte(?out, '=');
+        url_write_part(vm.as_str(held), ?out);
+    }
+    ret value_from_text(call.vm, out.data, out.len);
+}
+
+# slab.http.form_read
+# ---
+# call: the native call
+# ret:  the values by their names
+fun http_api_form_read(call: *vm.Call) vm.Value {
+    val said: View = vm.arg_text(call, 0);
+    if (call.failed) { ret vm.NIL; }
+    var json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?json); }
+    url_read_form(said, ?json);
+    ret value_read(call.vm, json.data, json.len);
+}
+
 # register the module's native functions
 # ---
 # program: the vm to register the functions with
@@ -258,4 +310,6 @@ pub fun http_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.http.read", http_api_read);
     vm.native(program, "slab.http.next", http_api_next);
     vm.native(program, "slab.http.close", http_api_close);
+    vm.native(program, "slab.http.form", http_api_form);
+    vm.native(program, "slab.http.form_read", http_api_form_read);
 }

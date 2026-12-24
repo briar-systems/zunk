@@ -1,0 +1,237 @@
+# json web tokens: a header, claims and a signature, each url safe base64 with dots between them
+#
+# the header says how it was signed and with which key. a kind of signature is a row of
+# TOKEN_KINDS. nothing in the token is believed before the signature was checked.
+
+use crypto.contracts;
+use crypto.signature;
+use encoding.base64;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_reserve;
+#[testing]
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
+use std.types.view.View;
+
+# a way to sign a token
+# ---
+# name:   what its header calls it
+# verify: checks a signature of a message with a public key
+rec TokenKind {
+    name:   str;
+    verify: fun(signature.RsaPublicKey, contracts.Bytes, contracts.Bytes) contracts.Error;
+}
+
+# how many ways there are
+val TOKEN_KIND_COUNT: usize = 3;
+# every way that is known
+val TOKEN_KINDS: [TOKEN_KIND_COUNT]TokenKind = [TOKEN_KIND_COUNT]TokenKind{
+    TokenKind{name: "RS256", verify: signature.verify_rsa_pkcs1_sha256},
+    TokenKind{name: "RS384", verify: signature.verify_rsa_pkcs1_sha384},
+    TokenKind{name: "RS512", verify: signature.verify_rsa_pkcs1_sha512}
+};
+
+# append bytes as url safe base64 without padding
+# ---
+# data: the bytes
+# n:    how many
+# out:  receives the text, appended
+pub fun token_write_part(data: *u8, n: usize, out: *Bytes) {
+    val room: usize = base64.encoded_len(n) + 1;
+    val at:   *u8   = bytes_reserve(out, room);
+    out.len = out.len + base64.encode_url(data, n, at, room);
+}
+
+# decode url safe base64
+# ---
+# said: the text
+# out:  receives the bytes, appended
+# ret:  whether there were any
+pub fun token_read_part(said: View, out: *Bytes) bool {
+    if (said.len == 0) { ret false; }
+    val room: usize = base64.decoded_len(said.len) + 1;
+    val at:   *u8   = bytes_reserve(out, room);
+    val got:  usize = base64.decode(said.data, said.len, at, room);
+    out.len = out.len + got;
+    ret got > 0;
+}
+
+# read a text member of a json object as base64
+# ---
+# held: the object
+# name: the member
+# out:  receives the bytes, appended
+# ret:  whether there were any
+fun token_read_member(held: *JsonValue, name: str, out: *Bytes) bool {
+    val said: str = json_value_copy_text(json_value_get(held, name));
+    fin { text_drop(said); }
+    var n: usize = 0;
+    for (said[n] != 0) { n = n + 1; }
+    ret token_read_part(View{data: said, len: n}, out);
+}
+
+# whether a member of a json object is a certain text
+# ---
+# held: the object
+# name: the member
+# want: the text
+# ret:  whether it is
+fun token_member_is(held: *JsonValue, name: str, want: str) bool {
+    val said: str = json_value_copy_text(json_value_get(held, name));
+    fin { text_drop(said); }
+    ret str_equals(said, want);
+}
+
+# find the key a header names
+# ---
+# keys:   { keys }, as a signer publishes them
+# header: the token's header
+# ret:    the key, or nil
+fun token_find_key(keys: *JsonValue, header: *JsonValue) *JsonValue {
+    val id: str = json_value_copy_text(json_value_get(header, "kid"));
+    fin { text_drop(id); }
+    if (id[0] == 0) { ret nil; }
+
+    val all: *JsonValue = json_value_get(keys, "keys");
+    var i:   usize      = 0;
+    for (i < json_value_count(all)) {
+        val key: *JsonValue = json_value_at(all, i);
+        if (token_member_is(key, "kid", id) && token_member_is(key, "kty", "RSA")) { ret key; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# check the signature of a token
+# ---
+# message: the header and the claims, as they are in the token
+# signed:  the signature
+# header:  the header
+# key:     the key it names
+# ret:     whether the key signed it
+fun token_is_signed(message: View, signed: *Bytes, header: *JsonValue, key: *JsonValue) bool {
+    var modulus:  Bytes = vector_make[u8]();
+    var exponent: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?modulus);
+        vector_drop[u8](?exponent);
+    }
+    if (!token_read_member(key, "n", ?modulus) || !token_read_member(key, "e", ?exponent)) { ret false; }
+    val public: signature.RsaPublicKey = signature.RsaPublicKey{
+        modulus:  contracts.Bytes{data: modulus.data, len: modulus.len},
+        exponent: contracts.Bytes{data: exponent.data, len: exponent.len}
+    };
+
+    var i: usize = 0;
+    for (i < TOKEN_KIND_COUNT) {
+        if (token_member_is(header, "alg", TOKEN_KINDS[i].name)) {
+            ret TOKEN_KINDS[i].verify(public, contracts.Bytes{data: message.data, len: message.len}, contracts.Bytes{data: signed.data, len: signed.len}) == contracts.OK;
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# read a token, checking its signature
+# ---
+# token:  the token
+# keys:   { keys }, as its signer publishes them
+# claims: receives its claims as json text, appended
+# why:    receives why it is not good, appended
+# ret:    whether one of the keys signed it
+pub fun token_read(token: View, keys: *JsonValue, claims: *Bytes, why: *Bytes) bool {
+    var dots:  [2]usize;
+    var count: usize = 0;
+    var i:     usize = 0;
+    for (i < token.len) {
+        if (token.data[i] == '.' && count < 2) { dots[count] = i; }
+        if (token.data[i] == '.')              { count = count + 1; }
+        i = i + 1;
+    }
+    if (count != 2) {
+        bytes_append_str(why, "this is no signed token");
+        ret false;
+    }
+
+    var head:   Bytes = vector_make[u8]();
+    var signed: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?head);
+        vector_drop[u8](?signed);
+    }
+    var doc: JsonDoc;
+    if (!token_read_part(View{data: token.data, len: dots[0]}, ?head) || !token_read_part(View{data: ?token.data[dots[1] + 1], len: token.len - dots[1] - 1}, ?signed)
+        || !json_doc_parse(head.data, head.len, ?doc)) {
+        bytes_append_str(why, "this token cannot be read");
+        ret false;
+    }
+    fin { json_doc_drop(?doc); }
+
+    val key: *JsonValue = token_find_key(keys, json_doc_root(?doc));
+    if (key == nil || !token_is_signed(View{data: token.data, len: dots[1]}, ?signed, json_doc_root(?doc), key)) {
+        bytes_append_str(why, "this token was not signed by who it says");
+        ret false;
+    }
+    ret token_read_part(View{data: ?token.data[dots[0] + 1], len: dots[1] - dots[0] - 1}, claims);
+}
+
+# a token that a key made for this test signed
+#[testing]
+val TOKEN_TEST_SAID: str = "eyJhbGciOiJSUzI1NiIsImtpZCI6Im9uZSJ9.eyJzdWIiOiJzb21lYm9keSJ9.eNpw90KQtvm2Lzr4eUBEaUPmIvoIWF9Xw7YGztIyzjm1dFJC3w5AG_IOOSorJ6c-BR14Btzr356vrl_rvIpbKui3Zzeun26mixIy-m8cWTlF39MZsUB-1iUrb1s3Sv5IZ8pPP8rfiAplzuBgyCs-KoIBxJIbCWDFE9o1OE2SwnJU_TVNWMoavXATWcRCpV5KIqbPWuaViyCSkbHnR1ZqkOrAlzT-1RSacKYSwbNYoEzeDi64V52cQPmxLayRHAiwMzxO-oJ1-uUEom2tzA_X5MHljh5FV1hlbxO39sDEYSZ4f8D42Djakm-viFIxbYgdhuPkViw8Ypgh2wxhA5AdJQ";
+# the keys its signer publishes, among them some that did not sign it
+#[testing]
+val TOKEN_TEST_KEYS: str = "{\"keys\":[{\"kty\":\"EC\",\"kid\":\"one\"},{\"kty\":\"RSA\",\"kid\":\"two\",\"n\":\"AQAB\",\"e\":\"AQAB\"},{\"kty\":\"RSA\",\"kid\":\"one\",\"n\":\"w-z3fSdW1zxJcqMIDQjW4BOjwszcBY0_wA9FjmUrt_167yyZyPbGcp80gOlIzoKoYYBi0HaN7r7p987r3VnlePexV5N5UfbmeZHtyFaYKoVRiG9nywrPaP3LzDe2X4TrFfDF9f3ANq-uMmqf72AZMqGRTqDs9_lsNZZibDAuHOMP-oaFs2w9YTCcKoxvCifdCuqsz6ZWDe_8g96BysCMmHm-_jbOfM3qU383VSH9VeLAiDPq478Np2bxDBIAmeFE22CshYZbNQQvIfYpRfcu16JVakia4DR0gGfvXnNo0DpHQXKWMLuk3pYThEgvpaKWH810i5kCSUiOB035aV8Mgw\",\"e\":\"AQAB\"}]}";
+
+# read the token of the tests with a byte of it changed
+# ---
+# at:     which byte, or past its end for none
+# claims: receives the claims, appended
+# ret:    whether it was believed
+#[testing]
+fun token_test_read(at: usize, claims: *Bytes) bool {
+    var said: Bytes = vector_make[u8]();
+    var why:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?said);
+        vector_drop[u8](?why);
+    }
+    bytes_append_str(?said, TOKEN_TEST_SAID);
+    if (at < said.len) { said.data[at] = said.data[at] ^ 1; }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(TOKEN_TEST_KEYS, str_len(TOKEN_TEST_KEYS), ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+    ret token_read(View{data: said.data, len: said.len}, json_doc_root(?doc), claims, ?why);
+}
+
+test token_read__believes_only_what_was_signed {
+    if (!memory_test_init()) { ret 1; }
+    var claims: Bytes = vector_make[u8]();
+    if (!token_test_read(100000, ?claims) || !str_equals(bytes_str(?claims), "{\"sub\":\"somebody\"}")) { ret 2; }
+
+    # in the header, the claims and the signature
+    if (token_test_read(12, ?claims))  { ret 3; }
+    if (token_test_read(42, ?claims))  { ret 4; }
+    if (token_test_read(100, ?claims)) { ret 5; }
+}
