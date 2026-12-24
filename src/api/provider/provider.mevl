@@ -1,0 +1,696 @@
+# bringing the models of an api: what every provider does the same way
+#
+# a provider says who it is, how a person signs in, which models it has and how it asks one. add
+# makes the roles provider.NAME, provider.NAME.models and provider.NAME.page of that, with keys,
+# sign-ins, several accounts, renewed tokens and the items for the page of all providers. an
+# extension can add several. one that wants none of this provides the roles by itself.
+
+use slab.account
+use slab.browser
+use slab.http
+use slab.journal
+use slab.json
+use slab.login
+use slab.role
+use slab.session
+use std.text
+
+# errors that another try does not help against, though the status says it could
+var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, usage_limit_reached: true }
+
+# a provider
+# ---
+# name:     its name, which models are found under
+# title:    what a person calls it
+# about:    a sentence on what it is
+# note:     a few words to show beside each of its models
+# secret:   the secret its accounts are in, or "" for one of its name
+# ways:     how a person signs in, the best one first
+# is_open:  it can be used without that
+# variable: an environment variable whose key is used while nobody signed in, or "". one that a
+#           person has to choose first is a part of the way with a key
+# ended:    the codes that say a sign-in is over for good
+# trouble:  says why an account cannot be used though it is signed in, "" when it can be
+# models:   asks for its models, and returns { models, why } as provider.NAME.models does
+# answer:   asks one, as provider.NAME does
+# items:    more items for its page, given the account that is used
+# act:      called with { id, value } when one of these is chosen, and returns whether the models
+#           may be others now
+# more:     the setting a person adds others like it with, as "openai.apis", or ""
+# welcome:  what the person is told once they signed in, or ""
+def provider as {
+    name:     str
+    title:    str
+    about:    str
+    note:     str
+    secret:   str
+    ways:     []login.way
+    is_open:  bool
+    variable: str
+    ended:    []str = ["invalid_grant"]
+    trouble:  fun(any) str
+    models:   fun() any
+    answer:   fun(any) any
+    items:    fun(any) []any
+    act:      fun(any) bool
+    more:     str
+    welcome:  str
+}
+
+# a request
+# ---
+# method:  as in http.request
+# url:     as in http.request
+# headers: as in http.request, without what lets the account in
+# body:    as in http.request
+# quiet:   the most seconds nothing may come
+# tries:   how often it is sent again while the provider is busy
+# header:  the header the key or token goes into, after prefix
+# prefix:  what is before it there
+def request as {
+    method:  str = "GET"
+    url:     str
+    headers: rec
+    body:    str
+    quiet:   num = 600
+    tries:   int
+    header:  str = "authorization"
+    prefix:  str = "Bearer "
+}
+
+# the models each provider had when they were looked up last, { of, models, why }, of being the
+# account they are for
+var known: rec = {}
+
+# the providers that can be open but let nobody in without a key, by their name
+var closed: rec = {}
+
+# what a person has to know about the last thing they did, by the provider
+var notices: rec = {}
+
+# find where the accounts of a provider are
+# ---
+# of:  the provider
+# ret: the store
+fun store_of(of: provider) account.store do
+    var name: str = of.secret
+    if name == "" do
+        name = of.name
+    end
+    var on: account.store = account.store{ secret: name, title: of.title, variable: of.variable, ended: of.ended, trouble: of.trouble }
+    for by in of.ways do
+        if by.kind != "key" do
+            on.renew = fun(one: any) any do
+                ret login.token_renew(way_of(of, one), one)
+            end
+        end
+    end
+    ret on
+end
+
+# find the way an account signed in
+# ---
+# of:  the provider
+# one: the account
+# ret: the way, the first one when it does not say
+fun way_of(of: provider, one: any) login.way do
+    for by in of.ways do
+        if by.kind == one.by do
+            ret by
+        end
+    end
+    ret of.ways[1]
+end
+
+# find the account that is used
+# ---
+# of:  the provider
+# ret: the account, or nil when there is none or it cannot be used
+fun account_of(of: provider) any do
+    if of.ways.len == 0 do
+        ret nil
+    end
+    var on: account.store = store_of(of)
+    var one: any = account.active(on)
+    if account.problem(on, one) != "" do
+        ret nil
+    end
+    ret one
+end
+
+# say why a provider cannot be used
+# ---
+# of:  the provider
+# ret: the reason, "" when it can be
+fun problem(of: provider) str do
+    if of.is_open or of.ways.len == 0 do
+        ret ""
+    end
+    var on: account.store = store_of(of)
+    ret account.problem(on, account.active(on))
+end
+
+# read an error in any of the forms apis have for one
+# ---
+# said: the text of the answer
+# ret:  { code, message }, message being the start of the text when it is none of them
+fun failure_read(said: str) any do
+    var one: any = nil
+    try do
+        one = json.parse(said)
+    end
+    ret failure_find(one) or { code: "", message: text.trim(said[1..300]) }
+end
+
+# find the error in an answer
+# ---
+# said: the parsed answer
+# ret:  { code, message }, or nil when there is none in it
+fun failure_find(said: any) any do
+    if said is []any and said.len > 0 do
+        ret failure_find(said[1])
+    end
+    if not (said is rec) do
+        ret nil
+    end
+    var one: any = said
+    if said.error is rec do
+        one = said.error
+    end
+    or said.error is str do
+        ret { code: said.error, message: said.error_description or said.error }
+    end
+    var message: any = one.message or one.detail
+    var code: any = one.code or one.type
+    if message == nil and code == nil do
+        ret nil
+    end
+    if message != nil and not (message is str) do
+        message = json.write(message)
+    end
+    ret { code: "{code or ""}", message: message or "" }
+end
+
+# read a stream to its end, and close it
+# ---
+# stream: the stream
+# ret:    everything it had left
+fun stream_read(stream: rec) str do
+    var pieces: []str = []
+    var piece: str = http.read(stream)
+    for piece != nil do
+        pieces.push(piece)
+        piece = http.read(stream)
+    end
+    http.close(stream)
+    ret text.join(pieces)
+end
+
+# say what an error means to the person
+# ---
+# of:      the provider
+# status:  the status of the answer
+# failed:  { code, message }
+# explain: gives a better sentence for { status, code, message }, or nil
+# ret:     a sentence
+fun failure_describe(of: provider, status: int, failed: any, explain: fun(any) str) str do
+    var better: str = nil
+    if explain != nil do
+        better = explain({ status: status, code: failed.code, message: failed.message })
+    end
+    if better != nil do
+        ret better
+    end
+    var why: str = failed.message
+    if why == "" do
+        why = failed.code
+    end
+    if status >= 200 and status < 300 do
+        ret "{of.title} gave no answer: {why}"
+    end
+    ret "{of.title} answered {status}: {why}"
+end
+
+# whether another try can help
+# ---
+# status: the status of the answer
+# failed: { code, message, passes }, passes telling it for sure when it is there
+# ret:    whether it can
+fun failure_passes(status: int, failed: any) bool do
+    if failed.passes != nil do
+        ret failed.passes
+    end
+    if FINAL[failed.code] do
+        ret false
+    end
+    ret status == 429 or status >= 500 or failed.code == "server_error" or failed.code == "server_is_overloaded" or failed.code == "overloaded_error" or failed.code == "rate_limit_exceeded"
+end
+
+# send a request as the account that is used, again with growing pauses while the provider is
+# busy, and once more with a new token when the one it has is not accepted
+# ---
+# of:      the provider
+# asked:   the request
+# read:    reads the stream of an accepted answer. it returns { failed: { code, message, passes },
+#          is_told } when the api gave up after all, is_told being whether some of its text was
+#          told already, which cannot be done twice
+# explain: gives a better sentence for an error { status, code, message }, or nil
+# ret:     what read returned
+fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str = nil) any do
+    var refused: str = ""
+    var pause: num = 1
+    var left: int = asked.tries
+    for do
+        var token: str = ""
+        if of.ways.len > 0 and not (of.is_open and account_of(of) == nil) do
+            var one: any = account.open(store_of(of), refused)
+            token = account.token_of(one)
+        end
+        var headers: rec = {}
+        for name, value in asked.headers do
+            headers[name] = value
+        end
+        if token != "" do
+            headers[asked.header] = asked.prefix + token
+        end
+
+        var stream: rec = http.open(http.request{ method: asked.method, url: asked.url, headers: headers, body: asked.body, seconds: asked.quiet })
+        var status: int = stream.status as int
+        var got: any = {}
+        if status >= 200 and status < 300 do
+            got = read(stream)
+            if not (got is rec) or got.failed == nil do
+                ret got
+            end
+        end
+        or do
+            got.failed = failure_read(stream_read(stream))
+        end
+
+        if status == 401 and token == "" and of.ways.len > 0 do
+            closed[of.name] = true
+            fail "{of.title} wants a key. /provider opens the page to give it one"
+        end
+        if status == 401 and token != "" and refused == "" do
+            refused = token
+            cnt
+        end
+        if got.is_told or left == 0 or not failure_passes(status, got.failed) do
+            fail failure_describe(of, status, got.failed, explain)
+        end
+        left = left - 1
+        session.sleep(pause)
+        pause = pause * 3
+    end
+end
+
+# get the models of a provider
+# ---
+# of:    the provider
+# fresh: ask again, though they are known
+# ret:   { models, why }. fails when there should be some and it cannot tell
+fun models(of: provider, fresh: bool = false) any do
+    var why: str = problem(of)
+
+    # who used it has to know that it is over, before anything else is asked in its place
+    if why != "" and (account.active(store_of(of)) or {}).has_ended == true do
+        fail why
+    end
+    if why != "" do
+        ret { models: [], why: why }
+    end
+    var id: str = ""
+    var one: any = account_of(of)
+    if one != nil do
+        id = one.id
+    end
+    var last: any = known[of.name]
+    if last != nil and last.of == id and not fresh do
+        ret last
+    end
+    closed[of.name] = nil
+    var got: any = { models: [] }
+    var failure: err = try do
+        got = of.models()
+    end
+    if failure != nil and closed[of.name] do
+        ret { models: [], why: failure.message }
+    end
+    if failure != nil do
+        fail failure
+    end
+    var found: any = { of: id, models: got.models, why: got.why }
+
+    # having none can be over any moment
+    if (got.models as []any).len > 0 do
+        known[of.name] = found
+    end
+    ret found
+end
+
+# find what a provider says of a model
+# ---
+# of:   the provider
+# name: the model
+# ret:  the model as models has it, or { name } when it does not know it
+fun model_find(of: provider, name: str) any do
+    for one in models(of).models as []any do
+        if one.name == name do
+            ret one
+        end
+    end
+    ret { name: name }
+end
+
+# tell everybody that the models may be others now
+# ---
+# of: the provider
+fun change_tell(of: provider) do
+    known[of.name] = nil
+    journal.tell("provider.change", { name: of.name })
+end
+
+# list what is shown while an attempt to sign in waits
+# ---
+# attempt: the attempt
+# ret:     the items
+fun wait_items(attempt: any) []any do
+    if attempt.code != nil do
+        ret [
+            { kind: "fact", id: "code", label: "code", value: attempt.code, fg: "accent" },
+            { kind: "fact", id: "address", label: "enter it at", value: attempt.url },
+            { kind: "fact", id: "wait", label: "", value: "slab goes on by itself once you did", fg: "text" },
+            { kind: "action", id: "open", label: "open the browser again" },
+            { kind: "action", id: "cancel", label: "cancel" }
+        ]
+    end
+    ret [
+        { kind: "fact", id: "wait", label: "", value: "waiting for your browser. sign in there, and this page changes by itself", fg: "text" },
+        { kind: "title", label: "if that does not work", about: "" },
+        { kind: "action", id: "open", label: "open the browser again" },
+        { kind: "view", id: "address", label: "show the link", about: "to open it yourself, here or on another computer. it is only good for this sign-in", sum: "", value: attempt.url },
+        { kind: "text", id: "paste", label: "the browser could not get back here", value: "", sum: "paste where it ended", about: "that is so for a browser on another computer. paste the address it ended on, which starts with http://127.0.0.1" },
+        { kind: "action", id: "cancel", label: "cancel" }
+    ]
+end
+
+# list the ways to sign in
+# ---
+# of:  the provider
+# ret: the items
+fun way_items(of: provider) []any do
+    var items: []any = []
+    for i, by in of.ways do
+        if by.kind != "key" do
+            items.push({ kind: "action", id: "add/{i}", label: by.label, about: by.about })
+            cnt
+        end
+        if by.variable != "" and (session.env(by.variable) or "") != "" do
+            items.push({ kind: "action", id: "variable/{i}", label: "use the key in {by.variable}", about: "read from your environment each time, and not kept" })
+        end
+        items.push({ kind: "text", id: "key/{i}", label: by.label, value: "", sum: "", empty: "", about: by.about })
+        if by.page != "" do
+            items.push({ kind: "action", id: "make/{i}", label: "get a key", about: "opens {by.page}" })
+        end
+    end
+    ret items
+end
+
+# list the accounts that are not used now
+# ---
+# of:   the provider
+# used: the id of the one that is, or ""
+# ret:  the items
+fun other_items(of: provider, used: str) []any do
+    var items: []any = []
+    for one in account.list_all(store_of(of)) do
+        if one.id == used do
+            cnt
+        end
+        var name: str = account.describe(one)
+        if account.is_open(one) do
+            items.push({ kind: "action", id: "use/{one.id}", label: "use {name}" })
+            items.push({ kind: "action", id: "close/{one.id}", label: "sign out {name}", confirm: "slab forgets what let it in." })
+        end
+        or do
+            items.push({ kind: "action", id: "again/{one.id}", label: "sign in again as {name}", about: "opens your browser" })
+        end
+    end
+    ret items
+end
+
+# list what a provider has on the page of all providers
+# ---
+# of:  the provider
+# ret: { said, items }, said being a few words on who is signed in, and an item of the kind models
+#      being where the models go
+fun page_items(of: provider) any do
+    if of.ways.len == 0 do
+        var more: []any = []
+        if of.items != nil do
+            more = of.items(nil)
+        end
+        ret { said: "", items: more }
+    end
+    var on: account.store = store_of(of)
+    var one: any = account.active(on)
+    var is_used: bool = account.is_open(one)
+    var items: []any = []
+    var said: str = ""
+
+    var failed: any = login.problems[on.secret]
+    if failed != nil do
+        items.push({ kind: "fact", id: "problem", label: "", value: failed.why, fg: "bad" })
+        if failed.advice != nil do
+            items.push({ kind: "fact", id: "advice", label: "", value: failed.advice, fg: "text" })
+        end
+    end
+    if (notices[of.name] or "") != "" do
+        items.push({ kind: "fact", id: "notice", label: "", value: notices[of.name], fg: "warn" })
+    end
+
+    var attempt: any = login.attempts[on.secret]
+    if attempt != nil do
+        for item in wait_items(attempt) do
+            items.push(item)
+        end
+        ret { said: "signing in", items: items }
+    end
+
+    if is_used do
+        said = account.describe(one)
+        items.push({ kind: "fact", id: "account", label: "signed in", value: said, fg: "text" })
+        if account.problem(on, one) != "" do
+            items.push({ kind: "fact", id: "trouble", label: "", value: text.split(account.problem(on, one), ". ")[1], fg: "warn" })
+        end
+    end
+    or one != nil and one.has_ended == true do
+        said = "sign-in has ended"
+        items.push({ kind: "fact", id: "ended", label: "", value: "your sign-in has ended", fg: "warn" })
+        items.push({ kind: "action", id: "again/{one.id}", label: way_of(of, one).label, about: "as {account.describe(one)}. opens your browser" })
+    end
+    or not of.is_open do
+        said = "not signed in"
+        if of.ways[1].kind == "key" do
+            said = "no key"
+        end
+        for by in of.ways do
+            if by.variable != "" and (session.env(by.variable) or "") != "" do
+                said = "there is a key in {by.variable}"
+            end
+        end
+        for item in way_items(of) do
+            items.push(item)
+        end
+    end
+    items.push({ kind: "models" })
+    if of.items != nil do
+        for item in of.items(one) do
+            items.push(item)
+        end
+    end
+    if is_used and not one.is_fixed do
+        items.push({ kind: "action", id: "close/{one.id}", label: "sign out", confirm: "slab forgets what let it in." })
+    end
+
+    # somebody else can sign in too
+    var others: []any = []
+    var used: str = ""
+    if is_used or (one != nil and one.has_ended == true) do
+        used = one.id
+    end
+    for item in other_items(of, used) do
+        others.push(item)
+    end
+    if used != "" or of.is_open do
+        for item in way_items(of) do
+            others.push(item)
+        end
+    end
+    if others.len > 0 do
+        var title: str = "another account"
+        if used == "" do
+            title = "accounts"
+        end
+        items.push({ kind: "title", label: title, about: "" })
+        for item in others do
+            items.push(item)
+        end
+    end
+    ret { said: said, items: items }
+end
+
+# tell what a provider has on the page
+# ---
+# of: the provider
+fun page_tell(of: provider) do
+    var shown: any = page_items(of)
+    journal.tell("provider", { name: of.name, said: shown.said, items: shown.items })
+end
+
+# take note that somebody signed in
+# ---
+# of: the provider
+fun welcome(of: provider) do
+    if of.welcome != "" and problem(of) == "" do
+        journal.append("note", { text: of.welcome })
+    end
+    change_tell(of)
+end
+
+# find an account by its id
+# ---
+# on:  the store
+# id:  the id
+# ret: the account, or nil
+fun account_find(on: account.store, id: str) any do
+    ret account.read(on).accounts[id]
+end
+
+# do what a person chose on the page
+# ---
+# of:    the provider
+# id:    what it is
+# value: what they wrote
+# ret:   whether it was one of the items every provider has
+fun page_act(of: provider, id: str, value: any) bool do
+    var on: account.store = store_of(of)
+    var attempt: any = login.attempts[on.secret]
+    if id == "open" and attempt != nil do
+        login.open(on)
+        ret true
+    end
+    if id == "cancel" do
+        login.problems[on.secret] = nil
+        login.cancel(on)
+        ret true
+    end
+    if id == "paste" do
+        if login.take(on, login.address_read(value as str)) do
+            welcome(of)
+        end
+        ret true
+    end
+
+    var at: int = text.find(id, "/")
+    if at == 0 do
+        ret false
+    end
+    var what: str = id[1..(at - 1)]
+    var which: str = id[(at + 1)..]
+    if what == "use" do
+        account.choose(on, which)
+        change_tell(of)
+        ret true
+    end
+    if what == "close" do
+        notices[of.name] = login.close(on, way_of(of, account_find(on, which) or {}), which)
+        change_tell(of)
+        ret true
+    end
+    if what == "again" do
+        var one: any = account_find(on, which)
+        login.begin(on, way_of(of, one), one)
+        ret true
+    end
+    for i, by in of.ways do
+        if "{i}" != which do
+            cnt
+        end
+        if what == "add" do
+            login.begin(on, by)
+            ret true
+        end
+        if what == "make" do
+            notices[of.name] = browser.open(by.page) or ""
+            ret true
+        end
+        if what == "variable" do
+            login.variable_take(on, by.variable)
+            welcome(of)
+            ret true
+        end
+        if what == "key" do
+            if login.key_take(on, value as str) do
+                welcome(of)
+            end
+            ret true
+        end
+    end
+    ret false
+end
+
+# add a provider. only while the program loads
+# ---
+# of: the provider
+fun add(of: provider) do
+    var on: account.store = store_of(of)
+    role.provide("provider.{of.name}", fun(asked: any) any do
+        ret of.answer(asked)
+    end, { title: of.title, about: of.about, note: of.note, more: of.more })
+    role.provide("provider.{of.name}.models", fun(asked: any) any do
+        var got: any = models(of, (asked or {}).fresh == true)
+        ret { models: got.models, why: got.why }
+    end)
+    role.provide("provider.{of.name}.page", fun(sent: any) any do
+        if sent.id != nil and sent.open == nil do
+            notices[of.name] = ""
+            if (of.ways.len == 0 or not page_act(of, sent.id, sent.value)) and of.act != nil do
+                if of.act(sent) do
+                    change_tell(of)
+                end
+            end
+        end
+        page_tell(of)
+        ret nil
+    end)
+    if of.ways.len == 0 do
+        ret
+    end
+
+    journal.on("browser.answer", fun(entry: any) do
+        var got: any = login.answer_take(on, entry.data.id)
+        if got.is_open do
+            welcome(of)
+        end
+        if got.is_mine do
+            page_tell(of)
+        end
+    end)
+
+    # a code is asked after every now and then, and whatever else comes is done in between
+    journal.on("login.wait", fun(entry: any) do
+        if entry.data.login != on.secret or login.attempts[on.secret] == nil do
+            ret
+        end
+        session.sleep(1)
+        if login.code_ask(on) do
+            welcome(of)
+        end
+        if login.attempts[on.secret] == nil do
+            page_tell(of)
+            ret
+        end
+        journal.tell("login.wait", { login: on.secret })
+    end)
+end

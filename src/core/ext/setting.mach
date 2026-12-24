@@ -15,6 +15,7 @@ use slab.util.json.json_doc_root;
 use slab.util.json.json_value_at;
 use slab.util.json.json_value_copy_text;
 use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
 use slab.util.json.json_value_is_array;
 use slab.util.json.json_value_is_string;
 use slab.util.memory.Bytes;
@@ -22,6 +23,7 @@ use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
@@ -220,24 +222,30 @@ pub fun setting_list_find(all: *Vector[Setting], name: str) *Setting {
     ret nil;
 }
 
-# copy the texts in a setting's value: the value itself, or the items of a list
+# copy the texts in a setting's value: the value itself, or the items of a list. name.field has
+# the text of this field out of each value of a table
 # ---
 # all:  the settings
-# name: the setting's name
+# name: the setting's name, with a field or without
 # out:  receives the texts, each owned. none when the value has no text
 pub fun setting_list_copy_texts(all: *Vector[Setting], name: str, out: *Vector[str]) {
-    val s: *Setting = setting_list_find(all, name);
+    var at: usize = 0;
+    for (name[at] != 0 && name[at] != '.') { at = at + 1; }
+    val own: str = text_copy_n(name, at);
+    fin { text_drop(own); }
+    val s: *Setting = setting_list_find(all, own);
     if (s == nil) { ret; }
     var doc: JsonDoc;
     if (!json_doc_parse(s.json, str_len(s.json), ?doc)) { ret; }
     fin { json_doc_drop(?doc); }
 
     val v: *JsonValue = json_doc_root(?doc);
-    if (json_value_is_string(v)) { vector_push[str](out, json_value_copy_text(v)); }
-    if (!json_value_is_array(v)) { ret; }
+    if (json_value_is_string(v))                  { vector_push[str](out, json_value_copy_text(v)); }
+    if (name[at] == 0 && !json_value_is_array(v)) { ret; }
     var i: usize = 0;
     for (i < json_value_count(v)) {
-        val one: *JsonValue = json_value_at(v, i);
+        var one: *JsonValue = json_value_at(v, i);
+        if (name[at] != 0)             { one = json_value_get(one, ?name[at + 1]); }
         if (json_value_is_string(one)) { vector_push[str](out, json_value_copy_text(one)); }
         i = i + 1;
     }

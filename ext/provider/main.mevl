@@ -1,0 +1,262 @@
+# the page of the providers, which knows none of them by name
+#
+# whoever has the role provider.NAME is on it. its models are what the extension that chooses the
+# model tells, as a models entry. what a person can do about it is what the provider tells, as a
+# provider entry, once its role provider.NAME.page is called. an item of the kind models in it is
+# where the models go, which are at the end otherwise. nobody is waited for, so the page
+# also opens while one of them answers, with what was known last.
+
+use slab.journal
+use slab.role
+use std.text
+
+# what each provider told last, { said, items }, and the models of each, { models, why, has_failed }
+var told: rec = {}
+var models: rec = {}
+
+# the model that is asked, as the model entry has it
+var model: any = { name: "" }
+
+# whether somebody has seen the page, so that it is worth telling
+var is_shown: bool = false
+
+# list the providers
+# ---
+# ret: each { name, title, about, more, has_page }, more being the setting others are added with
+fun provider_list() []any do
+    var pages: rec = {}
+    var providers: []any = []
+    var roles: []any = role.list("provider.")
+    for provided in roles do
+        if text.ends(provided.name, ".page") do
+            pages[provided.name] = true
+        end
+    end
+    for provided in roles do
+        var name: str = (provided.name as str)[10..]
+        if text.find(name, ".") == 0 do
+            var about: any = provided.about or {}
+            providers.push({ name: name, title: about.title or name, about: about.about or "", more: about.more or "", has_page: pages["provider.{name}.page"] == true })
+        end
+    end
+    ret providers
+end
+
+# whether a provider has models to ask now
+# ---
+# name: the provider
+# ret:  whether it does
+fun provider_is_ready(name: str) bool do
+    var found: any = models[name]
+    ret found != nil and (found.models as []any).len > 0
+end
+
+# put the name of a provider before the ids of its items, so they are told apart
+# ---
+# name:  the provider
+# items: the items, which are left as they are
+# ret:   the items for the page
+fun item_own(name: str, items: []any) []any do
+    var owned: []any = []
+    for item in items do
+        var one: rec = {}
+        for key, value in item as rec do
+            one[key] = value
+        end
+        if one.id != nil do
+            one.id = "{name}/{one.id}"
+        end
+        if one.kind == "menu" do
+            one.items = item_own(name, one.items as []any)
+        end
+        owned.push(one)
+    end
+    ret owned
+end
+
+# say why a provider has no models, without what leads to this page
+# ---
+# name: the provider
+# ret:  the first sentence of it
+fun why_describe(name: str) str do
+    ret text.split(models[name].why, ". ")[1]
+end
+
+# list what there is to know of the models of a provider, and which one to ask
+# ---
+# name: the provider
+# ret:  the items
+fun model_items(name: str) []any do
+    var found: any = models[name]
+    if found == nil do
+        ret [{ kind: "fact", id: "{name}/models", label: "models", value: "asking for them" }]
+    end
+    if not provider_is_ready(name) do
+        var item: any = { kind: "fact", id: "{name}/models", label: "models", value: why_describe(name) }
+        if found.has_failed do
+            item.fg = "bad"
+        end
+        ret [item]
+    end
+    var names: []str = []
+    for one in found.models as []any do
+        names.push(one.name)
+    end
+    var used: str = ""
+    if model.provider == name do
+        used = model.name
+    end
+    ret [{ kind: "choice", id: "{name}/model", label: "model", value: used, choices: names, empty: "{names.len} to choose from", about: "asked from your next message on" }]
+end
+
+# make the item of a provider
+# ---
+# one: the provider, as provider_list has it
+# ret: the item, with a menu of all there is to it
+fun provider_item(one: any) any do
+    var name: str = one.name
+    var said: any = told[name] or { said: "", items: [] }
+    var is_ready: bool = provider_is_ready(name)
+    var item: any = { kind: "menu", id: name, label: one.title, about: one.about, value: said.said }
+    if model.provider == name do
+        item.value = "in use · {model.name}"
+        item.fg = "accent"
+    end
+    or is_ready do
+        item.value = "{(models[name].models as []any).len} models"
+    end
+    or not is_ready and models[name] != nil and (said.said == "" or models[name].has_failed) do
+        item.value = why_describe(name)
+        if models[name].has_failed do
+            item.fg = "bad"
+        end
+    end
+
+    var items: []any = []
+    var is_waiting: bool = models[name] == nil or not is_ready and not models[name].has_failed and (said.items as []any).len > 0
+    var has_models: bool = is_waiting
+    for more in item_own(name, said.items as []any) do
+        if more.kind != "models" do
+            items.push(more)
+            cnt
+        end
+        for known in (has_models and [] or model_items(name)) as []any do
+            items.push(known)
+        end
+        has_models = true
+    end
+    if not has_models or items.len == 0 do
+        for known in model_items(name) do
+            items.push(known)
+        end
+    end
+    item.items = items
+    ret item
+end
+
+# tell what is on the page
+fun page_tell() do
+    if not is_shown do
+        ret
+    end
+    var ready: []any = []
+    var others: []any = []
+    for one in provider_list() do
+        if provider_is_ready(one.name) do
+            ready.push(provider_item(one))
+        end
+        or do
+            others.push(provider_item(one))
+        end
+    end
+
+    var items: []any = [{ kind: "title", label: "ready", about: "/model picks a model from any of these" }]
+    if ready.len == 0 do
+        items.push({ kind: "fact", id: "none", label: "", value: "none yet. sign in to one of these, or give it a key", fg: "text" })
+    end
+    for item in ready do
+        items.push(item)
+    end
+    if others.len > 0 do
+        items.push({ kind: "title", label: "not set up", about: "" })
+        for item in others do
+            items.push(item)
+        end
+    end
+    var known: rec = {}
+    for one in provider_list() do
+        if one.more == "" or known[one.more] do
+            cnt
+        end
+        if known["any"] == nil do
+            items.push({ kind: "title", label: "add your own", about: "" })
+        end
+        known["any"] = true
+        known[one.more] = true
+        items.push({ kind: "setting", setting: one.more })
+    end
+    journal.tell("page", { name: "provider", items: items })
+end
+
+# do what a person chose
+# ---
+# sent: { id } and what else the page sends, the id starting with the name of the provider
+fun page_act(sent: any) do
+    var at: int = text.find(sent.id, "/")
+    if at == 0 do
+        ret
+    end
+    var name: str = sent.id[1..(at - 1)]
+    var id: str = sent.id[(at + 1)..]
+    if id == "model" do
+        role.send("model.choose", { provider: name, name: sent.value })
+        ret
+    end
+    var passed: rec = {}
+    for key, value in sent as rec do
+        passed[key] = value
+    end
+    passed.id = id
+    role.send("provider.{name}.page", passed)
+end
+
+# the page.provider role
+# ---
+# sent: {} when the page opens, or what a person chose
+# ret:  nil
+fun page_take(sent: any) any do
+    if sent.id != nil do
+        page_act(sent)
+        ret nil
+    end
+    is_shown = true
+    page_tell()
+    for one in provider_list() do
+        if one.has_page do
+            role.send("provider.{one.name}.page", {})
+        end
+    end
+    for wanted in ["context.model", "model.look"] do
+        if role.list(wanted).len > 0 do
+            role.send(wanted, {})
+        end
+    end
+    ret nil
+end
+
+journal.on("provider", fun(entry: any) do
+    if entry.kind == "provider" do
+        told[entry.data.name] = { said: entry.data.said or "", items: entry.data.items or [] }
+        page_tell()
+    end
+end)
+journal.on("models", fun(entry: any) do
+    models[entry.data.provider] = entry.data
+    page_tell()
+end)
+journal.on("model", fun(entry: any) do
+    model = entry.data
+    page_tell()
+end)
+
+role.provide("page.provider", page_take, { title: "providers", about: "where models come from: sign in, or give a key" })

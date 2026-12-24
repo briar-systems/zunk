@@ -1,272 +1,159 @@
-# models behind an OpenAI style chat completions api, as the service openai
+# models behind an OpenAI style chat completions api, each api a provider of its own
 #
-# service.openai { model, system, messages, tools } returns { text, calls, usage, model }, where a
-# call is { id, name, input }. an input that is not valid json is nil, and its text is kept in raw.
-# the text is told as message.part entries while it arrives.
+# apis.mevl has the ones slab knows, and the setting apis more of them.
 
-use slab.http
+use apis
 use slab.journal
 use slab.json
-use slab.role
+use slab.login
+use slab.provider
 use slab.session
 use std.text
+use wire
 
-# the models the api lists, and the api that did, "" until it was asked
-var models: []str = []
-var models_of: str = ""
-
-# build the headers of a request
+# list the models of an api
 # ---
-# ret: the headers by name
-fun header_build() rec do
-    var headers: rec = {}
-    headers["content-type"] = "application/json"
-
-    var variable: str = session.setting("key")
-    if variable != "" do
-        var key: str = session.env(variable)
-        if key == nil do
-            fail "the environment variable {variable} holds no api key"
-        end
-        headers["authorization"] = "Bearer " + key
+# of:  the provider
+# api: the api
+# ret: { models, why }
+fun model_list(of: provider.provider, api: any) any do
+    var listed: any = nil
+    var failure: err = try do
+        listed = provider.send(of, provider.request{ url: url_find(api) + "/models", quiet: 20 }, fun(stream: rec) any do
+            ret json.parse(provider.stream_read(stream))
+        end)
     end
-    ret headers
+
+    # a server that is not running is no trouble unless somebody wants to use it
+    if failure != nil and api.is_local and text.find(failure.message, "answered") == 0 do
+        ret { models: [], why: "not running. nothing answers at {url_find(api)}" }
+    end
+    if failure != nil do
+        fail failure
+    end
+    var models: []any = []
+    for one in (listed.data or []) as []any do
+        models.push({ name: one.id, window: one.context_length or one.context_window or one.max_context_length })
+    end
+    ret { models: models, why: "it lists no models" }
 end
 
-# describe an error the api answered with
+# find where an api is, which can change while slab runs
 # ---
-# status: the answer's status
-# body:   the answer's body
-# ret:    the api's own message, or the start of the body when it has none
-fun error_describe(status: int, body: str) str do
-    var why: str = body[1..300]
-    try do
-        var parsed: any = json.parse(body)
-        if parsed.error is str do
-            why = parsed.error
-        end
-        or parsed.error.message is str do
-            why = parsed.error.message
-        end
+# api: the api
+# ret: its address, without a / at the end
+fun url_find(api: any) str do
+    var url: str = api.url
+    var own: any = (session.setting("apis") as rec)[api.setting or api.name]
+    if own != nil and (own.url or "") != "" do
+        url = text.trim(own.url)
     end
-    ret "the api answered {status}: {why}"
+    if text.ends(url, "/") do
+        url = url[1..(url.len - 1)]
+    end
+    ret url
 end
 
-# read a stream to its end
+# ask a model of an api
 # ---
-# stream: the stream
-# ret:    everything it had left
-fun stream_read_all(stream: rec) str do
-    var pieces: []str = []
-    var piece: str = http.read(stream)
-    for piece != nil do
-        pieces.push(piece)
-        piece = http.read(stream)
-    end
-    ret text.join(pieces)
-end
-
-# send a request, and send it again with growing pauses while the api is busy
-# ---
-# method: the method
-# path:   the path below the url setting
-# body:   the body
-# ret:    the stream of an answer the api accepted
-fun request_send(method: str, path: str, body: str) rec do
-    var pause: num = 1
-    var left: int = session.setting("tries") as int
-    for do
-        var stream: rec = http.open(http.request{
-            method: method,
-            url: session.setting("url") + path,
-            headers: header_build(),
-            body: body,
-            seconds: session.setting("quiet")
-        })
-        var status: int = stream.status as int
-        if status >= 200 and status < 300 do
-            ret stream
-        end
-
-        # only a busy or broken server is worth another try
-        var why: str = error_describe(status, stream_read_all(stream))
-        http.close(stream)
-        if (status != 429 and status < 500) or left == 0 do
-            fail why
-        end
-        left = left - 1
-        session.sleep(pause)
-        pause = pause * 3
-    end
-end
-
-# list the models of the api
-# ---
-# ret: their ids
-fun model_list() []str do
-    var listed: any = json.parse(stream_read_all(request_send("GET", "/models", "")))
-    var ids: []str = []
-    for model in listed.data as []any do
-        ids.push(model.id)
-    end
-    ret ids
-end
-
-# turn a message into the api's form
-# ---
-# message: the message as context builds it
-# ret:     the message for the api
-fun message_convert(message: any) any do
-    if message.role == "tool" do
-        ret { role: "tool", tool_call_id: message.call, content: message.text }
-    end
-    if message.role != "assistant" or (message.calls as []any).len == 0 do
-        ret { role: message.role, content: message.text }
-    end
-
-    var calls: []any = []
-    for call in message.calls as []any do
-        var input: str = call.raw or json.write(call.input)
-        calls.push({ id: call.id, type: "function", function: { name: call.name, arguments: input } })
-    end
-    ret { role: "assistant", content: message.text, tool_calls: calls }
-end
-
-# build the body of a chat request
-# ---
-# asked: { model, system, messages, tools }
-# ret:   the body
-fun request_build(asked: any) rec do
-    var messages: []any = [{ role: "system", content: asked.system }]
-    for message in asked.messages as []any do
-        messages.push(message_convert(message))
-    end
-    var body: rec = {
-        model: asked.model,
-        messages: messages,
-        stream: true,
-        stream_options: { include_usage: true }
-    }
-
-    # some apis refuse an empty list of tools
-    var tools: []any = []
-    for tool in asked.tools as []any do
-        tools.push({ type: "function", function: { name: tool.name, description: tool.about, parameters: tool.input } })
-    end
-    if tools.len > 0 do
-        body.tools = tools
-    end
-
-    for key, value in session.setting("extra") as rec do
-        body[key] = value
-    end
-    ret body
-end
-
-# add a piece of a call to the calls so far. the first piece of a call has its id and name,
-# and the others continue its input
-# ---
-# calls: the calls so far
-# piece: the piece, as the api sent it
-fun call_append_piece(calls: []any, piece: any) do
-    # some apis leave out the index and send each call whole
-    var at: int = calls.len + 1
-    if piece.index != nil do
-        at = (piece.index as int) + 1
-    end
-    for calls.len < at do
-        calls.push({ id: "", name: "", raw: "" })
-    end
-
-    var call: rec = calls[at]
-    call.id = piece.id or call.id
-    call.name = piece.function.name or call.name
-    call.raw = call.raw + (piece.function.arguments or "")
-end
-
-# parse the input of finished calls. raw stays only where the input is not valid json
-# ---
-# calls: the calls
-fun call_parse_inputs(calls: []any) do
-    for call in calls do
-        var failure: err = try do
-            call.input = json.parse(call.raw) as rec
-        end
-        if failure == nil do
-            call.raw = nil
-        end
-    end
-end
-
-# read an answer from its events, telling its text as it arrives
-# ---
-# stream: the stream
-# asked:  the model that was asked, which the api may call by another name
-# ret:    { text, calls, usage, model }
-fun answer_read(stream: rec, asked: str) any do
-    var parts: []str = []
-    var calls: []any = []
-    var usage: any = nil
-    var name: str = asked
-    var is_finished: bool = false
-
-    for do
-        var event: rec = http.next(stream)
-        if event == nil or event.data == "[DONE]" do
-            brk
-        end
-        var chunk: any = json.parse(event.data)
-        if chunk.error != nil do
-            fail error_describe(stream.status as int, event.data)
-        end
-
-        name = chunk.model or name
-        if chunk.usage != nil do
-            usage = { input: chunk.usage.prompt_tokens, output: chunk.usage.completion_tokens }
-        end
-
-        for choice in (chunk.choices or []) as []any do
-            var delta: any = choice.delta or {}
-            if delta.content != nil and delta.content != "" do
-                parts.push(delta.content)
-                journal.tell("message.part", { text: delta.content })
-            end
-            for piece in (delta.tool_calls or []) as []any do
-                call_append_piece(calls, piece)
-            end
-            is_finished = is_finished or choice.finish_reason != nil
-        end
-    end
-    http.close(stream)
-
-    # half an answer could be half a command, so none of it is used
-    if not is_finished do
-        fail "the answer was cut short"
-    end
-    call_parse_inputs(calls)
-    ret { text: text.join(parts), calls: calls, usage: usage, model: name }
-end
-
-# the service.openai role
-# ---
+# of:    the provider
+# api:   the api
 # asked: { model, system, messages, tools }
 # ret:   { text, calls, usage, model }
-fun service_answer(asked: any) any do
-    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(asked))), asked.model)
-end
+fun model_ask(of: provider.provider, api: any, asked: any) any do
+    var headers: rec = {}
+    headers["content-type"] = "application/json"
+    var answer: any = provider.send(of, provider.request{
+        method: "POST", url: url_find(api) + "/chat/completions", headers: headers,
+        body: wire.request_build(asked, session.setting("extra") as rec),
+        quiet: session.setting("quiet"), tries: session.setting("tries") as int
+    }, wire.answer_read)
+    answer.model = asked.model
 
-# the service.openai.list role
-# ---
-# asked: { fresh }
-# ret:   { names }
-fun list_answer(asked: any) any do
-    var url: str = session.setting("url")
-    if asked.fresh == true or models_of != url do
-        models = model_list()
-        models_of = url
+    # what it takes is known only when the models were listed, and is not worth a request
+    var last: any = provider.known[of.name]
+    if last != nil and answer.usage != nil do
+        for one in last.models as []any do
+            if one.name == asked.model do
+                answer.usage.window = one.window
+            end
+        end
     end
-    ret { names: models }
+    ret answer
 end
 
-role.provide("service.openai", service_answer)
-role.provide("service.openai.list", list_answer)
+# make an api a provider
+# ---
+# api: the api
+fun api_add(api: any) do
+    var of: provider.provider = provider.provider{
+        name: api.name, title: api.title, about: api.about or api.url, secret: "api-" + api.name, more: "openai.apis",
+        is_open: api.is_local == true or api.is_own == true, variable: api.key or ""
+    }
+    if not api.is_local do
+        of.ways.push(login.way{
+            kind: "key", label: "paste a key", about: "slab keeps it in a file only you can read",
+            page: api.page or "", variable: api.variable or ""
+        })
+    end
+    of.models = fun() any do
+        ret model_list(of, api)
+    end
+    of.answer = fun(asked: any) any do
+        ret model_ask(of, api, asked)
+    end
+    provider.add(of)
+end
+
+# list the apis of the person, those that have an address
+# ---
+# ret: the apis
+fun own_list() []any do
+    var own: []any = []
+    for name, one in session.setting("apis") as rec do
+        # roles and secrets have the name in theirs
+        var plain: str = text.lower(name)
+        for letter in [".", "/", " ", "_"] do
+            plain = text.replace(plain, letter, "-")
+        end
+        if plain != "" and (one.url or "") != "" do
+            var title: str = one.title or ""
+            if title == "" do
+                title = name
+            end
+            own.push({ name: plain, setting: name, title: title, url: one.url, key: one.key, is_own: true })
+        end
+    end
+    ret own
+end
+
+# write which apis of the person there are
+# ---
+# ret: their names
+fun own_write() str do
+    var names: []str = []
+    for one in own_list() do
+        names.push(one.name)
+    end
+    ret text.join(names, " ")
+end
+
+var taken: str = own_write()
+for own in own_list() do
+    api_add(own)
+end
+for api in apis.KNOWN do
+    if text.find(" {taken} ", " {api.name} ") == 0 do
+        api_add(api)
+    end
+end
+
+# what an extension provides is settled as it loads, so another api needs that done again
+journal.on("setting", fun(entry: any) do
+    if entry.data.extension != "openai" or entry.data.name != "apis" or own_write() == taken do
+        ret
+    end
+    try do
+        session.open(session.id())
+    end
+end)

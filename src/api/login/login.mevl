@@ -1,0 +1,454 @@
+# letting a person sign in: with their browser, with a code they enter elsewhere, or with a key
+#
+# a provider says which ways there are, and slab.provider has the page for them. use this one to
+# do more than that. one attempt runs at a time for each store. the verifier and the tokens never
+# leave slab but to the address of the way, and nothing of an attempt gets into the journal.
+
+use slab.account
+use slab.browser
+use slab.crypto
+use slab.http
+use slab.journal
+use slab.json
+use std.text
+use std.time
+
+# how long an attempt waits
+var WAIT_SECONDS: num = 900
+
+# a way to sign in
+#
+# the ones with a browser and with a code are OAuth, with PKCE and as RFC 8628 has it. what a
+# provider does in its own way is in the functions, each of which can be left out
+# ---
+# kind:      browser, code or key
+# label:     what the person chooses, as "Continue with ..."
+# about:     what happens then
+# client:    what the provider calls slab, for all but a key
+# scope:     what is asked for
+# authorize: browser: the page that asks the person
+# path:      browser: the path of the address it leads back to
+# device:    code: where a code is given out
+# token:     where tokens are given out
+# revoke:    where one is taken back, or ""
+# sends:     more fields for every request to token
+# is_kept:   an account stays when it signs out, so the same one signs in again
+# page:      key: the page where a person makes one, or ""
+# variable:  key: the environment variable it is often in, which is offered when it is set, or ""
+# begin:     called with the attempt, whose client it can change, and returns more fields for the
+#            authorize or device address
+# take:      browser: called with the attempt and the values that came back, to look them over
+# refused:   called with the attempt and the code of an error, and returns { why, advice } to say
+#            something better than the code, or nil
+# read:      called with the attempt and the answer with the tokens, and returns the account
+#            without them. it has to have an id
+# leave:     called with an account that signed out, to forget more of it
+def way as {
+    kind:      str
+    label:     str
+    about:     str
+    client:    str
+    scope:     str
+    authorize: str
+    path:      str = "/callback"
+    device:    str
+    token:     str
+    revoke:    str
+    sends:     rec
+    is_kept:   bool
+    page:      str
+    variable:  str
+    begin:     fun(any) rec
+    take:      fun(any, any)
+    refused:   fun(any, str) any
+    read:      fun(any, any) any
+    leave:     fun(any)
+}
+
+# the attempts that run, by the secret of their store. each { way, one, client, url, until } and
+# { id, state, verifier, back } with a browser, or { code, device, pause, next } with a code. one
+# is the account that signs in again, or nil
+var attempts: rec = {}
+
+# what came of the last attempt when it failed, { why, advice }, by the same
+var problems: rec = {}
+
+# add fields to others
+# ---
+# fields: receives them
+# more:   what to add, or nil
+fun field_add(fields: rec, more: any) do
+    for name, value in (more or {}) as rec do
+        fields[name] = value
+    end
+end
+
+# ask for tokens, or to take one back. it is finished even when slab is told to stop, since the
+# old token may be void once the provider has the request
+# ---
+# url:    where
+# fields: the fields of the form
+# ret:    { ok, answer, code }, code being what the provider calls the error
+fun token_request(url: str, fields: rec) any do
+    var headers: rec = {}
+    headers["content-type"] = "application/x-www-form-urlencoded"
+    headers["accept"] = "application/json"
+    var got: rec = http.send(http.request{ method: "POST", url: url, headers: headers, body: http.form(fields), seconds: 60, finish: true })
+    var answer: any = {}
+    try do
+        answer = json.parse(got.body) as rec
+    end
+    if got.status >= 200 and got.status < 300 and answer.error == nil do
+        ret { ok: true, answer: answer, code: "" }
+    end
+
+    var code: any = answer.error
+    if code is rec do
+        code = code.code
+    end
+    ret { ok: false, answer: answer, code: code or answer.code or "{got.status}" }
+end
+
+# ask for new tokens for an account, as account.store wants it
+# ---
+# by:  the way it signed in
+# one: the account
+# ret: { ok, answer, code }
+fun token_renew(by: way, one: any) any do
+    var fields: rec = { grant_type: "refresh_token", client_id: one.client or by.client, refresh_token: one.refresh }
+    field_add(fields, by.sends)
+    ret token_request(by.token, fields)
+end
+
+# give up the attempt, if there is one
+# ---
+# on: the store
+fun cancel(on: account.store) do
+    var attempt: any = attempts[on.secret]
+    if attempt != nil and attempt.id != nil do
+        browser.close(attempt.id)
+    end
+    attempts[on.secret] = nil
+end
+
+# open the page of the attempt in the browser
+# ---
+# on: the store
+fun open(on: account.store) do
+    problems[on.secret] = nil
+    var why: str = browser.open(attempts[on.secret].url)
+    if why != nil do
+        problems[on.secret] = { why: why + ". open the address below yourself" }
+    end
+end
+
+# begin with a browser
+# ---
+# on:      the store
+# by:      the way
+# attempt: the attempt, which receives the rest
+# more:    more fields for the address
+fun browser_begin(on: account.store, by: way, attempt: any, more: rec) do
+    var place: rec = browser.listen(by.path, WAIT_SECONDS)
+    attempt.id = place.id
+    attempt.back = place.url
+    attempt.state = crypto.random()
+    attempt.verifier = crypto.random(48)
+    attempts[on.secret] = attempt
+
+    var fields: rec = {
+        response_type: "code", redirect_uri: attempt.back, scope: by.scope, state: attempt.state,
+        code_challenge_method: "S256", code_challenge: crypto.sha256(attempt.verifier)
+    }
+    if by.begin != nil do
+        field_add(fields, by.begin(attempt))
+    end
+    fields.client_id = fields.client_id or attempt.client
+    field_add(fields, more)
+    attempt.url = by.authorize + "?" + http.form(fields)
+    open(on)
+end
+
+# begin with a code
+# ---
+# on:      the store
+# by:      the way
+# attempt: the attempt, which receives the rest
+# more:    more fields for the request
+fun code_begin(on: account.store, by: way, attempt: any, more: rec) do
+    var fields: rec = { scope: by.scope }
+    if by.begin != nil do
+        field_add(fields, by.begin(attempt))
+    end
+    fields.client_id = fields.client_id or attempt.client
+    field_add(fields, more)
+    var got: any = token_request(by.device, fields)
+    if not got.ok do
+        fail "{on.title} gave no code: {got.code}"
+    end
+    attempt.code = got.answer.user_code
+    attempt.device = got.answer.device_code
+    attempt.url = got.answer.verification_uri_complete or got.answer.verification_uri or got.answer.verification_url
+    attempt.pause = got.answer.interval or 5
+    attempt.next = time.now() + attempt.pause
+    attempt.until = time.now() + (got.answer.expires_in or WAIT_SECONDS)
+    attempts[on.secret] = attempt
+    open(on)
+    journal.tell("login.wait", { login: on.secret })
+end
+
+# begin to sign in with a browser or a code. when it is refused at once, problems says why
+# ---
+# on:   the store
+# by:   the way
+# one:  the account that signs in again, or nil for a new one
+# more: more fields for the address, only this time
+fun begin(on: account.store, by: way, one: any = nil, more: rec = nil) do
+    cancel(on)
+    problems[on.secret] = nil
+    var attempt: any = { way: by, one: one, client: by.client, until: time.now() + WAIT_SECONDS }
+    if one != nil and one.client != nil do
+        attempt.client = one.client
+    end
+    var failure: err = try do
+        if by.kind == "code" do
+            code_begin(on, by, attempt, more or {})
+        end
+        or do
+            browser_begin(on, by, attempt, more or {})
+        end
+    end
+    if failure != nil do
+        cancel(on)
+        problems[on.secret] = { why: failure.message }
+    end
+end
+
+# keep the account an attempt led to
+# ---
+# on:      the store
+# attempt: the attempt
+# answer:  the answer with the tokens
+fun attempt_keep(on: account.store, attempt: any, answer: any) do
+    var by: way = attempt.way
+    var one: any = { id: "account", name: "your account" }
+    if by.read != nil do
+        one = by.read(attempt, answer)
+    end
+    if attempt.one != nil and attempt.one.id != one.id do
+        fail "that was another account. to use that one, add it"
+    end
+    one.by = by.kind
+    account.token_take(one, answer)
+    account.add(on, one)
+end
+
+# end an attempt with an error of the provider
+# ---
+# on:      the store
+# attempt: the attempt
+# code:    what the provider calls the error
+fun attempt_refuse(on: account.store, attempt: any, code: str) do
+    var by: way = attempt.way
+    var said: any = nil
+    if by.refused != nil do
+        said = by.refused(attempt, code)
+    end
+    if said == nil and code == "access_denied" do
+        said = { why: "slab was not allowed to use your account" }
+    end
+    problems[on.secret] = said or { why: "{on.title} refused the sign-in: {code}" }
+end
+
+# finish an attempt with what the browser brought
+# ---
+# on:      the store
+# attempt: the attempt
+# values:  the values of its address
+fun browser_finish(on: account.store, attempt: any, values: any) do
+    if values.error != nil or (values.code or "") == "" do
+        attempt_refuse(on, attempt, values.error or "it sent no code")
+        if values.error != nil and values.error != "access_denied" and values.error_description != nil do
+            problems[on.secret] = { why: "{on.title} answered {values.error_description}" }
+        end
+        ret
+    end
+    var by: way = attempt.way
+    if by.take != nil do
+        by.take(attempt, values)
+    end
+    var fields: rec = {
+        grant_type: "authorization_code", client_id: attempt.client, code: values.code,
+        code_verifier: attempt.verifier, redirect_uri: attempt.back
+    }
+    field_add(fields, by.sends)
+    var got: any = token_request(by.token, fields)
+    if got.ok do
+        attempt_keep(on, attempt, got.answer)
+    end
+    or do
+        attempt_refuse(on, attempt, got.code)
+    end
+end
+
+# take what came back, from the browser or from an address the person pasted
+# ---
+# on:     the store
+# values: the values of the address, or nil when there are none
+# ret:    whether somebody is signed in now
+fun take(on: account.store, values: any) bool do
+    var attempt: any = attempts[on.secret]
+    if attempt == nil or values == nil do
+        ret false
+    end
+
+    # anything on this computer can send something here, so what is not an answer to this attempt
+    # does not end it
+    if values.state != attempt.state do
+        problems[on.secret] = { why: "that was not the answer to this sign-in" }
+        ret false
+    end
+    problems[on.secret] = nil
+    var failure: err = try do
+        browser_finish(on, attempt, values)
+    end
+    cancel(on)
+    if failure != nil do
+        problems[on.secret] = { why: failure.message }
+    end
+    ret problems[on.secret] == nil
+end
+
+# take every answer the browser sent so far
+# ---
+# on: the store
+# id: the id of a browser.answer entry
+# ret: { is_mine, is_open }: whether it was for this store, and whether somebody is signed in now
+fun answer_take(on: account.store, id: int) any do
+    var attempt: any = attempts[on.secret]
+    if attempt == nil or attempt.id != id do
+        ret { is_mine: false, is_open: false }
+    end
+    var is_open: bool = false
+    for attempts[on.secret] != nil do
+        var values: any = browser.take(id)
+        if values == nil do
+            brk
+        end
+        is_open = take(on, values)
+    end
+    ret { is_mine: true, is_open: is_open }
+end
+
+# ask whether the person entered the code, when it is time to
+# ---
+# on:  the store
+# ret: whether somebody is signed in now
+fun code_ask(on: account.store) bool do
+    var attempt: any = attempts[on.secret]
+    if attempt == nil or attempt.device == nil or time.now() < attempt.next do
+        ret false
+    end
+    var by: way = attempt.way
+    var fields: rec = { grant_type: "urn:ietf:params:oauth:grant-type:device_code", client_id: attempt.client, device_code: attempt.device }
+    field_add(fields, by.sends)
+    var got: any = { ok: false, code: "authorization_pending" }
+    try do
+        got = token_request(by.token, fields)
+    end
+    if got.code == "slow_down" do
+        attempt.pause = attempt.pause + 5
+    end
+    if (got.code == "authorization_pending" or got.code == "slow_down") and time.now() < attempt.until do
+        attempt.next = time.now() + attempt.pause
+        ret false
+    end
+
+    cancel(on)
+    if not got.ok do
+        if got.code == "authorization_pending" or got.code == "expired_token" do
+            problems[on.secret] = { why: "nobody entered the code in time" }
+            ret false
+        end
+        attempt_refuse(on, attempt, got.code)
+        ret false
+    end
+    var failure: err = try do
+        attempt_keep(on, attempt, got.answer)
+    end
+    if failure != nil do
+        problems[on.secret] = { why: failure.message }
+    end
+    ret failure == nil
+end
+
+# keep a key as an account, and use it
+# ---
+# on:  the store
+# key: the key
+# ret: whether it can be one
+fun key_take(on: account.store, key: str) bool do
+    var said: str = text.trim(key)
+    if said == "" or text.find(said, " ") != 0 or text.find(said, "\n") != 0 do
+        problems[on.secret] = { why: "that does not look like a key" }
+        ret false
+    end
+    problems[on.secret] = nil
+    var name: str = "the key"
+    if said.len > 12 do
+        name = "the key that ends in {said[(said.len - 3)..]}"
+    end
+    account.add(on, { id: "key-" + crypto.sha256(said)[1..8], name: name, by: "key", key: said })
+    ret true
+end
+
+# use the key an environment variable holds, now and whenever it changes
+# ---
+# on:       the store
+# variable: its name
+fun variable_take(on: account.store, variable: str) do
+    problems[on.secret] = nil
+    account.add(on, { id: "variable-" + variable, name: "the key in " + variable, by: "key", variable: variable })
+end
+
+# read an address the person pasted, as the last page of a browser on another computer has
+# ---
+# said: the address
+# ret:  its values
+fun address_read(said: str) any do
+    var at: int = text.find(said, "?")
+    ret http.form_read(text.split(text.trim(said)[(at + 1)..], "#")[1])
+end
+
+# sign an account out
+# ---
+# on:  the store
+# by:  the way it signed in
+# id:  its id
+# ret: "", or what the person has to know
+fun close(on: account.store, by: way, id: str) str do
+    ret account.change(on, fun(kept: any) any do
+        var one: any = kept.accounts[id]
+        if one == nil do
+            ret ""
+        end
+
+        var is_revoked: bool = by.revoke == "" or not account.is_open(one)
+        if not is_revoked do
+            try do
+                is_revoked = token_request(by.revoke, { token: one.refresh, token_type_hint: "refresh_token", client_id: one.client or by.client }).ok
+            end
+        end
+        account.token_clear(one)
+        if by.leave != nil do
+            by.leave(one)
+        end
+        if not by.is_kept do
+            kept.accounts[id] = nil
+        end
+        if is_revoked do
+            ret ""
+        end
+        ret "you are signed out here, but {on.title} did not confirm it. to be sure, take slab's access back in your account there"
+    end) as str
+end

@@ -1,111 +1,114 @@
-# which model is asked, out of those every service has
+# which model is asked, out of those every provider has
 #
-# a service is an extension that answers for the models of one api. it provides service.NAME,
-# which takes { model, system, messages, tools } and returns { text, calls, usage, model, kept },
-# and service.NAME.list, which takes { fresh } and returns { names, why }: its models, or why it has
-# none, as when nobody signed in. it fails when it should have some and cannot tell, and then no
-# other service is asked in its place, since that one may cost something. it can say { note } about
-# service.NAME, a few words to show beside each of its models.
+# a provider answers for the models of one api. it has the role provider.NAME, which takes { model,
+# system, messages, tools } and returns { text, calls, usage, model, kept }, and
+# provider.NAME.models, which takes { fresh } and returns { models, why }: its models, each with a
+# name, or why it has none, as when nobody signed in. it fails when it should have some and cannot
+# tell, and then no other provider is asked in its place, since that one may cost something. it can
+# say { title, about, note } about provider.NAME, note being a few words to show beside each of its
+# models. slab.provider has whatever most of them do.
 #
-# kept is whatever a service wants to have back with this message of the assistant later on. it
+# kept is whatever a provider wants to have back with this message of the assistant later on. it
 # gets it only for the same model, since no other could make sense of it.
 
 use slab.journal
 use slab.role
 use slab.session
+use slab.setting
 use std.text
 
-# list the services
+# what a person can do when no provider is ready
+var NOTHING: str = "/provider opens the page to sign in somewhere, or to give a key"
+
+# list the providers
 # ---
-# ret: each { name, note }
-fun service_list() []any do
-    var services: []any = []
-    for provided in role.list("service.") do
-        var name: str = (provided.name as str)[9..]
+# ret: each { name, title, note }
+fun provider_list() []any do
+    var providers: []any = []
+    for provided in role.list("provider.") do
+        var name: str = (provided.name as str)[10..]
         if text.find(name, ".") == 0 do
             var about: any = provided.about or {}
-            services.push({ name: name, note: about.note or "" })
+            providers.push({ name: name, title: about.title or name, note: about.note or "" })
         end
     end
-    ret services
+    ret providers
 end
 
-# list the models of a service
+# list the models of a provider
 # ---
-# name:  the service
+# name:  the provider
 # fresh: ask its api again, and take no list it still knows
-# ret:   { names, why, has_failed }, why being the reason there are none, and has_failed whether
+# ret:   { models, why, has_failed }, why being the reason there are none, and has_failed whether
 #        there should be some
-fun service_models(name: str, fresh: bool) any do
+fun provider_models(name: str, fresh: bool) any do
     var found: any = nil
     var failure: err = try do
-        found = role.call("service.{name}.list", { fresh: fresh })
+        found = role.call("provider.{name}.models", { fresh: fresh })
     end
     if failure == nil do
-        ret { names: found.names, why: found.why or "it has none", has_failed: false }
+        ret { models: found.models, why: found.why or "it has none", has_failed: false }
     end
     if failure.message == "stopped" do
         fail failure
     end
-    ret { names: [], why: failure.message, has_failed: true }
+    ret { models: [], why: failure.message, has_failed: true }
 end
 
-# list the models of every service
+# list the models of every provider
 # ---
 # fresh: ask every api again
-# ret:   { models, why }, each model { service, name, note }, and why the reason each service that
-#        has none gives
+# ret:   { models, why }, each model { provider, name, note }, and why what kept a provider from
+#        telling, or what to do when none is ready
 fun model_list(fresh: bool) any do
     var models: []any = []
     var reasons: []str = []
-    for service in service_list() do
-        var found: any = service_models(service.name, fresh)
-        for name in found.names as []any do
-            models.push({ service: service.name, name: name, note: service.note })
+    for provider in provider_list() do
+        var found: any = provider_models(provider.name, fresh)
+        for model in found.models as []any do
+            models.push({ provider: provider.name, name: model.name, note: provider.note })
         end
-        if (found.names as []any).len == 0 do
-            reasons.push("{service.name}: {found.why}")
+        if found.has_failed do
+            reasons.push("{provider.title}: {found.why}")
         end
     end
     if reasons.len == 0 and models.len == 0 do
-        reasons.push("no extension brings any")
+        reasons.push(NOTHING)
     end
     ret { models: models, why: text.join(reasons, ". ") }
 end
 
 # find the first model there is
 # ---
-# ret: { service, name, note }
+# ret: { provider, name, note }
 fun model_first() any do
-    var reasons: []str = []
-    for service in service_list() do
-        var found: any = service_models(service.name, false)
-        if (found.names as []any).len > 0 do
-            ret { service: service.name, name: found.names[1], note: service.note }
+    for provider in provider_list() do
+        var found: any = provider_models(provider.name, false)
+        if (found.models as []any).len > 0 do
+            ret { provider: provider.name, name: found.models[1].name, note: provider.note }
         end
-        reasons.push("{service.name}: {found.why}")
         if found.has_failed do
-            brk
+            fail "there is no model to ask. {provider.title}: {found.why}"
         end
     end
-    fail "there is no model to ask. {text.join(reasons, ". ")}"
+    fail "there is no model to ask. {NOTHING}"
 end
 
 # find the model to ask
 # ---
-# ret: { service, name, note }
+# ret: { provider, name, note }
 fun model_find() any do
     var wanted: str = session.setting("model")
     if wanted == "" do
         ret model_first()
     end
 
-    # a model can have a / in its name too, so what is before it has to be a service
+    # a model can have a / in its name too, so what is before it has to be a provider
     var at: int = text.find(wanted, "/")
     if at > 0 do
-        for service in service_list() do
-            if service.name == wanted[1..(at - 1)] do
-                ret { service: service.name, name: wanted[(at + 1)..], note: service.note }
+        for provider in provider_list() do
+            if provider.name == wanted[1..(at - 1)] do
+                ret { provider: provider.name, name: wanted[(at + 1)..], note: provider.note }
             end
         end
     end
@@ -116,14 +119,14 @@ fun model_find() any do
             ret model
         end
     end
-    fail "no service has a model {wanted}. {found.why}"
+    fail "no provider has a model {wanted}. {found.why}"
 end
 
-# give a service back what it wanted kept, and nobody else
+# give a provider back what it wanted kept, and nobody else
 # ---
 # messages: the messages as context builds them
 # model:    the model that is asked
-# ret:      the messages for its service
+# ret:      the messages for its provider
 fun message_open(messages: []any, model: any) []any do
     var opened: []any = []
     for message in messages do
@@ -133,7 +136,7 @@ fun message_open(messages: []any, model: any) []any do
             cnt
         end
         var shown: any = { role: message.role, text: message.text, calls: message.calls }
-        if kept.service == model.service and kept.model == model.name do
+        if kept.provider == model.provider and kept.model == model.name do
             shown.kept = kept.what
         end
         opened.push(shown)
@@ -147,14 +150,14 @@ end
 # ret:   { text, calls, usage, model, kept }
 fun model_answer(shown: any) any do
     var model: any = model_find()
-    var answer: any = role.call("service." + model.service, {
+    var answer: any = role.call("provider." + model.provider, {
         model: model.name,
         system: shown.system,
         messages: message_open(shown.messages as []any, model),
         tools: shown.tools
     })
     if answer.kept != nil do
-        answer.kept = { service: model.service, model: model.name, what: answer.kept }
+        answer.kept = { provider: model.provider, model: model.name, what: answer.kept }
     end
     ret answer
 end
@@ -162,7 +165,7 @@ end
 # the model.about role
 # ---
 # _:   not used
-# ret: { name, note, service } of the model that is asked now
+# ret: { name, note, provider } of the model that is asked now
 fun about_answer(_: any) any do
     ret model_find()
 end
@@ -187,7 +190,7 @@ fun model_offer(_: any) any do
     var found: any = model_list(true)
     var told: any = { setting: "models.model", choices: [] }
     for model in found.models as []any do
-        (told.choices as []any).push("{model.service}/{model.name}")
+        (told.choices as []any).push("{model.provider}/{model.name}")
     end
     if (told.choices as []any).len == 0 do
         told.why = found.why
@@ -196,7 +199,41 @@ fun model_offer(_: any) any do
     ret nil
 end
 
+# tell which models a provider has, for whoever shows them
+# ---
+# name: the provider
+fun model_tell(name: str) do
+    var found: any = provider_models(name, false)
+    journal.tell("models", { provider: name, models: found.models, why: found.why, has_failed: found.has_failed })
+end
+
+# the model.look role: tell the models of every provider, each when it is known
+# ---
+# _:   not used
+# ret: nil
+fun model_look(_: any) any do
+    for provider in provider_list() do
+        model_tell(provider.name)
+    end
+    ret nil
+end
+
+# the model.choose role
+# ---
+# wanted: { provider, name } of the model to ask from now on
+# ret:    nil
+fun model_choose(wanted: any) any do
+    setting.change("models", "model", "{wanted.provider}/{wanted.name}")
+    ret nil
+end
+
+journal.on("provider.change", fun(entry: any) do
+    model_tell(entry.data.name)
+end)
+
 role.provide("model", model_answer)
+role.provide("model.look", model_look)
+role.provide("model.choose", model_choose)
 role.provide("model.about", about_answer)
 role.provide("model.list", list_answer)
 role.provide("choice.models.model", model_offer)

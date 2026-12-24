@@ -130,14 +130,14 @@ val ATOMIC_MANIFEST: [_]u8;
 #[testing]
 #[embed("../../example/atomic/main.mevl")]
 val ATOMIC_MAIN: [_]u8;
-# the services of the tests, their manifest
+# the providers of the tests, their manifest
 #[testing]
-#[embed("../../test/ext/service/extension.toml")]
-val SERVICE_MANIFEST: [_]u8;
-# the services of the tests, their program
+#[embed("../../test/ext/provider/extension.toml")]
+val PROVIDER_MANIFEST: [_]u8;
+# the providers of the tests, their program
 #[testing]
-#[embed("../../test/ext/service/main.mevl")]
-val SERVICE_MAIN: [_]u8;
+#[embed("../../test/ext/provider/main.mevl")]
+val PROVIDER_MAIN: [_]u8;
 
 # a session under test
 # ---
@@ -924,15 +924,15 @@ test setting__changes_for_the_run_with_its_grants {
     s.why.len = 0;
     if (core_change_setting(?s.core, "approve", "speed", "1", ?s.why) || !scenario_said(?s, "approve.speed")) { ret 5; }
 
-    # the net grant of openai follows its url, both ways
+    # the net grant of openai follows the addresses in its table, both ways
     val openai: *Instance = s.core.running.data[s.core.running.len - 1];
-    if (!core_change_setting(?s.core, "openai", "url", "\"http://localhost:9/v1\"", ?s.why)) { ret 6; }
-    if (!grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:9"))                  { ret 7; }
-    if (grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:11434"))               { ret 8; }
-    if (!scenario_has_entry(?s, "setting", "\"origin\":\"run\""))                            { ret 9; }
-    if (!core_change_setting(?s.core, "openai", "url", nil, ?s.why))                         { ret 10; }
-    if (!grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:11434"))              { ret 11; }
-    if (!scenario_has_entry(?s, "setting", "\"origin\":\"default\""))                        { ret 12; }
+    if (!core_change_setting(?s.core, "openai", "apis", "{\"a\":{\"url\":\"http://localhost:9/v1\"}}", ?s.why)) { ret 6; }
+    if (!grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:9"))                                     { ret 7; }
+    if (grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:8"))                                      { ret 8; }
+    if (!scenario_has_entry(?s, "setting", "\"origin\":\"run\""))                                               { ret 9; }
+    if (!core_change_setting(?s.core, "openai", "apis", nil, ?s.why))                                           { ret 10; }
+    if (grant_list_allows(?openai.about.grants, GRANT_NET, "localhost:9"))                                      { ret 11; }
+    if (!scenario_has_entry(?s, "setting", "\"origin\":\"default\""))                                           { ret 12; }
 }
 
 test setting__is_kept_in_the_file_of_the_person {
@@ -1117,44 +1117,44 @@ test extension__that_cannot_run_keeps_tools_from_running {
     if (!scenario_has_entry(?s, "message", "which is guard")) { ret 5; }
 }
 
-# open a session with the services of the tests, and what chooses between them
+# open a session with the providers of the tests, and what chooses between them
 # ---
 # scenario: receives the session, released with scenario_close
 # ret:      whether it runs
 #[testing]
-fun scenario_open_services(scenario: *Scenario) bool {
+fun scenario_open_providers(scenario: *Scenario) bool {
     if (!scenario_open(scenario)) { ret false; }
     scenario.core.shared = path_resolve(scenario.root, "shared");
-    if (!scenario_add_builtin(scenario, "loop", "tries", "0"))                                                                             { ret false; }
-    if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                              { ret false; }
-    if (!scenario_add_builtin(scenario, "models", nil, nil))                                                                               { ret false; }
-    if (!scenario_add(scenario, ?SERVICE_MANIFEST[0], $length_of(SERVICE_MANIFEST), ?SERVICE_MAIN[0], $length_of(SERVICE_MAIN), nil, nil)) { ret false; }
+    if (!scenario_add_builtin(scenario, "loop", "tries", "0"))                                                                                 { ret false; }
+    if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                                  { ret false; }
+    if (!scenario_add_builtin(scenario, "models", nil, nil))                                                                                   { ret false; }
+    if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), nil, nil)) { ret false; }
     ret core_start(?scenario.core);
 }
 
 test models__asks_the_one_that_was_chosen {
     var s: Scenario;
-    if (!scenario_open_services(?s)) { ret 1; }
+    if (!scenario_open_providers(?s)) { ret 1; }
     fin { scenario_close(?s); }
 
     # the first one there is, and one with a / in its name
     if (!scenario_call(?s, "model.about", "null") || !scenario_said(?s, "\"name\":\"b/large\"")) { ret 2; }
     if (!core_change_setting(?s.core, "models", "model", "\"b/large\"", ?s.why))                 { ret 3; }
-    if (!scenario_call(?s, "model.about", "null") || !scenario_said(?s, "\"service\":\"two\""))  { ret 4; }
-    if (!core_change_setting(?s.core, "service", "names", "[\"a\"]", ?s.why))                    { ret 5; }
+    if (!scenario_call(?s, "model.about", "null") || !scenario_said(?s, "\"provider\":\"two\"")) { ret 4; }
+    if (!core_change_setting(?s.core, "provider-test", "names", "[\"a\"]", ?s.why))              { ret 5; }
     if (!core_change_setting(?s.core, "models", "model", nil, ?s.why))                           { ret 6; }
     if (!scenario_call(?s, "model.about", "null") || !scenario_said(?s, "\"note\":\"a note\""))  { ret 7; }
 
     # one that has trouble is not passed over, since the next one may cost something
-    if (!core_change_setting(?s.core, "service", "trouble", "\"the line is dead\"", ?s.why))           { ret 8; }
-    if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "one: the line is dead"))       { ret 9; }
-    if (!core_change_setting(?s.core, "models", "model", "\"none\"", ?s.why))                          { ret 10; }
-    if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "no service has a model none")) { ret 11; }
+    if (!core_change_setting(?s.core, "provider-test", "trouble", "\"the line is dead\"", ?s.why))      { ret 8; }
+    if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "one: the line is dead"))        { ret 9; }
+    if (!core_change_setting(?s.core, "models", "model", "\"none\"", ?s.why))                           { ret 10; }
+    if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "no provider has a model none")) { ret 11; }
 }
 
 test models__gives_back_only_what_a_model_kept_itself {
     var s: Scenario;
-    if (!scenario_open_services(?s)) { ret 1; }
+    if (!scenario_open_providers(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!core_change_setting(?s.core, "models", "model", "\"one/x\"", ?s.why))                                { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_said(?s, "x got back []"))                { ret 3; }
@@ -1167,7 +1167,7 @@ test models__gives_back_only_what_a_model_kept_itself {
 
 test secret__is_only_read_by_its_name {
     var s: Scenario;
-    if (!scenario_open_services(?s)) { ret 1; }
+    if (!scenario_open_providers(?s)) { ret 1; }
     fin { scenario_close(?s); }
     val path: str   = path_resolve(s.core.shared, "secret/a.json");
     var data: Bytes = vector_make[u8]();
@@ -1183,14 +1183,14 @@ test secret__is_only_read_by_its_name {
 
 test browser__takes_the_answer_of_its_address {
     var s: Scenario;
-    if (!scenario_open_services(?s)) { ret 1; }
+    if (!scenario_open_providers(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!scenario_call(?s, "browser", "null") || !scenario_said(?s, "404 200 a+b &c s true true")) { ret 2; }
 }
 
-# keeps what is told of the side view and its pages, so a test can find it
+# keeps what is told of the side view, pages and providers, so a test can find it
 #[testing]
-val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"side\", \"page\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
+val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"side\", \"page\", \"provider\", \"models\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
 # its manifest
 #[testing]
 val WATCHER_MANIFEST: [_]u8 = "name = \"watcher\"\nversion = \"1\"\nabout = \"\"\n";
@@ -1202,6 +1202,53 @@ val CLOCK_MAIN: [_]u8;
 #[testing]
 #[embed("../../example/clock/extension.toml")]
 val CLOCK_MANIFEST: [_]u8;
+
+# the provider that doc/extensions.md leads to
+#[testing]
+#[embed("../../example/provider/main.mevl")]
+val PARROT_MAIN: [_]u8;
+# its manifest
+#[testing]
+#[embed("../../example/provider/extension.toml")]
+val PARROT_MANIFEST: [_]u8;
+
+test provider__is_as_small_as_the_example {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "loop", "tries", "0") || !scenario_add_builtin(?s, "context", nil, nil))                           { ret 10; }
+    if (!scenario_add_builtin(?s, "models", nil, nil) || !scenario_add_builtin(?s, "provider", nil, nil))                            { ret 2; }
+    if (!scenario_add(?s, ?PARROT_MANIFEST[0], $length_of(PARROT_MANIFEST), ?PARROT_MAIN[0], $length_of(PARROT_MAIN), nil, nil))     { ret 3; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
+
+    # it is on the page without a page of its own, and is chosen there
+    if (!scenario_call(?s, "page.provider", "{}") || !scenario_gets_entry(?s, "seen", "\"provider\":\"parrot\"")) { ret 6; }
+    if (!scenario_gets_entry(?s, "seen", "\"choices\":[\"grey\",\"green\"]"))                                     { ret 7; }
+    if (!core_change_setting(?s.core, "models", "model", "\"parrot/green\"", ?s.why))                             { ret 8; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"pretty\"}") || !scenario_said(?s, "pretty"))                      { ret 9; }
+}
+
+test provider__keeps_a_key_as_a_secret {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    s.core.shared = path_resolve(s.root, "shared");
+    if (!scenario_add_builtin(?s, "openai", "apis", "{\"My box\":{\"url\":\"http://127.0.0.1:1/v1\"}}"))                             { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                        { ret 4; }
+
+    # the name is made one a role can have, and one without a key says so without asking anybody
+    if (!scenario_call(?s, "provider.my-box.page", "{}") || !scenario_gets_entry(?s, "seen", "paste a key"))                         { ret 5; }
+    if (!scenario_call(?s, "provider.groq.models", "{}") || !scenario_said(?s, "Groq needs a key"))                                  { ret 6; }
+    if (!scenario_call(?s, "provider.my-box.page", "{\"id\":\"key/1\",\"value\":\" hush-hush-hush-1234 \"}"))                        { ret 7; }
+    if (!scenario_gets_entry(?s, "seen", "the key that ends in 1234") || scenario_file_is(?s, "shared/secret/api-my-box.json", nil)) { ret 8; }
+    if (scenario_has_entry(?s, "", "hush"))                                                                                          { ret 9; }
+
+    # nothing of it is left once the person signs out
+    if (!scenario_call(?s, "provider.my-box.page", "{\"id\":\"close/key-DrLL58Lw\"}"))                           { ret 10; }
+    if (!scenario_file_is(?s, "shared/secret/api-my-box.json", "{\"active\":\"key-DrLL58Lw\",\"accounts\":{}}")) { ret 11; }
+}
 
 test side__shows_what_the_carried_extensions_know {
     var s: Scenario;
