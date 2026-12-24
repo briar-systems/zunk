@@ -1,0 +1,59 @@
+# locks on files, for what several processes and the threads in them share
+#
+# a lock is on a file of its own, which stays when it is let go: were it removed, one who has it
+# open and one who makes it anew could both have the lock. the host lets go of a lock when its
+# process is gone, however it ended.
+
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use io_error: std.io.error;
+use std.system.os;
+use std.types.size.usize;
+use std.types.string.str;
+
+# a lock that is held
+# ---
+# file: the locked file
+pub rec Lock {
+    file: usize;
+}
+
+# how trying to take a lock can end
+# ---
+# failed: the file cannot be made, or this host cannot lock it
+# busy:   somebody else has it
+# taken:  the lock, released with lock_release
+pub tag LockTry: u8 {
+    failed;
+    busy;
+    taken: *Lock;
+}
+
+# try to take a lock, without waiting for it
+# ---
+# path: the file to lock, in a folder that is there
+# ret:  how that went
+pub fun lock_take(path: str) LockTry {
+    var file: usize = 0;
+    if (os.open(os.working_dir(), path, os.O_CREAT | os.O_WRONLY, 0o600, ?file) < 0) { ret LockTry.failed{}; }
+
+    val got: i64 = os.lock_fd(file, os.LOCK_EX | os.LOCK_NB);
+    if (got < 0) {
+        os.close(file);
+        if (os.error_kind(got) == io_error.WOULD_BLOCK) { ret LockTry.busy{}; }
+        ret LockTry.failed{};
+    }
+    val lock: *Lock = object_make[Lock]();
+    lock.file = file;
+    ret LockTry.taken{lock};
+}
+
+# let go of a lock
+# ---
+# thing: the Lock, or nil
+pub fun lock_release(thing: ptr) {
+    if (thing == nil) { ret; }
+    val lock: *Lock = thing;
+    os.close(lock.file);
+    object_drop[Lock](lock);
+}
