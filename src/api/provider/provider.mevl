@@ -43,6 +43,8 @@ var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, u
 # act:      called with { id, value } when one of these is chosen, and returns whether the models
 #           may be others now
 # final:    codes of errors that stay however often one tries again, next to the ones most apis have
+# window:   asks how many tokens a model that just answered can take, by its name, where the list of
+#           models does not say, or returns nil
 # billing:  who pays for an answer: use when it is paid by what is used, plan when it is a part of
 #           what the person has, free, or "" when that is not known
 # limits:   asks for the limits the account is held to, as limit_tell wants them. the ones every
@@ -66,6 +68,7 @@ def provider as {
     items:    fun(any) []any
     act:      fun(any) bool
     final:    []str
+    window:   fun(str) num
     billing:  str
     limits:   fun() []any
     usage:    str
@@ -104,6 +107,9 @@ var closed: rec = {}
 # the limits each provider is held to, by their names, and when they were asked for last
 var limits: rec = {}
 var limits_at: rec = {}
+
+# how many tokens each model can take, by its provider and name, as window said
+var windows: rec = {}
 
 # the providers that gave no list of models when an answer wanted to know more of its model
 var unlisted: rec = {}
@@ -380,6 +386,29 @@ fun limit_ask(of: provider, fresh: bool) do
     end
 end
 
+# ask how many tokens a model can take, once for each
+# ---
+# of:   the provider
+# name: the model
+# ret:  how many, or nil when nobody knows
+fun window_find(of: provider, name: str) num do
+    var key: str = "{of.name}/{name}"
+    if windows[key] == nil do
+        var found: num = nil
+        var failure: err = try do
+            found = of.window(name)
+        end
+        if failure != nil and failure.message == "stopped" do
+            fail failure
+        end
+        windows[key] = found or 0
+    end
+    if windows[key] == 0 do
+        ret nil
+    end
+    ret windows[key]
+end
+
 # add what the list of models says to what an answer took: how much the model can take, and what it
 # cost. neither is there when nobody knows
 # ---
@@ -388,7 +417,13 @@ end
 # answer: the answer, whose usage receives it
 fun usage_add(of: provider, name: str, answer: any) do
     var usage: any = answer.usage
-    if usage == nil or usage.window != nil and usage.cost != nil or unlisted[of.name] do
+    if usage == nil do
+        ret
+    end
+    if usage.window == nil and of.window != nil do
+        usage.window = window_find(of, name)
+    end
+    if usage.window != nil and usage.cost != nil or unlisted[of.name] do
         ret
     end
     var one: any = nil

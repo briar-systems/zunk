@@ -118,6 +118,53 @@ end
 # an answer or not at all
 var LIMITS: rec = { openrouter: openrouter_limits, deepseek: deepseek_limits }
 
+# ask Ollama how much room it gave a model, which is often less than the model could take
+# ---
+# of:   the provider
+# api:  the api
+# name: the model
+# ret:  how many tokens, or nil when it is not loaded
+fun ollama_window(of: provider.provider, api: any, name: str) num do
+    for one in account_ask(of, server_find(api) + "/api/ps").models as []any do
+        if one.name == name or one.model == name do
+            ret one.context_length
+        end
+    end
+    ret nil
+end
+
+# ask LM Studio how much room it gave a model
+# ---
+# of:   the provider
+# api:  the api
+# name: the model
+# ret:  how many tokens, or nil when it is not loaded
+fun lmstudio_window(of: provider.provider, api: any, name: str) num do
+    for one in account_ask(of, server_find(api) + "/api/v1/models").models as []any do
+        for loaded in (one.loaded_instances or []) as []any do
+            if one.key == name or loaded.id == name do
+                ret loaded.config.context_length
+            end
+        end
+    end
+    ret nil
+end
+
+# how the room of a model is asked for, by the name of the api
+var WINDOWS: rec = { ollama: ollama_window, lmstudio: lmstudio_window }
+
+# find the server of an api, for what it has beside the usual paths
+# ---
+# api: the api
+# ret: its address without the version at the end
+fun server_find(api: any) str do
+    var url: str = url_find(api)
+    if text.ends(url, "/v1") do
+        ret url[1..(url.len - 3)]
+    end
+    ret url
+end
+
 # find where an api is, which can change while slab runs
 # ---
 # api: the api
@@ -171,6 +218,11 @@ fun api_add(api: any) do
     end
     or not api.is_own do
         of.billing = "use"
+    end
+    if WINDOWS[api.name] != nil do
+        of.window = fun(name: str) num do
+            ret WINDOWS[api.name](of, api, name)
+        end
     end
     if LIMITS[api.name] != nil and not api.is_own do
         of.limits = fun() []any do

@@ -5,7 +5,7 @@
 ### Added
 
 - The core: a journal, grants, roles and extensions in their own vms.
-- Seventeen carried extensions: loop, context, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
+- Nineteen carried extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
@@ -25,6 +25,8 @@
 - Agents. The model gives tasks to agents of its own, several at once, each with its own conversation and only its answer coming back. They are held to the same approvals, undo takes back what they changed, and a page shows what they do, writes to them and stops them. Their kinds are settings, with instructions, a model and tools for each. `slab.agent` is the same for any extension.
 - One page for every provider of models, with `/provider`: which are ready, signing in, keys, several accounts, and choosing a model. ChatGPT, Ollama, LM Studio, OpenRouter, OpenAI, Gemini, Groq, Mistral and DeepSeek are on it, and any other api in the OpenAI style can be added there.
 - `slab.provider`, `slab.login` and `slab.account`, so that an extension brings another provider with little more than how to ask it. Signing in works with a browser, with a code or with a key.
+- Room for long conversations. The model sums up the earlier part before there is no room left, also in the middle of a turn, or with `/compact`, and what a person wrote is kept word by word. `/summary` shows it, to be changed or taken back, and undo works across it. How it is done can be replaced with the role `compact`, and `step.*` roles see to what the model is about to be told.
+- How much a model can take is asked of Ollama and LM Studio, which often give it less room than it could have, and the conversation is held to it.
 - What was used: tokens, how many of them came from a cache, and cost, for a turn, a conversation with its agents, and every session and project by the hour, day, week and month. The rate at which it goes, the limits of an account and a budget of your own are in the side view and on a page, `/usage`. It works for every provider, prices can be set where one does not tell them, and what is not known is said to be unknown.
 - `slab.store`, for what an extension remembers over sessions and projects, and the headers of an answer in `slab.http`.
 - `example/check`, which checks that a provider keeps to the contract.

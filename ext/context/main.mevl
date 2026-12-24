@@ -1,8 +1,14 @@
 # what the model is shown
 #
-# context returns { system, messages, tools }, built from the journal on every call, so it
-# always matches what happened. a message is { role, text, calls, call, name }, and the tools
-# are the roles that start with tool.
+# context returns { system, messages, tools, size, limit, tokens, window, is_cut }, built from the
+# journal on every call, so it always matches what happened. a message is { id, role, text, calls,
+# call, name }, id being that of its entry, and the tools are the roles that start with tool. size is
+# about how many characters all of it has, limit how many the person allows, tokens about what that
+# is for the model, window how many it can take, and is_cut whether earlier turns had to be left out.
+# of limit and window at least one is there, and the one that is not is not known.
+#
+# a compact entry has a text in the place of everything up to some entry. whoever appends one
+# decides how it came to be, and here it is only told.
 
 use page
 use side
@@ -18,19 +24,46 @@ use std.time
 # a turn of the conversation
 # ---
 # id:       the id of its turn.start entry
-# messages: what was said in it
-# size:     about how many characters that is
+# messages: what was said in it, each with the id of its entry
 def turn as {
     id:       int
     messages: []any
-    size:     int
 }
+
+# what the model is told in the place of a part of the conversation
+# ---
+# id:   the id of its compact entry
+# to:   the id of the last entry it stands for
+# text: what is told
+def summary as {
+    id:   int
+    to:   int
+    text: str
+}
+
+# about how many characters a token has, for what no api has counted yet
+var TOKEN_SIZE: num = 4
+
+# how many characters are sent at most when nobody knows how much the model can take
+var LIMIT_UNKNOWN: num = 400000
+
+# how many characters the tokens of this conversation have. it starts low, so that one with short
+# tokens still fits, and is then what an answer counted for what was sent
+var token_size: num = 3
+var sent_size: num = 0
 
 # the id of the last entry read. the journal only grows, so each call reads what is new
 var last_read: int = 0
 
-# every turn that was not undone
+# every turn that was not undone, and the summaries of them, of which the last one counts
 var turns: []turn = []
+var summaries: []summary = []
+
+# how many tokens each model can take, by its name, as its answers said
+var windows: rec = {}
+
+# the last answer whose tokens are known, { id, tokens }, or nil when none is among what is told
+var counted: any = nil
 
 # how much of the model's window a message takes
 # ---
@@ -43,7 +76,51 @@ fun message_size(message: any) int do
     ret "{message.text}{message.calls}".len
 end
 
-# forget a turn that was undone, and those after it
+# find the summary that is told
+# ---
+# ret: the summary, or nil when there is none
+fun summary_find() summary do
+    if summaries.len == 0 do
+        ret nil
+    end
+    ret summaries[summaries.len]
+end
+
+# take in a compact entry
+# ---
+# id:   the entry's id
+# data: { to, text, was }, was being the entry it takes the place of, if any. without a text that
+#       one is only taken back
+fun summary_take(id: int, data: any) do
+    var kept: []summary = []
+    for one in summaries do
+        if one.id != data.was do
+            kept.push(one)
+        end
+    end
+    if (data.text or "") != "" do
+        kept.push(summary{ id: id, to: data.to as int, text: data.text })
+    end
+    summaries = kept
+    counted = nil
+end
+
+# about how many characters of a turn are told
+# ---
+# t:  the turn
+# to: the last entry a summary stands for, 0 for none
+# ret: how many, 0 when nothing of it is
+fun turn_size(t: turn, to: int) int do
+    var size: int = 0
+    for message in t.messages do
+        if message.id > to do
+            size = size + message_size(message)
+        end
+    end
+    ret size
+end
+
+# forget a turn that was undone, and those after it, with every summary that knows of them
 # ---
 # id: the turn's id
 fun turn_remove(id: int) do
@@ -54,6 +131,34 @@ fun turn_remove(id: int) do
         end
     end
     turns = kept
+    var known: []summary = []
+    for one in summaries do
+        if one.to < id do
+            known.push(one)
+        end
+    end
+    summaries = known
+    counted = nil
+end
+
+# take in a message
+# ---
+# message: the message, with its id
+fun message_take(message: any) do
+    turns[turns.len].messages.push(message)
+    var usage: any = message.usage
+    if usage == nil do
+        ret
+    end
+    if usage.window != nil and message.model != nil do
+        windows[message.model] = usage.window
+    end
+    if usage.input != nil do
+        counted = { id: message.id, tokens: usage.input + (usage.output or 0) }
+        if sent_size > 0 and usage.input > 0 do
+            token_size = math.clamp(sent_size / usage.input, 2, 6)
+        end
+    end
 end
 
 # read the journal's new entries into turns
@@ -65,9 +170,11 @@ fun turn_read_new() do
             turns.push(turn{ id: last_read })
         end
         or entry.kind == "message" and turns.len > 0 do
-            var last: turn = turns[turns.len]
-            last.messages.push(entry.data)
-            last.size = last.size + message_size(entry.data)
+            entry.data.id = last_read
+            message_take(entry.data)
+        end
+        or entry.kind == "compact" do
+            summary_take(last_read, entry.data)
         end
         or entry.kind == "undo" do
             turn_remove(entry.data.turn as int)
@@ -99,16 +206,21 @@ fun message_fill(message: any) any do
     var said: str = text.replace(session.setting("from_heading"), "\{id}", message.from.id)
     said = text.replace(said, "\{folder}", message.from.folder)
     said = text.replace(said, "\{name}", message.from.name)
-    ret { role: message.role, text: said + "\n\n" + message.text }
+    ret { id: message.id, role: message.role, text: said + "\n\n" + message.text }
 end
 
 # add a turn's messages, with a result for every call
 # ---
 # t:        the turn
+# to:       the last entry a summary stands for, 0 for none. what is not after it is left out
 # messages: receives them
-fun turn_append(t: turn, messages: []any) do
+fun turn_append(t: turn, to: int, messages: []any) do
     var open: []any = []
     for message in t.messages do
+        if message.id <= to do
+            cnt
+        end
+
         # results follow their calls, so any other message ends the open ones
         if message.role != "tool" do
             message_close_calls(open, messages)
@@ -284,19 +396,39 @@ end
 # no turn is ever cut in half
 # ---
 # limit: about how many characters there is room for
-# ret:   the index of the first turn to show, 0 when there are no turns
-fun turn_first_shown(limit: num) int do
-    var room: num = limit
-    var first: int = turns.len
+# to:    the last entry a summary stands for, 0 for none
+# ret:   { first, size, is_cut }: the index of the first turn to show, 1 or more, about how many
+#        characters there are from there on, and whether some had to be left out
+fun turn_first_shown(limit: num, to: int) any do
+    var shown: any = { first: math.max(turns.len, 1) as int, size: 0, is_cut: false }
     for back in 0..(turns.len - 1) do
         var at: int = turns.len - back
-        room = room - turns[at].size
-        if room < 0 and back > 0 do
+        var size: int = turn_size(turns[at], to)
+        if shown.size + size > limit and back > 0 and size > 0 do
+            shown.is_cut = true
             brk
         end
-        first = at
+        shown.size = shown.size + size
+        shown.first = at
     end
-    ret first
+    ret shown
+end
+
+# work out about how many tokens the model is told
+# ---
+# size: about how many characters that is
+# ret:  what the last answer counted, with what came after it, or a guess from the size
+fun token_count(size: num) int do
+    if counted == nil do
+        ret (size // TOKEN_SIZE) as int
+    end
+    var more: int = 0
+    for message in turns[turns.len].messages do
+        if message.id > counted.id do
+            more = more + message_size(message)
+        end
+    end
+    ret (counted.tokens + more // TOKEN_SIZE) as int
 end
 
 # fill in the system prompt
@@ -337,35 +469,68 @@ end
 
 # work out all there is to know about what the model is told
 # ---
-# ret: { model, rule, notes, tools, system, limit, first }: the model as model_find gives it, and
-#      the index of the first turn that is shown
+# ret: { model, rule, notes, tools, system, limit, window, told, first, size, is_cut }: the model as
+#      model_find gives it, told the summary or nil, first the index of the first turn that is shown,
+#      and the rest as context returns it
 fun context_find() any do
     turn_read_new()
     var model: any = model_find()
     var rule: any = rule_find(model.name)
     var notes: []any = note_list()
     var tools: []any = tool_list(rule)
-    var limit: num = rule.limit or session.setting("limit")
-    var first: int = turn_first_shown(limit)
-
     var system: str = system_build(rule, model.name, notes, tools)
-    if first > 1 and session.setting("cut_notice") != "" do
+
+    # what the person says comes first, then what the model can take
+    var window: num = windows[model.name]
+    var limit: num = rule.limit or session.setting("limit")
+    if limit == 0 and window == nil do
+        limit = LIMIT_UNKNOWN
+    end
+    var most: num = limit
+    if most == 0 do
+        most = window * token_size
+    end
+
+    var told: summary = summary_find()
+    var to: int = 0
+    var size: num = system.len
+    if told != nil do
+        to = told.to
+        size = size + told.text.len
+    end
+    for tool in tools do
+        if tool.is_on do
+            size = size + "{tool.about}{tool.input}".len
+        end
+    end
+    var shown: any = turn_first_shown(most - size, to)
+    if shown.is_cut and session.setting("cut_notice") != "" do
         system = system + "\n\n" + session.setting("cut_notice")
     end
-    ret { model: model, rule: rule, notes: notes, tools: tools, system: system, limit: limit, first: first }
+    if limit == 0 do
+        limit = nil
+    end
+    ret {
+        model: model, rule: rule, notes: notes, tools: tools, system: system, limit: limit, window: window,
+        told: told, first: shown.first, size: size + shown.size, is_cut: shown.is_cut
+    }
 end
 
 # the context role
 # ---
 # _:   not used
-# ret: { system, messages, tools }
+# ret: { system, messages, tools, size, limit, tokens, window, is_cut }
 fun context_build(_: any) any do
     var found: any = context_find()
+    sent_size = found.size
     var messages: []any = []
+    var to: int = 0
+    if found.told != nil do
+        to = found.told.to
+        messages.push({ role: "user", text: session.setting("summary_heading") + "\n\n" + found.told.text })
+    end
     for at in (found.first as int)..turns.len do
-        if at > 0 do
-            turn_append(turns[at], messages)
-        end
+        turn_append(turns[at], to, messages)
     end
 
     var tools: []any = []
@@ -374,7 +539,10 @@ fun context_build(_: any) any do
             tools.push({ name: tool.name, about: tool.about, input: tool.input })
         end
     end
-    ret { system: found.system, messages: messages, tools: tools }
+    ret {
+        system: found.system, messages: messages, tools: tools,
+        size: found.size, limit: found.limit, tokens: token_count(found.size), window: found.window, is_cut: found.is_cut
+    }
 end
 
 # tell which models the setting models can name

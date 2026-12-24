@@ -162,8 +162,11 @@ fun turn_send(message: str) do
     turn_started = time.now()
 end
 
-# tell the turn to stop
+# tell the turn to stop, or whoever sums up the conversation without one
 fun turn_stop() do
+    if not turn_is_running and transcript.is_compacting do
+        role.stop("compact")
+    end
     if turn_is_running do
         turn_is_stopping = true
         role.stop("loop")
@@ -486,7 +489,7 @@ fun key_take_global(event: any) bool do
     or key.key_does(event, "side") do
         side_toggle()
     end
-    or key.key_does(event, "stop") and turn_is_running do
+    or key.key_does(event, "stop") and (turn_is_running or transcript.is_compacting) do
         turn_stop()
     end
     or key.key_does(event, "background") and turn_is_running and work.is_held do
@@ -1026,6 +1029,9 @@ fun session_take(entry: any) do
         model_problem = entry.data.why or ""
         ret
     end
+    if entry.kind == "compact" do
+        model_tokens = nil
+    end
     if entry.kind != "message" or entry.data.role != "assistant" do
         ret
     end
@@ -1134,7 +1140,7 @@ end
 # event: the event
 fun screen_on_event(event: any) do
     # a tick only moves clocks
-    if event.kind == "tick" and not turn_is_running and not side.is_counting do
+    if event.kind == "tick" and not turn_is_running and not transcript.is_compacting and not side.is_counting do
         ret
     end
     screen_update(event_take, event)
@@ -1169,6 +1175,9 @@ fun turn_describe() str do
     if tool != "" do
         ret "running " + tool
     end
+    if transcript.is_compacting do
+        ret "summing up"
+    end
     if transcript.streaming != nil do
         ret "writing"
     end
@@ -1194,6 +1203,9 @@ fun state_describe() []any do
     end
     if turn_is_running do
         ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - turn_started)}")]
+    end
+    if transcript.is_compacting do
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - transcript.compact_started)}")]
     end
 
     # a small window has no room for the name in the message box
@@ -1251,7 +1263,7 @@ fun place_describe() str do
     if command_offer().len > 0 do
         ret "command"
     end
-    if turn_is_running do
+    if turn_is_running or transcript.is_compacting do
         ret "turn"
     end
     ret "draft"
@@ -1268,7 +1280,7 @@ fun able_find() any do
     if pages.is_open do
         ret pages.page.able_find()
     end
-    var able: any = { send: "send next", background: work.is_held, stop: turn_is_running }
+    var able: any = { send: "send next", background: work.is_held, stop: turn_is_running or transcript.is_compacting }
     if not turn_is_running do
         able.send = "send"
     end
