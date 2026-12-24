@@ -6,7 +6,7 @@ use std.text
 
 # the tool the model has to call, and what it says
 var TOOL: any = {
-    name: "word_get", about: "get the secret word",
+    name: "word_get", about: "Get the secret word",
     input: { type: "object", properties: { place: { type: "string", description: "always \"box\"" } }, required: ["place"] }
 }
 var WORD: str = "marmalade"
@@ -22,11 +22,11 @@ var failures: int = 0
 # why:     what is there in its place
 fun result_add(is_fine: bool, name: str, why: str = "") do
     if is_fine do
-        lines.push("ok      {name}")
+        lines.push("pass     {name}")
         ret
     end
     failures = failures + 1
-    lines.push("wrong   {name}. {why}")
+    lines.push("FAIL     {name}: {why}")
 end
 
 # note something a provider does not have to tell
@@ -35,10 +35,10 @@ end
 # name:  what it is
 fun fact_add(value: any, name: str) do
     if value == nil do
-        lines.push("unknown {name}")
+        lines.push("missing  {name}")
         ret
     end
-    lines.push("told    {name}: {value}")
+    lines.push("info     {name}: {value}")
 end
 
 # ask the model. what breaks the contract fails there already
@@ -46,7 +46,7 @@ end
 # messages: the messages
 # ret:      the answer
 fun model_ask(messages: []any) any do
-    ret role.call("model", { system: "Do exactly what you are told.", messages: messages, tools: [TOOL] })
+    ret role.call("model", { system: "Follow the instructions exactly.", messages: messages, tools: [TOOL] })
 end
 
 # check the models of the provider
@@ -60,34 +60,34 @@ fun models_check(model: any) do
             one = each
         end
     end
-    result_add(one != nil, "it lists the model it is asked for", "there is no {model.name} among {(found.models as []any).len}")
+    result_add(one != nil, "lists the selected model", "{model.name} is not among the {(found.models as []any).len} models")
     if one != nil do
-        fact_add(one.window, "how much the model can take")
-        fact_add((one.price or {}).input, "the dollars for a million tokens it is told")
+        fact_add(one.window, "context window")
+        fact_add((one.price or {}).input, "price per million input tokens")
     end
 end
 
 # check that a tool is called, and that its result is understood
 fun answer_check() do
-    var messages: []any = [{ role: "user", text: "Call word_get with the place \"box\", and then answer with nothing but the word it gives you." }]
+    var messages: []any = [{ role: "user", text: "Call word_get with the place \"box\", then reply with only the word it returns." }]
     var first: any = model_ask(messages)
     var calls: []any = first.calls as []any
-    result_add(calls.len > 0, "it passes on a call of a tool", "the model said: {first.text}")
+    result_add(calls.len > 0, "returns tool calls", "the model responded: {first.text}")
     if calls.len > 0 do
         var input: any = calls[1].input or {}
-        result_add(calls[1].name == TOOL.name, "the call has the name of the tool", "it is {calls[1].name}")
-        result_add(input.place == "box", "the call has its input", "place is {input.place}")
+        result_add(calls[1].name == TOOL.name, "returns the tool name", "got {calls[1].name}")
+        result_add(input.place == "box", "returns the tool input", "place is {input.place}")
         messages.push({ role: "assistant", text: first.text, calls: calls, kept: first.kept })
         for call in calls do
             messages.push({ role: "tool", call: call.id, name: call.name, text: WORD, ok: true })
         end
         var second: any = model_ask(messages)
-        result_add(word_is_in(second.text, WORD), "it gives the model the result of a tool", "the model said: {second.text}")
+        result_add(word_is_in(second.text, WORD), "passes tool results to the model", "the model responded: {second.text}")
         first = second
     end
     var usage: any = first.usage or {}
     for part in ["input", "output", "cached", "thought", "window", "cost"] do
-        fact_add(usage[part], "{part} in the usage")
+        fact_add(usage[part], "usage.{part}")
     end
 end
 
@@ -114,7 +114,7 @@ fun check_run(_: any) any do
         answer_check()
     end
     if failure != nil do
-        result_add(false, "it answers", failure.message)
+        result_add(false, "responds", failure.message)
     end
     var said: str = text.join(lines, "\n")
     if failures > 0 do

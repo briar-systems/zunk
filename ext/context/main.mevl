@@ -190,7 +190,7 @@ end
 fun message_close_calls(calls: []any, messages: []any) do
     for call in calls do
         if call != nil do
-            messages.push({ role: "tool", call: call.id, name: call.name, ok: false, text: "stopped before it was done" })
+            messages.push({ role: "tool", call: call.id, name: call.name, ok: false, text: "interrupted" })
         end
     end
 end
@@ -203,7 +203,7 @@ fun message_fill(message: any) any do
     if message.from == nil do
         ret message
     end
-    var said: str = text.replace(session.setting("from_heading"), "\{id}", message.from.id)
+    var said: str = text.replace(session.setting("message_heading"), "\{id}", message.from.id)
     said = text.replace(said, "\{folder}", message.from.folder)
     said = text.replace(said, "\{name}", message.from.name)
     ret { id: message.id, role: message.role, text: said + "\n\n" + message.text }
@@ -313,7 +313,7 @@ fun model_find() any do
             ret found
         end
     end
-    ret { name: "", why: "the extension that answers for the model does not tell its name" }
+    ret { name: "", why: "the active model provider does not report a model name" }
 end
 
 # find what is different for a model
@@ -322,9 +322,9 @@ end
 # ret:  { pattern, system, add, limit, without }, the pattern being "" when nothing is
 fun rule_find(name: str) any do
     var found: any = { pattern: "" }
-    for pattern, rule in session.setting("models") do
+    for pattern, rule in session.setting("model_overrides") do
         if pattern_fits(pattern, name) and (pattern as str).len > (found.pattern as str).len do
-            found = { pattern: pattern, system: rule.system, add: rule.add, limit: rule.limit, without: rule.without }
+            found = { pattern: pattern, system_prompt: rule.system_prompt, append_system_prompt: rule.append_system_prompt, max_chars: rule.max_chars, disabled_tools: rule.disabled_tools }
         end
     end
     ret found
@@ -350,16 +350,16 @@ end
 # ret: what note_read says of each, with is_used, whether the model is told what it says
 fun note_list() []any do
     var notes: []any = []
-    for path in session.setting("own_notes") as []any do
+    for path in session.setting("user_instruction_files") as []any do
         var note: any = note_read(path)
         note.is_used = note.text != nil
         notes.push(note)
     end
 
     var is_found: bool = false
-    for path in session.setting("notes") as []any do
+    for path in session.setting("instruction_files") as []any do
         var note: any = note_read(path)
-        note.is_used = note.text != nil and (not is_found or session.setting("all_notes"))
+        note.is_used = note.text != nil and (not is_found or session.setting("all_instruction_files"))
         is_found = is_found or note.text != nil
         notes.push(note)
     end
@@ -379,10 +379,10 @@ fun tool_list(rule: any) []any do
         var name: str = (provided.name as str)[6..]
         var change: any = changes[name] or {}
         var is_on: bool = change.on != false
-        for other in (rule.without or []) as []any do
+        for other in (rule.disabled_tools or []) as []any do
             is_on = is_on and other != name
         end
-        var only: []any = session.setting("only")
+        var only: []any = session.setting("enabled_tools")
         is_on = is_on and (only.len == 0 or list.find(only, name) != 0)
         tools.push({
             name: name, by: provided.by, given: provided.about.about,
@@ -439,8 +439,8 @@ end
 # tools: the tools
 # ret:   the prompt
 fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
-    var said: str = rule.system or session.setting("system")
-    for more in [rule.add or "", session.setting("add")] do
+    var said: str = rule.system_prompt or session.setting("system_prompt")
+    for more in [rule.append_system_prompt or "", session.setting("append_system_prompt")] do
         if more != "" do
             said = said + "\n\n" + more
         end
@@ -449,7 +449,7 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
     var told: []str = []
     for note in notes do
         if note.is_used do
-            told.push(text.replace(session.setting("note_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
+            told.push(text.replace(session.setting("instruction_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
         end
     end
     var names: []str = []
@@ -464,7 +464,7 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
     said = text.replace(said, "\{model}", name)
     said = text.replace(said, "\{tools}", text.join(names, ", "))
     said = text.replace(said, "\{date}", date_show(time.now()))
-    ret text.trim(text.replace(said, "\{notes}", text.join(told, "\n\n")))
+    ret text.trim(text.replace(said, "\{instructions}", text.join(told, "\n\n")))
 end
 
 # work out all there is to know about what the model is told
@@ -482,7 +482,7 @@ fun context_find() any do
 
     # what the person says comes first, then what the model can take
     var window: num = windows[model.name]
-    var limit: num = rule.limit or session.setting("limit")
+    var limit: num = rule.max_chars or session.setting("max_chars")
     if limit == 0 and window == nil do
         limit = LIMIT_UNKNOWN
     end
@@ -504,8 +504,8 @@ fun context_find() any do
         end
     end
     var shown: any = turn_first_shown(most - size, to)
-    if shown.is_cut and session.setting("cut_notice") != "" do
-        system = system + "\n\n" + session.setting("cut_notice")
+    if shown.is_cut and session.setting("truncation_notice") != "" do
+        system = system + "\n\n" + session.setting("truncation_notice")
     end
     if limit == 0 do
         limit = nil
@@ -545,12 +545,12 @@ fun context_build(_: any) any do
     }
 end
 
-# tell which models the setting models can name
+# tell which models the setting model_overrides can name
 # ---
 # _:   not used
 # ret: nil
 fun model_offer(_: any) any do
-    var told: any = { setting: "context.models", choices: [] }
+    var told: any = { setting: "context.model_overrides", choices: [] }
     var failure: err = try do
         told.choices = role.call("model.list")
     end
@@ -587,13 +587,13 @@ end
 
 role.provide("context", context_build)
 role.provide("context.model", model_tell)
-role.provide("choice.context.models", model_offer)
+role.provide("choice.context.model_overrides", model_offer)
 role.provide("choice.context.tools", tool_offer)
 role.provide("page.context", fun(_: any) any do
     page.page_open(context_find)
     ret nil
-end, { title: "context" })
-role.provide("side.context", side.side_ask, { title: "model", page: "context" })
+end, { title: "Context", about: "Show and edit what is sent to the model" })
+role.provide("side.context", side.side_ask, { title: "Model", page: "context" })
 journal.on("setting", fun(_: any) do
     page.page_tell()
 end)

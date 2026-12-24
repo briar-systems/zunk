@@ -46,6 +46,7 @@ use std.types.bool.true;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
 
 # print why a command failed
 # ---
@@ -56,7 +57,7 @@ fun ext_fail(why: *Bytes) i64 {
     ret 2;
 }
 
-# read the config, with an entry for every carried extension
+# read the config, with an entry for every built-in extension
 # ---
 # options:   the parsed command line
 # workspace: the workspace
@@ -101,17 +102,18 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
         i = i + 1;
         if (grant.scopes.len == 0) { cnt; }
 
-        bytes_append_str(out, "    may ");
+        bytes_append_str(out, "    ");
         bytes_append_str(out, grant.kind.about);
         var k: usize = 0;
         for (k < grant.scopes.len) {
             val scope: str = grant.scopes.data[k];
             bytes_append_byte(out, ' ');
             if (scope[0] == '!') {
-                bytes_append_str(out, "but not ");
+                bytes_append_str(out, "except ");
                 bytes_append_str(out, ?scope[1]);
             }
-            or { bytes_append_str(out, scope); }
+            or (str_equals(scope, "*")) { bytes_append_str(out, grant.kind.all); }
+            or                          { bytes_append_str(out, scope); }
             k = k + 1;
         }
 
@@ -143,7 +145,7 @@ pub fun ext_list_main(options: *CliOptions) i64 {
 
         if (extension.off) {
             bytes_append_str(?out, extension.name);
-            bytes_append_str(?out, "  left out\n");
+            bytes_append_str(?out, "  disabled\n");
             cnt;
         }
 
@@ -157,7 +159,7 @@ pub fun ext_list_main(options: *CliOptions) i64 {
 
         if (why.len > 0) {
             bytes_append_str(?out, extension.name);
-            bytes_append_str(?out, "  cannot run: ");
+            bytes_append_str(?out, "  failed to load: ");
             bytes_append(?out, why.data, why.len);
             bytes_append_byte(?out, '\n');
         }
@@ -209,8 +211,8 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
             print.printlnf("{}\n\n{}", file, bytes_str(?shown));
             vector_drop[u8](?shown);
 
-            if (!ext_ask_approval("use this file?")) { ret 1; }
-            if (!approval_add(bytes_str(?h), file))  { ret ext_fail_approval(); }
+            if (!ext_ask_approval("Approve this file?")) { ret 1; }
+            if (!approval_add(bytes_str(?h), file))      { ret ext_fail_approval(); }
         }
     }
 
@@ -242,11 +244,11 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
         if (!ext_describe(?files, extension, workspace.root, ?out, ?why)) { ret ext_fail(?why); }
         print.print(bytes_str(?out));
 
-        if (!ext_ask_approval("let it run?"))             { cnt; }
+        if (!ext_ask_approval("Approve this extension?")) { cnt; }
         if (!approval_add(bytes_str(?h), extension.name)) { ret ext_fail_approval(); }
     }
 
-    if (asked == 0) { print.println("there is nothing to approve"); }
+    if (asked == 0) { print.println("nothing to approve"); }
     ret 0;
 }
 
@@ -254,17 +256,17 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
 # ---
 # ret: the exit status
 fun ext_fail_approval() i64 {
-    print.eprintln("slab: the approval could not be kept");
+    print.eprintln("slab: could not save the approval");
     ret 1;
 }
 
-# slab eject: copy a carried extension into a folder, to be changed there
+# slab eject: copy a built-in extension into a folder, to be changed there
 # ---
 # options: the parsed command line
 # ret:     the exit status
 pub fun ext_eject_main(options: *CliOptions) i64 {
     if (options.count == 0 || !builtin_exists(options.rest[0])) {
-        print.eprintln("slab eject needs the name of an extension slab carries. slab list has them");
+        print.eprintln("usage: slab eject NAME [FOLDER]. see slab list for built-in extensions");
         ret 2;
     }
 
@@ -281,6 +283,6 @@ pub fun ext_eject_main(options: *CliOptions) i64 {
         ret 1;
     }
 
-    print.printlnf("{} is in {}. to run yours, put this in slab.toml and approve it with: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);
+    print.printlnf("Copied {} to {}. To use it, add this to slab.toml and run: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);
     ret 0;
 }

@@ -16,8 +16,8 @@ use talk.markdown
 
 # how many lines of a tool's input or output are shown until everything is, and how many of a
 # running program's
-var lines_shown: int = session.setting("lines")
-var lines_live: int = session.setting("live")
+var lines_shown: int = session.setting("output_lines")
+var lines_live: int = session.setting("live_output_lines")
 
 # how much of a running program's output is kept
 var LIVE_BYTES: int = 4000
@@ -69,7 +69,7 @@ var turn_now: int = 0
 # the block the model is writing into, or nil
 var streaming: block = nil
 
-# whether the conversation is being summed up, which is not a part of it
+# whether the conversation is being compacted, which is not a part of it
 var is_compacting: bool = false
 var compact_started: num = 0
 
@@ -97,8 +97,8 @@ end
 
 # have every block laid out again, with the settings as they are now
 fun block_refresh() do
-    lines_shown = session.setting("lines")
-    lines_live = session.setting("live")
+    lines_shown = session.setting("output_lines")
+    lines_live = session.setting("live_output_lines")
     for b in blocks do
         b.rows = nil
     end
@@ -272,13 +272,13 @@ end
 fun compact_take(summary: any) do
     is_compacting = false
     if summary.text == "" do
-        block_add("note", "the summary was taken back, so the model is told what came before it again")
+        block_add("note", "Compaction undone")
     end
     or summary.was != nil do
-        block_add("note", "the summary was changed")
+        block_add("note", "Summary edited")
     end
     or do
-        block_add("note", "summed up to here. /summary shows what the model is told instead, and takes it back")
+        block_add("note", "Conversation compacted. View or undo with /summary")
     end
 end
 
@@ -289,7 +289,7 @@ fun turn_take_end(turn: any) do
     streaming = nil
     call_close_all()
     if turn.ended == "stopped" do
-        block_add("warn", "stopped")
+        block_add("warn", "Stopped")
     end
     or turn.ended == "failed" do
         block_add("bad", turn.why)
@@ -339,16 +339,19 @@ fun entry_take(entry: any) do
         block_add("note", data.text)
     end
     or entry.kind == "refused" do
-        block_add("warn", "refused: {entry.by} may not {data.grant} {data.subject}")
+        block_add("warn", "Permission denied: {entry.by} may not {data.grant} {data.subject}")
+    end
+    or entry.kind == "warning" do
+        block_add("warn", "Warning: " + data.text)
     end
     or entry.kind == "fault" do
         fault_take(data)
     end
     or entry.kind == "check" and data.ok do
-        block_add("note", "check passed: {data.command}")
+        block_add("note", "Check passed: {data.command}")
     end
     or entry.kind == "check" do
-        block_add("bad", "check failed: {data.command}", plain.output_clean(data.output or ""))
+        block_add("bad", "Check failed: {data.command}", plain.output_clean(data.output or ""))
     end
 end
 
@@ -358,7 +361,7 @@ end
 # fault: the fault entry's payload
 fun fault_take(fault: any) do
     if fault.extension == "loop" do
-        block_add("bad", "the loop failed: {fault.why}")
+        block_add("bad", "The agent loop failed: {fault.why}")
         ret
     end
     var lines: []str = text.split(fault.why, "\n")
@@ -467,7 +470,7 @@ fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut:
     end
     for i, line in lines do
         if hidden > 0 and i == before + 1 do
-            rows.push([look.quiet("... {hidden} more lines, {key.key_show(key.keys.expand)} shows all", look.color.muted)])
+            rows.push([look.quiet("... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)])
         end
         if hidden > 0 and i > before and i <= before + hidden do
             cnt
@@ -651,7 +654,7 @@ fun prose_lay(rows: []any, said: str, columns: int) do
         inner.push(lines[i])
     end
     if hidden > 0 do
-        inner.push([look.quiet(look.margin + "... {hidden} more lines, {key.key_show(key.keys.expand)} shows all", look.color.muted)])
+        inner.push([look.quiet(look.margin + "... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)])
     end
     look.well_lay(rows, inner, columns, look.color.panel)
 end

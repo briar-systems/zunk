@@ -37,7 +37,7 @@ var works: []work = []
 # whether the page was opened, so it is told again when something changes
 var is_shown: bool = false
 
-# whether the side view wants to know too
+# whether the sidebar wants to know too
 var is_beside: bool = false
 
 # find a command
@@ -62,7 +62,7 @@ fun output_cut(output: str, most: int) str do
     if output.len <= most do
         ret output
     end
-    ret "[{output.len - most} characters before this]\n" + output[(output.len - most + 1)..]
+    ret "[{output.len - most} characters truncated]\n" + output[(output.len - most + 1)..]
 end
 
 # read what a command wrote
@@ -72,11 +72,11 @@ end
 # ret:  the end of it, or a word on why there is none
 fun output_read(one: work, most: int) str do
     if one.job == 0 do
-        ret "what it wrote is gone, since it ran before slab was started"
+        ret "(output not available, it ran in an earlier slab process)"
     end
     var output: str = process.look(one.job).output
     if output == "" do
-        ret "it wrote nothing"
+        ret "(no output)"
     end
     ret output_cut(output, most)
 end
@@ -121,7 +121,7 @@ fun end_describe(one: work, result: any) str do
         ret "stopped"
     end
     if result.ended == "flooded" do
-        ret "ended for writing more than 64 MB"
+        ret "stopped, output exceeded 64 MB"
     end
     if result.ended == "" do
         ret "not started"
@@ -138,11 +138,11 @@ fun work_end(one: work, output: str, is_ok: bool) do
     one.is_bad = not is_ok
     var by: str = ""
     if one.stopped == "person" do
-        by = ", which the user did"
+        by = " by the user"
     end
     if one.stopped != "model" do
         journal.append("say", {
-            text: "job {one.id} in the background has ended: {state_describe(one)}{by}\n$ {one.title}\n{output}",
+            text: "background job {one.id} finished: {state_describe(one)}{by}\n$ {one.title}\n{output}",
             by: "jobs", work: one.id, quiet: one.stopped != "" or one.job == 0
         })
     end
@@ -163,7 +163,7 @@ fun job_take_end(entry: any) do
             one.ended = end_describe(one, result)
             var output: str = ""
             if one.stopped != "model" do
-                output = output_read(one, session.setting("limit"))
+                output = output_read(one, session.setting("output_limit"))
             end
             work_end(one, output, result.ended == "stopped" or result.code == 0)
         end
@@ -189,7 +189,7 @@ fun work_describe_all() str do
         lines.push("{one.id}  {state_describe(one)}  {text.split(one.title, "\n")[1]}")
     end
     if lines.len == 0 do
-        ret "nothing was run in the background"
+        ret "no background jobs"
     end
     ret text.join(lines, "\n")
 end
@@ -204,16 +204,16 @@ fun job_read(input: any) any do
     end
     var one: work = work_find(input.id)
     if one == nil do
-        fail "there is no job {input.id}. there are:\n{work_describe_all()}"
+        fail "unknown job {input.id}. existing jobs:\n{work_describe_all()}"
     end
     if input.stop == true and one.ended == "" do
         # its end is taken in after this
         one.stopped = "model"
         process.stop(one.job)
         process.wait(one.job)
-        ret "stopped. at last it wrote:\n" + output_read(one, session.setting("limit"))
+        ret "stopped. final output:\n" + output_read(one, session.setting("output_limit"))
     end
-    ret "{state_describe(one)}\n{output_read(one, session.setting("limit"))}"
+    ret "{state_describe(one)}\n{output_read(one, session.setting("output_limit"))}"
 end
 
 # list what the page shows of a command
@@ -222,22 +222,22 @@ end
 # ret: its item
 fun work_item(one: work) any do
     var items: []any = [
-        { kind: "fact", id: "state.{one.id}", label: "state", value: state_describe(one) },
-        { kind: "view", id: "title.{one.id}", label: "command", value: one.title }
+        { kind: "fact", id: "state.{one.id}", label: "State", value: state_describe(one) },
+        { kind: "view", id: "title.{one.id}", label: "Command", value: one.title }
     ]
     if one.job != 0 do
-        items.push({ kind: "view", id: "output.{one.id}", label: "output", sum: "read", value: output_read(one, session.setting("shown")), is_loaded: false })
+        items.push({ kind: "view", id: "output.{one.id}", label: "Output", sum: "View", value: output_read(one, session.setting("display_limit")), is_loaded: false })
     end
     if one.ended == "" do
-        items.push({ kind: "action", id: "stop.{one.id}", label: "stop", about: "end it, with everything it started" })
+        items.push({ kind: "action", id: "stop.{one.id}", label: "Stop", about: "Stops it and all processes it started" })
     end
     ret { kind: "menu", id: "work.{one.id}", label: text.split(one.title, "\n")[1], value: state_describe(one), items: items }
 end
 
-# how many that have ended the side view still shows
+# how many that have ended the sidebar still shows
 var SIDE_ENDED: int = 3
 
-# tell what is in the side view, if it was ever asked for: what runs, and what ended last
+# tell what is in the sidebar, if it was ever asked for: what runs, and what ended last
 fun side_tell() do
     if not is_beside do
         ret
@@ -291,10 +291,10 @@ fun page_tell() do
             end
         end
         if listed.len > 0 and is_running do
-            items.push({ kind: "title", label: "running", about: "they end when slab does" })
+            items.push({ kind: "title", label: "Running", about: "Stopped when slab exits" })
         end
         or listed.len > 0 do
-            items.push({ kind: "title", label: "ended", about: "" })
+            items.push({ kind: "title", label: "Finished", about: "" })
         end
         for item in listed do
             items.push(item)
@@ -302,8 +302,8 @@ fun page_tell() do
     end
     if items.len == 0 do
         items = [
-            { kind: "title", label: "jobs", about: "commands that run in the background" },
-            { kind: "fact", id: "none", label: "", value: "nothing was run in the background" }
+            { kind: "title", label: "Jobs", about: "Background commands" },
+            { kind: "fact", id: "none", label: "", value: "No background jobs" }
         ]
     end
     journal.tell("page", { name: "jobs", items: items })
@@ -327,17 +327,17 @@ fun page_take(sent: any) any do
 end
 
 role.provide("tool.job", job_read, {
-    about: "Look at the commands that run in the background. Without an id it lists them. With one it gives how the command does and the newest of its output, and with stop it ends it. You are told when one ends, so do not ask again and again.",
+    about: "List, inspect or stop background jobs. Without an id, lists all jobs. With an id, returns its status and recent output. With stop, stops it. You are notified when a job finishes, so do not poll.",
     input: {
         type: "object",
         properties: {
-            id: { type: "integer", description: "the job's number" },
-            stop: { type: "boolean", description: "end it" }
+            id: { type: "integer", description: "Job ID" },
+            stop: { type: "boolean", description: "Stop the job" }
         }
     }
 })
-role.provide("side.jobs", side_ask, { title: "jobs", page: "jobs" })
-role.provide("page.jobs", page_take, { title: "jobs", about: "the commands that run in the background" })
+role.provide("side.jobs", side_ask, { title: "Jobs", page: "jobs" })
+role.provide("page.jobs", page_take, { title: "Jobs", about: "Show background jobs" })
 journal.on("process.end", job_take_end)
 journal.on("work.start", work_take)
 
@@ -357,7 +357,7 @@ end
 # those of an earlier run of slab ended with it, and nobody could be told then
 for one in works do
     if one.ended == "" do
-        one.ended = "ended when slab closed"
+        one.ended = "stopped when slab closed"
         work_end(one, "", false)
     end
 end

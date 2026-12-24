@@ -91,7 +91,7 @@ end
 # ret: the reason, "" when it can be
 fun plan_problem(one: any) str do
     if not one.plan do
-        ret "slab may not use your ChatGPT plan yet. /provider opens the page to allow it"
+        ret "slab is not authorized to use your ChatGPT plan yet. authorize it with /provider"
     end
     ret ""
 end
@@ -124,10 +124,10 @@ end
 fun attempt_take(attempt: any, values: any) do
     var client: str = values.client_id or attempt.client
     if not attempt.is_first and client != attempt.client do
-        fail "the browser signed in with another account. to use that one, add it"
+        fail "you signed in with a different account. to use it, add it as another account"
     end
     if client == "" do
-        fail "OpenAI gave this sign-in no name. try it again"
+        fail "OpenAI returned an incomplete sign-in. try again"
     end
     attempt.client = client
     if attempt.is_first do
@@ -143,8 +143,8 @@ end
 fun attempt_refused(attempt: any, code: str) any do
     if code == "invalid_grant" and attempt.is_first do
         ret {
-            why: "OpenAI refused the sign-in and gave no reason (invalid_grant)",
-            advice: "most often that account or workspace has no plan slab may use. Free has none, and a workspace can forbid it. continue once more, and the page in your browser should say what is missing"
+            why: "OpenAI rejected the sign-in without a reason (invalid_grant)",
+            advice: "This usually means the account or workspace has no eligible plan. Free accounts are not eligible, and workspaces can disable it. Try again and check the message in your browser."
         }
     end
     if code == "invalid_client" and attempt.one == nil do
@@ -161,7 +161,7 @@ end
 fun attempt_read(attempt: any, answer: any) any do
     var got: rec = http.send(http.request{ url: AUTH + "/.well-known/jwks.json", seconds: 60 })
     if got.status != 200 do
-        fail "the keys of OpenAI cannot be read now ({got.status})"
+        fail "could not fetch the OpenAI signing keys ({got.status})"
     end
     var claims: any = crypto.token_read(answer.id_token or "", json.parse(got.body))
     var is_for: bool = claims.aud == attempt.client
@@ -169,10 +169,10 @@ fun attempt_read(attempt: any, answer: any) any do
         is_for = list.find(claims.aud, attempt.client) != 0
     end
     if claims.iss != AUTH or not is_for or claims.nonce != attempt.nonce or (claims.sub or "") == "" or (claims.exp or 0) < time.now() - 60 do
-        fail "what came back does not belong to this sign-in"
+        fail "the response does not match this sign-in"
     end
     if attempt.one != nil and attempt.one.subject != claims.sub do
-        fail "the browser signed in with another account. to use that one, add it"
+        fail "you signed in with a different account. to use it, add it as another account"
     end
     if client_begun() == attempt.client do
         client_begin("")
@@ -197,7 +197,7 @@ fun way_make() login.way do
     ret login.way{
         kind: "browser",
         label: "Continue with ChatGPT",
-        about: "opens your browser to sign in",
+        about: "Opens your browser to sign in",
         scope: SCOPE,
         path: "/auth/callback",
         authorize: AUTH + "/api/accounts/authorize",

@@ -77,13 +77,13 @@ fun file_api_path(call: *vm.Call, at: u32) str {
 fun file_api_allow_change(call: *vm.Call, p: str) bool {
     val host: *ExtensionHost = vm.host(call);
     if (!path_is_plain(p)) {
-        vm.fail(call, "this is not the name the file goes by, so it cannot be told what would change");
+        vm.fail(call, "this path resolves to a different file, use its real path");
         ret false;
     }
 
     # slab's own files are refused before any grant is looked at
     if (reach_is_secret(host.core, p)) {
-        vm.fail(call, "secrets are kept here, and no extension may change them as files");
+        vm.fail(call, "access denied, this is where slab stores secrets");
         ret false;
     }
     var i: usize = 0;
@@ -93,7 +93,7 @@ fun file_api_allow_change(call: *vm.Call, p: str) bool {
         text_drop(own);
         i = i + 1;
         if (hit) {
-            vm.fail(call, "this file is slab's own, and no extension may change it");
+            vm.fail(call, "access denied, this file is managed by slab");
             ret false;
         }
     }
@@ -128,7 +128,7 @@ fun file_api_read(call: *vm.Call) vm.Value {
     if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
-    if (sel got.err) { ret file_api_refuse(call, p, " cannot be read"); }
+    if (sel got.err) { ret file_api_refuse(call, p, " could not be read"); }
     val v: vm.Value = value_from_text(call.vm, got.ok.data, got.ok.len);
     vector_drop[u8](?got.ok);
     ret v;
@@ -196,7 +196,7 @@ fun file_api_write(call: *vm.Call) vm.Value {
     var after: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?after); }
     if (!file_api_store_blob(host, p, ?before) || !blob_store(host.core.journal.blobs, text.data, text.len, ?after)) {
-        ret file_api_refuse(call, p, " was not changed, since what it holds could not be kept first");
+        ret file_api_refuse(call, p, " was not changed, its backup could not be written");
     }
 
     # a write that changes nothing is no effect
@@ -227,8 +227,8 @@ fun file_api_remove(call: *vm.Call) vm.Value {
     fin { vector_drop[u8](?before); }
     var after: Bytes = vector_make[u8]();
 
-    if (!file_api_store_blob(host, p, ?before))           { ret file_api_refuse(call, p, " was not removed, since what it holds could not be kept first"); }
-    if (before.len == 0)                                  { ret file_api_refuse(call, p, " is not there"); }
+    if (!file_api_store_blob(host, p, ?before))           { ret file_api_refuse(call, p, " was not removed, its backup could not be written"); }
+    if (before.len == 0)                                  { ret file_api_refuse(call, p, " does not exist"); }
     if (!file_api_record_write(call, p, ?before, ?after)) { ret vm.NIL; }
 
     val gone: err[io_error.Error] = fs.remove_file(p);
@@ -246,7 +246,7 @@ fun file_api_list(call: *vm.Call) vm.Value {
     if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
     var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, p);
-    if (sel got.err) { ret file_api_refuse(call, p, " is not a folder that can be read"); }
+    if (sel got.err) { ret file_api_refuse(call, p, " is not a readable folder"); }
     fin { fs.listed_dnit(?got.ok); }
 
     val all: vm.Value = vm.array(call.vm);
@@ -273,7 +273,7 @@ fun file_api_list(call: *vm.Call) vm.Value {
 # slab.file.hash
 # ---
 # call: the native call
-# ret:  the hash of the file's contents, or nil when it cannot be read
+# ret:  the hash of the file's contents, or nil when it could not be read
 fun file_api_hash(call: *vm.Call) vm.Value {
     val p: str = file_api_path(call, 0);
     fin { text_drop(p); }

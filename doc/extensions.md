@@ -1,16 +1,16 @@
-# Writing an extension
+# Writing extensions
 
-An extension is a folder with a manifest, `extension.toml`, and a program, `main.mevl`. The language is [mevl](https://github.com/briar-systems/mevl/blob/main/doc/language.md).
+An extension is a folder with a manifest, `extension.toml`, and a program, `main.mevl`, written in [mevl](https://github.com/briar-systems/mevl/blob/main/doc/language.md).
 
-## A first one
+## Quick start
 
-A tool that tells the model the time:
+A tool that returns the current time:
 
 ```toml
 # clock/extension.toml
 name    = "clock"
 version = "0.1.0"
-about   = "a tool that tells the time"
+about   = "Tells the time"
 ```
 
 ```
@@ -23,7 +23,7 @@ fun time_read(input: any) any do
 end
 
 role.provide("tool.time", time_read, {
-    about: "Tell the time.",
+    about: "Get the current time.",
     input: { type: "object", properties: {} }
 })
 ```
@@ -34,25 +34,25 @@ role.provide("tool.time", time_read, {
 clock = "./clock"
 ```
 
-`slab approve` shows what it asks for and lets it run. While you work on an extension each change has to be approved again, since an approval is for the exact files.
+`slab approve` shows the requested permissions and enables the extension. Approval applies to the exact files, so every change during development has to be approved again.
 
-## The manifest
+## Manifest
 
 ```toml
 name    = "weather"
 version = "0.1.0"
-about   = "a tool that looks up the weather"
+about   = "Looks up the weather"
 
 [setting.url]
-about   = "where the forecast is from"
+about   = "Forecast API URL."
 default = "https://example.com/api"
 
 [setting.key]
-about   = "the name of the environment variable that holds the key"
+about   = "Environment variable with the API key."
 default = "WEATHER_KEY"
 
 [setting.unit]
-about   = "how a temperature is written"
+about   = "Temperature unit."
 default = "celsius"
 choices = ["celsius", "fahrenheit"]
 
@@ -61,191 +61,192 @@ net = ["$url"]
 env = ["$key"]
 ```
 
-Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings page shows. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
+### Settings
 
-A person can change a setting while slab runs. Call `session.setting` when you need the value, and not once at the start, and the change counts at once. When you have to act on it, listen for the `setting` entry.
+Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in slab.toml or with `slab -s weather.unit=fahrenheit`. An unknown setting in slab.toml is ignored with a warning, so renaming one does not break existing setups.
 
-Which values make sense is sometimes only known while slab runs, as with the models an api has. Provide the role `choice.weather.city` for the setting `city`, and answer by telling a `choice` entry with the values. A person can pick one of them or write another. For a list the values are what can be in it, and for a table what its names can be.
+Settings can change while slab is running. Read them with `session.setting` when you need them instead of once at startup. To react to a change, listen for the `setting` entry.
 
-### What a setting can be
+The more a setting declares about its values, the better its editor and validation. slab rejects values that do not match.
 
-The more a setting says about its values, the better the editor a person gets for it, and the less has to be checked by hand, since slab refuses every value that does not fit.
-
-| Says | For | Means |
+| Key | Applies to | Description |
 |---|---|---|
-| `kind` | any | what the values are, when the default does not tell |
-| `choices` | any | the only values there are |
-| `min`, `max`, `step`, `unit` | `number` | how far it goes, how it is stepped through, and what it counts |
-| `empty` | any with a text or a list | what it means when there is nothing in it, in a few words. it is shown instead of "none" |
-| `item` | `list`, `table` | what each item of a list is, or each value of a table whose names are not known ahead |
-| `fields` | `table` | what the value of each known name is |
-| `key` | `table` | what the other names are, as `"a model"` |
+| `kind` | any | Type of the value, if the default does not determine it |
+| `choices` | any | Allowed values |
+| `min`, `max`, `step`, `unit` | `number` | Range, increment and unit |
+| `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited" |
+| `item` | `list`, `table` | Definition of each list item, or of each table value with an arbitrary key |
+| `fields` | `table` | Definitions of known keys |
+| `key` | `table` | What arbitrary keys stand for, such as `"city"` |
 
-| Kind | A value is | A person gets |
+| Kind | Value | Editor |
 |---|---|---|
-| `switch` | true or false | on and off |
-| `choice` | one of `choices` | the choices beside each other, or a list to search |
-| `number` | a number | arrows to step through it, and a field |
-| `text` | a line of text | a field, with the values of its `choice` role to pick from |
-| `prose` | a text of any length | a box for many lines |
-| `path` | a file or folder | a field |
-| `color` | `#rrggbb`, or a name as `red` | a color picker |
-| `key` | a key, as `ctrl+o` | the key they press |
-| `list` | a list | its items, to add, change, move and remove, or all the values it can have, on or off |
-| `table` | a table | its names, each with an editor of its own |
-| `any` | whatever json can say | a box for json |
+| `switch` | true or false | Toggle |
+| `choice` | one of `choices` | Selection, or a searchable list |
+| `number` | number | Stepper and input field |
+| `text` | single line of text | Input field, with suggestions from its `choice` role |
+| `prose` | multi-line text | Text area |
+| `path` | file or folder | Input field |
+| `color` | `#rrggbb`, or a name such as `red` | Color picker |
+| `key` | keyboard shortcut, such as `ctrl+o` | Shortcut recorder |
+| `list` | list | List editor, or checkboxes if the values are known |
+| `table` | table | An editor for each key |
+| `any` | any JSON value | JSON editor |
 
-`item` and every one of the `fields` say the same things again, as deep as you like:
+`item` and `fields` accept the same keys and can be nested:
 
 ```toml
 [setting.cities]
-about   = "what to call each city, and in what color"
+about   = "Display options for each city."
 default = {}
-key     = "a city"
+key     = "city"
 
 [setting.cities.item.fields]
-name  = { kind = "text", about = "what to call it" }
-color = { kind = "color", default = "#ff00ff", about = "its color on the map" }
+name  = { kind = "text", about = "Display name." }
+color = { kind = "color", default = "#ff00ff", about = "Map color." }
 ```
 
-`session.setting("cities")` has the default of a field wherever the person left it out. A default of the whole table is replaced as soon as they change any of it, so put what each name starts with into its field.
+`session.setting("cities")` fills in the defaults of omitted fields. The default of the table itself is replaced as a whole once the user changes any part of it, so put defaults on the fields.
 
-Grants are everything the extension may do outside slab:
+If the possible values are only known at runtime, such as the models of an API, provide the role `choice.weather.city` for the setting `city` and respond with a `choice` entry. Users can pick one of the values or enter their own. For lists these are the possible items, and for tables the possible keys.
 
-| Grant | Scopes |
+### Permissions
+
+`[grant]` lists everything the extension may do outside slab:
+
+| Grant | Scope |
 |---|---|
-| `read`, `write` | paths, from the project folder. a folder includes what is in it |
-| `run` | names of programs, or `shell` for any command |
+| `read`, `write` | Paths relative to the project folder. A folder includes its contents |
+| `run` | Program names, or `shell` for any command |
 | `net` | `host:port` |
-| `env` | names of environment variables |
+| `env` | Environment variable names |
 | `terminal` | `the screen` |
-| `setting` | names of extensions whose settings it may see and change, and with them their grants |
-| `extension` | names of extensions it may see, switch, approve and remove, `*` being needed to add one |
-| `session` | folders of projects whose sessions it may see, write to and hear |
-| `secret` | names of secrets it may keep, read and change |
-| `browser` | `host:port` of pages it may open in the person's browser. any lets it take what a page sends back |
-| `agent` | names of extensions whose settings can be different for the agents it starts, `*` for any |
+| `setting` | Extensions whose settings it can read and change, which includes permissions derived from them |
+| `extension` | Extensions it can list, enable, approve and remove. Installing requires `*` |
+| `session` | Project folders whose sessions it can exchange messages with |
+| `secret` | Names of secrets it can store, read and change |
+| `browser` | `host:port` of pages it can open in the user's browser. Any scope also allows receiving callbacks |
+| `agent` | Extensions whose settings it can override for agents it starts, or `*` |
 
-`*` is anything, `$name` is the value of a setting, or each item when that is a list, `$name.field` is this field of each value of a table, a name can end in `*` for any end, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
+In scopes, `*` matches anything, and names can end with `*` as a wildcard. `$name` expands to the value of a setting, or to each item of a list. `$name.field` expands to that field of every value in a table. `~` is the home folder. A scope starting with `!` is excluded: `write = [".", "!.git"]`.
 
 ## Modules
 
-| Module | For |
+| Module | Description |
 |---|---|
-| `slab.role` | providing and calling roles |
-| `slab.journal` | reading, appending and listening to entries |
-| `slab.session` | its own settings, the project folder, sleeping, leaving, opening another one, and keeping something over a reopen |
-| `slab.peer` | the other sessions that are open on this machine, to list them and send them something |
-| `slab.agent` | agents: sessions that work for this one, to start, write to, read and stop them |
-| `slab.setting` | the settings of every extension, to show and change |
-| `slab.extension` | the extensions there are, to show, add and change |
-| `slab.file` | files, with every change journaled, finding them by name and searching in them |
-| `slab.process` | programs and shell commands, waited for or in the background |
-| `slab.http` | requests and what is in the headers of an answer, streams, server sent events and forms |
-| `slab.browser` | opening a page in the person's browser, and taking the answer it sends back |
-| `slab.secret` | what a person trusts slab with, as the tokens of a sign-in, in files only they can read |
-| `slab.store` | what an extension remembers for the person, over their sessions and projects. each has its own, without a grant |
-| `slab.crypto` | random values, digests and signed tokens |
-| `slab.provider` | bringing the models of an api, with its page, its keys and its sign-ins |
-| `slab.login` | letting a person sign in with a browser, a code or a key |
-| `slab.account` | the accounts that signed in, with tokens that are renewed |
-| `slab.terminal` | the screen, the keyboard, the mouse, the clipboard, and any color or background |
-| `slab.json` | json text |
+| `slab.role` | Provide and call roles |
+| `slab.journal` | Read, append and listen to journal entries |
+| `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
+| `slab.peer` | List and message other open sessions on this machine |
+| `slab.agent` | Start, message, read and stop subagents |
+| `slab.setting` | Read and change the settings of all extensions |
+| `slab.extension` | List, install and manage extensions |
+| `slab.file` | Read, write, find and search files. All changes are journaled |
+| `slab.process` | Run programs and shell commands, in the foreground or background |
+| `slab.http` | HTTP requests, response headers, streaming, server-sent events and forms |
+| `slab.browser` | Open a page in the user's browser and receive the callback |
+| `slab.secret` | Store credentials in files only the user can read |
+| `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
+| `slab.crypto` | Random values, hashes and signed tokens |
+| `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
+| `slab.login` | Sign-in with a browser, device code or API key |
+| `slab.account` | Accounts and token refresh |
+| `slab.terminal` | Screen, keyboard, mouse, clipboard and colors |
+| `slab.json` | JSON parsing and serialization |
 
-Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are there too. `std.file` is refused, since it would go around the grants and the journal. What `std.console.print` prints becomes a `print` entry, because the terminal belongs to one extension.
+Each module is documented in its `.mevl` file under `src/api`. The mevl modules `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are available too. `std.file` is not, because it would bypass permissions and the journal. Output of `std.console.print` becomes a `print` entry, since only one extension can own the terminal.
 
-## What each role takes and returns
+## Roles
 
-| Role | Takes | Returns |
+| Role | Input | Result |
 |---|---|---|
-| `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
-| `context` | nothing | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. each message has the `id` of its entry. `size` is about how many characters all of it has and `limit` how many the person allows, `tokens` about what that is for the model and `window` how many it can take, and `is_cut` says that earlier turns did not fit. what is not known is left out |
-| `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before the model is asked in a turn | whether what `context` returns is another now, as after a `compact` entry |
-| `compact` | `{ words, is_all }`: sum up the conversation, `words` being what a person wants of it, and `is_all` whether to do so though it is short | whether there was something to sum up. what the model is told from then on is a `compact` entry |
-| `model` | what `context` returns, and `model` for another one than the person chose | `{ text, calls, usage, model, provider, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: the tokens it was told and answered, how many of the first were still known and how many of the second were spent on thinking, how many the model can take, and the dollars it cost. leave out what is not known |
-| `model.about` | nothing | `{ name, note, provider }` of the model that would be asked now, `note` being a few words to show beside it |
-| `model.look` | nothing | nothing. the models of each provider are a `models` entry |
-| `model.choose` | `{ provider, name }`, the model to ask from now on | nothing |
-| `provider.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again. its about can have `title`, `about`, `note`, a few words to show beside its models, `more`, the setting others like it are added with, `billing`, who pays (`use`, `plan` or `free`), and `usage`, a page of the service with what was used. an answer that is not as it has to be is refused, with what is wrong with it |
-| `provider.*.models` | `{ fresh }`, whether to look again | `{ models, why }`, each model `{ name, window, price }`, or why it has none. `price` is `{ input, output, cached }` in dollars for a million tokens. it fails when it cannot tell |
-| `provider.*.page` | what `page.*` does | nothing. what it has on the page of the providers is a `provider` entry |
-| `usage.look` | nothing | nothing. what each provider took is a `usage.total` entry |
-| `context.model` | nothing | nothing. which model is asked is a `model` entry |
-| `model.list` | nothing | the names of all there are |
-| `tool.*` | the model's input | text for the model |
-| `gate.*` | `{ role, by, agent, value }`, `agent` being the name of the agent the call is for, if any. the gates of an agent are those of the session it works for | nil to allow it, or the reason not to |
-| `check.*` | `{ turn }` | nil when it passes, or what to fix |
-| `ask` | `{ id, tool, agent, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }`, and an `ask.end` entry takes the question back |
-| `command.*` | `{ text }` | nothing. `about` in its about is what it does, and `is_leaving` says that it leaves the session, so the person is asked when something still runs |
-| `page.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `page` entry |
-| `side.*` | `{}`, once | nothing. what is in this part of the side view is a `side` entry, told again whenever it changes |
-| `choice.*` | nothing | nothing. the values are a `choice` entry |
+| `loop` | `{ text, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why }`, where `ended` is `done`, `stopped` or `failed` |
+| `context` | none | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. Unknown values are omitted |
+| `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction |
+| `compact` | `{ instructions, is_all }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation | Whether anything was compacted. The result is a `compact` entry |
+| `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept }`. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values |
+| `model.about` | none | `{ name, note, provider }` of the current model. `note` is a short text shown next to it |
+| `model.look` | none | none. Responds with a `models` entry per provider |
+| `model.choose` | `{ provider, name }` | none. Switches the model |
+| `provider.*` | `{ model, system, messages, tools }` | Same as `model`. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
+| `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price }`, with `price` as `{ input, output, cached }` in dollars per million tokens. `why` explains an empty list. Fails if the list cannot be loaded |
+| `provider.*.page` | Same as `page.*` | none. Responds with a `provider` entry |
+| `usage.look` | none | none. Responds with a `usage.total` entry |
+| `context.model` | none | none. Responds with a `model` entry |
+| `model.list` | none | Names of all available models |
+| `tool.*` | Tool input from the model | Text returned to the model |
+| `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
+| `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
+| `ask` | `{ id, tool, agent, value, choices }` | none. The response is an `answer` entry `{ ask, choice }`. An `ask.end` entry withdraws the question |
+| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
+| `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
+| `side.*` | `{}`, once | none. Responds with a `side` entry, and again on every change |
+| `choice.*` | none | none. Responds with a `choice` entry |
 
-A tool that fails, fails with the text the model should see. A message is `{ role, text, calls, call, name, kept }`, role being `user`, `assistant` or `tool`.
+When a tool fails, its error message is returned to the model. A message is `{ role, text, calls, call, name, kept }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
 
-A `user` message has `by` when an extension wrote it, as `check` does, and `from` when it is from another session.
+You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
 
-Roles you make up yourself work the same way. Nothing in slab knows the list above except the extensions that call them.
+## Journal entries
 
-## Entries
+Entries used by the built-in extensions. Any other name is available for your own. Entries marked as transient are delivered to listeners but not stored.
 
-These are the kinds the carried extensions append or tell. Append your own with any other name.
-
-| Kind | Payload |
+| Kind | Data |
 |---|---|
-| `turn.start`, `turn.end` | nothing, and what `loop` returns |
-| `message` | a message |
-| `say` | `{ text, from, by, work, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one. `by` is the extension when it is not the words of a person, and `work` the id of the `work.start` entry it is about |
-| `say.back` | `{ say }`: the `say` entry of this id is not to be told after all |
-| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `page.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds. an agent has `agent`, its number, or none in the first entry, whose id that number is. `ends` says that it is sure to end by itself, so whoever waits for it needs no limit |
-| `work.end` | `{ work, kind, title, ended, ok, output }`: it ended, `work` being the id of its `work.start` entry and `ended` a few words on how. tell the model first, with a `say` entry. with `is_prose` the output is an answer to read and not what a program wrote |
-| `work.held` | nothing. a tool that runs can go on in the background, told and not stored |
-| `work.detach` | nothing. the person wants it to |
-| `mail` | `{ from, data }`: what another session sent, written by slab. `from` is `{ id, folder, about }` |
-| `message.part` | `{ text }`, told and not stored |
-| `process.end` | `{ job }`, a program that ended in the background, told by slab and not stored |
-| `process.part` | `{ text }`, the newest output of a running program, told and not stored |
-| `ask`, `answer` | a question and its answer |
-| `ask.end` | `{ ask }`: nobody waits for the answer to this question any more |
-| `agent.entry` | `{ agent, entry }`: what came into the journal of an agent, told by slab and not stored |
-| `agent.end` | `{ agent, result }`: the turn of an agent ended, `result` being what its `loop` returned, told by slab and not stored |
-| `compact` | `{ to, text, was, tokens }`: the model is told `text` in the place of everything up to the entry `to`. `was` is the `compact` entry it takes the place of, and with no `text` that one is only taken back. an undo that reaches back to `to` takes it back too. `tokens` is about how many there were before |
-| `compact.start`, `compact.end` | nothing: the conversation is being summed up, and that is over, whether it worked or not. what the model says in between is no answer. told and not stored |
-| `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
-| `provider` | `{ name, said, items }`, what a provider has on the page of the providers, `said` being a few words on who is signed in, told and not stored. an item `{ kind: "models" }` is where its models go |
-| `provider.change` | `{ name }`, the models of this provider may be others now, as when somebody signed in, told and not stored |
-| `models` | `{ provider, models, why, has_failed }`, the models of a provider, told and not stored |
-| `limits` | `{ provider, limits }`, what an account is held to, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` in a few words, and `until` when it begins anew, in unix seconds. leave out what is not known. told and not stored |
-| `provider.answered` | `{ name }`, this provider gave an answer, so its limits may be others now, told by `slab.provider` for itself and not stored |
-| `usage` | `{ agent, provider, model, usage }`, what an answer took that is no `message` here: one to an agent, or a summary. `usage` is that of `model` |
-| `usage.total` | `{ days, providers }`, what each provider took in so many days, in a few words, told and not stored |
-| `login.wait` | `{ login }`, a sign-in with a code is waited for, told by `slab.login` for itself and not stored |
-| `browser.answer` | `{ id }`, a page sent an answer to an address of `slab.browser`, told by slab and not stored |
-| `model` | `{ name, provider, note, why }`, the model that is asked, or why that is not known, told and not stored |
-| `check` | `{ command, ok, code, output }` |
-| `undo` | `{ turn, files, kept }`: this turn and every one after it were taken back, with so many files put back, or with the files kept |
-| `note` | `{ text }`, for the person |
-| `page` | `{ name, items, mark }`, what a page shows, and the id of the item to go to, if any, told and not stored |
-| `side` | `{ name, sum, items }`, what a part of the side view shows, told and not stored |
-| `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |
-| `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
-| `extension` | what `slab.extension.look` found, told by slab and not stored |
-| `reopen` | `{ is_other }`: slab is about to open this session again, or another one, so keep what is not in the journal. told and not stored |
-| `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab. `agent` is the number of the agent that did it, if one did |
-| `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
+| `turn.start`, `turn.end` | Nothing, and the result of `loop` |
+| `message` | A message |
+| `say` | `{ text, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
+| `say.back` | `{ say }`. Withdraws the `say` entry with this id |
+| `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens `page.jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
+| `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
+| `work.held` | Nothing. The running tool can be moved to the background. Transient |
+| `work.detach` | Nothing. The user requested to move it to the background |
+| `mail` | `{ from, data }`. A message from another session, written by slab. `from` is `{ id, folder, about }` |
+| `message.part` | `{ text }`. Streamed response text. Transient |
+| `process.part` | `{ text }`. Streamed output of a running program. Transient |
+| `process.end` | `{ job }`. A background program exited. Sent by slab. Transient |
+| `ask`, `answer` | A question and its answer |
+| `ask.end` | `{ ask }`. The question was withdrawn |
+| `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by slab. Transient |
+| `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by slab. Transient |
+| `compact` | `{ to, text, was, tokens }`. The model receives `text` in place of everything up to the entry `to`. `was` is the id of the `compact` entry it replaces. An empty `text` only removes that one. Undoing a turn at or before `to` removes it as well. `tokens` is the approximate token count before compaction |
+| `compact.start`, `compact.end` | Nothing. Compaction started, and finished or failed. Model output in between is not a response. Transient |
+| `name` | `{ text }`. Session name. The last one applies, an empty one removes it |
+| `provider` | `{ name, said, items }`. A provider's section on the providers page. `said` is its sign-in status. An item `{ kind: "models" }` marks where its models are listed. Transient |
+| `provider.change` | `{ name }`. The provider's models may have changed, for example after sign-in. Transient |
+| `provider.answered` | `{ name }`. The provider returned a response, so its limits may have changed. Used internally by `slab.provider`. Transient |
+| `models` | `{ provider, models, why, has_failed }`. Models of a provider. Transient |
+| `model` | `{ name, provider, note, why }`. The current model, or why it is unknown. Transient |
+| `limits` | `{ provider, limits }`. Account limits, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` as text, `until` the reset time as a Unix timestamp. Omit unknown values. Transient |
+| `usage` | `{ agent, provider, model, usage }`. Usage of a response that is not a `message` in this journal, from a subagent or a compaction summary |
+| `usage.total` | `{ days, providers }`. Usage of each provider over this many days, as text. Transient |
+| `login.wait` | `{ login }`. Waiting for a device code sign-in. Used internally by `slab.login`. Transient |
+| `browser.answer` | `{ id }`. A callback to a `slab.browser` address was received. Sent by slab. Transient |
+| `check` | `{ command, ok, code, output }`. Result of the project check |
+| `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
+| `note` | `{ text }`. A message for the user |
+| `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
+| `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
+| `side` | `{ name, sum, items }`. Contents of a sidebar section. Transient |
+| `choice` | `{ setting, choices, why }`. Possible values of a setting, or why they are unknown. Transient |
+| `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
+| `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
+| `reopen` | `{ is_other }`. slab is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
+| `effect.write`, `effect.run`, `effect.send` | An action outside slab, written by slab. `agent` is the id of the subagent that performed it, if any |
+| `refused`, `fault` | A denied permission, and an extension error. Written by slab |
 
-## A page, or a part of the side view
+## Interface
 
-There are two places for an extension on the screen, and it can use both:
+Extensions can add two kinds of views:
 
-- A **page** takes the whole screen, for as long as a person looks something up or changes it. It has items to act on, and it opens with a key, as a command by its name, or from a part of the side view.
-- A **part of the side view** is beside the conversation while a person works, for what is good to know at a glance and changes by itself. There is nothing to operate in it. A click leads to a page. Keep it to a few rows, and tell no items when there is nothing to know, since the part is gone then.
+- A **page** covers the screen while the user looks something up or changes it. It contains interactive items and is opened by a command with its name, with `tab`, or from the sidebar.
+- A **sidebar section** shows live information next to the conversation. It is not interactive, but clicking it can open a page. Keep it to a few rows, and send no items when there is nothing to show, which hides the section.
 
 [example/clock](../example/clock/main.mevl) has one of each.
 
-## A page
+### Pages
 
-An extension puts a page beside the settings by providing a role that starts with `page.`:
+Provide a role that starts with `page.`:
 
 ```
 use slab.journal
@@ -258,65 +259,65 @@ fun page_tell(sent: any) any do
         is_loud = sent.value
     end
     journal.tell("page", { name: "bell", items: [
-        { kind: "title", label: "bell", about: "how it rings" },
-        { kind: "switch", id: "loud", label: "loud", value: is_loud, about: "wake the neighbours" }
+        { kind: "title", label: "Bell", about: "Ring options" },
+        { kind: "switch", id: "loud", label: "Loud", value: is_loud, about: "Ring at full volume" }
     ] })
     ret nil
 end
 
-role.provide("page.bell", page_tell, { title: "bell" })
+role.provide("page.bell", page_tell, { title: "Bell", about: "Configure the bell" })
 ```
 
-It is sent `{}` when the page opens, `{ id, value }` when a person changes an item, `{ id, reset: true }` when they put one back that said `is_changed`, `{ id }` for an action, and `{ id, open: true }` when they open a view that said `is_loaded = false`. It tells its items after that, and at any other time they change. The screen does not wait for it.
+The role receives `{}` when the page opens, `{ id, value }` when the user changes an item, `{ id, reset: true }` when they reset one that has `is_changed` set, `{ id }` for an action, and `{ id, open: true }` when they open a view with `is_loaded = false`. Respond with the updated items, and send them again whenever they change. The interface does not block on the response.
 
-An item has an `id` nothing else on the page has, a `label` and an `about`, and one of these kinds:
+Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 
-| Item | Is |
+| Kind | Description |
 |---|---|
-| `title` | a heading over what follows |
-| `fact` | something to know, its `value` |
-| `view` | a long text to read, its `value`, opened on its own. with `is_loaded: false` the value can follow once it is opened |
-| `action` | something to do. `confirm` is asked before it is done |
-| `menu` | more `items`, opened on their own, with a `value` to sum them up |
-| `setting` | a setting of any extension, in the place you want it. `setting` names it, as `"bell.volume"`, and `at` leads to a value inside of a table, as `["night", "volume"]`, with `base` for what counts until it is set |
-| any kind a setting can have | a `value` to change, with all a setting says about its values |
+| `title` | Section heading |
+| `fact` | Read-only `value` |
+| `view` | Long read-only text in `value`, opened in a dialog. Set `is_loaded: false` to load it on demand |
+| `action` | Button. Set `confirm` to ask for confirmation |
+| `menu` | Submenu with more `items`, and a `value` as its summary |
+| `setting` | A setting of any extension. `setting` is its name, such as `"bell.volume"`. `at` is the path to a nested value, such as `["night", "volume"]`, with `base` as its default |
+| any setting kind | An editable `value`, with the same keys as a setting |
 
-`note` says more about the value, `sum` is what the row says in the place of it, and `is_fixed` keeps it from being changed.
+`note` adds details about the value, `sum` replaces the value shown in the row, and `is_fixed` makes it read-only.
 
-## A part of the side view
+### Sidebar sections
 
-A role that starts with `side.` is a part. Its about is `{ title, page }`, `page` being the page a click opens, if there is one:
+Provide a role that starts with `side.`. Its metadata is `{ title, page }`, where `page` is the page opened on click:
 
 ```
-role.provide("side.bell", side_ask, { title: "bell", page: "bell" })
+role.provide("side.bell", side_ask, { title: "Bell", page: "bell" })
 ```
 
-It is sent `{}` once, when the side view is wanted for the first time. From then on the extension tells what is in the part, each time that changes:
+It receives `{}` once, when the sidebar is first shown. After that, send the contents whenever they change:
 
 ```
 journal.tell("side", { name: "bell", sum: "2 today", items: [
-    { label: "front door", since: rang_at, about: "nobody has answered yet" },
-    { label: "back door", value: "answered", fg: "muted" }
+    { label: "Front door", since: rang_at, about: "Not answered yet" },
+    { label: "Back door", value: "Answered", fg: "muted" }
 ] })
 ```
 
-`sum` is a few words beside the title. An item can have any of these:
+`sum` is shown next to the title. Items support:
 
-| Member | Is |
+| Key | Description |
 |---|---|
-| `label` | what it is, at the left |
-| `value` | how it is, at the right |
-| `about` | more about it, in at most two rows below |
-| `since` | when it began, in unix seconds. the screen counts from there by itself, so it need not be told every second |
-| `part` | how much of something is used, from 0 to 1, drawn as a bar that changes its color when little is left |
-| `fg` | the color of the label, by its name in the settings: `muted`, `accent`, `good`, `warn` or `bad` |
-| `page`, `id` | the page a click on it opens, where that is another than the part's, and the item to go to there |
+| `label` | Text on the left |
+| `value` | Text on the right |
+| `about` | Details below, at most two lines |
+| `since` | Start time as a Unix timestamp, shown as a running timer |
+| `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
+| `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
+| `page`, `id` | Page and item opened on click, if different from the section's page |
 
-The person says in the settings of `terminal` whether the side view is shown, on which side, how wide it is, which parts come first and which are left out. It gives way where the window is too narrow, so do not have anything there that cannot be found elsewhere too.
+Users can hide the sidebar, reorder or hide sections, and it is hidden in narrow windows. Do not show anything there that is not available elsewhere.
 
-## A provider
+## Providers
 
-A provider brings the models of an api. The least it needs is a name, its models and a way to ask one. This is all of [example/provider](../example/provider/main.mevl), which says again whatever it is told:
+A provider adds the models of an API. At minimum it needs a name, a list of models and a function that returns a response. This is [example/provider](../example/provider/main.mevl), which echoes its input:
 
 ```
 use slab.journal
@@ -335,24 +336,26 @@ end
 provider.add(provider.provider{ name: "parrot", title: "Parrot", models: parrot_models, answer: parrot_answer })
 ```
 
-It is on the page of the providers and in `/model` from then on. Tell the text as `message.part` entries while it arrives, and return all of it at the end.
+It then appears on the providers page and in `/model`. Stream text as `message.part` entries and return the full text at the end.
 
-One that wants a key says so with a way to sign in, and sends its requests with `provider.send`:
+### Authentication
+
+Declare how users can sign in, and send requests with `provider.send`:
 
 ```
 var weather: provider.provider = provider.provider{
-    name: "weather", title: "Weather", about: "the models of weather.example",
-    ways: [login.way{ kind: "key", label: "paste a key", page: "https://weather.example/keys", variable: "WEATHER_KEY" }]
+    name: "weather", title: "Weather", about: "Models from weather.example",
+    ways: [login.way{ kind: "key", label: "Enter API key", page: "https://weather.example/keys", variable: "WEATHER_KEY" }]
 }
-```
 
-```
 fun weather_answer(asked: any) any do
     ret provider.send(weather, provider.request{ method: "POST", url: URL + "/chat", body: body_build(asked), tries: 4 }, answer_read)
 end
 ```
 
-`send` puts in the key of the account that is used, tries again while the api is busy, and calls `answer_read` with the stream of an answer. That returns `{ text, calls, usage }`, or `{ failed: { code, message }, is_told }` when the api gave up on the way, `is_told` being whether some of its text was told already. It needs `net` for the api, `secret` for the name of the provider, `env` for the variable and `browser` for the page:
+`send` adds the credentials of the active account, retries while the API is busy, and calls `answer_read` with the response stream. That function returns `{ text, calls, usage }`, or `{ failed: { code, message }, is_told }` if the API failed mid-response, where `is_told` says whether any text was already streamed.
+
+It requires these permissions: `net` for the API, `secret` for the provider name, `env` for the variable and `browser` for the page.
 
 ```toml
 [grant]
@@ -362,21 +365,25 @@ env     = ["WEATHER_KEY"]
 browser = ["weather.example:443"]
 ```
 
-There are three kinds of ways, and a provider can have several:
+There are three sign-in methods, and a provider can offer several:
 
-| Kind | A person | It needs |
+| Kind | User action | Required fields |
 |---|---|---|
-| `key` | pastes a key, or uses the one in an environment variable | nothing. `page` and `variable` help |
-| `browser` | says yes in their browser, which leads back to slab, or pastes the address it ended on | `client`, `scope`, `authorize`, `token` |
-| `code` | enters a code on a page, on any computer | `client`, `scope`, `device`, `token` |
+| `key` | Enters an API key, or uses one from an environment variable | None. `page` and `variable` are optional |
+| `browser` | Authorizes in the browser, which redirects back to slab, or pastes the redirect URL | `client`, `scope`, `authorize`, `token` |
+| `code` | Enters a device code on a web page, on any device | `client`, `scope`, `device`, `token` |
 
-The last two are OAuth. Tokens are renewed before they end, by one slab for all of them, and `revoke` takes them back when the person signs out. What an api does in its own way goes into the functions of a way: `read` says who signed in, which has to have an `id` so that several accounts are told apart, and `begin`, `take`, `refused` and `leave` are there for the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
+The last two use OAuth. Tokens are refreshed before they expire, coordinated across all running slab processes, and `revoke` revokes them on sign-out. API-specific behavior goes into the functions of the method: `read` identifies the account and has to return an `id`, and `begin`, `take`, `refused` and `leave` cover the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
 
-What an answer took is in its `usage`, and all of it is optional. A `window` or a `cost` the api does not tell is filled in from `window` and `price` of the model, when `models` has them. Never put a guess there: the pages say that something is unknown, and a person can set a price in the settings of `usage`.
+Only use sign-in methods that the service offers to third-party apps. Some services prohibit using their own apps' sign-in elsewhere and may suspend accounts for it.
 
-A server that gives a model less room than it could take says so with `window`, a function that is asked once for a model that has answered.
+### Usage and limits
 
-Limits in the usual `x-ratelimit-*` headers are read from every answer. When the api has them elsewhere, set `limits` to a function that asks for them. It is called now and then once an answer is there, so nobody waits for it:
+All fields of a response's `usage` are optional. If the API does not report `window` or `cost`, they are derived from `window` and `price` of the model, if known. Never return estimates. The interface shows unknown values as such, and users can set prices themselves.
+
+If a server gives a model a smaller context window than it supports, provide `window`, a function that is called once per model after its first response.
+
+Limits in standard `x-ratelimit-*` headers are read from every response. If the API reports them elsewhere, set `limits` to a function that fetches them. It is called occasionally after a response, without blocking it:
 
 ```
 weather.limits = fun() []any do
@@ -385,9 +392,11 @@ weather.limits = fun() []any do
 end
 ```
 
-Say with `billing` who pays for an answer, `use`, `plan` or `free`, and with `usage` where a person sees what they used. With that everything `usage` counts works for a new provider, without a word about it there.
+Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service's usage page. This is all that `/usage` needs to support a new provider.
 
-[example/check](../example/check/main.mevl) checks a provider while you write it. Name both in the slab.toml of an empty folder, and set the model:
+### Testing a provider
+
+[example/check](../example/check/main.mevl) verifies that a provider follows the contract. Configure both in the slab.toml of an empty folder and select the model:
 
 ```toml
 [ext]
@@ -398,18 +407,16 @@ provider-check = "./check"
 model = "weather/large"
 ```
 
-`slab run check` then asks the model twice, once for a call of a tool and once with its result, and prints what holds, what does not, and what the provider does not tell.
+`slab run check` then sends two requests, one that triggers a tool call and one with its result, and prints what passed, what failed and what the provider does not report.
 
-A provider can have more on its page with `items`, act on them with `act`, and say why an account that is signed in cannot be used with `trouble`. Each is documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
+A provider can add items to its page with `items`, handle them with `act`, and explain with `trouble` why a signed-in account cannot be used. These are documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
 
-Only sign in the way a service offers to other apps. Some forbid the sign-in of their own apps to anybody else, and may close an account over it.
+## Replacing built-in extensions
 
-## Replacing a carried one
+"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role and call it, as in [example/atomic](../example/atomic/main.mevl).
 
-"copy out" on the extensions page puts a copy into slab's `ext` folder in your config folder and runs that from then on. `slab eject loop my/loop` copies the loop to a folder you choose and prints what to put in slab.toml. To add to one and not replace it, provide its role and call it, as [example/atomic](../example/atomic/main.mevl) does.
+`undo = false` under `[ext]` disables an extension. `clock = { path = "./clock", on = false }` disables one while keeping its path.
 
-`undo = false` under `[ext]` leaves one out, and `clock = { path = "./clock", on = false }` keeps the folder of one that is off.
+## Publishing
 
-## Sharing one
-
-Put the folder into a git repository. Anyone can add it on the extensions page by the repository's address, with `#folder` at its end when it is not at the top, as `https://example.com/me/tools#clock`. slab clones it with `git`, shows what it asks for, and remembers where it is from, so "look for changes" gets it again later. A new version has to be approved like the first.
+Push the folder to a git repository. Users install it on the extensions page with the repository URL, adding `#folder` if it is in a subfolder, such as `https://example.com/me/tools#clock`. slab clones the repository, shows the requested permissions and remembers the source, so "Check for updates" can fetch new versions. Updates have to be approved like the initial install.

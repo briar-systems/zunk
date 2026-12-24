@@ -29,20 +29,20 @@ var is_done_shown: bool = false
 
 # how each state is shown: its name, its color and the title it is under
 var STATES: any = {
-    new:     { said: "wants approval", fg: "warn", group: "needs you" },
-    broken:  { said: "cannot run", fg: "bad", group: "needs you" },
-    later:   { said: "starts soon", fg: "text", group: "" },
-    running: { said: "on", fg: "", group: "" },
-    off:     { said: "off", fg: "", group: "off" }
+    new:     { said: "Needs approval", fg: "warn", group: "Needs attention" },
+    broken:  { said: "Failed to load", fg: "bad", group: "Needs attention" },
+    later:   { said: "Starting", fg: "text", group: "" },
+    running: { said: "Enabled", fg: "", group: "" },
+    off:     { said: "Disabled", fg: "", group: "Disabled" }
 }
 
 # the titles of the page, with what each is about
 var GROUPS: []any = [
-    { name: "needs you", about: "no tool runs while one of these should run and cannot" },
-    { name: "added", about: "by you" },
-    { name: "from this project", about: "its slab.toml says where they are" },
-    { name: "came with slab", about: "copy one out to change it" },
-    { name: "off", about: "" }
+    { name: "Needs attention", about: "Tools are blocked until these are resolved" },
+    { name: "Installed", about: "" },
+    { name: "Project", about: "Configured in this project's slab.toml" },
+    { name: "Built-in", about: "Eject one to customize it" },
+    { name: "Disabled", about: "" }
 ]
 
 # say how large something is
@@ -59,8 +59,12 @@ end
 # shorten a path in the project or the home folder, and leave any other scope as it is
 # ---
 # scope: the scope of a grant
+# all:   what the scope * is called
 # ret:   how a person would say it
-fun scope_describe(scope: str) str do
+fun scope_describe(scope: str, all: str) str do
+    if scope == "*" do
+        ret all
+    end
     var folder: str = session.folder()
     if scope == folder do
         ret "this project"
@@ -77,7 +81,7 @@ end
 # ret:    a fact for each
 fun grant_items(grants: []any) []any do
     if grants.len == 0 do
-        ret [{ kind: "fact", label: "", value: "nothing outside of slab" }]
+        ret [{ kind: "fact", label: "", value: "No permissions" }]
     end
     var items: []any = []
     for grant in grants do
@@ -86,17 +90,17 @@ fun grant_items(grants: []any) []any do
         for scope in grant.scopes do
             var said: str = scope
             if text.starts(said, "!") do
-                refused.push(scope_describe(said[2..]))
+                refused.push(scope_describe(said[2..], grant.all))
             end
             or do
-                given.push(scope_describe(said))
+                given.push(scope_describe(said, grant.all))
             end
         end
         var said: str = "{grant.about} {text.join(given, ", ")}"
         if refused.len > 0 do
-            said = said + ", but not " + text.join(refused, ", ")
+            said = said + ", except " + text.join(refused, ", ")
         end
-        items.push({ kind: "fact", label: grant.kind, value: said })
+        items.push({ kind: "fact", label: grant.title, value: said })
     end
     ret items
 end
@@ -178,7 +182,7 @@ fun role_items(name: str, roles: []any) []any do
     if mine.len == 0 do
         ret []
     end
-    var items: []any = [{ kind: "title", label: "answers to", about: "what others call it for" }]
+    var items: []any = [{ kind: "title", label: "Roles", about: "Functions it provides to other extensions" }]
     for one in mine do
         if (one.all as []any).len == 1 do
             items.push({ kind: "fact", label: "", value: one.name })
@@ -194,10 +198,10 @@ fun role_items(name: str, roles: []any) []any do
         if is_part do
             cnt
         end
-        var about: str = "who answers it. the one that does can call the others"
+        var about: str = "Provider of this role. It can call the ones it overrides."
         var parts: []str = role_parts(one.name, nil, mine)
         if parts.len > 0 do
-            about = "who answers it, and {text.join(parts, ", ")}. the one that does can call the others"
+            about = "Provider of this role and {text.join(parts, ", ")}. It can call the ones it overrides."
         end
         items.push({ kind: "choice", id: "role/{one.name}", label: one.name, value: one.by, choices: one.all, is_changed: one.chosen != nil, about: about })
     end
@@ -213,15 +217,15 @@ fun loss_describe(one: any, roles: []any) str do
     var said: str = ""
     for grant in one.grants or [] do
         if grant.kind == "terminal" do
-            said = "slab has no screen without it, and it is turned on again in slab.toml. "
+            said = "slab has no interface without it. To enable it again, edit slab.toml. "
         end
     end
     if one.name == "extensions" do
-        said = "this page is gone then, and it is turned on again in slab.toml. "
+        said = "This page will no longer be available. To enable it again, edit slab.toml. "
     end
     var lost: []str = role_only(one.name, roles)
     if lost.len > 0 do
-        said = said + "nothing else answers to {text.join(lost, ", ")}. "
+        said = said + "Nothing else provides {text.join(lost, ", ")}. "
     end
     ret text.trim(said)
 end
@@ -235,26 +239,26 @@ fun action_items(one: any, roles: []any) []any do
     var items: []any = []
     var id: str = "/" + one.name
     if one.state == "new" do
-        items.push({ kind: "action", id: "approve" + id, label: "approve", about: "let it run with the files and permissions below" })
+        items.push({ kind: "action", id: "approve" + id, label: "Approve", about: "Allow it to run with the files and permissions below" })
     end
     if one.state == "off" do
-        items.push({ kind: "action", id: "on" + id, label: "turn on" })
+        items.push({ kind: "action", id: "on" + id, label: "Enable" })
     end
     or one.carried or one.folder != nil do
-        items.push({ kind: "action", id: "off" + id, label: "turn off", about: "keep it, but leave it out", confirm: loss_describe(one, roles) })
+        items.push({ kind: "action", id: "off" + id, label: "Disable", about: "Keep it installed but do not load it", confirm: loss_describe(one, roles) })
     end
     if one.from != nil do
-        items.push({ kind: "action", id: "update" + id, label: "look for changes", about: "get {one.from} again, and show what it is now" })
+        items.push({ kind: "action", id: "update" + id, label: "Check for updates", about: "Fetches {one.from} and shows what changed" })
     end
     if one.carried and one.folder == nil do
-        items.push({ kind: "action", id: "copy" + id, label: "copy out", about: "put its files into slab's ext folder and run those, so you can change them" })
+        items.push({ kind: "action", id: "copy" + id, label: "Eject", about: "Copy its files to your extensions folder and use that copy, so you can edit it" })
     end
     if one.folder != nil or not one.carried do
-        var said: str = "forget it, and its settings. its files are kept"
+        var said: str = "Uninstalls it and removes its settings. A backup of its files is kept."
         if one.carried do
-            said = "forget it, and run the one that came with slab again. its files are kept"
+            said = "Restores the built-in version. A backup of its files is kept."
         end
-        items.push({ kind: "action", id: "remove" + id, label: "remove", about: said, confirm: "" })
+        items.push({ kind: "action", id: "remove" + id, label: "Remove", about: said, confirm: "" })
     end
     ret items
 end
@@ -268,29 +272,29 @@ fun extension_item(one: any, roles: []any) any do
     var state: any = STATES[one.state]
     var items: []any = []
     if one.state == "new" do
-        items.push({ kind: "fact", label: "why", value: "it is new here, or its files have changed since you approved them" })
+        items.push({ kind: "fact", label: "Status", value: "New, or changed since it was approved" })
         if (one.problem or "") != "" do
-            items.push({ kind: "fact", label: "problem", value: "it cannot run as it is: {one.problem}", fg: "bad" })
+            items.push({ kind: "fact", label: "Problem", value: "{one.problem}", fg: "bad" })
         end
     end
     or one.why != "" do
-        items.push({ kind: "fact", label: "why", value: one.why })
+        items.push({ kind: "fact", label: "Status", value: one.why })
     end
     if one.version != nil do
-        items.push({ kind: "fact", label: "version", value: one.version })
+        items.push({ kind: "fact", label: "Version", value: one.version })
     end
     if one.from != nil do
-        items.push({ kind: "fact", label: "from", value: one.from })
+        items.push({ kind: "fact", label: "From", value: one.from })
     end
     if one.folder != nil do
-        items.push({ kind: "fact", label: "folder", value: one.folder })
+        items.push({ kind: "fact", label: "Folder", value: one.folder })
     end
     for item in action_items(one, roles) do
         items.push(item)
     end
 
     if one.grants != nil do
-        items.push({ kind: "title", label: "may", about: "what it asked for" })
+        items.push({ kind: "title", label: "Permissions", about: "" })
         for item in grant_items(one.grants as []any) do
             items.push(item)
         end
@@ -299,13 +303,13 @@ fun extension_item(one: any, roles: []any) any do
         items.push(item)
     end
     if one.running and (one.settings or []).len > 0 do
-        items.push({ kind: "title", label: "settings" })
+        items.push({ kind: "title", label: "Settings" })
         for name in one.settings do
             items.push({ kind: "setting", setting: "{one.name}.{name}" })
         end
     end
     if one.files != nil do
-        items.push({ kind: "title", label: "files" })
+        items.push({ kind: "title", label: "Files" })
         for item in file_items(one.name, one.files as []any) do
             items.push(item)
         end
@@ -327,12 +331,12 @@ fun group_find(one: any) str do
         ret STATES[one.state].group
     end
     if one.by_project do
-        ret "from this project"
+        ret "Project"
     end
     if one.folder != nil do
-        ret "added"
+        ret "Installed"
     end
-    ret "came with slab"
+    ret "Built-in"
 end
 
 # whether what was looked at is there already, with the same files and from the same place
@@ -354,7 +358,7 @@ end
 # ret: the items
 fun found_items(all: []any) []any do
     if looking != "" do
-        ret [{ kind: "fact", label: "", value: "looking at {looking}" }]
+        ret [{ kind: "fact", label: "", value: "Loading {looking}" }]
     end
     if found == nil do
         ret []
@@ -365,8 +369,8 @@ fun found_items(all: []any) []any do
 
     var items: []any = [{ kind: "title", label: "{found.name} {found.version}", about: found.about }]
     if found_is_known(all) do
-        items.push({ kind: "fact", label: "", value: "nothing has changed, it has these files already" })
-        items.push({ kind: "action", id: "forget", label: "all right" })
+        items.push({ kind: "fact", label: "", value: "Already up to date" })
+        items.push({ kind: "action", id: "forget", label: "OK" })
         ret items
     end
     for one in all do
@@ -374,27 +378,27 @@ fun found_items(all: []any) []any do
             cnt
         end
         var is_same: bool = one.hash == found.hash
-        var from: str = one.from or one.folder or "slab itself"
+        var from: str = one.from or one.folder or "slab"
         if is_same do
-            items.push({ kind: "fact", label: "", value: "it takes the place of the one from {from}, which has the same files" })
+            items.push({ kind: "fact", label: "", value: "Replaces the version from {from} with identical files" })
         end
         or do
-            items.push({ kind: "fact", label: "", value: "it takes the place of the one from {from}, whose files are kept" })
+            items.push({ kind: "fact", label: "", value: "Replaces the version from {from}. A backup is kept." })
         end
     end
-    items.push({ kind: "fact", label: "from", value: found.from })
+    items.push({ kind: "fact", label: "From", value: found.from })
     for item in grant_items(found.grants as []any) do
         items.push(item)
     end
-    var confirm: str = "it may do all of the above."
-    var about: str = "approve these files, and run them"
+    var confirm: str = "It gets all of the permissions above."
+    var about: str = "Approves these files and enables the extension"
     if found.problem != "" do
-        items.push({ kind: "fact", label: "problem", value: found.problem, fg: "bad" })
-        about = "approve these files, though they cannot run"
-        confirm = "no tool runs until it is put right or turned off."
+        items.push({ kind: "fact", label: "Problem", value: found.problem, fg: "bad" })
+        about = "Approves these files even though they fail to load"
+        confirm = "Tools are blocked until it is fixed or disabled."
     end
-    items.push({ kind: "action", id: "add", label: "add it", about: about, confirm: confirm })
-    items.push({ kind: "action", id: "forget", label: "leave it" })
+    items.push({ kind: "action", id: "add", label: "Install", about: about, confirm: confirm })
+    items.push({ kind: "action", id: "forget", label: "Cancel" })
     for item in file_items("", found.files as []any) do
         items.push(item)
     end
@@ -407,17 +411,17 @@ end
 #       the person
 fun page_tell(mark: str = nil) do
     var items: []any = [
-        { kind: "title", label: "extensions", about: "what slab is made of" },
-        { kind: "text", id: "look", label: "add one", value: "", sum: "", about: "a folder, or the address of a git repository. you see what it asks for before it runs" }
+        { kind: "title", label: "Extensions", about: "" },
+        { kind: "text", id: "look", label: "Install extension", value: "", sum: "", about: "Path to a folder or URL of a git repository. You can review its permissions before it runs." }
     ]
     if problem != "" do
-        items.push({ kind: "fact", label: "refused", value: problem, fg: "bad" })
+        items.push({ kind: "fact", label: "Error", value: problem, fg: "bad" })
     end
     if done != "" and is_counted do
-        items.push({ kind: "fact", label: "done", value: done, fg: "text" })
+        items.push({ kind: "fact", label: "Done", value: done, fg: "text" })
     end
     or done != "" do
-        items.push({ kind: "fact", label: "next", value: "{done}, as soon as no turn runs", fg: "text" })
+        items.push({ kind: "fact", label: "Pending", value: "{done}. Applies when the current turn ends", fg: "text" })
     end
 
     var all: []any = []
@@ -448,7 +452,7 @@ fun page_tell(mark: str = nil) do
             items.push({ kind: "title", label: group.name, about: group.about })
         end
         for one in inside do
-            if group.name == "needs you" and mark == "" do
+            if group.name == "Needs attention" and mark == "" do
                 mark = "extension/" + one.name
             end
             items.push(extension_item(one, roles))
@@ -470,7 +474,7 @@ fun extension_find(name: str) any do
             ret one
         end
     end
-    fail "there is no extension {name}"
+    fail "unknown extension {name}"
 end
 
 # start to look at an extension
@@ -488,15 +492,15 @@ end
 var ACTIONS: any = {
     approve: { act: fun(name: str) do
         extension.approve(name, extension_find(name).hash)
-    end, done: "is approved" },
+    end, done: "approved" },
     on:      { act: fun(name: str) do
         extension.switch(name, true)
-    end, done: "is turned on" },
+    end, done: "enabled" },
     off:     { act: fun(name: str) do
         extension.switch(name, false)
-    end, done: "is turned off" },
-    copy:    { act: extension.copy, done: "runs from a copy you can change" },
-    remove:  { act: extension.remove, done: "is removed" },
+    end, done: "disabled" },
+    copy:    { act: extension.copy, done: "ejected" },
+    remove:  { act: extension.remove, done: "removed" },
     update:  { act: fun(name: str) do
         extension_look(extension_find(name).from)
     end }
@@ -528,12 +532,12 @@ fun item_take(sent: any) str do
     end
     or sent.id == "add" do
         var name: str = found.name
-        var said: str = "{name} is added"
+        var said: str = "{name} installed"
         for one in extension.list() do
             if one.name == name do
-                said = "{name} is replaced"
+                said = "{name} replaced"
                 if one.from != nil and one.from == found.from do
-                    said = "{name} is updated"
+                    said = "{name} updated"
                 end
             end
         end
@@ -551,10 +555,10 @@ fun item_take(sent: any) str do
             extension.choose(name, sent.value)
         end
         if sent.value == nil do
-            change_apply("{parts[2]} is answered by whoever would without a choice")
+            change_apply("{parts[2]} uses its default provider")
         end
         or do
-            change_apply("{sent.value} answers to {parts[2]}")
+            change_apply("{parts[2]} is now provided by {sent.value}")
         end
     end
     or ACTIONS[parts[1]] != nil do
@@ -623,6 +627,6 @@ fun done_keep(_: any) do
     session.keep({ done: done })
 end
 
-role.provide("page.extensions", page_take, { title: "extensions" })
+role.provide("page.extensions", page_take, { title: "Extensions", about: "Install and manage extensions" })
 journal.on("extension", found_take)
 journal.on("reopen", done_keep)

@@ -1,7 +1,7 @@
 # regular expressions that only tell whether a text matches
 #
 # a pattern becomes steps that are followed all at once, so the time a match takes grows with the
-# text and the pattern and never explodes, whoever wrote the pattern. what cannot be done that
+# text and invalid pattern and never explodes, whoever wrote the pattern. what cannot be done that
 # way, as looking ahead or referring back, is refused with a reason.
 
 use slab.util.memory.Bytes;
@@ -74,7 +74,7 @@ val STEP_START:    StepKind = 3;  # goes on at the start of the text
 val STEP_END:      StepKind = 4;  # goes on at its end
 val STEP_EDGE:     StepKind = 5;  # goes on where a word starts or ends
 val STEP_NOT_EDGE: StepKind = 6;  # goes on anywhere else
-val STEP_MATCHED:  StepKind = 7;  # the pattern has matched
+val STEP_MATCHED:  StepKind = 7;  # invalid pattern has matched
 
 # a step
 # ---
@@ -330,7 +330,7 @@ fun regex_read_repeat(r: *RegexReader, node: *usize) bool {
             # a brace that is no count is itself
             var end: usize = r.at + 1;
             if (!regex_read_count(r, ?end, ?least, ?most))                       { ret true; }
-            if (least > REGEX_REPEAT_MAX || most > REGEX_NO_END || least > most) { ret regex_refuse(r, "a repeat goes from few to many, and to 1000 at most"); }
+            if (least > REGEX_REPEAT_MAX || most > REGEX_NO_END || least > most) { ret regex_refuse(r, "invalid repeat range, the maximum is 1000"); }
             r.at = end - 1;
         }
         or { ret true; }
@@ -389,7 +389,7 @@ fun regex_read_one(r: *RegexReader, out: *usize) bool {
     r.at = r.at + 1;
     if (c == '(')                         { ret regex_read_group(r, out); }
     if (c == '[')                         { ret regex_read_set(r, out); }
-    if (c == '*' || c == '+' || c == '?') { ret regex_refuse(r, "there is nothing before a *, + or ? to repeat"); }
+    if (c == '*' || c == '+' || c == '?') { ret regex_refuse(r, "nothing to repeat before *, + or ?"); }
     if (c == '^' || c == '$') {
         var step: StepKind = STEP_START;
         if (c == '$') { step = STEP_END; }
@@ -425,7 +425,7 @@ fun regex_read_one(r: *RegexReader, out: *usize) bool {
 # out: receives the node
 # ret: whether it stands for something
 fun regex_read_escape(r: *RegexReader, out: *usize) bool {
-    if (r.at == r.len) { ret regex_refuse(r, "there is nothing after the last \\"); }
+    if (r.at == r.len) { ret regex_refuse(r, "incomplete escape after the last \\"); }
     val c: u8 = r.text[r.at];
     r.at = r.at + 1;
     if (c == 'b' || c == 'B') {
@@ -444,7 +444,7 @@ fun regex_read_escape(r: *RegexReader, out: *usize) bool {
     }
     if (!byte_set_add_class(?set, c)) {
         var is: u8 = 0;
-        if (!regex_escape(c, ?is)) { ret regex_refuse(r, "only \\d \\w \\s \\b, their capitals and \\n \\t \\r \\f \\v \\0 are known after a \\"); }
+        if (!regex_escape(c, ?is)) { ret regex_refuse(r, "unsupported escape, use \\d \\w \\s \\b, their uppercase forms or \\n \\t \\r \\f \\v \\0"); }
         byte_set_add(?set, is);
     }
     @out = regex_add(r, RegexNode{kind: NODE_SET, set: set});
@@ -459,14 +459,14 @@ fun regex_read_escape(r: *RegexReader, out: *usize) bool {
 fun regex_read_group(r: *RegexReader, out: *usize) bool {
     # it makes no difference whether a group is remembered
     if (r.at < r.len && r.text[r.at] == '?') {
-        if (r.at + 1 >= r.len || r.text[r.at + 1] != ':') { ret regex_refuse(r, "of the groups that start with (? only (?: is known, and (?i) at the start"); }
+        if (r.at + 1 >= r.len || r.text[r.at + 1] != ':') { ret regex_refuse(r, "unsupported group, only (?: and a leading (?i) are supported"); }
         r.at = r.at + 2;
     }
 
-    if (r.depth == REGEX_DEPTH_MAX) { ret regex_refuse(r, "its groups are too deep"); }
+    if (r.depth == REGEX_DEPTH_MAX) { ret regex_refuse(r, "groups are nested too deeply"); }
     r.depth = r.depth + 1;
     if (!regex_read_either(r, out))           { ret false; }
-    if (r.at == r.len || r.text[r.at] != ')') { ret regex_refuse(r, "a ( has no )"); }
+    if (r.at == r.len || r.text[r.at] != ')') { ret regex_refuse(r, "unclosed ("); }
     r.at    = r.at + 1;
     r.depth = r.depth - 1;
     ret true;
@@ -485,7 +485,7 @@ fun regex_read_set(r: *RegexReader, out: *usize) bool {
     # a ] right at the start is one of the characters
     var from: usize = r.at;
     for {
-        if (r.at >= r.len)                       { ret regex_refuse(r, "a [ has no ]"); }
+        if (r.at >= r.len)                       { ret regex_refuse(r, "unclosed ["); }
         if (r.text[r.at] == ']' && r.at != from) { brk; }
 
         var low:      u8   = 0;
@@ -498,7 +498,7 @@ fun regex_read_set(r: *RegexReader, out: *usize) bool {
         if (r.at + 1 < r.len && r.text[r.at] == '-' && r.text[r.at + 1] != ']') {
             r.at = r.at + 1;
             if (!regex_read_member(r, ?set, ?high, ?is_class)) { ret false; }
-            if (is_class || high < low)                        { ret regex_refuse(r, "a range in a [ ] goes from a lower character to a higher one"); }
+            if (is_class || high < low)                        { ret regex_refuse(r, "invalid character range in [ ]"); }
         }
         byte_set_add_range(?set, low, high);
     }
@@ -522,15 +522,15 @@ fun regex_read_member(r: *RegexReader, set: *ByteSet, out: *u8, is_class: *bool)
     r.at      = r.at + 1;
     @out      = c;
     @is_class = false;
-    if (c >= 0x80)     { ret regex_refuse(r, "a [ ] can only have plain letters in it. write (ä|ö) instead"); }
+    if (c >= 0x80)     { ret regex_refuse(r, "only ASCII is supported in [ ], use (ä|ö) instead"); }
     if (c != '\\')     { ret true; }
-    if (r.at == r.len) { ret regex_refuse(r, "a [ has no ]"); }
+    if (r.at == r.len) { ret regex_refuse(r, "unclosed ["); }
 
     val escaped: u8 = r.text[r.at];
     r.at      = r.at + 1;
     @is_class = byte_set_add_class(set, escaped);
     if (@is_class || regex_escape(escaped, out)) { ret true; }
-    ret regex_refuse(r, "only \\d \\w \\s and \\n \\t \\r \\f \\v \\0 are known after a \\ in a [ ]");
+    ret regex_refuse(r, "unsupported escape in [ ], use \\d \\w \\s or \\n \\t \\r \\f \\v \\0");
 }
 
 # add a step
@@ -624,19 +624,19 @@ pub fun regex_make(text: str, is_any: bool, out: *Regex, why: *Bytes) bool {
 
     var root: usize = 0;
     var ok:   bool  = regex_read_either(?r, ?root);
-    if (ok && r.at < r.len) { ok = regex_refuse(?r, "a ) has no ("); }
+    if (ok && r.at < r.len) { ok = regex_refuse(?r, "unmatched )"); }
 
     @out = Regex{steps: vector_make[RegexStep](), now: vector_make[usize](), next: vector_make[usize](), todo: vector_make[usize](), seen: vector_make[u64]()};
     if (ok) {
         regex_emit(out, ?r.nodes, root);
-        if (out.steps.len >= REGEX_STEPS_MAX - 1) { ok = regex_refuse(?r, "it repeats too much"); }
+        if (out.steps.len >= REGEX_STEPS_MAX - 1) { ok = regex_refuse(?r, "pattern too complex"); }
         regex_push(out, RegexStep{kind: STEP_MATCHED});
     }
     if (!ok) {
         regex_drop(out);
-        bytes_append_str(why, "the pattern ");
+        bytes_append_str(why, "invalid pattern ");
         bytes_append_str(why, text);
-        bytes_append_str(why, " cannot be used: ");
+        bytes_append_str(why, ": ");
         var i: usize = 0;
         for (i < said.len) {
             bytes_append_byte(why, said.data[i]);
@@ -702,7 +702,7 @@ pub fun regex_drop(regex: *Regex) {
 # from:  the step
 # text:  the text
 # at:    the place in it
-# ret:   whether the pattern has matched
+# ret:   whether invalid pattern has matched
 fun regex_follow(regex: *Regex, to: *Vector[usize], from: usize, text: View, at: usize) bool {
     vector_push[usize](?regex.todo, from);
     for (regex.todo.len > 0) {
@@ -779,7 +779,7 @@ pub fun regex_matches(regex: *Regex, text: View) bool {
     ret false;
 }
 
-# write a glob, as **/*.{ts,tsx}, as the pattern that matches the whole of the same texts
+# write a glob, as **/*.{ts,tsx}, as invalid pattern that matches the whole of the same texts
 # ---
 # glob: the glob. * is anything but /, ** anything, ? one character but /, and { , } one of several
 # out:  receives the pattern, appended
