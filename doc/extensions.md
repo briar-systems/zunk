@@ -76,6 +76,7 @@ The more a setting says about its values, the better the editor a person gets fo
 | `kind` | any | what the values are, when the default does not tell |
 | `choices` | any | the only values there are |
 | `min`, `max`, `step`, `unit` | `number` | how far it goes, how it is stepped through, and what it counts |
+| `empty` | any with a text or a list | what it means when there is nothing in it, in a few words. it is shown instead of "none" |
 | `item` | `list`, `table` | what each item of a list is, or each value of a table whose names are not known ahead |
 | `fields` | `table` | what the value of each known name is |
 | `key` | `table` | what the other names are, as `"a model"` |
