@@ -20,8 +20,8 @@ var SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.to
 var WAIT_SECONDS: num = 900
 
 # the attempt that waits for the browser, nil when none does. { id, url, state, nonce, verifier,
-# back, one }: id is where the browser is awaited, back the address of it, and one the account that
-# signs in again, nil for a new one
+# back, one, client }: id is where the browser is awaited, back the address of it, one the account
+# that signs in again, nil for a new one, and client the one that was asked with, "" for a new one
 var attempt: any = nil
 
 # why the last attempt came to nothing, or ""
@@ -63,12 +63,16 @@ fun login_begin(one: any, is_consent: bool) do
         code_challenge: crypto.sha256(verifier),
         ext_agent_host_id: account.host_find()
     }
-    if one == nil do
+    var client: str = account.client_begun()
+    if one != nil do
+        client = one.client
+    end
+    fields.client_id = client
+    if client == "" do
         fields.client_id = "dynamic_agent_client"
         fields.agent_name_hint = "slab"
     end
-    or do
-        fields.client_id = one.client
+    if one != nil do
         fields.id_token_hint = one.identity
         fields.login_hint = one.email
     end
@@ -77,7 +81,7 @@ fun login_begin(one: any, is_consent: bool) do
     end
     attempt = {
         id: place.id, url: account.AUTH + "/api/accounts/authorize?" + http.form(fields),
-        state: fields.state, nonce: fields.nonce, verifier: verifier, back: place.url, one: one
+        state: fields.state, nonce: fields.nonce, verifier: verifier, back: place.url, one: one, client: client
     }
     login_open()
 end
@@ -115,24 +119,30 @@ fun login_finish(values: any) do
         fail "OpenAI answered {values.error_description or values.error or "without a code"}"
     end
 
-    # a new account gets its client now, and one that is known keeps it
-    var client: str = values.client_id or ""
-    if attempt.one != nil do
-        if client != "" and client != attempt.one.client do
-            fail "the browser signed in with another account. to use that one, add it"
-        end
-        client = attempt.one.client
+    # a new account gets its client now, and one that has a client keeps it
+    var client: str = values.client_id or attempt.client
+    if attempt.client != "" and client != attempt.client do
+        fail "the browser signed in with another account. to use that one, add it"
     end
     if client == "" do
         fail "OpenAI gave this sign-in no name. try it again"
+    end
+    if attempt.client == "" do
+        account.client_begin(client)
     end
 
     var got: any = account.token_request("token", {
         grant_type: "authorization_code", client_id: client, code: values.code,
         code_verifier: attempt.verifier, redirect_uri: attempt.back, resource: account.RESOURCE
     })
+    if got.code == "invalid_grant" and attempt.client == "" do
+        fail "OpenAI refused the sign-in after you allowed it (invalid_grant), and does not say why. most often the account or workspace that was picked has no plan slab may use: Free has none, and a workspace can forbid it. continue again, and its page should say what is missing"
+    end
+    if got.code == "invalid_client" and attempt.one == nil do
+        account.client_begin(nil)
+    end
     if not got.ok do
-        fail "OpenAI gave no tokens: {got.code}"
+        fail "OpenAI refused the sign-in: {got.code}"
     end
     var claims: any = identity_read(got.answer.id_token or "", client, attempt.nonce)
     if attempt.one != nil and attempt.one.subject != claims.sub do
