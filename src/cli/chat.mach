@@ -30,8 +30,8 @@ use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 
-# whether slab was asked neither to end nor to open the session again, for screen_run. it is only
-# opened again between turns, while nothing goes on in the background
+# whether slab was asked neither to end nor to open a session, for screen_run. one is only opened
+# between turns, and this one again only while nothing goes on in the background
 # ---
 # ctx: the core
 # ret: whether it goes on
@@ -40,8 +40,9 @@ fun chat_is_running(ctx: ptr) bool {
     mutex.lock(?core.lock);
     val is_over: bool = core.over;
     val again:   bool = core.again;
+    val is_same: bool = core.next == nil;
     mutex.unlock(?core.lock);
-    ret !is_over && !(again && role_is_idle(?core.roles, "loop") && atomic.load(?core.working) == 0);
+    ret !is_over && !(again && role_is_idle(?core.roles, "loop") && (!is_same || atomic.load(?core.working) == 0));
 }
 
 # run a conversation until it ends. it goes on in a new core each time the extensions change
@@ -59,12 +60,12 @@ pub fun chat_main(options: *CliOptions) i64 {
     ret 0;
 }
 
-# run a conversation until it ends or is to be opened again
+# run a conversation until it ends, or it or another one is to be opened
 # ---
-# options: the parsed command line, whose session is set to the one to open again
+# options: the parsed command line, whose session is set to the one to open, nil for a new one
 # kept:    what extensions kept from the last time, replaced by what they keep now
 # status:  receives the exit status
-# ret:     whether to open it again
+# ret:     whether to open one
 fun chat_run(options: *CliOptions, kept: *Vector[ExtensionKept], status: *i64) bool {
     var why: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?why); }
@@ -82,14 +83,19 @@ fun chat_run(options: *CliOptions, kept: *Vector[ExtensionKept], status: *i64) b
     if (said != nil)      { chat_print_failures(?core); }
 
     # whoever wants something back keeps it when it hears of this
-    val again: bool = said == nil && core.again && !core.over;
-    if (again) { core_tell(?core, CORE_NAME, "reopen", "{}"); }
+    val again:    bool = said == nil && core.again && !core.over;
+    val is_other: bool = again && core.next != nil;
+    if (is_other) { core_tell(?core, CORE_NAME, "reopen", "{\"is_other\":true}"); }
+    or (again)    { core_tell(?core, CORE_NAME, "reopen", "{\"is_other\":false}"); }
     core_end(?core);
     screen_close();
 
-    val session: str = text_copy(core.session);
+    var session: str = nil;
+    if (!is_other)         { session = text_copy(core.session); }
+    or (core.next[0] != 0) { session = text_copy(core.next); }
     text_drop(options.slab.session);
     options.slab.session = session;
+    options.slab.resume  = false;
     core_take_kept(?core, kept);
 
     val farewell: str = core.farewell;
