@@ -7,6 +7,10 @@
 
 use slab.core.core.Core;
 use slab.util.clock.clock_now;
+use slab.util.lock.Lock;
+use slab.util.lock.LockTry;
+use slab.util.lock.lock_release;
+use slab.util.lock.lock_take;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_str;
@@ -14,8 +18,6 @@ use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
 #[testing]
 use slab.util.memory.memory_test_init;
-use slab.util.memory.object_drop;
-use slab.util.memory.object_make;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
@@ -42,13 +44,6 @@ pub val SHARED_STORES: str = "store";
 
 # how long a wait for a lock sleeps before it looks again, in nanoseconds
 val SHARED_POLL_NS: i64 = 20000000;
-
-# a value that is held
-# ---
-# file: the locked file
-pub rec SharedLock {
-    file: usize;
-}
 
 # whether a text can be the name of a value. only such a name is ever turned into a path here
 # ---
@@ -136,8 +131,8 @@ pub fun shared_write(core: *Core, folder: str, name: str, json: *Bytes) bool {
 # stop:   a flag another thread sets to nonzero to end the wait
 # after:  how long to go on waiting once it is set, in milliseconds
 # why:    receives why it is not held, appended, nothing when it was stopped
-# ret:    the lock, released with shared_release, or nil
-pub fun shared_hold(core: *Core, folder: str, name: str, stop: *i64, after: i64, why: *Bytes) *SharedLock {
+# ret:    the lock, released with lock_release, or nil
+pub fun shared_hold(core: *Core, folder: str, name: str, stop: *i64, after: i64, why: *Bytes) *Lock {
     val dir:  str = shared_dir(core, folder);
     val path: str = shared_path(core, folder, name, ".lock");
     fin {
@@ -145,42 +140,25 @@ pub fun shared_hold(core: *Core, folder: str, name: str, stop: *i64, after: i64,
         text_drop(path);
     }
     val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, dir, 0o700);
-    var file: usize           = 0;
-    if (sel made.err || os.open(os.working_dir(), path, os.O_CREAT | os.O_WRONLY, 0o600, ?file) < 0) {
+    if (sel made.err) {
         bytes_append_str(why, "there is no place to keep anything");
         ret nil;
     }
 
     var until: i64 = 0;
     for {
-        val got: i64 = os.lock_fd(file, os.LOCK_EX | os.LOCK_NB);
-        if (got >= 0) { brk; }
-        if (os.error_kind(got) != io_error.WOULD_BLOCK) {
+        val got: LockTry = lock_take(path);
+        if (sel got.taken) { ret got.taken; }
+        if (sel got.failed) {
             bytes_append_str(why, "this host cannot keep others from changing it");
-            os.close(file);
             ret nil;
         }
         if (atomic.load(stop) != 0) {
-            if (until == 0) { until = clock_now() + after; }
-            if (clock_now() >= until) {
-                os.close(file);
-                ret nil;
-            }
+            if (until == 0)           { until = clock_now() + after; }
+            if (clock_now() >= until) { ret nil; }
         }
         os.sleep(SHARED_POLL_NS);
     }
-    val lock: *SharedLock = object_make[SharedLock]();
-    lock.file = file;
-    ret lock;
-}
-
-# let go of a value
-# ---
-# thing: the SharedLock
-pub fun shared_release(thing: ptr) {
-    val lock: *SharedLock = thing;
-    os.close(lock.file);
-    object_drop[SharedLock](lock);
 }
 
 test shared_is_name__leads_nowhere_else {
@@ -195,19 +173,19 @@ test shared_hold__is_for_one_at_a_time {
     var place: fs.TempFile = kept.ok;
     fs.temp_close_and_remove(?place);
 
-    var core: Core        = Core{shared: place.path};
-    var why:  Bytes       = vector_make[u8]();
-    var stop: i64         = 1;
-    val one:  *SharedLock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
+    var core: Core  = Core{shared: place.path};
+    var why:  Bytes = vector_make[u8]();
+    var stop: i64   = 1;
+    val one:  *Lock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
     if (one == nil)                                          { ret 3; }
     if (shared_hold(?core, "k", "a", ?stop, 1, ?why) != nil) { ret 4; }
-    val other: *SharedLock = shared_hold(?core, "k", "b", ?stop, 1, ?why);
+    val other: *Lock = shared_hold(?core, "k", "b", ?stop, 1, ?why);
     if (other == nil) { ret 5; }
-    shared_release(one);
-    val again: *SharedLock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
+    lock_release(one);
+    val again: *Lock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
     if (again == nil) { ret 6; }
-    shared_release(again);
-    shared_release(other);
+    lock_release(again);
+    lock_release(other);
 
     # what is written is there for the next one, until it is removed
     var said: Bytes = vector_make[u8]();

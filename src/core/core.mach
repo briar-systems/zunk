@@ -63,6 +63,8 @@ use slab.util.json.json_write_open;
 use slab.util.json.json_write_raw;
 use slab.util.json.json_write_string;
 use slab.util.json.json_write_string_n;
+use slab.util.lock.Lock;
+use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
@@ -147,7 +149,7 @@ pub val CORE_NO_STORE: str = "extensions cannot be changed here";
 #                   to be. the core is released with core_close
 # agent_file:       gives the path of the journal an agent has, by its owner and its id, released
 #                   with text_drop
-# session_exists:   whether the project has a session with this id
+# session_check:    whether the project has a session with this id that can be opened, or why not
 # drop:             releases the context
 pub rec Store {
     context:          ptr;
@@ -158,7 +160,7 @@ pub rec Store {
     extension_change: fun(ptr, ExtensionChange, *Bytes) bool;
     agent_open:       fun(ptr, *Core, *AgentStart, *Core, *Bytes) bool;
     agent_file:       fun(ptr, *Core, i64) str;
-    session_exists:   fun(ptr, *Core, str) bool;
+    session_check:    fun(ptr, *Core, str, *Bytes) bool;
     drop:             fun(ptr);
 }
 
@@ -219,6 +221,7 @@ pub rec ExtensionKept {
 # next:      the session to open then, "" for a new one, or nil for this one
 # farewell:  what to print once the terminal is back, or nil
 # kept:      what extensions want back then
+# claim:     keeps other slabs out of the session, nil when nobody has to be
 pub rec Core {
     workspace: str;
     session:   str;
@@ -243,6 +246,7 @@ pub rec Core {
     next:      str;
     farewell:  str;
     kept:      Vector[ExtensionKept];
+    claim:     *Lock;
 }
 
 # what a native function finds with vm.host: the extension that called it, and its core
@@ -290,6 +294,7 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.next     = nil;
     core.farewell = nil;
     core.kept     = vector_make[ExtensionKept]();
+    core.claim    = nil;
 
     if (!journal_open(?core.journal, file, blobs)) { ret false; }
     core.journal.listener = core_on_entry;
@@ -514,7 +519,7 @@ pub fun core_reopen(core: *Core) {
 # core: the core
 # id:   the session's id, copied, or "" for a new one. its own opens it again, as core_reopen does
 # why:  receives the reason on failure, appended
-# ret:  whether there is such a session
+# ret:  whether there is such a session, and no other slab has it open
 pub fun core_switch(core: *Core, id: str, why: *Bytes) bool {
     if (!core.screen) {
         bytes_append_str(why, "another session is only opened on the terminal");
@@ -528,13 +533,11 @@ pub fun core_switch(core: *Core, id: str, why: *Bytes) bool {
 
     # the store is taken away while the core ends
     mutex.lock(?core.changing);
-    val is_there: bool = id[0] == 0 || (core.store.session_exists != nil && core.store.session_exists(core.store.context, core, id));
+    var is_there: bool = id[0] == 0;
+    if (!is_there && core.store.session_check != nil) { is_there = core.store.session_check(core.store.context, core, id, why); }
+    or (!is_there)                                    { bytes_append_str(why, "there is no session here but this one"); }
     mutex.unlock(?core.changing);
-    if (!is_there) {
-        bytes_append_str(why, "there is no session ");
-        bytes_append_str(why, id);
-        ret false;
-    }
+    if (!is_there) { ret false; }
 
     mutex.lock(?core.lock);
     fin { mutex.unlock(?core.lock); }
@@ -687,6 +690,7 @@ pub fun core_close(core: *Core) {
     core_drop_kept(?core.kept);
     role_table_drop(?core.roles);
     journal_close(?core.journal);
+    lock_release(core.claim);
     text_drop(core.workspace);
     text_drop(core.next);
     text_drop(core.session);
