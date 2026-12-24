@@ -31,6 +31,7 @@ use view.area
 use view.board
 use view.details
 use view.views
+use view.width
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
 # be for the sidebar, and whether there is a bar with the keys
@@ -596,6 +597,9 @@ fun key_take(event: any) do
         end
         ret
     end
+    if not pages.is_open and side_edge_take_key(event) do
+        ret
+    end
     if not pages.is_open and not is_way_out and area.area_key_take(event) do
         quit_is_asked = false
         question_return()
@@ -614,18 +618,9 @@ fun key_take(event: any) do
         end
     end
 
-    if key.key_does(event, "focus") do
-        var offered: []any = command_offer()
-        if offered.len > 0 do
-            editor.draft.set("/" + offered[1].name + " ")
-        end
-        or do
-            area.focus_turn(1)
-        end
-        ret
-    end
-    if key.key_does_back(event, "focus") do
-        area.focus_turn(-1)
+    var offered: []any = command_offer()
+    if key.key_does(event, "focus") and offered.len > 0 do
+        editor.draft.set("/" + offered[1].name + " ")
         ret
     end
     if key.key_does(event, "newline") or key.key_name(event) == "shift+enter" do
@@ -822,6 +817,67 @@ end
 # whether the last press was on a menu, which hears of the ones right after it too
 var is_menu_pressed: bool = false
 
+# whether the edge of the sidebar is at a column: its own first one, or the one beside it, since
+# one alone is hard to hit
+# ---
+# x:   the column, from 0
+# ret: whether it is
+fun side_edge_is_at(x: int) bool do
+    if view_from > 0 do
+        ret x == view_from or x == view_from - 1
+    end
+    ret view_columns < screen_width and (x == view_columns or x == view_columns - 1)
+end
+
+# take a press on the edge of the sidebar, which moves with the mouse from then on
+# ---
+# clicks: how often it was clicked, 2 for the width it has when nobody changed it
+fun side_edge_press(clicks: int) do
+    if clicks == 2 do
+        width.width_reset()
+        ret
+    end
+    drag = fun(to_x: int, _: int) do
+        side_edge_set(to_x)
+    end
+end
+
+# move the edge of the sidebar
+# ---
+# x: the column it goes to, from 0
+fun side_edge_set(x: int) do
+    if view_from > 0 do
+        width.width_set(x, screen_width)
+    end
+    or do
+        width.width_set(screen_width - x, screen_width)
+    end
+end
+
+# take a key that moves the edge of the sidebar while the sidebar or details are in use
+# ---
+# event: the key event
+# ret:   whether it was one
+fun side_edge_take_key(event: any) bool do
+    var step: int = 0
+    if key.key_does(event, "sidebar_left") do
+        step = -width.KEY_COLUMNS
+    end
+    or key.key_does(event, "sidebar_right") do
+        step = width.KEY_COLUMNS
+    end
+    if step == 0 or area.focus == "input" or not view_has_side() do
+        ret false
+    end
+
+    var edge: int = view_from
+    if edge == 0 do
+        edge = view_columns
+    end
+    side_edge_set(edge + step)
+    ret true
+end
+
 # take a press of the mouse
 # ---
 # x:      the column, from 0
@@ -859,6 +915,10 @@ fun mouse_press(x: int, y: int, clicks: int) do
         or not look.row_click(status_row, x) do
             page_leave()
         end
+        ret
+    end
+    if side_edge_is_at(x) do
+        side_edge_press(clicks)
         ret
     end
     if x < view_from or x >= view_from + view_columns do
@@ -1791,7 +1851,7 @@ fun screen_draw() do
     end
 
     # the two side by side, row by row
-    var wide: int = math.min(session.setting("sidebar_width"), screen_width // 2) as int
+    var wide: int = width.width_find(screen_width)
     view_columns = screen_width - wide
     var is_left: bool = session.setting("sidebar_position") == "left"
     if is_left do
