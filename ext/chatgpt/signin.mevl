@@ -1,0 +1,214 @@
+# what OpenAI does in its own way when somebody signs in
+#
+# there is no number for slab as an app. each account gets one of its own the first time, its
+# client, which is kept for good, as OpenAI asks for. the secret chatgpt has, besides the accounts,
+# host, the number of this computer, and begun, a client nobody is signed in with yet, since
+# OpenAI refused the rest. an account also has { client, subject, email, identity, plan }.
+
+use slab.account
+use slab.crypto
+use slab.http
+use slab.json
+use slab.login
+use std.list
+use std.text
+use std.time
+
+# where people sign in, and what the tokens are for
+var AUTH: str = "https://auth.openai.com"
+var RESOURCE: str = "https://api.openai.com/v1"
+
+# what is asked for: who the person is, and the use of their plan while they are away
+var SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+# what a token has to allow for the plan to be used
+var PLAN_SCOPE: str = "chatgpt.tokens.use.direct"
+
+# the answers that say a sign-in is over for good
+var ENDED: []str = ["invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused"]
+
+# where all of it is kept
+var SECRET: str = "chatgpt"
+var kept_at: account.store = account.store{ secret: SECRET }
+
+# make the number of this computer, an uuid of random digits
+# ---
+# ret: it as an urn
+fun host_make() str do
+    var letters: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    var random: str = crypto.random(24)
+    var said: str = ""
+    for i in 1..32 do
+        var digit: int = (text.find(letters, random[i..i]) - 1) % 16
+
+        # its version, and its variant
+        if i == 13 do
+            digit = 4
+        end
+        if i == 17 do
+            digit = 8 + digit % 4
+        end
+        if i == 9 or i == 13 or i == 17 or i == 21 do
+            said = said + "-"
+        end
+        said = said + "0123456789abcdef"[(digit + 1)..(digit + 1)]
+    end
+    ret "urn:uuid:" + said
+end
+
+# get the number of this computer, which is the same for every sign-in on it
+# ---
+# ret: the number
+fun host_find() str do
+    ret account.change(kept_at, fun(kept: any) any do
+        if kept.host == nil do
+            kept.host = host_make()
+        end
+        ret kept.host
+    end) as str
+end
+
+# keep a client before it is known whose it is, so that trying again does not make another one
+# ---
+# client: the client, or "" to forget the one there is
+fun client_begin(client: str) do
+    account.change(kept_at, fun(kept: any) any do
+        kept.begun = client
+        ret nil
+    end)
+end
+
+# find the client nobody is signed in with yet
+# ---
+# ret: the client, or ""
+fun client_begun() str do
+    ret account.read(kept_at).begun or ""
+end
+
+# say why the plan of an account that is signed in cannot be used
+# ---
+# one: the account
+# ret: the reason, "" when it can be
+fun plan_problem(one: any) str do
+    if not one.plan do
+        ret "slab may not use your ChatGPT plan yet. /provider opens the page to allow it"
+    end
+    ret ""
+end
+
+# say what else belongs into the address of an attempt
+# ---
+# attempt: the attempt
+# ret:     the fields
+fun attempt_begin(attempt: any) rec do
+    attempt.nonce = crypto.random()
+    var fields: rec = { resource: RESOURCE, nonce: attempt.nonce, ext_agent_host_id: host_find() }
+    if attempt.one != nil do
+        fields.id_token_hint = attempt.one.identity
+        fields.login_hint = attempt.one.email
+        ret fields
+    end
+    attempt.client = client_begun()
+    attempt.is_first = attempt.client == ""
+    if attempt.is_first do
+        fields.client_id = "dynamic_agent_client"
+        fields.agent_name_hint = "slab"
+    end
+    ret fields
+end
+
+# take the client OpenAI gave a new account
+# ---
+# attempt: the attempt
+# values:  what came back
+fun attempt_take(attempt: any, values: any) do
+    var client: str = values.client_id or attempt.client
+    if not attempt.is_first and client != attempt.client do
+        fail "the browser signed in with another account. to use that one, add it"
+    end
+    if client == "" do
+        fail "OpenAI gave this sign-in no name. try it again"
+    end
+    attempt.client = client
+    if attempt.is_first do
+        client_begin(client)
+    end
+end
+
+# say what an error means
+# ---
+# attempt: the attempt
+# code:    what OpenAI calls it
+# ret:     { why, advice }, or nil
+fun attempt_refused(attempt: any, code: str) any do
+    if code == "invalid_grant" and attempt.is_first do
+        ret {
+            why: "OpenAI refused the sign-in and gave no reason (invalid_grant)",
+            advice: "most often that account or workspace has no plan slab may use. Free has none, and a workspace can forbid it. continue once more, and the page in your browser should say what is missing"
+        }
+    end
+    if code == "invalid_client" and attempt.one == nil do
+        client_begin("")
+    end
+    ret nil
+end
+
+# read who signed in, and check that OpenAI says so, to this slab and in this attempt
+# ---
+# attempt: the attempt
+# answer:  the answer with the tokens
+# ret:     the account
+fun attempt_read(attempt: any, answer: any) any do
+    var got: rec = http.send(http.request{ url: AUTH + "/.well-known/jwks.json", seconds: 60 })
+    if got.status != 200 do
+        fail "the keys of OpenAI cannot be read now ({got.status})"
+    end
+    var claims: any = crypto.token_read(answer.id_token or "", json.parse(got.body))
+    var is_for: bool = claims.aud == attempt.client
+    if not (claims.aud is str) do
+        is_for = list.find(claims.aud, attempt.client) != 0
+    end
+    if claims.iss != AUTH or not is_for or claims.nonce != attempt.nonce or (claims.sub or "") == "" or (claims.exp or 0) < time.now() - 60 do
+        fail "what came back does not belong to this sign-in"
+    end
+    if attempt.one != nil and attempt.one.subject != claims.sub do
+        fail "the browser signed in with another account. to use that one, add it"
+    end
+    if client_begun() == attempt.client do
+        client_begin("")
+    end
+    ret {
+        id: attempt.client, client: attempt.client, subject: claims.sub, email: claims.email or "", identity: answer.id_token,
+        plan: list.find(text.split(answer.scope or "", " "), PLAN_SCOPE) != 0
+    }
+end
+
+# forget who an account that signed out is, but for its name
+# ---
+# one: the account
+fun account_leave(one: any) do
+    one.identity = nil
+end
+
+# make the way to sign in
+# ---
+# ret: the way
+fun way_make() login.way do
+    ret login.way{
+        kind: "browser",
+        label: "Continue with ChatGPT",
+        about: "opens your browser to sign in",
+        scope: SCOPE,
+        path: "/auth/callback",
+        authorize: AUTH + "/api/accounts/authorize",
+        token: AUTH + "/api/accounts/oauth/token",
+        revoke: AUTH + "/api/accounts/oauth/revoke",
+        sends: { resource: RESOURCE },
+        is_kept: true,
+        begin: attempt_begin,
+        take: attempt_take,
+        refused: attempt_refused,
+        read: attempt_read,
+        leave: account_leave
+    }
+end

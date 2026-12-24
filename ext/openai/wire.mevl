@@ -1,0 +1,143 @@
+# what is sent to a chat completions api, and what comes back
+
+use slab.http
+use slab.journal
+use slab.json
+use slab.provider
+use std.text
+
+# turn a message into the api's form
+# ---
+# message: the message as context builds it
+# ret:     the message for the api
+fun message_convert(message: any) any do
+    if message.role == "tool" do
+        ret { role: "tool", tool_call_id: message.call, content: message.text }
+    end
+    if message.role != "assistant" or (message.calls as []any).len == 0 do
+        ret { role: message.role, content: message.text }
+    end
+
+    var calls: []any = []
+    for call in message.calls as []any do
+        var input: str = call.raw or json.write(call.input)
+        calls.push({ id: call.id, type: "function", function: { name: call.name, arguments: input } })
+    end
+    ret { role: "assistant", content: message.text, tool_calls: calls }
+end
+
+# build the body of a chat request
+# ---
+# asked: { model, system, messages, tools }
+# extra: more fields for it
+# ret:   the body
+fun request_build(asked: any, extra: rec) str do
+    var messages: []any = [{ role: "system", content: asked.system }]
+    for message in asked.messages as []any do
+        messages.push(message_convert(message))
+    end
+    var body: rec = {
+        model: asked.model,
+        messages: messages,
+        stream: true,
+        stream_options: { include_usage: true }
+    }
+
+    # some apis refuse an empty list of tools
+    var tools: []any = []
+    for tool in asked.tools as []any do
+        tools.push({ type: "function", function: { name: tool.name, description: tool.about, parameters: tool.input } })
+    end
+    if tools.len > 0 do
+        body.tools = tools
+    end
+
+    for key, value in extra do
+        body[key] = value
+    end
+    ret json.write(body)
+end
+
+# add a piece of a call to the calls so far. the first piece of a call has its id and name,
+# and the others continue its input
+# ---
+# calls: the calls so far
+# piece: the piece, as the api sent it
+fun call_append_piece(calls: []any, piece: any) do
+    # some apis leave out the index and send each call whole
+    var at: int = calls.len + 1
+    if piece.index != nil do
+        at = (piece.index as int) + 1
+    end
+    for calls.len < at do
+        calls.push({ id: "", name: "", raw: "" })
+    end
+
+    var call: rec = calls[at]
+    call.id = piece.id or call.id
+    call.name = piece.function.name or call.name
+    call.raw = call.raw + (piece.function.arguments or "")
+end
+
+# parse the input of finished calls. raw stays only where the input is not valid json
+# ---
+# calls: the calls
+fun call_parse_inputs(calls: []any) do
+    for call in calls do
+        var failure: err = try do
+            call.input = json.parse(call.raw) as rec
+        end
+        if failure == nil do
+            call.raw = nil
+        end
+    end
+end
+
+# read an answer from its events, telling its text as it arrives
+# ---
+# stream: the stream
+# ret:    { text, calls, usage }, or { failed, is_told } when the api gave up, is_told being whether
+#         some of its text was told
+fun answer_read(stream: rec) any do
+    var parts: []str = []
+    var calls: []any = []
+    var usage: any = nil
+    var is_finished: bool = false
+
+    for do
+        var event: rec = http.next(stream)
+        if event == nil or event.data == "[DONE]" do
+            brk
+        end
+        if event.data == "" do
+            cnt
+        end
+        var chunk: any = json.parse(event.data)
+        if chunk.error != nil do
+            ret { failed: provider.failure_find(chunk), is_told: parts.len > 0 }
+        end
+        if chunk.usage != nil do
+            usage = { input: chunk.usage.prompt_tokens, output: chunk.usage.completion_tokens }
+        end
+
+        for choice in (chunk.choices or []) as []any do
+            var delta: any = choice.delta or {}
+            if delta.content != nil and delta.content != "" do
+                parts.push(delta.content)
+                journal.tell("message.part", { text: delta.content })
+            end
+            for piece in (delta.tool_calls or []) as []any do
+                call_append_piece(calls, piece)
+            end
+            is_finished = is_finished or choice.finish_reason != nil
+        end
+    end
+    http.close(stream)
+
+    # half an answer could be half a command, so none of it is used
+    if not is_finished do
+        ret { failed: { message: "the answer was cut short", code: "" }, is_told: parts.len > 0 }
+    end
+    call_parse_inputs(calls)
+    ret { text: text.join(parts), calls: calls, usage: usage }
+end

@@ -47,13 +47,14 @@ An extension provides a role by name, and others call the name.
 | `context.model` | tells which model is asked | `context` |
 | `model` | answers it | `models` |
 | `model.about`, `model.list` | which model is asked, and which there are | `models` |
-| `service.*` | answers for the models of one api | `chatgpt`, `openai` |
+| `model.look`, `model.choose` | tells the models of every provider, and chooses one | `models` |
+| `provider.*` | answers for the models of one api | `chatgpt`, and `openai` for many |
 | `tool.*` | a tool the model can call | `files`, `shell`, `jobs`, `agents`, `sessions` |
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions` |
-| `page.*` | a page over the whole terminal | `chatgpt`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `page.*` | a page over the whole terminal | `provider`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
 | `side.*` | a part of the side view, with what goes on now | `context`, `agents`, `jobs`, `check`, `undo` |
 | `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
 
@@ -97,9 +98,13 @@ A token that is renewed is often good for one use, while several slabs and agent
 
 ## Models
 
-The loop calls `model` and knows nothing else. `models` answers it: it finds which model the person chose, and hands the request to the `service.*` role of whoever has that model. Without a choice it takes the first there is, and it does not pass over a service that fails, since the next one may cost something.
+The loop calls `model` and knows nothing else. `models` answers it: it finds which model the person chose, and hands the request to the `provider.*` role of whoever has that model. Without a choice it takes the first there is, and it does not pass over a provider that fails, since the next one may cost something.
 
-Some apis want parts of an answer back with the next request, such as what a model thought, which only they can read. A service returns them as `kept`, the loop stores them with the message, and `models` gives them back to the same service for the same model. To any other model the message is its text and its calls.
+Some apis want parts of an answer back with the next request, such as what a model thought, which only they can read. A provider returns them as `kept`, the loop stores them with the message, and `models` gives them back to the same provider for the same model. To any other model the message is its text and its calls.
+
+What providers have in common is in three modules, all in mevl. `slab.account` keeps who signed in and renews their tokens, `slab.login` has the ways to sign in, and `slab.provider` makes the roles of a provider out of what only it knows. None is needed: a provider is whoever has the roles.
+
+The page of the providers is an extension of its own and not a part of `models`, which waits for as long as a model answers. It knows no provider by name and waits for none. It shows what each has told last.
 
 ## Other sessions
 

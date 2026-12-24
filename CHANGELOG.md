@@ -5,7 +5,7 @@
 ### Added
 
 - The core: a journal, grants, roles and extensions in their own vms.
-- Fifteen carried extensions: loop, context, models, chatgpt, openai, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
+- Sixteen carried extensions: loop, context, models, chatgpt, openai, provider, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal.
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
@@ -22,13 +22,14 @@
 - Agents can list the other sessions that are open and write to them, in any project. `slab.peer` is the same for any extension, with a grant for the projects it may reach.
 - Commands in the background. The model starts one there, or ctrl+b sends the one that runs, and the model is told when it ends. A page shows their output and stops them. `slab.process` can start, look at, wait for, keep and stop a program for any extension.
 - Agents. The model gives tasks to agents of its own, several at once, each with its own conversation and only its answer coming back. They are held to the same approvals, undo takes back what they changed, and a page shows what they do, writes to them and stops them. Their kinds are settings, with instructions, a model and tools for each. `slab.agent` is the same for any extension.
-- Signing in with ChatGPT, to use the models of your plan. `/model` offers the models of every service there is, and an extension can add one with a `service.*` role.
+- One page for every provider of models, with `/provider`: which are ready, signing in, keys, several accounts, and choosing a model. ChatGPT, Ollama, LM Studio, OpenRouter, OpenAI, Gemini, Groq, Mistral and DeepSeek are on it, and any other api in the OpenAI style can be added there.
+- `slab.provider`, `slab.login` and `slab.account`, so that an extension brings another provider with little more than how to ask it. Signing in works with a browser, with a code or with a key.
 - `slab.browser`, `slab.secret` and `slab.crypto`, for any extension that signs in to something, and forms in `slab.http`.
 - A view beside the conversation of what goes on: the model and how much of its context is used, agents, jobs, the last check and the changed files. Extensions add parts to it with a `side.*` role, and where it is, how wide and what is in it are settings.
 - Every page can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
-- A grant can take its scopes from a setting that is a list, and `~` is the home folder.
+- A grant can take its scopes from a setting that is a list, or from a field of a table, a name can end in `*`, and `~` is the home folder.
 - A bar with the keys that work now, all of which can be changed.
 - Every color of both themes, the margins and how much is shown are settings.
 - Selecting with the mouse and the keyboard, and copy, cut and paste, in the conversation and wherever text is written. `slab.terminal` has the clipboard for any extension.

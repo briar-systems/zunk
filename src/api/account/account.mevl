@@ -1,0 +1,294 @@
+# who signed in somewhere, and what lets them in
+#
+# the accounts of one provider are a secret, { active, accounts } and whatever else the provider
+# keeps there: accounts has them by their ids, and active is the id of the one that is used. an
+# account is { id, name, by } with { key }, with { variable }, an environment variable that holds
+# the key, or with { access, refresh, until }: name is what a person knows it by, by the kind of
+# slab.login way it came in, and until when its token ends, in unix seconds. every slab of the
+# person shares them, and a token that renews another can often be used only once, so whoever
+# renews one holds the secret meanwhile.
+
+use slab.secret
+use slab.session
+use std.list
+use std.time
+
+# a token is renewed so many seconds before it runs out
+var SPARE_SECONDS: num = 120
+
+# where the accounts of a provider are kept
+# ---
+# secret:   the name of the secret
+# title:    what a person calls the provider
+# variable: an environment variable whose key is used while nobody signed in, or ""
+# renew:    asks for new tokens for an account, and returns { ok, answer, code } as
+#           login.token_request does, or nil when there are only keys
+# ended:    the codes that say a sign-in is over for good
+# trouble:  says why an account that is signed in cannot be used, "" when it can be
+def store as {
+    secret:   str
+    title:    str
+    variable: str
+    renew:    fun(any) any
+    ended:    []str = ["invalid_grant"]
+    trouble:  fun(any) str
+}
+
+# read everything that is kept
+# ---
+# on:  the store
+# ret: { active, accounts } and the rest
+fun read(on: store) any do
+    var kept: any = secret.read(on.secret) or { active: "", accounts: {} }
+    for id, one in kept.accounts do
+        one.id = id
+    end
+    ret kept
+end
+
+# change what is kept, while nobody else can
+# ---
+# on:     the store
+# act: called with everything, and may change any of it
+# ret:    what it returned
+fun change(on: store, act: fun(any) any) any do
+    var held: int = secret.hold(on.secret)
+    var got: any = nil
+    var failure: err = try do
+        var kept: any = read(on)
+        got = act(kept)
+        secret.write(on.secret, kept)
+    end
+    secret.release(held)
+    if failure != nil do
+        fail failure
+    end
+    ret got
+end
+
+# get the key of an account
+# ---
+# one: the account
+# ret: the key, "" when it has none
+fun key_of(one: any) str do
+    if (one.variable or "") != "" do
+        ret session.env(one.variable) or ""
+    end
+    ret one.key or ""
+end
+
+# get what lets an account in
+# ---
+# one: the account
+# ret: its key or its token
+fun token_of(one: any) str do
+    var key: str = key_of(one)
+    if key != "" do
+        ret key
+    end
+    ret one.access or ""
+end
+
+# whether an account is signed in
+# ---
+# one: the account, or nil
+# ret: whether it is
+fun is_open(one: any) bool do
+    ret one != nil and (token_of(one) != "" or (one.refresh or "") != "")
+end
+
+# say what a person knows an account by
+# ---
+# one: the account
+# ret: its name
+fun describe(one: any) str do
+    for name in [one.name, one.email] do
+        if name != nil and name != "" do
+            ret name
+        end
+    end
+    ret "account {one.id}"
+end
+
+# list the accounts, the one that is used first
+# ---
+# on:  the store
+# ret: the accounts
+fun list_all(on: store) []any do
+    var kept: any = read(on)
+    var used: []any = []
+    var others: []any = []
+    for id, one in kept.accounts do
+        if id == kept.active do
+            used.push(one)
+        end
+        or do
+            others.push(one)
+        end
+    end
+    for one in others do
+        used.push(one)
+    end
+    ret used
+end
+
+# find the account that is used
+# ---
+# on:  the store
+# ret: the account, or nil. the one of the store's own variable has is_fixed
+fun active(on: store) any do
+    var kept: any = read(on)
+    var one: any = kept.accounts[kept.active]
+    if is_open(one) or on.variable == "" do
+        ret one
+    end
+    var set: any = { id: "variable", name: "the key in {on.variable}", variable: on.variable, is_fixed: true }
+    if is_open(set) do
+        ret set
+    end
+    ret one
+end
+
+# say why an account cannot be used
+# ---
+# on:  the store
+# one: the account, or nil
+# ret: the reason, "" when it can be
+fun problem(on: store, one: any) str do
+    if one != nil and one.has_ended == true do
+        ret "the sign-in with {on.title} has ended. /provider opens the page to sign in again"
+    end
+    if not is_open(one) and on.renew == nil do
+        ret "{on.title} needs a key. /provider opens the page to give it one"
+    end
+    if not is_open(one) do
+        ret "nobody is signed in to {on.title}. /provider opens the page for it"
+    end
+    if on.trouble != nil do
+        ret on.trouble(one)
+    end
+    ret ""
+end
+
+# whether what an account has lets it in now
+# ---
+# one:     the account
+# refused: what was not accepted although it should be, or ""
+# ret:     whether it does
+fun holds(one: any, refused: str) bool do
+    if key_of(one) != "" do
+        ret true
+    end
+    ret one.access != refused and (one.until or 0) > time.now() + SPARE_SECONDS
+end
+
+# take the tokens of an answer into an account
+# ---
+# one:    the account
+# answer: { access_token, refresh_token, expires_in }, as OAuth has them
+fun token_take(one: any, answer: any) do
+    one.access = answer.access_token
+    one.refresh = answer.refresh_token or one.refresh or ""
+    one.has_ended = false
+
+    # one that does not say when it ends is used until it is refused
+    one.until = time.now() + (answer.expires_in or 315360000)
+end
+
+# take whatever lets it in out of an account
+# ---
+# one: the account
+fun token_clear(one: any) do
+    one.key = nil
+    one.variable = nil
+    one.access = ""
+    one.refresh = ""
+    one.until = 0
+end
+
+# renew the tokens of the account that is used
+# ---
+# on:      the store
+# kept:    everything that is kept
+# refused: a token that was not accepted, or ""
+# ret:     { one }, or { why }
+fun token_renew(on: store, kept: any, refused: str) any do
+    # another slab may have done it while this one waited
+    var one: any = kept.accounts[kept.active]
+    if not is_open(one) do
+        ret { why: problem(on, one) }
+    end
+    if holds(one, refused) do
+        ret { one: one }
+    end
+
+    var got: any = { ok: false, code: "it cannot be reached" }
+    if (one.refresh or "") == "" or on.renew == nil do
+        got.code = on.ended[1]
+    end
+    or do
+        try do
+            got = on.renew(one)
+        end
+    end
+    if got.ok do
+        token_take(one, got.answer)
+        ret { one: one }
+    end
+    if list.find(on.ended, got.code) == 0 do
+        ret { why: "the sign-in with {on.title} could not be renewed now: {got.code}" }
+    end
+    token_clear(one)
+    one.has_ended = true
+    ret { why: problem(on, one) }
+end
+
+# get the account that is used, with something that lets it in now
+# ---
+# on:      the store
+# refused: the key or token that was not accepted although it should be, or ""
+# ret:     the account. fails when there is none
+fun open(on: store, refused: str = "") any do
+    var one: any = active(on)
+    if is_open(one) and holds(one, refused) do
+        if refused != "" and key_of(one) == refused do
+            fail "{on.title} does not accept {describe(one)}. /provider opens the page for another one"
+        end
+        ret one
+    end
+    if not is_open(one) do
+        fail problem(on, one)
+    end
+    var got: any = change(on, fun(kept: any) any do
+        ret token_renew(on, kept, refused)
+    end)
+    if got.why != nil do
+        fail got.why
+    end
+    ret got.one
+end
+
+# keep an account that just signed in, and use it
+# ---
+# on:  the store
+# one: the account
+fun add(on: store, one: any) do
+    change(on, fun(kept: any) any do
+        kept.accounts[one.id] = one
+        kept.active = one.id
+        ret nil
+    end)
+end
+
+# use another account
+# ---
+# on: the store
+# id: its id
+fun choose(on: store, id: str) do
+    change(on, fun(kept: any) any do
+        if is_open(kept.accounts[id]) do
+            kept.active = id
+        end
+        ret nil
+    end)
+end

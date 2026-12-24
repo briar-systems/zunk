@@ -55,18 +55,23 @@ The model finds files by name and searches them with tools of slab's own, which 
 
 ## Models
 
-With a ChatGPT plan, write `/chatgpt` and choose "Continue with ChatGPT". Your browser opens, you allow slab to use the plan, and its models are there. This is the sign-in [OpenAI offers](https://developers.openai.com/siwc/token-sharing-open-source) to apps that run on your own computer: slab gets tokens of its own, never sees your password, and what you use counts toward your plan. The page has the account, how long the model thinks, a link to what was used, and signing out. When the browser is on another computer, paste the address it ended on there. The tokens are in a file only you can read, in `~/.local/state/slab/secret` on Linux, and never in the journal.
+`/provider` opens the page with every place models can come from, what is ready, and what each of the others needs:
 
-Without that, slab asks an OpenAI style api on `localhost:11434`, which is where ollama listens. Any other is a setting, on the settings page or by hand:
+- **ChatGPT**, with a plan you have. Choose "Continue with ChatGPT", your browser opens, you allow slab to use the plan, and its models are there. This is the sign-in [OpenAI offers](https://developers.openai.com/siwc/token-sharing-open-source) to apps that run on your own computer: slab gets tokens of its own, never sees your password, and what you use counts toward your plan. When the browser is on another computer, paste the address it ended on there.
+- **Ollama** and **LM Studio**, on your own computer. They are ready as soon as they run.
+- **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with a key. Paste it, or use the one in an environment variable. These bill you for what you use.
+- **Any other api in the OpenAI style**, under "add your own", or by hand as below. An extension can add any other kind, see [doc/extensions.md](doc/extensions.md#a-provider).
+
+Keys and tokens are in files only you can read, in `~/.local/state/slab/secret` on Linux, and never in the journal. Any number of providers can be used at once, each with several accounts.
 
 ```toml
 # slab.toml
-[setting.openai]
-url = "https://openrouter.ai/api/v1"
-key = "OPENROUTER_API_KEY"     # the environment variable that holds the key
+[setting.openai.apis.box]      # a provider of your own, named box
+url = "http://192.168.0.9:8080/v1"
+key = "BOX_KEY"                # the environment variable that holds the key, if it wants one
 
 [setting.models]
-model = "openai/qwen/qwen3-coder"
+model = "box/qwen3-coder"
 
 [setting.check]
 command = "make test"          # a turn that changed something has to pass this
@@ -76,7 +81,7 @@ theme = "dark"                 # or light
 dark  = { accent = "#d98a4e" } # any of the theme's colors
 ```
 
-`/model` lists the models of everything you can use, as `chatgpt/` or `openai/` and the name. Until you choose one it is the first of ChatGPT when you are signed in, and else the first the api lists. slab never goes on to another service by itself because one is down or a limit is reached.
+`/model` lists the models of every provider that is ready, as `chatgpt/` or `ollama/` and the name. Until you choose one it is the first of the first provider that has any, ChatGPT before the others. slab never goes on to another provider by itself because one is down, a sign-in has ended or a limit is reached.
 
 There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.
 

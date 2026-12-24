@@ -126,7 +126,7 @@ Grants are everything the extension may do outside slab:
 | `browser` | `host:port` of pages it may open in the person's browser. any lets it take what a page sends back |
 | `agent` | names of extensions whose settings can be different for the agents it starts, `*` for any |
 
-`*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
+`*` is anything, `$name` is the value of a setting, or each item when that is a list, `$name.field` is this field of each value of a table, a name can end in `*` for any end, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
 ## Modules
 
@@ -145,6 +145,9 @@ Grants are everything the extension may do outside slab:
 | `slab.browser` | opening a page in the person's browser, and taking the answer it sends back |
 | `slab.secret` | what a person trusts slab with, as the tokens of a sign-in, in files only they can read |
 | `slab.crypto` | random values, digests and signed tokens |
+| `slab.provider` | bringing the models of an api, with its page, its keys and its sign-ins |
+| `slab.login` | letting a person sign in with a browser, a code or a key |
+| `slab.account` | the accounts that signed in, with tokens that are renewed |
 | `slab.terminal` | the screen, the keyboard, the mouse, the clipboard, and any color or background |
 | `slab.json` | json text |
 
@@ -157,9 +160,12 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
 | `context` | nothing | `{ system, messages, tools }` |
 | `model` | what `context` returns | `{ text, calls, usage, model, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, window }` in tokens, `window` being how many the model can take, if that is known |
-| `model.about` | nothing | `{ name, note, service }` of the model that would be asked now, `note` being a few words to show beside it |
-| `service.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again |
-| `service.*.list` | `{ fresh }`, whether to look again | `{ names, why }`, its models, or why it has none. it fails when it cannot tell. a service can say `{ note }` about its role |
+| `model.about` | nothing | `{ name, note, provider }` of the model that would be asked now, `note` being a few words to show beside it |
+| `model.look` | nothing | nothing. the models of each provider are a `models` entry |
+| `model.choose` | `{ provider, name }`, the model to ask from now on | nothing |
+| `provider.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again. its about can have `title`, `about`, `note`, a few words to show beside its models, and `more`, the setting others like it are added with |
+| `provider.*.models` | `{ fresh }`, whether to look again | `{ models, why }`, each model `{ name, window }`, or why it has none. it fails when it cannot tell |
+| `provider.*.page` | what `page.*` does | nothing. what it has on the page of the providers is a `provider` entry |
 | `context.model` | nothing | nothing. which model is asked is a `model` entry |
 | `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
@@ -200,9 +206,12 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `agent.entry` | `{ agent, entry }`: what came into the journal of an agent, told by slab and not stored |
 | `agent.end` | `{ agent, result }`: the turn of an agent ended, `result` being what its `loop` returned, told by slab and not stored |
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
-| `service` | `{ name }`, the models of this service may be others now, as when somebody signed in, told and not stored |
+| `provider` | `{ name, said, items }`, what a provider has on the page of the providers, `said` being a few words on who is signed in, told and not stored. an item `{ kind: "models" }` is where its models go |
+| `provider.change` | `{ name }`, the models of this provider may be others now, as when somebody signed in, told and not stored |
+| `models` | `{ provider, models, why, has_failed }`, the models of a provider, told and not stored |
+| `login.wait` | `{ login }`, a sign-in with a code is waited for, told by `slab.login` for itself and not stored |
 | `browser.answer` | `{ id }`, a page sent an answer to an address of `slab.browser`, told by slab and not stored |
-| `model` | `{ name, note, why }`, the model that is asked, or why that is not known, told and not stored |
+| `model` | `{ name, provider, note, why }`, the model that is asked, or why that is not known, told and not stored |
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files, kept }`: this turn and every one after it were taken back, with so many files put back, or with the files kept |
 | `note` | `{ text }`, for the person |
@@ -294,6 +303,68 @@ journal.tell("side", { name: "bell", sum: "2 today", items: [
 | `page`, `id` | the page a click on it opens, where that is another than the part's, and the item to go to there |
 
 The person says in the settings of `terminal` whether the side view is shown, on which side, how wide it is, which parts come first and which are left out. It gives way where the window is too narrow, so do not have anything there that cannot be found elsewhere too.
+
+## A provider
+
+A provider brings the models of an api. The least it needs is a name, its models and a way to ask one. This is all of [example/provider](../example/provider/main.mevl), which says again whatever it is told:
+
+```
+use slab.journal
+use slab.provider
+
+fun parrot_answer(asked: any) any do
+    var last: any = asked.messages[asked.messages.len]
+    journal.tell("message.part", { text: last.text })
+    ret { text: last.text, calls: [], model: asked.model }
+end
+
+fun parrot_models() any do
+    ret { models: [{ name: "grey" }, { name: "green" }] }
+end
+
+provider.add(provider.provider{ name: "parrot", title: "Parrot", models: parrot_models, answer: parrot_answer })
+```
+
+It is on the page of the providers and in `/model` from then on. Tell the text as `message.part` entries while it arrives, and return all of it at the end.
+
+One that wants a key says so with a way to sign in, and sends its requests with `provider.send`:
+
+```
+var weather: provider.provider = provider.provider{
+    name: "weather", title: "Weather", about: "the models of weather.example",
+    ways: [login.way{ kind: "key", label: "paste a key", page: "https://weather.example/keys", variable: "WEATHER_KEY" }]
+}
+```
+
+```
+fun weather_answer(asked: any) any do
+    ret provider.send(weather, provider.request{ method: "POST", url: URL + "/chat", body: body_build(asked), tries: 4 }, answer_read)
+end
+```
+
+`send` puts in the key of the account that is used, tries again while the api is busy, and calls `answer_read` with the stream of an answer. That returns `{ text, calls, usage }`, or `{ failed: { code, message }, is_told }` when the api gave up on the way, `is_told` being whether some of its text was told already. It needs `net` for the api, `secret` for the name of the provider, `env` for the variable and `browser` for the page:
+
+```toml
+[grant]
+net     = ["weather.example:443"]
+secret  = ["weather"]
+env     = ["WEATHER_KEY"]
+browser = ["weather.example:443"]
+```
+
+There are three kinds of ways, and a provider can have several:
+
+| Kind | A person | It needs |
+|---|---|---|
+| `key` | pastes a key, or uses the one in an environment variable | nothing. `page` and `variable` help |
+| `browser` | says yes in their browser, which leads back to slab, or pastes the address it ended on | `client`, `scope`, `authorize`, `token` |
+| `code` | enters a code on a page, on any computer | `client`, `scope`, `device`, `token` |
+
+The last two are OAuth. Tokens are renewed before they end, by one slab for all of them, and `revoke` takes them back when the person signs out. What an api does in its own way goes into the functions of a way: `read` says who signed in, which has to have an `id` so that several accounts are told apart, and `begin`, `take`, `refused` and `leave` are there for the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
+
+A provider can have more on its page with `items`, act on them with `act`, and say why an account that is signed in cannot be used with `trouble`. Each is documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
+
+Only sign in the way a service offers to other apps. Some forbid the sign-in of their own apps to anybody else, and may close an account over it.
 
 ## Replacing a carried one
 
