@@ -204,6 +204,7 @@ pub rec ExtensionKept {
 # roles:     the role table
 # running:   every extension, in the order they were added
 # failures:  those that cannot run, though they should. no tool runs while there is one
+# warnings:  what a person should put right, though slab goes on
 # modules:   the modules extensions can import
 # count:     how many modules there are
 # screen:    there is a terminal, so an extension that needs one can be loaded
@@ -229,6 +230,7 @@ pub rec Core {
     roles:     RoleTable;
     running:   Vector[*Instance];
     failures:  Vector[ExtensionFailure];
+    warnings:  Vector[str];
     modules:   *Module;
     count:     usize;
     screen:    bool;
@@ -274,6 +276,7 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.roles     = role_table_make();
     core.running   = vector_make[*Instance]();
     core.failures  = vector_make[ExtensionFailure]();
+    core.warnings  = vector_make[str]();
 
     core.modules = modules;
     core.count   = count;
@@ -360,15 +363,22 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
         ret false;
     }
 
-    # a setting the manifest does not declare is most likely a typing mistake
+    # one the manifest does not declare was renamed or mistyped. in a file that is worth a warning,
+    # and not to go without the extension. on the command line it was typed just now
     if (given != nil) {
         var i: usize = 0;
         for (i < given.len) {
             val setting: *Setting = setting_list_find(?manifest.settings, given.data[i].name);
-            var ok:      bool     = setting != nil;
+            if (setting == nil && given.data[i].origin != SETTING_FROM_RUN) {
+                core_note_unknown(core, manifest.name, given.data[i].name);
+                i = i + 1;
+                cnt;
+            }
+
+            var ok: bool = setting != nil;
             if (ok) { ok = setting_accepts(setting, given.data[i].json, why); }
             or {
-                bytes_append_str(why, "it has no setting ");
+                bytes_append_str(why, "unknown setting ");
                 bytes_append_str(why, given.data[i].name);
             }
             if (!ok) {
@@ -427,6 +437,35 @@ fun core_drop_instance(instance: *Instance) {
     instance_drop(instance);
 }
 
+# keep the warning that a slab.toml has a setting that does not exist
+# ---
+# core:      the core, not started yet
+# extension: the extension it is for
+# name:      the setting's name
+fun core_note_unknown(core: *Core, extension: str, name: str) {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    bytes_append_str(?said, "Unknown setting in slab.toml, ignored: ");
+    bytes_append_str(?said, extension);
+    bytes_append_byte(?said, '.');
+    bytes_append_str(?said, name);
+    vector_push[str](?core.warnings, text_copy(bytes_str(?said)));
+}
+
+# tell everybody of a warning, as a warning entry. it is not stored, as each start tells it again
+# ---
+# core: the core, started
+# text: the warning
+fun core_tell_warning(core: *Core, text: str) {
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    json_write_open(?data, '{');
+    json_write_key(?data, "text");
+    json_write_string(?data, text);
+    json_write_close(?data, '}');
+    core_tell(core, CORE_NAME, "warning", bytes_str(?data));
+}
+
 # go on without an extension that cannot run. it may have been there to refuse something, so no
 # tool runs until it is put right
 # ---
@@ -483,6 +522,12 @@ pub fun core_start(core: *Core) bool {
     i = 0;
     for (i < core.failures.len) {
         core_tell_failure(core, ?core.failures.data[i]);
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < core.warnings.len) {
+        core_tell_warning(core, core.warnings.data[i]);
         i = i + 1;
     }
     ret true;
@@ -687,6 +732,13 @@ pub fun core_close(core: *Core) {
         i = i + 1;
     }
     vector_drop[ExtensionFailure](?core.failures);
+
+    i = 0;
+    for (i < core.warnings.len) {
+        text_drop(core.warnings.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?core.warnings);
     core_drop_kept(?core.kept);
     role_table_drop(?core.roles);
     journal_close(?core.journal);
