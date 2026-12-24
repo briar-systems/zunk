@@ -35,13 +35,26 @@ slab list                 # list extensions and their permissions
 |---|---|
 | `f1` | Help, with all commands and shortcuts |
 | `f2` | Settings |
-| `f3` | Toggle the sidebar |
-| `tab` | Open the last page, or go to the next one |
-| `esc` | Stop the turn, or close a page. Twice while idle opens `/rewind` |
+| `f3` | Go to the sidebar. Again to hide it |
+| `tab` | Move between the input box, the sidebar and open details |
+| `esc` | Go back, or stop the turn. Twice while idle opens `/rewind` |
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
 
-The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
+The sidebar shows what is going on: context, usage, subagents, background jobs, changed files and, if enabled, git. In the sidebar:
+
+| Key | Action |
+|---|---|
+| `↑` `↓` | Select an item |
+| `enter` | Open its details in the conversation area. Again to scroll them |
+| `→` | Show its actions, such as stopping a job or mentioning a commit in your message |
+| `←` | Collapse the section |
+| Type | Search all sections |
+| `esc` | Clear the search, close the details, and return to the input box, in that order |
+
+Every section is also a command, such as `/jobs` or `/changes`. Sections can be reordered or removed from the sidebar in the settings, and their commands keep working. Sending a message returns to the conversation.
+
+The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, right-click for actions, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
 
 Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `xclip` or `xsel` if installed. On Linux, `ctrl+v` needs one of these to paste text from other applications.
 
@@ -59,6 +72,7 @@ Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `
 | `/clear`, `/open` | Start a new session, or resume an earlier one |
 | `/rename` | Rename the session |
 | `/agents`, `/jobs` | Show subagents and background jobs |
+| `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
 | `/extensions` | Install and manage extensions |
 
 ### Messages during a turn
@@ -92,9 +106,9 @@ github = true  # also enables git
 | `/log` | Show the commit graph |
 | `/github` | Manage the GitHub account. slab uses the account of the GitHub CLI if it is installed, or an access token |
 
-The sidebar shows the current branch with its pull request and CI status. Nothing on these pages changes the repository or GitHub.
+All of them are in the sidebar, together with the current branch, its pull request and CI status. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
 
-The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item on its page. After ten turns in a row started by events, further ones wait for you.
+The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. After ten turns in a row started by events, further ones wait for you.
 
 Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others is marked as such when it reads an issue. See `git.comments_from`.
 

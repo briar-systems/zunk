@@ -1,0 +1,625 @@
+# a board: views below each other, one of whose rows is marked while it has the keyboard
+#
+# the sidebar is one, with every view that is put there, and a view that is shown in place of the
+# conversation is one of its own.
+
+use draw.clock
+use draw.look
+use draw.plain
+use input.key
+use slab.session
+use slab.terminal
+use slab.utf8
+use std.math
+use std.text
+use std.time
+use view.views
+
+# the most rows of a text below an item, and how far it is set in
+var ABOUT_ROWS: int = 2
+var ABOUT_INDENT: str = "  "
+
+# from how many columns on a board has room for everything about an item on one row
+var WIDE_FROM: int = 70
+
+# whether something on a board says for how long it goes on, so it is drawn again every second
+var is_counting: bool = false
+
+# a board
+# ---
+# only:         the name of the one view on it, or "" for those of the sidebar
+# marked:       the key of the marked entry, as entry_list gives it
+# marked_at:    its place among the entries, for when it is gone
+# filter:       what the items are searched for
+# folded:       which views are folded, by their names
+# whole:        which views show all of their items, by their names
+# wanted:       the view that was asked for, which is there even with nothing in it, or ""
+# top:          the first row that is shown
+# top_last:     how far that can go
+# is_following: whether the marked entry is kept in sight
+# acts:         what a click on each row that was laid out last does, an entry or nil
+def board as {
+    only:         str
+    marked:       str
+    marked_at:    int
+    filter:       str
+    folded:       any
+    whole:        any
+    wanted:       str
+    top:          int
+    top_last:     int
+    is_following: bool
+    acts:         []any
+}
+
+# make a board
+# ---
+# only: the name of the one view on it, or "" for those of the sidebar
+# ret:  the board
+fun board_make(only: str = "") board do
+    ret board{ only: only, wanted: only, marked_at: 1, folded: {}, whole: {}, top: 1, top_last: 1, is_following: true }
+end
+
+# list the views on it
+# ---
+# ret: the views as views.view_list gives them
+fun board.view_list() []any do
+    if this.only == "" do
+        ret views.view_list_beside()
+    end
+    var one: any = views.view_find(this.only)
+    if one == nil do
+        ret []
+    end
+    ret [one]
+end
+
+# have every view on it tell what is in it
+fun board.ask() do
+    for one in this.view_list() do
+        views.view_ask(one.name)
+    end
+end
+
+# whether there is anything on it
+# ---
+# ret: whether there is
+fun board.has_any() bool do
+    for one in this.view_list() do
+        if one.name == this.wanted or views.view_items(one.name).len > 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+# whether an item is one that is searched for
+# ---
+# item: the item
+# ret:  whether it is
+fun board.item_matches(item: any) bool do
+    if this.filter == "" do
+        ret true
+    end
+    ret item.kind != "title" and text.find(text.lower("{item.label or ""} {item.about or ""}"), text.lower(this.filter)) != 0
+end
+
+# list what is on it, from the top
+# ---
+# ret: the entries, each { key, kind, view, item, is_stop, left }: kind is heading, item, more or
+#      none, one that is a stop can be marked, and left is how many more there are
+fun board.entry_list() []any do
+    var most: int = session.setting("sidebar_items")
+    var entries: []any = []
+    for one in this.view_list() do
+        var found: []any = []
+        for i, item in views.view_items(one.name) do
+            if this.item_matches(item) do
+                found.push({ key: "{one.name}/{item.id or i}", kind: "item", view: one, item: item, is_stop: views.item_is_active(item) })
+            end
+        end
+        if found.len == 0 and (this.filter != "" or one.name != this.wanted) do
+            cnt
+        end
+
+        # the keys go from item to item, and to a name only when nothing below it can be marked
+        var heading: any = { key: one.name, kind: "heading", view: one, is_stop: this.only == "" and (found.len == 0 or this.filter == "" and this.folded[one.name] == true) }
+        entries.push(heading)
+        if found.len == 0 do
+            entries.push({ key: one.name + "/", kind: "none", view: one, is_stop: false })
+        end
+        if this.filter == "" and this.folded[one.name] do
+            cnt
+        end
+
+        # a long list has its start only, unless there is a single one more
+        var is_long: bool = this.only == "" and this.filter == "" and found.len > most + 1
+        var last: int = most
+        if is_long and found[most].item.kind == "title" do
+            # a name with nothing below it names nothing
+            last = most - 1
+        end
+        for i, entry in found do
+            if not is_long or this.whole[one.name] or i <= last do
+                entries.push(entry)
+            end
+        end
+        if is_long do
+            entries.push({ key: one.name + "/ more", kind: "more", view: one, left: found.len - last, is_stop: true })
+        end
+    end
+    ret entries
+end
+
+# find the marked entry, or the one that is where it was when it is gone
+# ---
+# entries: what is on the board
+# ret:     its place, 0 when none can be marked
+fun board.mark_find(entries: []any) int do
+    for i, one in entries do
+        if one.key == this.marked and one.is_stop do
+            this.marked_at = i
+            ret i
+        end
+    end
+    var found: int = 0
+    for i, one in entries do
+        if one.is_stop and (found == 0 or i <= this.marked_at) do
+            found = i
+        end
+    end
+    if found > 0 do
+        this.marked = entries[found].key
+    end
+    ret found
+end
+
+# find what is marked
+# ---
+# ret: the entry, or nil
+fun board.find() any do
+    var entries: []any = this.entry_list()
+    var at: int = this.mark_find(entries)
+    if at == 0 do
+        ret nil
+    end
+    ret entries[at]
+end
+
+# mark an entry
+# ---
+# name: its key
+fun board.mark(name: str) do
+    this.marked = name
+    this.is_following = true
+end
+
+# mark the first item of a view, unfold it, and have it there even with nothing in it
+# ---
+# name: the view
+fun board.want(name: str) do
+    this.wanted = name
+    this.filter = ""
+    this.folded[name] = false
+    this.mark(name)
+    for one in this.entry_list() do
+        if one.view.name == name and one.kind == "item" and one.is_stop do
+            this.mark(one.key)
+            ret
+        end
+    end
+end
+
+# mark another entry
+# ---
+# step: how many further on, negative for back
+fun board.move(step: int) do
+    var entries: []any = this.entry_list()
+    var at: int = this.mark_find(entries)
+    var left: int = math.abs(step) as int
+    var next: int = at
+    var on: int = 1
+    if step < 0 do
+        on = -1
+    end
+    for left > 0 and at > 0 do
+        next = next + on
+        if next < 1 or next > entries.len do
+            brk
+        end
+        if entries[next].is_stop do
+            at = next
+            left = left - 1
+        end
+    end
+    if at > 0 do
+        this.mark(entries[at].key)
+    end
+    this.is_following = true
+end
+
+# search the items, and mark the first that is found
+# ---
+# sought: what for, "" for all of them
+fun board.search(sought: str) do
+    this.filter = sought
+    this.top = 1
+    this.is_following = true
+    if sought == "" do
+        ret
+    end
+    for one in this.entry_list() do
+        if one.kind == "item" and one.is_stop do
+            this.mark(one.key)
+            ret
+        end
+    end
+end
+
+# fold a view or unfold it
+# ---
+# name:   the view
+# wanted: whether it is to be folded
+fun board.fold(name: str, wanted: bool) do
+    if this.only != "" do
+        ret
+    end
+    this.folded[name] = wanted
+    if wanted do
+        this.mark(name)
+    end
+end
+
+# show all items of a view, or only the first ones again
+# ---
+# name: the view
+fun board.lengthen(name: str) do
+    this.whole[name] = not this.whole[name]
+    this.is_following = true
+end
+
+# scroll
+# ---
+# rows: by how much, negative for up
+fun board.scroll(rows: int) do
+    this.is_following = false
+    this.top = math.clamp(this.top + rows, 1, this.top_last) as int
+end
+
+# take a key that has to do with the board alone
+# ---
+# event: the key event
+# ret:   whether it was used
+fun board.key_take(event: any) bool do
+    var name: str = key.key_name(event)
+    if name == "up" do
+        this.move(-1)
+    end
+    or name == "down" do
+        this.move(1)
+    end
+    or name == "home" do
+        this.move(-10000)
+    end
+    or name == "end" do
+        this.move(10000)
+    end
+    or name == "backspace" and this.filter != "" do
+        this.search(this.filter[..(this.filter.len - utf8.character_last(this.filter))])
+    end
+    or name == "escape" and this.filter != "" do
+        this.search("")
+    end
+    or event.text != nil and not event.ctrl and not event.alt and (event.text != " " or this.filter != "") do
+        this.search(this.filter + event.text)
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
+# find what a row stands for
+# ---
+# y:   the row, from 0
+# ret: the entry, or nil
+fun board.entry_at(y: int) any do
+    if y >= this.acts.len do
+        ret nil
+    end
+    ret this.acts[y + 1]
+end
+
+# how rows are laid out, handed on to each part of it
+# ---
+# rows:    receives the rows
+# owners:  receives the entry each row is of
+# columns: how wide the board is
+# left:    what is free at the left
+# room:    how wide what is on a row may be
+# shade:   the shade of the board
+def sheet as {
+    rows:    []any
+    owners:  []any
+    columns: int
+    left:    str
+    room:    int
+    shade:   str
+}
+
+# add a row
+# ---
+# row:   what is on it, no wider than the room
+# owner: the entry it is of, or nil
+# shade: its shade, "" for that of the board
+# mark:  what is in the free space at the left, no wider than one column
+fun sheet.add(row: []any, owner: any = nil, shade: str = "", mark: str = "") do
+    if shade == "" do
+        shade = this.shade
+    end
+    var start: str = this.left
+    if mark != "" do
+        start = this.left[..(this.left.len - 2)] + mark + " "
+    end
+    this.rows.push(look.row_shade(look.row_join([look.quiet(start, look.color.muted)], row), this.columns, shade))
+    this.owners.push(owner)
+end
+
+# lay out how much of something is used
+# ---
+# part: how much, from 0 to 1
+# room: how wide it can be
+# ret:  the row
+fun meter_lay(part: num, room: int) []any do
+    var full: int = math.clamp(math.round(part * room), 0, room) as int
+    if part > 0 and full == 0 do
+        full = 1
+    end
+    var fg: str = look.color.accent
+    if part >= 0.9 do
+        fg = look.color.bad
+    end
+    or part >= 0.75 do
+        fg = look.color.warn
+    end
+    ret [look.quiet(text.repeat("━", full), fg), look.quiet(text.repeat("━", room - full), look.color.marked)]
+end
+
+# lay out what comes before a label, as far as it fits
+# ---
+# lead: the parts, each { text, fg }, or nil
+# most: how wide they may be together
+# ret:  the parts
+fun lead_lay(lead: any, most: int) []any do
+    var row: []any = []
+    for one in lead or [] do
+        var part: any = look.part(one.text, look.color[one.fg or ""] or "")
+        if look.row_width(row) + terminal.width(one.text) > most do
+            ret row
+        end
+        row.push(part)
+    end
+    ret row
+end
+
+# lay out an item
+# ---
+# on:        what receives the rows
+# entry:     its entry
+# is_marked: whether it is marked
+# shade:     its shade, "" for that of the board
+fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str) do
+    var one: any = entry.item
+    if one.kind == "title" do
+        on.add([look.dim(plain.line_cut(one.label, on.room))])
+        ret
+    end
+    var value: str = one.value or ""
+    if one.since != nil do
+        is_counting = true
+        value = text.trim("{value} {clock.duration_write(time.now() - one.since)}")
+    end
+
+    # the accent says where the keyboard is
+    var fg: str = look.color[one.fg or ""] or ""
+    if is_marked do
+        fg = look.color.accent
+    end
+
+    # what comes before the label gives way first, then the label
+    var is_wide: bool = on.columns >= WIDE_FROM
+    var right: []any = []
+    if value != "" do
+        right.push(look.dim(plain.line_cut(value, on.room)))
+    end
+    var row: []any = lead_lay(one.lead, on.room // 4)
+    var tags: []any = lead_lay(one.tags, on.room - ABOUT_INDENT.len)
+    if is_wide do
+        row = look.row_join(row, tags)
+    end
+    var left: int = on.room - look.row_width(row) - look.row_width(right)
+    if right.len > 0 do
+        left = left - 2
+    end
+
+    if (one.label or "") == "" do
+        on.add(look.row_join(row, right), entry, shade)
+    end
+    or left < math.min(on.room // 3, terminal.width(one.label)) do
+        # both do not fit beside each other
+        on.add(look.row_join(row, [look.part(plain.line_cut(one.label, on.room - look.row_width(row)), fg, is_marked)]), entry, shade)
+        on.add(look.row_split([], right, on.room), entry, shade)
+    end
+    or do
+        row.push(look.part(plain.line_cut(one.label, left), fg, is_marked))
+        on.add(look.row_split(row, right, on.room), entry, shade)
+    end
+
+    if one.part != nil do
+        on.add(meter_lay(one.part, on.room), entry, shade)
+    end
+    if tags.len > 0 and not is_wide do
+        on.add(look.row_join([look.quiet(ABOUT_INDENT)], tags), entry, shade)
+    end
+    if (one.about or "") == "" do
+        ret
+    end
+
+    # it is set in, so that it is not taken for another item
+    var about: []any = look.text_lay(plain.hidden_reveal(one.about), on.room - ABOUT_INDENT.len - 1, look.color.muted)
+    for i, line in about do
+        if i == ABOUT_ROWS and about.len > ABOUT_ROWS do
+            line = look.row_join(look.row_join([], line), [look.dim("...")])
+        end
+        if i <= ABOUT_ROWS do
+            on.add(look.row_join([look.quiet(ABOUT_INDENT)], line), entry, shade)
+        end
+    end
+end
+
+# lay out the name of a view
+# ---
+# on:        what receives the rows
+# entry:     its entry
+# shade:     its shade, "" for that of the board
+# is_marked: whether it is marked
+fun board.heading_lay(on: sheet, entry: any, shade: str, is_marked: bool) do
+    if on.rows.len > 0 do
+        on.add([])
+    end
+    var sum: str = (views.told[entry.view.name] or {}).sum or ""
+    var right: []any = []
+    if sum != "" do
+        right.push(look.dim(plain.line_cut(sum, on.room // 2)))
+    end
+    var mark: str = ""
+    if this.only == "" do
+        mark = "▾"
+        if this.folded[entry.view.name] and this.filter == "" do
+            mark = "▸"
+        end
+    end
+    var fg: str = ""
+    if is_marked do
+        fg = look.color.accent
+    end
+    on.add(look.row_split([look.part(plain.line_cut(entry.view.title, on.room // 2), fg, true)], right, on.room), entry, shade, mark)
+    if this.only != "" do
+        on.add([])
+    end
+end
+
+# lay it out
+# ---
+# columns:    how wide it is
+# height:     how many rows it has
+# is_focused: whether it has the keyboard
+# open:       the key of the item whose details are open, or ""
+# ret:        exactly that many rows
+fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any do
+    var on: sheet = sheet{ columns: columns, left: "   ", room: columns - 5, shade: look.color.panel }
+    if this.only != "" do
+        on.left = look.margin
+        on.room = look.band_room(columns)
+        on.shade = look.color.page
+    end
+
+    var entries: []any = this.entry_list()
+    var marked: int = this.mark_find(entries)
+    var from: int = 1
+    var to: int = 1
+    for i, one in entries do
+        var is_marked: bool = is_focused and i == marked
+        var shade: str = ""
+        if is_marked do
+            shade = look.color.marked
+        end
+        or one.key == open do
+            shade = look.color.inset
+        end
+        var before: int = on.rows.len
+        if one.kind == "heading" do
+            this.heading_lay(on, one, shade, is_marked)
+        end
+        or one.kind == "item" do
+            item_lay(on, one, is_marked, shade)
+        end
+        or one.kind == "more" do
+            var said: any = look.dim("Show {one.left} more")
+            if this.whole[one.view.name] do
+                said.text = "Show less"
+            end
+            if is_marked do
+                said = look.part(said.text, look.color.accent, true)
+            end
+            on.add([said], one, shade)
+        end
+        or do
+            var said: str = one.view.empty
+            if views.told[one.view.name] == nil do
+                said = "Loading..."
+            end
+            on.add([look.dim(plain.line_cut(said, on.room))])
+        end
+        if i == marked do
+            from = before + 1
+            to = on.rows.len
+        end
+    end
+    if entries.len == 0 and this.filter != "" do
+        on.add([look.dim("No matches")])
+    end
+    or entries.len == 0 do
+        on.add([look.dim("Nothing to show yet")])
+    end
+    ret this.view_cut(on, height, from, to)
+end
+
+# take what is in sight of what was laid out, with what is searched for above it, and a row below
+# it that says whether there is more
+# ---
+# on:     what was laid out
+# height: how many rows there are
+# from:   the first row of the marked entry
+# to:     its last row
+# ret:    the rows
+fun board.view_cut(on: sheet, height: int, from: int, to: int) []any do
+    var shown: int = math.max(height - 2, 1) as int
+    if this.filter != "" do
+        shown = math.max(height - 4, 1) as int
+    end
+    this.top_last = math.max(on.rows.len - shown + 1, 1) as int
+    if this.is_following do
+        this.top = math.max(this.top, to - shown + 1) as int
+        this.top = math.min(this.top, from) as int
+        # the name right above the first item comes along
+        if from <= 3 do
+            this.top = 1
+        end
+    end
+    this.top = math.clamp(this.top, 1, this.top_last) as int
+
+    var seen: sheet = sheet{ columns: on.columns, left: on.left, room: on.room, shade: on.shade }
+    seen.add([])
+    if this.filter != "" do
+        seen.add([look.dim("Search  "), look.part(this.filter, "", true)], nil, look.color.inset)
+        seen.add([])
+    end
+    for i in this.top..(math.min(this.top + shown - 1, on.rows.len) as int) do
+        seen.rows.push(on.rows[i])
+        seen.owners.push(on.owners[i])
+    end
+    for seen.rows.len < height - 1 do
+        seen.add([])
+    end
+    var more: str = ""
+    if this.top < this.top_last do
+        more = "↓ more"
+    end
+    or this.top > 1 do
+        more = "↑ more"
+    end
+    seen.add(look.row_split([], [look.dim(more)], on.room))
+    this.acts = seen.owners
+    ret seen.rows
+end

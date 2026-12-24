@@ -1,0 +1,153 @@
+# the view with the branch, its pull request and CI, and what the agent watches
+
+use describe
+use forge
+use items
+use repo
+use slab.session
+use slab.view
+use std.text
+use watch
+use words
+
+# how many runs of the branch are listed
+var RUNS_SHOWN: int = 10
+
+# the repository on this computer, which main.mevl keeps up to date
+var now: repo.state = repo.state{}
+
+# the view
+var shown: view.view = view.view{ name: "git", list: branch_list, details: branch_details, act: items.item_act }
+
+# list the branch and what goes on with it
+# ---
+# ret: the items
+fun branch_list() any do
+    var found: []any = []
+    var on: any = forge.home
+    if now.is_there do
+        found.push(branch_item())
+    end
+    if on != nil and on.why != "" do
+        found.push({ id: "why", label: on.title, about: on.why, fg: "warn", page: on.page })
+    end
+
+    # the pull request says how its CI is, and a branch without one says so itself
+    var there: str = ""
+    if on != nil and on.why == "" and on.known != nil do
+        var pull: any = forge.pull_find(on, now.branch)
+        var sum: any = forge.branch_look(on, now.branch)
+        if pull != nil do
+            found.push(items.item_row(pull))
+            there = "{pull.number as int}"
+        end
+        or sum != nil do
+            found.push({ id: "ci", label: "CI", value: words.CI[sum.state].said, fg: words.CI[sum.state].fg, has_details: true })
+        end
+    end
+    for one in items.watch_list() do
+        if there != one.ref or one.kind != "pull_request" or one.repo != on.repo do
+            found.push(watch_item(one, on))
+        end
+    end
+    ret found
+end
+
+# make the item of the branch that is checked out
+# ---
+# ret: the item
+fun branch_item() any do
+    var said: []str = []
+    if now.ahead > 0 do
+        said.push("↑{now.ahead}")
+    end
+    if now.behind > 0 do
+        said.push("↓{now.behind}")
+    end
+    var item: any = { id: "branch", label: now.branch, value: text.join(said, " "), has_details: true, mention: now.branch }
+    if now.branch == "" do
+        item.label = "detached at " + words.head(now.head)
+        item.mention = words.head(now.head)
+    end
+    if now.changes > 0 do
+        item.about = words.count(now.changes, "changed file")
+    end
+    ret item
+end
+
+# make the item of something that is watched
+# ---
+# one: the watch
+# on:  the place of the project, or nil
+# ret: the item
+fun watch_item(one: watch.watch, on: any) any do
+    var known: any = nil
+    var is_home: bool = on != nil and on.repo == one.repo
+    if (one.kind == "issue" or one.kind == "pull_request") and is_home and on.known != nil do
+        known = forge.item_find(on, items.which_number(one.ref))
+    end
+    if known != nil do
+        ret items.item_row(known)
+    end
+    var item: any = { id: "watch/{one.id}", label: watch.describe(one, on), value: "watching", actions: [{ id: "stop", label: "Stop watching", about: "The agent is told of changes" }] }
+
+    # what is elsewhere has no details here, since these are read from where the project is
+    if one.kind == "run" and is_home do
+        item.id = "run/" + one.ref
+        item.has_details = true
+    end
+    ret item
+end
+
+# tell what is on the branch and not committed
+# ---
+# ret: the details
+fun change_details() any do
+    var found: any = repo.change_read()
+    var name: str = now.branch
+    if name == "" do
+        name = "detached"
+    end
+    var known: []any = [{ kind: "fact", label: "Head", value: words.head(now.head) }]
+    if now.upstream != "" do
+        known.push({ kind: "fact", label: "Upstream", value: "{now.upstream}, {now.ahead} ahead, {now.behind} behind" })
+    end
+    if text.trim(found.files) == "" do
+        known.push({ kind: "fact", label: "Changes", value: "None, the working tree is clean" })
+        ret { title: name, items: known, mention: name }
+    end
+    known.push({ kind: "title", label: "Uncommitted files" })
+    known.push({ kind: "text", value: found.files })
+    if found.diff != "" do
+        known.push({ kind: "title", label: "Changes" })
+        known.push({ kind: "text", format: "diff", value: words.cut(found.diff, (session.setting("output_limit") * 10) as int) })
+    end
+    ret { title: name, items: known, mention: name }
+end
+
+# tell which runs CI had on the branch
+# ---
+# ret: the details
+fun ci_details() any do
+    var found: []any = []
+    for one in ((forge.home or {}).known or {}).runs or [] do
+        if one.branch == now.branch and found.len < RUNS_SHOWN do
+            found.push({ kind: "link", id: "run/{one.id as int}", label: "{words.line(one.name)}  {words.head(one.head)}", value: "{words.CI[one.state].said}, {words.ago(one.started)}", fg: words.CI[one.state].fg })
+        end
+    end
+    ret { title: "CI on " + now.branch, items: found }
+end
+
+# tell all about an item
+# ---
+# id:  its id
+# ret: its details
+fun branch_details(id: str) any do
+    if id == "branch" do
+        ret change_details()
+    end
+    if id == "ci" do
+        ret ci_details()
+    end
+    ret items.details_find(id)
+end

@@ -1,0 +1,158 @@
+# what is different between two texts, line by line
+
+use std.list
+use std.math
+use std.text
+
+# how many lines around a change are shown with it
+var AROUND: int = 3
+
+# the most work to find which lines two texts share, in pairs of lines. more than that is shown as
+# all of the old lines and then all of the new ones
+var PAIRS_LIMIT: int = 250000
+
+# split a text into lines
+# ---
+# said: the text, or nil for no file
+# ret:  its lines, without an empty one after the last newline
+fun line_split(said: any) []str do
+    if said == nil or said == "" do
+        ret []
+    end
+    if text.ends(said, "\n") do
+        said = (said as str)[..((said as str).len - 1)]
+    end
+    ret text.split(said, "\n")
+end
+
+# find which lines go and which come, of a part where the texts differ
+# ---
+# old:   the lines before
+# now:   the lines after
+# marks: receives each line as { mark, line }, the mark being a space, - or +
+fun part_compare(old: []str, now: []str, marks: []any) do
+    if old.len * now.len > PAIRS_LIMIT or old.len == 0 or now.len == 0 do
+        for line in old do
+            marks.push({ mark: "-", line: line })
+        end
+        for line in now do
+            marks.push({ mark: "+", line: line })
+        end
+        ret
+    end
+
+    # how many lines are shared from each pair of lines on
+    var wide: int = now.len + 1
+    var shared: []int = []
+    for _ in 1..((old.len + 1) * wide) do
+        shared.push(0)
+    end
+    for i in 1..old.len do
+        var a: int = old.len + 1 - i
+        for k in 1..now.len do
+            var b: int = now.len + 1 - k
+            var at: int = (a - 1) * wide + b
+            if old[a] == now[b] do
+                shared[at] = shared[at + wide + 1] + 1
+            end
+            or do
+                shared[at] = math.max(shared[at + wide], shared[at + 1]) as int
+            end
+        end
+    end
+
+    var a: int = 1
+    var b: int = 1
+    for a <= old.len or b <= now.len do
+        if a <= old.len and b <= now.len and old[a] == now[b] do
+            marks.push({ mark: " ", line: old[a] })
+            a = a + 1
+            b = b + 1
+        end
+        or b > now.len or a <= old.len and shared[a * wide + b] >= shared[(a - 1) * wide + b + 1] do
+            marks.push({ mark: "-", line: old[a] })
+            a = a + 1
+        end
+        or do
+            marks.push({ mark: "+", line: now[b] })
+            b = b + 1
+        end
+    end
+end
+
+# compare two texts
+# ---
+# before: the text before, or nil for no file
+# after:  the text after, or nil
+# ret:    { lines, added, removed }: every line as { mark, line }, and how many came and went
+fun text_compare(before: any, after: any) any do
+    var old: []str = line_split(before)
+    var now: []str = line_split(after)
+
+    # most of a file is the same at both ends
+    var first: int = 0
+    for first < old.len and first < now.len and old[first + 1] == now[first + 1] do
+        first = first + 1
+    end
+    var last: int = 0
+    for last < old.len - first and last < now.len - first and old[old.len - last] == now[now.len - last] do
+        last = last + 1
+    end
+
+    var marks: []any = []
+    for line in old[..first] do
+        marks.push({ mark: " ", line: line })
+    end
+    part_compare(old[(first + 1)..(old.len - last)], now[(first + 1)..(now.len - last)], marks)
+    for line in old[(old.len - last + 1)..] do
+        marks.push({ mark: " ", line: line })
+    end
+
+    var added: int = 0
+    var removed: int = 0
+    for one in marks do
+        if one.mark == "+" do
+            added = added + 1
+        end
+        or one.mark == "-" do
+            removed = removed + 1
+        end
+    end
+    ret { lines: marks, added: added, removed: removed }
+end
+
+# write the changes with the lines around them, each part under the line it starts at
+# ---
+# compared: what text_compare gave
+# ret:      the text, as diff writes it
+fun diff_write(compared: any) str do
+    var lines: []any = compared.lines
+    var is_near: []bool = []
+    for _ in lines do
+        is_near.push(false)
+    end
+    for i, one in lines do
+        if one.mark != " " do
+            for k in (math.max(i - AROUND, 1) as int)..(math.min(i + AROUND, lines.len) as int) do
+                is_near[k] = true
+            end
+        end
+    end
+
+    var said: []str = []
+    var number: int = 1
+    var was_near: bool = false
+    for i, one in lines do
+        if is_near[i] and not was_near do
+            said.push("@@ line {number} @@")
+        end
+        if is_near[i] do
+            said.push(one.mark + one.line)
+        end
+        was_near = is_near[i]
+        if one.mark != "-" do
+            number = number + 1
+        end
+    end
+    ret text.join(said, "\n")
+end

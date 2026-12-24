@@ -1,0 +1,131 @@
+# the view with the files that were changed in the session
+
+use diff
+use history
+use slab.journal
+use slab.session
+use slab.view
+use std.text
+
+# the comparisons of files, by the hashes before and after, each as diff.text_compare gives it
+var compared: any = {}
+
+# a file is only compared up to this size
+var COMPARED_BYTES: int = 400000
+
+# the view with them
+var shown: view.view = view.view{ name: "changes", list: change_list, details: change_details }
+
+# compare a file with what it held before
+# ---
+# before: the hash of what it held, or nil for no file
+# after:  the hash of what it holds, or nil
+# ret:    as diff.text_compare gives it, or nil when they cannot be compared
+fun change_compare(before: any, after: any) any do
+    var key: str = "{before} {after}"
+    if compared[key] != nil do
+        ret compared[key]
+    end
+    var held: []any = []
+    for hash in [before, after] do
+        var said: any = ""
+        if hash != nil do
+            said = journal.blob(hash)
+        end
+        if said == nil or (said as str).len > COMPARED_BYTES do
+            ret nil
+        end
+        held.push(said)
+    end
+    compared[key] = diff.text_compare(held[1], held[2])
+    ret compared[key]
+end
+
+# find what the turns did to files, all of them together
+# ---
+# ret: a history.change by path, without what was put back
+fun change_find() rec do
+    var changes: rec = {}
+    var turns: []history.turn = history.turn_read()
+    for i in 1..turns.len do
+        history.change_add(changes, turns[turns.len + 1 - i])
+    end
+    var found: rec = {}
+    for path, c in changes do
+        if c.before != c.after do
+            found[path] = c
+        end
+    end
+    ret found
+end
+
+# name a file the way a person would
+# ---
+# path: its path
+# ret:  the path from the project's folder, if it is in there
+fun path_show(path: str) str do
+    var folder: str = session.folder()
+    if text.starts(path, folder) and path.len > folder.len + 1 do
+        ret path[(folder.len + 2)..]
+    end
+    ret path
+end
+
+# list the files
+# ---
+# ret: the items, and how many lines came and went in all
+fun change_list() any do
+    var items: []any = []
+    var added: int = 0
+    var removed: int = 0
+    for path, c in change_find() do
+        var item: any = { id: path, label: path_show(path), has_details: true, mention: path_show(path) }
+        var count: any = change_compare(c.before, c.after)
+        if count != nil do
+            item.value = "+{count.added} -{count.removed}"
+            added = added + (count.added as int)
+            removed = removed + (count.removed as int)
+        end
+        if c.after == nil do
+            item.value = "deleted"
+        end
+        or c.before == nil and count != nil do
+            item.value = "new +{count.added}"
+        end
+        items.push(item)
+    end
+    var sum: str = ""
+    if items.len > 1 do
+        sum = "+{added} -{removed}"
+    end
+    ret { sum: sum, items: items }
+end
+
+# tell what is different in a file
+# ---
+# path: the file
+# ret:  its details, or nil when it is as it was
+fun change_details(path: str) any do
+    var c: any = change_find()[path]
+    if c == nil do
+        ret nil
+    end
+    var state: str = "Modified"
+    if c.before == nil do
+        state = "New file"
+    end
+    or c.after == nil do
+        state = "Deleted"
+    end
+
+    var items: []any = [{ kind: "fact", label: "Change", value: state }]
+    var found: any = change_compare(c.before, c.after)
+    if found == nil do
+        items.push({ kind: "fact", label: "Lines", value: "Too large to compare" })
+    end
+    or do
+        items[1].value = "{state}, +{found.added} -{found.removed}"
+        items.push({ kind: "text", format: "diff", value: diff.diff_write(found) })
+    end
+    ret { title: path_show(path), items: items, mention: path_show(path) }
+end

@@ -3,6 +3,7 @@
 # it hears of every journal entry and every key, and draws the screen after each. a turn is
 # sent to the loop without waiting for it, so the screen stays alive while the turn runs.
 
+use draw.clock
 use draw.look
 use draw.plain
 use draw.select
@@ -13,7 +14,6 @@ use menu.menu
 use menu.modal
 use page.pages
 use page.settings
-use page.side
 use slab.journal
 use slab.role
 use slab.session
@@ -27,6 +27,10 @@ use talk.question
 use talk.queue
 use talk.transcript
 use talk.work
+use view.area
+use view.board
+use view.details
+use view.views
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
 # be for the sidebar, and whether there is a bar with the keys
@@ -292,6 +296,10 @@ fun command_run(line: str) bool do
         model_change(rest)
         ret true
     end
+    if found[1].is_view do
+        area.view_focus(full)
+        ret true
+    end
     if full == "help" or full == "settings" or found[1].is_page do
         pages.page_open(full)
         ret true
@@ -329,6 +337,9 @@ fun draft_send() do
         end
         ret
     end
+
+    # the answer is in the conversation
+    area.area_leave()
     if not turn_is_running do
         turn_send(message)
         editor.draft_take()
@@ -361,7 +372,7 @@ end
 # ---
 # rows: by how much, negative for back
 fun screen_scroll(rows: int) do
-    if question.question_scroll(rows) do
+    if question.question_scroll(rows) or area.main_scroll(rows) do
         ret
     end
     if scroll_back == 0 do
@@ -380,6 +391,10 @@ fun key_take_interrupt(is_again: bool) do
     end
     or pages.is_open do
         page_leave()
+    end
+    or area.focus != "input" do
+        area.input_focus()
+        question_return()
     end
     or editor.draft.said != "" do
         editor.draft.set("")
@@ -402,9 +417,25 @@ end
 # close the page, and go to the question that came in the meantime
 fun page_leave() do
     pages.page_close()
-    if question.asked != nil and editor.draft.said == "" do
+    question_return()
+end
+
+# give the keyboard to the question that came while it was elsewhere
+fun question_return() do
+    if question.asked != nil and area.focus == "input" and editor.draft.said == "" do
         question.question_focus()
     end
+end
+
+# do what the key of the sidebar does. it works from everywhere, a page too
+fun side_take_key() do
+    if pages.is_open do
+        pages.page_close()
+        area.side_focus()
+        ret
+    end
+    area.side_key()
+    question_return()
 end
 
 # run a command that was picked on a page, which makes room for what it says
@@ -435,7 +466,7 @@ fun rewind_can() bool do
     if turn_is_running or pages.is_open or question.asked != nil or editor.draft.said != "" do
         ret false
     end
-    ret transcript.message_find(0) != "" and role.list("page.rewind").len > 0
+    ret transcript.message_find(0) != "" and views.view_find("rewind") != nil
 end
 
 # take a message that waits back, to change it
@@ -458,15 +489,15 @@ fun draft_give(message: str) do
     editor.draft.set(message)
 end
 
-# switch the sidebar on or off, and say so when there is nothing to see of it
-fun side_toggle() do
-    side.side_switch(not side.is_on)
-    if side.is_on and screen_width < side_from do
-        notice = "The sidebar needs a window at least {side_from} columns wide"
+# put what an item is called into the message box, and go there to write on
+# ---
+# said: what it is called
+fun mention_give(said: str) do
+    if editor.draft.said != "" and not text.ends(editor.draft.said, " ") do
+        said = " " + said
     end
-    or side.is_on and not side.side_has_any() do
-        notice = "The sidebar is empty"
-    end
+    area.input_focus()
+    editor.draft.insert(said + " ")
 end
 
 # take a key that works whatever is on the screen
@@ -497,7 +528,10 @@ fun key_take_global(event: any) bool do
         pages.page_open("help")
     end
     or key.key_does(event, "sidebar") do
-        side_toggle()
+        side_take_key()
+    end
+    or key.key_name(event) == "escape" and not turn_is_running and area.main_close() do
+        question_return()
     end
     or key.key_does(event, "stop") and (turn_is_running or transcript.is_compacting) do
         turn_stop()
@@ -510,7 +544,7 @@ fun key_take_global(event: any) bool do
         notice = "Press {key.key_show(key.keys.rewind)} again to rewind"
         if is_asked do
             notice = ""
-            pages.page_open("rewind")
+            area.view_focus("rewind")
         end
     end
     or key.key_name(event) == "escape" do
@@ -562,7 +596,12 @@ fun key_take(event: any) do
         end
         ret
     end
-    if key_take_global(event) or pages.is_open do
+    if not pages.is_open and not is_way_out and area.area_key_take(event) do
+        quit_is_asked = false
+        question_return()
+        ret
+    end
+    if key_take_global(event) or pages.is_open or area.focus != "input" do
         ret
     end
 
@@ -575,14 +614,18 @@ fun key_take(event: any) do
         end
     end
 
-    if key.key_does(event, "pages") do
+    if key.key_does(event, "focus") do
         var offered: []any = command_offer()
         if offered.len > 0 do
             editor.draft.set("/" + offered[1].name + " ")
         end
         or do
-            pages.page_open(pages.page_name)
+            area.focus_turn(1)
         end
+        ret
+    end
+    if key.key_does_back(event, "focus") do
+        area.focus_turn(-1)
         ret
     end
     if key.key_does(event, "newline") or key.key_name(event) == "shift+enter" do
@@ -613,7 +656,12 @@ fun paste_take(said: str) do
         pages.page.search(pages.page.filter + text.replace(pasted, "\n", " "))
         ret
     end
+    if area.focus == "views" do
+        area.board_find().search(area.board_find().filter + text.replace(pasted, "\n", " "))
+        ret
+    end
     question.is_focused = false
+    area.input_focus()
     editor.draft.insert(pasted)
 end
 
@@ -624,9 +672,7 @@ end
 # clicks: how often it was clicked
 fun click_take_under(x: int, y: int, clicks: int) do
     if y == view_height_under() do
-        if not look.row_click(status_row, x) do
-            pages.page_open(pages.page_name)
-        end
+        look.row_click(status_row, x)
         ret
     end
     if y == view_draft - 1 and look.row_click(draft_above, x) do
@@ -637,6 +683,7 @@ fun click_take_under(x: int, y: int, clicks: int) do
     end
     if view_draft >= 0 and y >= view_draft - 1 do
         question.is_focused = false
+        area.input_focus()
         editor.draft.press(y - view_draft + view_draft_above + 1, x - look.margin.len, clicks)
         drag = fun(to_x: int, to_y: int) do
             editor.draft.drag(to_y - view_rows - view_draft + view_draft_above + 1, to_x - look.margin.len)
@@ -654,6 +701,7 @@ fun click_take_under(x: int, y: int, clicks: int) do
         ret
     end
     if question.asked != nil and y < question.rows_used do
+        area.input_focus()
         var at: int = question.question_find_choice(y)
         if at != 0 do
             question_answer(question.question_take_click(at))
@@ -678,7 +726,10 @@ end
 # clicks: how often it was clicked, 2 for a word and 3 for a line
 fun talk_press(x: int, y: int, clicks: int) do
     var row: int = view_first + y
-    var rows: []any = transcript.row_slice(row, row)
+    var rows: []any = talk_slice(row, row)
+    if rows.len == 0 do
+        ret
+    end
     talk_span = select.span_make(row, x)
     if clicks == 2 do
         talk_span = select.word_find(rows[1], row, x)
@@ -701,6 +752,53 @@ fun talk_press(x: int, y: int, clicks: int) do
     end
 end
 
+# take rows of what is shown at the place of the conversation, which a selection is in
+# ---
+# from: the first row, from 1
+# to:   the last row
+# ret:  the rows
+fun talk_slice(from: int, to: int) []any do
+    if area.main_describe() == "details" do
+        ret details.row_slice(from, to)
+    end
+    ret transcript.row_slice(from, to)
+end
+
+# take a click on a row there: a call is shown in full, or cut again, and a link in details opened
+# ---
+# row:    the row, from 1
+# column: the column, from 0
+fun talk_click(row: int, column: int) do
+    if area.main_describe() == "details" do
+        for one in details.row_slice(row, row) do
+            look.row_click(one, column)
+        end
+        ret
+    end
+    transcript.block_toggle_at(row)
+end
+
+# take a press on what is shown at the place of the conversation
+# ---
+# x:      the column, from 0
+# y:      the row, from 0
+# clicks: how often it was clicked
+fun main_press(x: int, y: int, clicks: int) do
+    var shown: str = area.main_describe()
+    if shown == "views" do
+        area.views_click(y, not area.side_is_shown() and area.main == nil, false)
+        ret
+    end
+    if shown == "details" and y < details.head.len do
+        look.row_click(details.head[y + 1], x)
+        ret
+    end
+    if shown == "details" do
+        area.focus_set("details")
+    end
+    talk_press(x, y, clicks)
+end
+
 # take the end of a press: what was only clicked in the conversation is shown in full, or cut
 # again
 fun mouse_release() do
@@ -710,9 +808,10 @@ fun mouse_release() do
     drag_is_moved = false
     if talk_span != nil and talk_span.is_empty() do
         var row: int = talk_span.row
+        var drag_column: int = talk_span.column as int
         talk_span = nil
         if not was_moved do
-            transcript.block_toggle_at(row)
+            talk_click(row, drag_column)
         end
     end
     if was_held and session.setting("copy_on_select") and selection_read() != "" do
@@ -763,7 +862,7 @@ fun mouse_press(x: int, y: int, clicks: int) do
         ret
     end
     if x < view_from or x >= view_from + view_columns do
-        side.side_click(x - view_side_from(), y)
+        area.views_click(y, true, false)
         ret
     end
 
@@ -774,7 +873,20 @@ fun mouse_press(x: int, y: int, clicks: int) do
         click_take_under(x, y - view_rows, clicks)
     end
     or do
-        talk_press(x, y, clicks)
+        main_press(x, y, clicks)
+    end
+end
+
+# take a press of the right button, which opens what can be done with an item
+# ---
+# x: the column, from 0
+# y: the row, from 0
+fun press_right(x: int, y: int) do
+    if x < view_from or x >= view_from + view_columns do
+        area.views_click(y, true, true)
+    end
+    or y < view_rows and area.main_describe() == "views" do
+        area.views_click(y, area.main == nil, true)
     end
 end
 
@@ -789,6 +901,9 @@ fun mouse_take(event: any) do
         drag = nil
         drag_from = 0
         mouse_press(x, y, event.clicks as int)
+    end
+    or event.act == "press" and event.button == "right" and layer.layers.len == 0 and not pages.is_open do
+        press_right(x, y)
     end
     or event.act == "move" and drag != nil do
         drag_is_moved = true
@@ -814,7 +929,7 @@ fun selection_read() str do
     end
     var from: int = math.min(talk_span.row, talk_span.to_row) as int
     var to: int = math.max(talk_span.row, talk_span.to_row) as int
-    ret talk_span.read(transcript.row_slice(from, to))
+    ret talk_span.read(talk_slice(from, to))
 end
 
 # whether something is selected that the next keys are about. a box with one line keeps its own
@@ -895,16 +1010,6 @@ fun view_height() int do
     ret screen_height
 end
 
-# say where the sidebar starts
-# ---
-# ret: its first column, from 0
-fun view_side_from() int do
-    if view_from > 0 do
-        ret 0
-    end
-    ret view_columns
-end
-
 # take a turn of the wheel, which scrolls what is under the pointer
 # ---
 # event: the wheel event
@@ -923,7 +1028,7 @@ fun wheel_take(event: any) do
     end
     var x: int = event.x as int
     if x < view_from or x >= view_from + view_columns do
-        side.side_scroll(rows)
+        area.side.scroll(rows)
         ret
     end
     screen_scroll(rows)
@@ -937,11 +1042,13 @@ fun screen_keep(is_other: bool) do
     if said != "" and editor.draft.said != "" do
         said = said + "\n"
     end
-    var held: any = { draft: said + editor.draft.said, side: side.is_on }
+    var held: any = { draft: said + editor.draft.said, area: area.area_keep() }
     if not is_other do
         held.page = pages.page_keep()
     end
     or transcript.blocks.len > 1 do
+        # what was open is about the other one
+        held.area = { is_on: area.is_on, folded: area.side.folded, whole: area.side.whole, marked: "", focus: "input" }
         held.from = session.id()
     end
     session.keep(held)
@@ -953,8 +1060,8 @@ fun screen_restore() do
         ret
     end
     editor.draft.set(kept.draft)
-    if kept.side != nil do
-        side.side_switch(kept.side)
+    if kept.area != nil do
+        area.area_restore(kept.area)
     end
     if kept.page != nil do
         pages.page_restore(kept.page)
@@ -977,7 +1084,7 @@ fun event_take(event: any) do
         # nothing can be called before the first event
         if not is_begun do
             is_begun = true
-            side.side_switch(session.setting("sidebar"))
+            area.side_switch(session.setting("sidebar"))
             screen_restore()
             model_ask()
         end
@@ -1019,6 +1126,7 @@ fun setting_take(extension: str) do
     if extension == "terminal" do
         screen_load()
         transcript.block_refresh()
+        details.details_refresh()
     end
     or do
         # any other can change which model that is
@@ -1075,6 +1183,7 @@ fun undo_take(turn: int) do
         editor.draft.set(transcript.message_find(turn))
     end
     if not turn_is_running do
+        area.area_leave()
         page_leave()
     end
 end
@@ -1090,6 +1199,10 @@ fun entry_take(entry: any) do
     session_take(entry)
     queue.entry_take(entry)
     work.entry_take(entry)
+    if entry.kind == "note" and area.main_describe() != "" do
+        # the conversation, where it is, is not in sight
+        notice = plain.line_cut(plain.hidden_reveal(text.split(entry.data.text, "\n")[1]), look.band_room(view_columns) // 2)
+    end
     if entry.kind == "say" and not turn_is_running and queue.queue_is_wanted() do
         turn_send("")
     end
@@ -1114,18 +1227,22 @@ fun entry_take(entry: any) do
     or entry.kind == "page" do
         pages.page_take(entry.data)
     end
-    or entry.kind == "side" do
-        side.side_take(entry.data)
+    or entry.kind == "view" do
+        views.view_take(entry.data)
+    end
+    or entry.kind == "details" do
+        talk_span = nil
+        details.details_take(entry.data)
     end
 end
 
-# tell which parts the sidebar can have
+# tell which views the sidebar can have
 # ---
 # name: the setting that asks
 fun part_offer(name: str) do
     var names: []str = []
-    for provided in role.list("side.") do
-        names.push(provided.name[6..])
+    for one in views.view_list() do
+        names.push(one.name)
     end
     journal.tell("choice", { setting: "terminal." + name, choices: names })
 end
@@ -1158,7 +1275,7 @@ end
 # event: the event
 fun screen_on_event(event: any) do
     # a tick only moves clocks
-    if event.kind == "tick" and not turn_is_running and not transcript.is_compacting and not side.is_counting do
+    if event.kind == "tick" and not turn_is_running and not transcript.is_compacting and not board.is_counting do
         ret
     end
     screen_update(event_take, event)
@@ -1183,7 +1300,7 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
-    question.question_open(q, editor.draft.said == "" and not pages.is_open)
+    question.question_open(q, editor.draft.said == "" and not pages.is_open and area.focus == "input")
     screen_draw()
     ret nil
 end
@@ -1226,10 +1343,10 @@ fun state_describe() []any do
         ret [look.chip("waiting for you", look.color.warn)]
     end
     if turn_is_running do
-        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - turn_started)}")]
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - turn_started)}")]
     end
     if transcript.is_compacting do
-        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - transcript.compact_started)}")]
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - transcript.compact_started)}")]
     end
 
     # a small window has no room for the name in the message box
@@ -1239,7 +1356,7 @@ fun state_describe() []any do
     ret [look.chip("ready"), look.dim("  " + folder_name())]
 end
 
-# say what goes on in the background. a click on it opens its page
+# say what goes on in the background. a click on it goes to its view
 # ---
 # ret: the parts, none when nothing does
 fun work_show() []any do
@@ -1250,10 +1367,10 @@ fun work_show() []any do
     end
     for held in work.kind_list() do
         var part: any = look.part(work.kind_describe(held), look.color.accent)
-        var page: str = work.kind_page(held.kind)
-        if page != "" do
+        var name: str = held.kind + "s"
+        if views.view_find(name) != nil do
             part.act = fun(_: int) do
-                pages.page_open(page)
+                area.view_focus(name)
             end
         end
         parts.push("   ")
@@ -1277,6 +1394,9 @@ fun place_describe() str do
     end
     if pages.is_open do
         ret "page"
+    end
+    if area.focus != "input" do
+        ret area.focus
     end
     if question.asked != nil and question.is_focused do
         ret "question"
@@ -1304,7 +1424,10 @@ fun able_find() any do
     if pages.is_open do
         ret pages.page.able_find()
     end
-    var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.is_compacting }
+    if area.focus != "input" do
+        ret area.able_find()
+    end
+    var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.is_compacting, choice: question.marked > 0 }
     if not turn_is_running do
         able.send = "send"
     end
@@ -1384,6 +1507,12 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     end
     if notice != "" do
         right = [look.part(notice, look.color.accent)]
+    end
+    or area.main_describe() == "details" and details.part_describe() != "" do
+        right = [look.dim(details.part_describe())]
+    end
+    or area.main_describe() != "" do
+        right = right
     end
     or draft_cut != "" do
         right = [look.part(draft_cut, look.color.accent)]
@@ -1495,12 +1624,41 @@ fun notice_lay(rows: []any, columns: int) do
     end
 end
 
-# lay out the part of the conversation that is in sight
+# lay out details in place of the conversation
+# ---
+# columns: how wide a row may be
+# room:    how many rows there are for them
+# ret:     the rows, always as many as there is room for
+fun details_show(columns: int, room: int) []any do
+    var laid: any = details.details_lay(columns, room, area.focus == "details", area.details_leave)
+    var rows: []any = laid.rows
+    if talk_span != nil do
+        talk_span.paint(rows, laid.first as int)
+    end
+
+    # what stays at the top is not one of the rows that are counted
+    var head: []any = (laid.head as []any)[..]
+    view_first = (laid.first as int) - head.len
+    for row in rows do
+        head.push(row)
+    end
+    ret head
+end
+
+# lay out the part of the conversation that is in sight, or what is in its place
 # ---
 # columns: how wide a row may be
 # room:    how many rows there are for it
 # ret:     the rows, always as many as there is room for
 fun conversation_lay(columns: int, room: int) []any do
+    var shown: str = area.main_describe()
+    if shown == "views" do
+        ret area.main_lay(columns, room)
+    end
+    if shown == "details" do
+        ret details_show(columns, room)
+    end
+
     # what is read stays in place while rows are added below it
     var count: int = transcript.row_count(columns)
     if scroll_back > 0 and count > scroll_rows do
@@ -1562,7 +1720,7 @@ fun main_lay(columns: int) any do
     var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft.said != ""
     if question.asked != nil do
         var most: int = math.max(view_height() * 2 // 3, math.min(view_height() - 5, 14)) as int
-        question.question_lay(under, columns, most)
+        question.question_lay(under, columns, most, area.focus != "input")
     end
 
     # the draft gives way before anything else does: the status and a line of the
@@ -1593,7 +1751,7 @@ fun main_lay(columns: int) any do
         rows.push(row)
     end
     status_lay(rows, columns, draft_cut)
-    if place == nil or (question.asked != nil and question.is_focused) do
+    if place == nil or area.focus != "input" or (question.asked != nil and question.is_focused) do
         ret { rows: rows, x: -1, y: -1 }
     end
     ret { rows: rows, x: place.x, y: (place.y as int) + room }
@@ -1603,7 +1761,8 @@ end
 # ---
 # ret: whether it is
 fun view_has_side() bool do
-    ret side.is_on and screen_width >= side_from and side.side_has_any()
+    area.has_room = screen_width >= side_from
+    ret area.side_is_shown()
 end
 
 # draw the whole screen
@@ -1624,8 +1783,8 @@ fun screen_draw() do
 
     view_from = 0
     view_columns = screen_width
+    board.is_counting = false
     if not view_has_side() do
-        side.is_counting = false
         var alone: any = main_lay(screen_width)
         screen_show(alone.rows as []any, alone.x as int, alone.y as int)
         ret
@@ -1639,7 +1798,7 @@ fun screen_draw() do
         view_from = wide
     end
     var main: any = main_lay(view_columns)
-    var beside: []any = side.side_lay(wide, view_height())
+    var beside: []any = area.side_lay(wide, view_height())
     var rows: []any = []
     for i, row in main.rows as []any do
         var own: []any = look.row_shade(row, view_columns, look.color.page)
@@ -1666,6 +1825,9 @@ for name in ["sidebar_order", "sidebar_hidden"] do
 end
 journal.on("", screen_on_entry)
 pages.command_run = page_run_command
+area.page_open = pages.page_open
+area.mention = mention_give
+details.mention = mention_give
 question.redraw = screen_refresh
 screen_load()
 kept = session.kept()

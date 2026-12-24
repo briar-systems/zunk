@@ -152,6 +152,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.secret` | Store credentials in files only the user can read |
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `slab.crypto` | Random values, hashes and signed tokens |
+| `slab.view` | A list in the sidebar with details and actions |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
 | `slab.service` | A page with accounts for any service, used by `slab.provider` |
 | `slab.login` | Sign-in with a browser, device code or API key |
@@ -185,8 +186,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. The response is an `answer` entry `{ ask, choice }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
+| `view.*` | `{}` when first shown, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
-| `side.*` | `{}`, once | none. Responds with a `side` entry, and again on every change |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 
@@ -204,7 +205,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `message` | A message |
 | `say` | `{ text, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
 | `say.back` | `{ say }`. Withdraws the `say` entry with this id |
-| `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens `page.jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
+| `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
 | `work.held` | Nothing. The running tool can be moved to the background. Transient |
 | `work.detach` | Nothing. The user requested to move it to the background |
@@ -237,7 +238,8 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
 | `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
-| `side` | `{ name, sum, items }`. Contents of a sidebar section. Transient |
+| `view` | `{ name, sum, items }`. Contents of a view. Transient |
+| `details` | `{ view, id, title, items, actions, mention, is_tail }`. Details of an item. Transient |
 | `choice` | `{ setting, choices, why }`. Possible values of a setting, or why they are unknown. Transient |
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
 | `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
@@ -247,12 +249,90 @@ Entries used by the built-in extensions. Any other name is available for your ow
 
 ## Interface
 
-Extensions can add two kinds of views:
+Extensions can add two kinds of screens:
 
-- A **page** covers the screen while the user looks something up or changes it. It contains interactive items and is opened by a command with its name, with `tab`, or from the sidebar.
-- A **sidebar section** shows live information next to the conversation. It is not interactive, but clicking it can open a page. Keep it to a few rows, and send no items when there is nothing to show, which hides the section.
+- A **view** is a list of things to look at and act on: jobs, pull requests, commits, changed files. It is shown in the sidebar, next to the conversation, and is used with the keyboard or the mouse. Its items can have details, which open in the conversation area, and actions.
+- A **page** is for configuration. It covers the screen and contains settings, accounts and similar items.
 
-[example/clock](../example/clock/main.mevl) has one of each.
+If a user looks at it while working, make it a view.
+
+### Views
+
+`slab.view` does most of the work. This is all of [example/clock](../example/clock/main.mevl), without comments:
+
+```
+use slab.view
+use std.time
+
+var began: num = time.now()
+
+fun action_list() []any do
+    ret [{ id: "reset", label: "Reset", about: "Restart the timer" }]
+end
+
+fun clock_list() any do
+    ret [{ id: "session", label: "Session open", since: began, has_details: true, actions: action_list() }]
+end
+
+fun clock_details(_: str) any do
+    ret { title: "Session open", actions: action_list(), items: [
+        { kind: "fact", label: "Open for", since: began },
+        { kind: "text", value: "Time since the session was opened, or since the timer was reset." }
+    ] }
+end
+
+fun clock_act(_: str, act: str, _: any) do
+    if act == "reset" do
+        began = time.now()
+    end
+end
+
+var clock: view.view = view.view{ name: "clock", list: clock_list, details: clock_details, act: clock_act }
+clock.provide({ title: "Clock", about: "Show how long the session has been open" })
+```
+
+Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody is looking. `details`, `act` and `shown`, which is called when the view is first shown, are optional.
+
+The metadata passed to `provide` can have:
+
+| Key | Description |
+|---|---|
+| `title` | Name of the view |
+| `about` | Description of its command. The view `clock` is opened with `/clock` |
+| `place` | `sidebar`, the default, or `main` for a view that opens in the conversation area |
+| `page` | The page that configures it, offered in its action menu |
+| `empty` | Text shown when it is opened with nothing in it |
+
+`list` returns the items, or `{ sum, items }` with a short text shown next to the title. A view without items is hidden. Items support:
+
+| Key | Description |
+|---|---|
+| `id` | Unique ID, passed to `details` and `act` |
+| `label`, `value` | Text on the left and on the right |
+| `about` | Details below, at most two lines |
+| `since` | Start time as a Unix timestamp, shown as a running timer |
+| `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
+| `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
+| `lead` | List of `{ text, fg }` shown before the label, for example as a marker |
+| `tags` | List of `{ text, fg }` shown with the label, for example branch names |
+| `has_details` | Whether it can be opened |
+| `page` | Page to open instead of details |
+| `actions` | List of `{ id, label, about, confirm }`. `confirm` asks for confirmation with that text. `kind: "text"` asks for a text, which `act` receives as its third argument |
+| `mention` | Text that refers to the item, which the user can insert into their message |
+| `kind` | `title` for a heading between items |
+
+`details` returns `{ title, items, actions, mention, is_tail }`, or nil if the item no longer exists. `is_tail` keeps the end in sight as more is added, such as the output of a job. Its items have one of these kinds:
+
+| Kind | Description |
+|---|---|
+| `fact` | `label` and `value` in a row, or `since` for a running timer |
+| `title` | Heading, with an `about` text on the right |
+| `text` | Long text in `value`. `format` is `markdown`, `diff`, or not set for plain text |
+| `link` | Row that opens the details with its `id` |
+
+Details are only loaded when they are opened, so `details` can read files or call other roles. While it waits, the extension takes no other messages. For something slow, return what is known and call `details_tell(id)` when the rest arrives.
+
+Users can hide the sidebar, reorder views, and move views out of it. Hidden views still open with their command.
 
 ### Pages
 
@@ -294,40 +374,9 @@ Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 
 `note` adds details about the value, `sum` replaces the value shown in the row, and `is_fixed` makes it read-only. `lead` is a list of `{ text, fg }` shown before the label, for example as a marker.
 
-### Sidebar sections
-
-Provide a role that starts with `side.`. Its metadata is `{ title, page }`, where `page` is the page opened on click:
-
-```
-role.provide("side.bell", side_ask, { title: "Bell", page: "bell" })
-```
-
-It receives `{}` once, when the sidebar is first shown. After that, send the contents whenever they change:
-
-```
-journal.tell("side", { name: "bell", sum: "2 today", items: [
-    { label: "Front door", since: rang_at, about: "Not answered yet" },
-    { label: "Back door", value: "Answered", fg: "muted" }
-] })
-```
-
-`sum` is shown next to the title. Items support:
-
-| Key | Description |
-|---|---|
-| `label` | Text on the left |
-| `value` | Text on the right |
-| `about` | Details below, at most two lines |
-| `since` | Start time as a Unix timestamp, shown as a running timer |
-| `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
-| `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
-| `page`, `id` | Page and item opened on click, if different from the section's page |
-
-Users can hide the sidebar, reorder or hide sections, and it is hidden in narrow windows. Do not show anything there that is not available elsewhere.
-
 ## Forges
 
-The built-in `git` extension provides the pages, the sidebar section, the tools and watching. It reads issues, pull requests and CI from a forge extension, such as `github`. To support another forge, provide these roles, with its name in place of `example`:
+The built-in `git` extension provides the views, the tools and watching. It reads issues, pull requests and CI from a forge extension, such as `github`. To support another forge, provide these roles, with its name in place of `example`:
 
 | Role | Input | Result |
 |---|---|---|

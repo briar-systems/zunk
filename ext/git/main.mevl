@@ -4,8 +4,11 @@
 # happens in say entries. forges are other extensions, found by their roles, and are only asked
 # while somebody wants to know. nothing here changes a repository.
 
+use branch
+use describe
 use forge
-use pages
+use items
+use log
 use repo
 use slab.agent
 use slab.journal
@@ -13,17 +16,14 @@ use slab.role
 use slab.session
 use slab.timer
 use slab.turn
+use slab.view
 use std.list
 use std.math
 use std.parse
 use std.text
 use std.time
-use view
 use watch
 use words
-
-# how long a page that was opened is kept up to date, in seconds
-var PAGE_SECONDS: num = 600
 
 # the longest wait after a forge failed over and over, in seconds
 var FAIL_SECONDS: num = 600
@@ -34,6 +34,9 @@ var INPUTS: int = 30
 
 # the least letters and digits a text has to have to be known again
 var OWN_LEAST: int = 10
+
+# the kind of watch for what an id starts with
+var KIND_OF: rec = { issue: "issue", pull: "pull_request", run: "run" }
 
 # the repository on this computer
 var now: repo.state = repo.state{}
@@ -52,12 +55,17 @@ end }
 # what the model wrote into calls lately, as letters and digits only
 var inputs: []str = []
 
-# until when a page wants to be up to date, and how often the forges failed in a row
-var page_until: num = 0
+# how often the forges failed in a row
 var failures: int = 0
 
 # whether this is an agent, which watches nothing, since it ends with its task
 var is_agent: bool = agent.depth() > 0
+
+items.watch_list = fun() []watch.watch do
+    ret watches
+end
+items.act = item_act
+items.views.push(branch.shown)
 
 # leave only the letters and digits of a text
 # ---
@@ -128,7 +136,7 @@ fun repo_look() do
         ret
     end
     if read.head != now.head or read.upstream != now.upstream or read.ahead != now.ahead do
-        pages.commits = nil
+        log.commits = nil
     end
     now = read
     forge.local_head = now.head
@@ -189,7 +197,7 @@ end
 # ret: items, runs, releases and tags, as far as somebody wants to know, or none
 fun want_list(on: forge.place) []str do
     var wants: []str = []
-    if on == forge.home and (pages.is_beside or page_until > time.now()) do
+    if on == forge.home and (view_is_used()) do
         wants = ["items", "runs"]
     end
     for one in watches do
@@ -257,7 +265,7 @@ fun place_is_busy(on: forge.place) bool do
         end
         var item: any = nil
         if one.kind == "pull_request" do
-            item = forge.item_find(on, pages.which_number(one.ref))
+            item = forge.item_find(on, items.which_number(one.ref))
         end
         if item != nil and (item.ci == "pending" or forge.head_is_running(on, item.head)) do
             ret true
@@ -309,10 +317,20 @@ fun poll() do
     timer.set(clock, math.max(wait, math.min(wait * math.pow(2, failures), FAIL_SECONDS * math.min(failures, 1))))
 end
 
-# tell the sidebar and the pages what there is
+# whether somebody looks at what is on the forge
+# ---
+# ret: whether they do
+fun view_is_used() bool do
+    ret branch.shown.is_shown or items.issues.is_shown or items.pulls.is_shown
+end
+
+# tell the views what there is
 fun show() do
-    pages.side_tell(now, watches)
-    pages.page_tell(now, watches)
+    branch.now = now
+    branch.shown.tell()
+    items.issues.tell()
+    items.pulls.tell()
+    log.shown.tell()
 end
 
 var clock: int = timer.make(poll)
@@ -512,15 +530,15 @@ fun item_take(input: any, kind: str) any do
     var items_list: fun() str = fun() str do
         place_refresh(on, ["items", "runs"])
         if kind == "pull" do
-            ret "Open pull requests in {on.repo}:\n" + view.item_list(on.known.pulls)
+            ret "Open pull requests in {on.repo}:\n" + describe.item_list(on.known.pulls)
         end
-        ret "Open issues in {on.repo}:\n" + view.item_list(on.known.issues)
+        ret "Open issues in {on.repo}:\n" + describe.item_list(on.known.issues)
     end
     if not number_is_given(input.number) do
         ret items_list()
     end
     ret read_or_list(fun() str do
-        ret view.item_describe(forge.ask(on, "item", { number: pages.which_number(number_read(input.number)) }))
+        ret describe.item_describe(forge.ask(on, "item", { number: items.which_number(number_read(input.number)) }))
     end, items_list)
 end
 
@@ -530,7 +548,7 @@ end
 # ret: what the model is told
 fun run_list(on: forge.place) str do
     place_refresh(on, ["items", "runs"])
-    var said: str = "Recent CI runs in {on.repo}:\n" + view.run_list(on.known.runs)
+    var said: str = "Recent CI runs in {on.repo}:\n" + describe.run_list(on.known.runs)
     var sum: any = forge.branch_look(on, now.branch)
     if on == forge.home and sum != nil and sum.state == "failed" do
         said = "Failed on the current branch, {now.branch}:{watch.run_describe(on, sum.runs)}\n\n{said}"
@@ -555,68 +573,51 @@ fun ci_take(input: any) any do
     end
     if number_is_given(input.run) do
         ret read_or_list(fun() str do
-            ret view.run_describe(forge.ask(on, "run", { run: number_read(input.run) }))
+            ret describe.run_describe(forge.ask(on, "run", { run: number_read(input.run) }))
         end, runs_list)
     end
     ret runs_list()
 end
 
-# do what a person chose on a page
+# do what a person chose
 # ---
-# name: the page
-# sent: { id, open }
-fun page_act(name: str, sent: any) do
-    if sent.open do
-        pages.text_load(sent.id)
-        ret
-    end
-    var parts: []str = text.split(sent.id, "/")
-    if parts[1] == "stop" do
-        for one in watches do
-            if "{one.id}" == parts[2] do
+# id:   the item, as issue/12, pull/12, run/12 or watch/12
+# does: watch or stop
+# _:    not used
+fun item_act(id: str, does: str, _: any) do
+    var parts: []str = text.split(id, "/")
+    if does == "stop" do
+        for one in watches[..] do
+            var is_it: bool = parts[1] == "watch" and "{one.id}" == parts[2]
+            if parts[1] == "run" or parts[1] == "issue" or parts[1] == "pull" do
+                is_it = one.kind == KIND_OF[parts[1]] and one.ref == parts[2] and one.repo == forge.home.repo
+            end
+            if is_it do
                 watch_end(one)
             end
         end
+        ret
     end
-    or parts[1] == "watch" do
-        var kind: str = "issue"
-        if parts[2] == "pull" do
-            kind = "pull_request"
-        end
-        var said: str = watch_start(kind, parts[3], forge.home, "", "user")
-        journal.append("say", { text: "The user is having you watch {words.item_name(parts[2], pages.which_number(parts[3]))}. {said}", by: "git", quiet: true })
-    end
+    var said: str = watch_start(KIND_OF[parts[1]], parts[2], forge.home, "", "user")
+    journal.append("say", { text: "The user is having you watch {words.item_name(parts[1], items.which_number(parts[2]))}. {said}", by: "git", quiet: true })
 end
 
-# make the role of a page
+# provide a view, and bring the repository and the forge up to date when it is shown first
 # ---
-# name:  the page
+# one:   the view
 # title: what it is called
-# about: what it is for
-fun page_provide(name: str, title: str, about: str) do
-    role.provide("page." + name, fun(sent: any) any do
-        pages.opened[name] = true
-        if sent.id != nil do
-            var failure: err = try do
-                page_act(name, sent)
-            end
-            if failure != nil do
-                journal.append("note", { text: failure.message })
-            end
-            show()
-            ret nil
-        end
-
-        # what is known already is there at once, and the rest once it was read
+# about: what its command does
+# empty: what is said when nothing is in it
+fun view_provide(one: view.view, title: str, about: str, empty: str) do
+    one.provide({ title: title, about: about, empty: empty })
+    one.shown = fun() do
         is_stale = true
         repo_look()
-        pages.page_tell(now, watches, name)
-        page_until = time.now() + PAGE_SECONDS
-        if name != "log" do
+        branch.now = now
+        if one.name != "log" do
             timer.set(clock, 0)
         end
-        ret nil
-    end, { title: title, about: about })
+    end
 end
 
 # take in a journal entry
@@ -678,7 +679,7 @@ fun entry_hear(entry: any) do
 
     # a command or an edit can have changed the branch, and undo the files
     var is_change: bool = entry.kind == "effect.run" or entry.kind == "effect.write" or entry.kind == "turn.end" or entry.kind == "undo"
-    if (is_change or entry.kind == "message" and entry.data.role == "tool") and entry.by != "git" and pages.is_beside do
+    if (is_change or entry.kind == "message" and entry.data.role == "tool") and entry.by != "git" and (view_is_used() or log.shown.is_shown) do
         is_stale = true
         timer.set(soon, 0.5)
     end
@@ -735,16 +736,10 @@ if not is_agent do
             }
         }
     })
-    role.provide("side.git", fun(_: any) any do
-        pages.is_beside = true
-        repo_look()
-        show()
-        timer.set(clock, 0)
-        ret nil
-    end, { title: "Git", page: "log" })
-    page_provide("issues", "Issues", "Show issues")
-    page_provide("pulls", "Pull requests", "Show pull requests and their checks")
-    page_provide("log", "Log", "Show the commit log")
+    view_provide(branch.shown, "Git", "Show the current branch, its CI and what is being watched", "Not a git repository")
+    view_provide(items.pulls, "Pull requests", "Show pull requests and their checks", "No pull requests")
+    view_provide(items.issues, "Issues", "Show issues", "No issues")
+    view_provide(log.shown, "Log", "Show the commit log", "No commits")
     journal.on("", entry_hear)
 
     # a session that is opened again goes on to watch what it did

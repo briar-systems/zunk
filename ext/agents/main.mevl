@@ -10,6 +10,7 @@ use slab.journal
 use slab.role
 use slab.session
 use slab.utf8
+use slab.view
 use std.text
 use std.time
 use talk
@@ -44,12 +45,6 @@ var TITLE_COLUMNS: int = 60
 
 # every agent, oldest first
 var helpers: []helper = []
-
-# whether the page was opened, so it is told again when something changes
-var is_shown: bool = false
-
-# whether the sidebar wants to know too
-var is_beside: bool = false
 
 # find an agent
 # ---
@@ -154,7 +149,7 @@ fun helper_run(one: helper, said: str) do
         journal.append("work.end", { work: one.work, kind: "agent", title: one.title, ended: one.ended, ok: false, output: failure.message })
         fail failure
     end
-    page_tell()
+    shown.tell()
 end
 
 # tell an agent something, in its turn or as the start of another one
@@ -209,7 +204,7 @@ fun helper_end(one: helper, result: any, entries: []any) do
         work: one.work, kind: "agent", title: one.title, ended: state_describe(one),
         ok: result.ended != "failed", output: one.doing, is_prose: true
     })
-    page_tell()
+    shown.tell()
 end
 
 # take in that the turn of an agent has ended
@@ -254,7 +249,7 @@ fun entry_take(entry: any) do
     end
     one.steps = one.steps + 1
     one.doing = talk.message_write(held.data)
-    page_tell()
+    shown.tell()
 end
 
 # say what there is
@@ -323,47 +318,36 @@ fun steps_describe(one: helper) str do
     ret "{one.steps} steps"
 end
 
-# list what the page shows of an agent
+# how many that have ended the list still shows
+var ENDED_SHOWN: int = 5
+
+# say what can be done with an agent
 # ---
 # one: the agent
-# ret: its item
-fun helper_item(one: helper) any do
-    var state: str = state_describe(one)
+# ret: the actions
+fun action_list(one: helper) []any do
+    var actions: []any = [{ kind: "text", id: "say", label: "Send message", about: "The agent receives it with its next step. A finished agent resumes." }]
     if one.ended == "" do
-        state = "{state}, {steps_describe(one)}"
+        actions.push({ id: "stop", label: "Stop", about: "Changes it already made are kept" })
     end
-    var items: []any = [
-        { kind: "fact", id: "state.{one.id}", label: "State", value: state },
-        { kind: "fact", id: "kind.{one.id}", label: "Type", value: one.as_kind },
-        { kind: "view", id: "talk.{one.id}", label: "Conversation", sum: "View", value: talk.talk_write(agent.read(one.id)), is_loaded: false },
-        { kind: "text", id: "say.{one.id}", label: "Send message", value: "", sum: "", is_loose: true, about: "The agent receives it with its next step. A finished agent resumes." }
-    ]
-    if one.ended == "" do
-        items.push({ kind: "action", id: "stop.{one.id}", label: "Stop", about: "Changes it already made are kept" })
-    end
-    ret { kind: "menu", id: "agent.{one.id}", label: one.title, value: state_describe(one), about: text.split(one.doing, "\n")[1], items: items }
+    ret actions
 end
 
-# how many that have ended the sidebar still shows
-var SIDE_ENDED: int = 3
-
-# tell what is in the sidebar, if it was ever asked for: what each that works does, and which
-# ended last
-fun side_tell() do
-    if not is_beside do
-        ret
-    end
+# list the agents: what each that works does, and which ended last
+# ---
+# ret: the items
+fun helper_list() any do
     var items: []any = []
     var ended: []any = []
     for i in 1..helpers.len do
         var one: helper = helpers[helpers.len + 1 - i]
-        var item: any = { label: one.title, id: "agent.{one.id}" }
+        var item: any = { id: "{one.id}", label: one.title, has_details: true, actions: action_list(one) }
         if one.ended == "" do
             item.since = one.started
             item.about = text.split(text.trim(one.doing), "\n")[1]
             items.push(item)
         end
-        or ended.len < SIDE_ENDED do
+        or ended.len < ENDED_SHOWN do
             item.value = one.ended
             if one.ended == "failed" do
                 item.fg = "bad"
@@ -374,74 +358,51 @@ fun side_tell() do
     for item in ended do
         items.push(item)
     end
-    journal.tell("side", { name: "agents", items: items })
+    ret items
 end
 
-# side.agents
+# tell all about an agent
 # ---
-# _:   not used
-# ret: nil
-fun side_ask(_: any) any do
-    is_beside = true
-    side_tell()
-    ret nil
-end
-
-# tell what is on the page, if it was ever opened
-fun page_tell() do
-    side_tell()
-    if not is_shown do
-        ret
+# id:  its number
+# ret: its details, which go on as it works, or nil when there is none
+fun helper_details(id: str) any do
+    var one: helper = helper_find(id)
+    if one == nil do
+        ret nil
     end
-    var items: []any = []
-    for is_working in [true, false] do
-        var listed: []any = []
-        for i in 1..helpers.len do
-            var one: helper = helpers[helpers.len + 1 - i]
-            if (one.ended == "") == is_working do
-                listed.push(helper_item(one))
-            end
-        end
-        if listed.len > 0 and is_working do
-            items.push({ kind: "title", label: "Running", about: "" })
-        end
-        or listed.len > 0 do
-            items.push({ kind: "title", label: "Finished", about: "" })
-        end
-        for item in listed do
-            items.push(item)
-        end
+    var state: any = { kind: "fact", label: "State", value: state_describe(one) }
+    if one.ended == "" do
+        state = { kind: "fact", label: "State", value: "running for", since: one.started }
     end
-    if items.len == 0 do
-        items = [
-            { kind: "title", label: "Agents", about: "Subagents started by the model" },
-            { kind: "fact", id: "none", label: "", value: "No agents yet. The model starts them for broad research or parallel work." }
+    ret {
+        title: one.title, actions: action_list(one), is_tail: one.ended == "",
+        items: [
+            state,
+            { kind: "fact", label: "Type", value: one.as_kind },
+            { kind: "fact", label: "Steps", value: "{one.steps}" },
+            { kind: "text", value: talk.talk_write(agent.read(one.id)) }
         ]
-    end
-    journal.tell("page", { name: "agents", items: items })
+    }
 end
 
-# page.agents
+# do what a person chose
 # ---
-# sent: {} when the page opens, or { id, value } for what a person did
-# ret:  nil
-fun page_take(sent: any) any do
-    is_shown = true
-    var parts: []str = text.split(sent.id or "", ".")
-    var one: helper = nil
-    if parts.len == 2 do
-        one = helper_find(parts[2])
-    end
-    if one != nil and parts[1] == "stop" and one.ended == "" do
+# id:   the agent's number
+# act:  stop or say
+# said: what to say to it
+fun helper_act(id: str, act: str, said: any) do
+    var one: helper = helper_find(id)
+    if one != nil and act == "stop" and one.ended == "" do
         one.stopped = "person"
         agent.stop(one.id)
     end
-    or one != nil and parts[1] == "say" and sent.value is str and text.trim(sent.value) != "" do
-        helper_tell(one, sent.value)
+    or one != nil and act == "say" and said is str and text.trim(said) != "" do
+        helper_tell(one, said)
     end
-    page_tell()
-    ret nil
 end
+
+# the view with the agents
+var shown: view.view = view.view{ name: "agents", list: helper_list, details: helper_details, act: helper_act }
 
 # take in an agent of an earlier run of slab
 # ---
@@ -502,8 +463,7 @@ if agent.depth() < session.setting("max_depth") do
             }
         }
     })
-    role.provide("side.agents", side_ask, { title: "Agents", page: "agents" })
-    role.provide("page.agents", page_take, { title: "Agents", about: "Show running and finished agents" })
+    shown.provide({ title: "Agents", about: "Show running and finished agents", empty: "No agents. The model starts them for broad research or parallel work." })
 end
 journal.on("agent.entry", entry_take)
 journal.on("agent.end", turn_take_end)

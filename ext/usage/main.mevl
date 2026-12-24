@@ -9,6 +9,7 @@ use ledger
 use slab.journal
 use slab.role
 use slab.session
+use slab.view
 use std.list
 use std.math
 use std.text
@@ -19,8 +20,9 @@ use std.time
 var RATE_SECONDS: num = 1800
 var RATE_LEAST: num = 120
 
-# the spans on the page, by their names
+# the spans the use of all sessions is shown for, in hours, by their names, and what they are called
 var SPANS: any = { hour: 1, day: 24, week: 168, month: 720 }
+var SPAN_TITLES: any = { hour: "Last hour", day: "Last 24 hours", week: "Last 7 days", month: "Last 30 days" }
 
 # what the last turn took
 var turn: any = count.count_make()
@@ -37,13 +39,6 @@ var limits: rec = {}
 
 # whether a turn runs, since nothing is used otherwise
 var is_running: bool = false
-
-# whether somebody wants the part of the sidebar, and the page
-var is_side: bool = false
-var is_page: bool = false
-
-# the span the models are shown for
-var span: str = "month"
 
 # count an entry for this session
 # ---
@@ -187,18 +182,22 @@ fun limit_color(one: any) str do
     ret "bad"
 end
 
-# tell what is in the sidebar
-fun side_tell() do
-    if not is_side do
-        ret
-    end
+# list what was used, and the limits that are close
+# ---
+# ret: the items
+fun usage_list() any do
+    session_read()
     var items: []any = []
     if total.answers > 0 do
-        var about: str = "This session"
+        var about: str = ""
         if total.cached > 0 and total.input > 0 do
-            about = "{about}, {math.round(total.cached * 100 / total.input) as int}% cached"
+            about = "{math.round(total.cached * 100 / total.input) as int}% cached"
         end
-        items.push({ label: "{count.tokens_write(total.input + total.output)} tokens", value: count.count_cost_write(total), about: about })
+        items.push({ id: "session", label: "This session", value: count.count_write(total), about: about, has_details: true })
+    end
+    var used: any = ledger.ledger_sum(SPANS.month as int).sum
+    if used.answers > 0 do
+        items.push({ id: "month", label: SPAN_TITLES.month, value: count.count_write(used), has_details: true })
     end
     var rate: any = rate_find()
     if is_running and rate != nil do
@@ -219,13 +218,13 @@ fun side_tell() do
         item.about = text.join(more, ", ")
         items.push(item)
     end
-    journal.tell("side", { name: "usage", items: items })
+    ret items
 end
 
 # list the models by what they took, the most first
 # ---
 # models: the counts by provider/model
-# ret:    an item for each
+# ret:    a fact for each
 fun model_items(models: rec) []any do
     var items: []any = []
     var names: []str = []
@@ -242,74 +241,91 @@ fun model_items(models: rec) []any do
             end
         end
         var name: str = names[most]
-        items.push({ kind: "text", id: "model/" + name, label: name, value: count.count_write(models[name]), about: "{count.count_parts_write(models[name])}, {count.answers_write(models[name].answers)}", is_fixed: true })
+        items.push({ kind: "fact", label: name, value: "{count.count_write(models[name])}, {count.answers_write(models[name].answers)}" })
         list.remove(names, most)
     end
     ret items
 end
 
-# tell what is on the page
-fun page_tell() do
-    if not is_page do
-        ret
-    end
-    var items: []any = [{ kind: "title", label: "This session", about: "Including subagents" }]
+# tell what this session used, and what is left
+# ---
+# ret: the details
+fun session_details() any do
+    var items: []any = []
     if turn.answers > 0 do
-        items.push({ kind: "fact", id: "turn", label: "Last turn", value: "{count.count_write(turn)}, {count.answers_write(turn.answers)}" })
+        items.push({ kind: "fact", label: "Last turn", value: "{count.count_write(turn)}, {count.answers_write(turn.answers)}" })
     end
-    if total.answers == 0 do
-        items.push({ kind: "fact", id: "none", label: "", value: "No usage yet" })
-    end
-    or do
-        items.push({ kind: "fact", id: "tokens", label: "Tokens", value: count.count_parts_write(total), fg: "text" })
-        var cost: str = count.count_cost_write(total)
-        if cost == "" do
-            cost = "No cost (free or included in plan)"
-        end
-        items.push({ kind: "fact", id: "cost", label: "Cost", value: cost, fg: "text" })
+    items.push({ kind: "fact", label: "Tokens", value: count.count_parts_write(total) })
+    items.push({ kind: "fact", label: "Cost", value: count.count_cost_write(total) })
+    if count.count_cost_write(total) == "" do
+        items[items.len].value = "No cost (free or included in plan)"
     end
     var rate: any = rate_find()
     if rate != nil do
-        items.push({ kind: "fact", id: "rate", label: "Rate", value: "{rate_write(rate)}, over the last {count.until_write(time.now() + rate.seconds)}" })
+        items.push({ kind: "fact", label: "Rate", value: "{rate_write(rate)}, over the last {count.until_write(time.now() + rate.seconds)}" })
     end
+    items.push({ kind: "fact", label: "", value: "Subagents are included." })
 
-    items.push({ kind: "title", label: "Limits", about: "Your budget and provider limits" })
-    items.push({ kind: "setting", setting: "usage.budget" })
-    var held: []any = limit_list()
+    items.push({ kind: "title", label: "Limits" })
     var is_unknown: bool = true
-    for one in held do
-        if one.provider == "" do
-            items.push({ kind: "fact", id: "spent", label: "Spent", value: "{limit_write(one)} {one.about}", fg: limit_color(one) })
-            cnt
-        end
+    for one in limit_list() do
         var about: str = one.about or ""
-        if about != "" do
+        if about != "" and one.provider != "" do
             about = ", " + about
         end
-        is_unknown = false
-        items.push({ kind: "text", id: "limit/{one.provider}/{one.name}", label: one.title, value: limit_write(one) + about, is_fixed: true })
+        or about != "" do
+            about = " " + about
+        end
+        is_unknown = is_unknown and one.provider == ""
+        items.push({ kind: "fact", label: one.title, value: limit_write(one) + about, fg: limit_color(one) })
     end
     if is_unknown do
-        items.push({ kind: "fact", id: "unlimited", label: "", value: "No provider limits reported yet. Most are reported with the first response." })
+        items.push({ kind: "fact", label: "", value: "No provider limits reported yet. Most are reported with the first response." })
     end
     for provided in role.list("provider.") do
         var page: str = (provided.about or {}).usage or ""
         if page != "" do
-            items.push({ kind: "fact", id: "see/{provided.name}", label: (provided.about or {}).title, value: "See {page}" })
+            items.push({ kind: "fact", label: (provided.about or {}).title, value: "See {page}" })
         end
     end
+    items.push({ kind: "title", label: "All sessions" })
+    for name in ["hour", "day", "week", "month"] do
+        items.push({ kind: "link", id: name, label: SPAN_TITLES[name], value: count.count_write(ledger.ledger_sum(SPANS[name] as int).sum) })
+    end
+    ret { title: "Usage of this session", items: items }
+end
 
-    items.push({ kind: "title", label: "All sessions", about: "Every session and project on this computer" })
-    items.push({ kind: "choice", id: "span", label: "Period", value: span, choices: ["hour", "day", "week", "month"] })
-    var used: any = ledger.ledger_sum(SPANS[span] as int)
-    items.push({ kind: "text", id: "all", label: "All models", value: count.count_write(used.sum), about: count.count_parts_write(used.sum), is_fixed: true })
+# tell what was used
+# ---
+# id:  session, or the name of a span for all sessions
+# ret: the details
+fun usage_details(id: str) any do
+    if id == "session" do
+        ret session_details()
+    end
+    var used: any = ledger.ledger_sum(SPANS[id] as int)
+    var items: []any = [
+        { kind: "fact", label: "Tokens", value: count.count_parts_write(used.sum) },
+        { kind: "fact", label: "Cost", value: count.count_cost_write(used.sum) },
+        { kind: "title", label: "Models" }
+    ]
+    if items[2].value == "" do
+        items[2].value = "No cost (free or included in plan)"
+    end
     for item in model_items(used.models) do
         items.push(item)
     end
-    items.push({ kind: "title", label: "Custom prices", about: "For models whose provider does not report prices" })
-    items.push({ kind: "setting", setting: "usage.prices" })
-    journal.tell("page", { name: "usage", items: items })
+    items.push({ kind: "title", label: "Other periods" })
+    for name in ["hour", "day", "week", "month"] do
+        if name != id do
+            items.push({ kind: "link", id: name, label: SPAN_TITLES[name], value: count.count_write(ledger.ledger_sum(SPANS[name] as int).sum) })
+        end
+    end
+    ret { title: "{SPAN_TITLES[id]}, all sessions and projects", items: items }
 end
+
+# the view with it
+var shown: view.view = view.view{ name: "usage", list: usage_list, details: usage_details }
 
 # tell what each provider took, for the page of the providers
 fun total_tell() do
@@ -339,8 +355,7 @@ fun answer_take(entry: any) do
         ledger.ledger_add("{entry.data.provider or "other"}/{entry.data.model or "unknown"}", count.answer_count(entry.data))
     end
     session_read()
-    side_tell()
-    page_tell()
+    shown.tell()
 end
 
 # write down what an agent used, which is told once and is in no journal of this session, and pass
@@ -364,8 +379,7 @@ end
 # entry: a limits entry
 fun limit_take(entry: any) do
     limits[entry.data.provider] = entry.data.limits
-    side_tell()
-    page_tell()
+    shown.tell()
 end
 
 # take in that a turn began or ended
@@ -374,33 +388,8 @@ end
 fun turn_take(entry: any) do
     is_running = entry.kind == "turn.start"
     if entry.kind == "turn.start" or entry.kind == "turn.end" do
-        side_tell()
+        shown.tell()
     end
-end
-
-# side.usage
-# ---
-# _:   not used
-# ret: nil
-fun side_ask(_: any) any do
-    is_side = true
-    session_read()
-    side_tell()
-    ret nil
-end
-
-# page.usage
-# ---
-# sent: {} when the page opens, or { id, value } for what a person chose
-# ret:  nil
-fun page_take(sent: any) any do
-    if sent.id == "span" do
-        span = sent.value
-    end
-    is_page = true
-    session_read()
-    page_tell()
-    ret nil
 end
 
 journal.on("message", answer_take)
@@ -410,8 +399,7 @@ journal.on("limits", limit_take)
 journal.on("turn", turn_take)
 journal.on("setting", fun(entry: any) do
     if entry.data.extension == "usage" do
-        side_tell()
-        page_tell()
+        shown.tell()
     end
 end)
 
@@ -419,5 +407,4 @@ role.provide("usage.look", fun(_: any) any do
     total_tell()
     ret nil
 end)
-role.provide("side.usage", side_ask, { title: "Usage", page: "usage" })
-role.provide("page.usage", page_take, { title: "Usage", about: "Show token usage, cost and limits" })
+shown.provide({ title: "Usage", about: "Show token usage, cost and limits", empty: "No usage yet" })
