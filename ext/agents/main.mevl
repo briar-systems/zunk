@@ -174,14 +174,15 @@ end
 
 # note the end of an agent's turn, and tell the model unless it was the one to stop it
 # ---
-# one:    the agent
-# result: what its loop returned
-fun helper_end(one: helper, result: any) do
+# one:     the agent
+# result:  what its loop returned
+# entries: its journal
+fun helper_end(one: helper, result: any, entries: []any) do
     one.took = time.now() - one.started
     one.ended = result.ended
     var said: str = text.trim(result.text or "")
     if result.ended == "stopped" do
-        said = talk.answer_find_last(agent.read(one.id))
+        said = talk.answer_find_last(entries)
     end
     if result.ended == "failed" do
         said = text.trim("{result.why}\n\n{said}")
@@ -219,8 +220,18 @@ fun turn_take_end(entry: any) do
         ret
     end
 
+    # whoever waits for it has to hear that it ended, also when what it wrote is lost
+    var result: any = entry.data.result
+    var entries: []any = []
+    var lost: err = try do
+        entries = agent.read(one.id)
+    end
+    if lost != nil do
+        result = { ended: "failed", why: lost.message, text: result.text }
+    end
+
     # something can have been said to it just as its loop was through
-    if entry.data.result.ended == "done" and talk.say_is_waiting(agent.read(one.id)) do
+    if result.ended == "done" and talk.say_is_waiting(entries) do
         var failure: err = try do
             agent.run(one.id, one.title, "", kind_settings(one.as_kind))
         end
@@ -228,7 +239,7 @@ fun turn_take_end(entry: any) do
             ret
         end
     end
-    helper_end(one, entry.data.result)
+    helper_end(one, result, entries)
 end
 
 # take in what came into the journal of an agent

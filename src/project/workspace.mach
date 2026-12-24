@@ -3,17 +3,22 @@
 #     slab.toml              the project's config
 #     .slab/session/ID.jsonl a session's journal
 #     .slab/blob/            file contents by hash
+#     .slab/lock/ID          locked by the slab that has the session open
 #
 # .slab holds conversations and file contents, so it has a .gitignore that covers all of it.
 
 use slab.util.clock.clock_append_stamp;
 use slab.util.clock.clock_wall;
+use slab.util.lock.Lock;
+use slab.util.lock.LockTry;
+use slab.util.lock.lock_release;
+use slab.util.lock.lock_take;
 use slab.util.memory.Bytes;
-use slab.util.memory.bytes_append_byte;
-use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
@@ -47,11 +52,13 @@ val SESSION_FILE_SUFFIX: str = ".jsonl";
 # sessions: where session files are
 # agents:   where the session files of agents are
 # blobs:    where file contents are stored
+# locks:    where the lock of each session is
 pub rec Workspace {
     root:     str;
     sessions: str;
     agents:   str;
     blobs:    str;
+    locks:    str;
 }
 
 # whether a folder has a file or folder of a name
@@ -86,7 +93,7 @@ pub fun workspace_find(from: str) Workspace {
         text_drop(at);
         at = up;
     }
-    ret Workspace{root: at, sessions: path_resolve(at, ".slab/session"), agents: path_resolve(at, ".slab/agent"), blobs: path_resolve(at, ".slab/blob")};
+    ret Workspace{root: at, sessions: path_resolve(at, ".slab/session"), agents: path_resolve(at, ".slab/agent"), blobs: path_resolve(at, ".slab/blob"), locks: path_resolve(at, ".slab/lock")};
 }
 
 # create the folders slab keeps files in
@@ -100,6 +107,8 @@ pub fun workspace_prepare(workspace: *Workspace) bool {
     if (sel more.err) { ret false; }
     val also: err[fs.FsError] = fs.create_dir_all(memory_allocator, workspace.blobs, 0o700);
     if (sel also.err) { ret false; }
+    val last: err[fs.FsError] = fs.create_dir_all(memory_allocator, workspace.locks, 0o700);
+    if (sel last.err) { ret false; }
 
     if (workspace_folder_has(workspace.root, ".slab/.gitignore")) { ret true; }
 
@@ -109,33 +118,53 @@ pub fun workspace_prepare(workspace: *Workspace) bool {
     ret !sel wrote.err;
 }
 
-# make an id for a new session: the time it starts, with a number when that is taken
+# whether there is a session of an id
 # ---
 # workspace: the workspace
-# ret:       the id, released with text_drop
-pub fun workspace_make_session_id(workspace: *Workspace) str {
-    var id: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?id); }
+# id:        the id
+# ret:       whether something was written to it
+pub fun workspace_has_session(workspace: *Workspace, id: str) bool {
+    val file: str                       = workspace_session_path(workspace, id);
+    val had:  res[bool, io_error.Error] = fs.exists(file);
+    text_drop(file);
+    ret sel had.ok && had.ok;
+}
 
-    val now: i64 = clock_wall();
-    var nth: i64 = 1;
+# claim a session, so that no other slab writes to it
+# ---
+# workspace: the workspace, prepared
+# id:        the session's id
+# ret:       how that went. it is claimed until the lock is released
+pub fun workspace_claim_session(workspace: *Workspace, id: str) LockTry {
+    val path: str = path_resolve(workspace.locks, id);
+    fin { text_drop(path); }
+    ret lock_take(path);
+}
+
+# claim a new session. its id is the time it starts, or the first second after that is free
+# ---
+# workspace: the workspace, prepared
+# id:        receives the id, released with text_drop
+# ret:       the claim, or nil when this host has no locks
+pub fun workspace_claim_new_session(workspace: *Workspace, id: *str) *Lock {
+    var at: i64 = clock_wall();
     for {
-        id.len = 0;
-        clock_append_stamp(?id, now);
-        # two in one second are told apart
-        if (nth > 1) {
-            bytes_append_byte(?id, '-');
-            bytes_append_int(?id, nth);
-        }
+        var name: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?name); }
+        clock_append_stamp(?name, at);
+        val got: LockTry = workspace_claim_session(workspace, bytes_str(?name));
+        if (sel got.failed) { ret nil; }
 
-        val file: str                       = workspace_session_path(workspace, bytes_str(?id));
-        val had:  res[bool, io_error.Error] = fs.exists(file);
-        text_drop(file);
-        if (sel had.err) { brk; }
-        if (!had.ok)     { brk; }
-        nth = nth + 1;
+        # one that is free can have been written to by a slab that has ended since
+        if (sel got.taken) {
+            if (!workspace_has_session(workspace, bytes_str(?name))) {
+                @id = text_copy(bytes_str(?name));
+                ret got.taken;
+            }
+            lock_release(got.taken);
+        }
+        at = at + 1000;
     }
-    ret text_copy(bytes_str(?id));
 }
 
 # find the newest session
@@ -207,4 +236,35 @@ pub fun workspace_drop(workspace: *Workspace) {
     text_drop(workspace.sessions);
     text_drop(workspace.agents);
     text_drop(workspace.blobs);
+    text_drop(workspace.locks);
+}
+
+test workspace_claim_new_session__is_never_given_twice {
+    if (!memory_test_init()) { ret 1; }
+    val kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-workspace");
+    if (sel kept.err) { ret 2; }
+    var place: fs.TempFile = kept.ok;
+    fs.temp_close_and_remove(?place);
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, place.path, 0o700);
+    if (sel made.err) { ret 3; }
+    fin { fs.remove_all(memory_allocator, place.path); }
+    var workspace: Workspace = workspace_find(place.path);
+    fin { workspace_drop(?workspace); }
+    if (!workspace_prepare(?workspace)) { ret 4; }
+
+    # two that begin at once have a session each, though neither has written to it
+    var a:     str   = nil;
+    var b:     str   = nil;
+    val first: *Lock = workspace_claim_new_session(?workspace, ?a);
+    val other: *Lock = workspace_claim_new_session(?workspace, ?b);
+    if (first == nil || other == nil || str_equals(a, b)) { ret 5; }
+
+    # one that is open is nobody else's until it is let go
+    val again: LockTry = workspace_claim_session(?workspace, a);
+    if (!sel again.busy) { ret 6; }
+    lock_release(first);
+    val free: LockTry = workspace_claim_session(?workspace, a);
+    if (!sel free.taken) { ret 7; }
+    lock_release(free.taken);
+    lock_release(other);
 }

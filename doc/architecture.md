@@ -26,6 +26,8 @@ Each layer only uses the ones above it in this list, and `util`: `cli` uses `pro
 
 A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as one line of json each. It is the only state that matters. What the model is shown, what the screen draws, what undo restores and what `slab -c` continues from are all derived from it.
 
+A session belongs to one slab at a time, which holds a lock under `.slab/lock` while it has it open. Another one is told that it is open and does not write to it.
+
 An entry is on disk before anyone hears of it. After a crash, a last line that was cut short is dropped and the session goes on from the entry before.
 
 Changes to files are journaled before they are made, with the hash of what the file held before and after. The contents are stored under `.slab/blob`. That is what makes a turn a transaction: undo has everything it needs even when slab died halfway through a write.

@@ -33,12 +33,17 @@ use slab.project.store.store_sources;
 use slab.project.workspace.WORKSPACE_CONFIG_NAME;
 use slab.project.workspace.Workspace;
 use slab.project.workspace.workspace_agent_path;
+use slab.project.workspace.workspace_claim_new_session;
+use slab.project.workspace.workspace_claim_session;
 use slab.project.workspace.workspace_drop;
 use slab.project.workspace.workspace_find;
-use slab.project.workspace.workspace_make_session_id;
+use slab.project.workspace.workspace_has_session;
 use slab.project.workspace.workspace_newest_session_id;
 use slab.project.workspace.workspace_prepare;
 use slab.project.workspace.workspace_session_path;
+use slab.util.lock.Lock;
+use slab.util.lock.LockTry;
+use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_int;
@@ -52,8 +57,6 @@ use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
-use fs:       std.filesystem;
-use io_error: std.io.error;
 use std.process.env;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -133,6 +136,28 @@ fun assembly_add_extension(core: *Core, extension: *ExtensionConfig, why: *Bytes
     ret false;
 }
 
+# what a person is told when no session can be claimed
+val ASSEMBLY_UNLOCKED: str = "this host cannot keep two slabs from writing to one session";
+
+# claim a session that is to be opened
+# ---
+# workspace: the workspace, prepared
+# id:        the session's id
+# why:       receives why it is not claimed, appended
+# ret:       the claim, or nil
+fun assembly_claim_session(workspace: *Workspace, id: str, why: *Bytes) *Lock {
+    val got: LockTry = workspace_claim_session(workspace, id);
+    if (sel got.taken) { ret got.taken; }
+    if (sel got.failed) {
+        bytes_append_str(why, ASSEMBLY_UNLOCKED);
+        ret nil;
+    }
+    bytes_append_str(why, "the session ");
+    bytes_append_str(why, id);
+    bytes_append_str(why, " is open in another slab");
+    ret nil;
+}
+
 # put a slab together and start it
 # ---
 # core:    receives the core, released with core_close
@@ -164,18 +189,29 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
     var id: str = nil;
     if (options.session != nil)      { id = text_copy(options.session); }
     if (id == nil && options.resume) { id = workspace_newest_session_id(?workspace); }
-    if (id == nil)                   { id = workspace_make_session_id(?workspace); }
+    var claim: *Lock = nil;
+    if (id == nil) {
+        claim = workspace_claim_new_session(?workspace, ?id);
+        if (claim == nil) {
+            bytes_append_str(why, ASSEMBLY_UNLOCKED);
+            ret false;
+        }
+    }
+    or { claim = assembly_claim_session(?workspace, id, why); }
     val file: str = workspace_session_path(?workspace, id);
     fin {
         text_drop(id);
         text_drop(file);
     }
+    if (claim == nil) { ret false; }
 
     if (!core_open(core, workspace.root, id, file, workspace.blobs, options.modules, options.count)) {
         bytes_append_str(why, "the session cannot be read: ");
         bytes_append_str(why, file);
+        lock_release(claim);
         ret false;
     }
+    core.claim = claim;
 
     core.store = assembly_make_store(sources);
     is_kept    = true;
@@ -192,9 +228,9 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
 # ret:     the store
 fun assembly_make_store(sources: ConfigSources) Store {
     var store: Store = store_make(sources);
-    store.agent_open     = assembly_open_agent;
-    store.agent_file     = assembly_find_agent_file;
-    store.session_exists = assembly_has_session;
+    store.agent_open    = assembly_open_agent;
+    store.agent_file    = assembly_find_agent_file;
+    store.session_check = assembly_check_session;
     ret store;
 }
 
@@ -279,25 +315,31 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
     ret workspace_agent_path(?workspace, session);
 }
 
-# whether a project has a session, for Store.session_exists
+# check that a session can be opened, for Store.session_check
 # ---
 # context: not used
 # core:    a core on the project
-# id:      the session's id
-# ret:     whether there is a session of that id, which is never a path to another folder
-fun assembly_has_session(context: ptr, core: *Core, id: str) bool {
-    var i: usize = 0;
+# id:      the session's id, which is never a path to another folder
+# why:     receives why it cannot be, appended
+# ret:     whether it can
+fun assembly_check_session(context: ptr, core: *Core, id: str, why: *Bytes) bool {
+    var is_id: bool  = true;
+    var i:     usize = 0;
     for (id[i] != 0) {
         val c: u8 = id[i];
-        if (c != '-' && (c < '0' || c > '9')) { ret false; }
+        if (c != '-' && (c < '0' || c > '9')) { is_id = false; }
         i = i + 1;
     }
-    var workspace: Workspace                 = workspace_find(core.workspace);
-    val file:      str                       = workspace_session_path(?workspace, id);
-    val had:       res[bool, io_error.Error] = fs.exists(file);
-    text_drop(file);
-    workspace_drop(?workspace);
-    ret sel had.ok && had.ok;
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!is_id || !workspace_has_session(?workspace, id)) {
+        bytes_append_str(why, "there is no session ");
+        bytes_append_str(why, id);
+        ret false;
+    }
+    val claim: *Lock = assembly_claim_session(?workspace, id, why);
+    lock_release(claim);
+    ret claim != nil;
 }
 
 # add the extensions the config asks for and start them. the core is released when that fails
