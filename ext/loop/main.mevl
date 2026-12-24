@@ -9,14 +9,13 @@
 use slab.journal
 use slab.role
 use slab.session
-use std.list
+use std.math
 use std.text
 use std.time
 
-# the say entries no turn took yet, what goes on in the background by the ids of the work.start
-# entries, and the id of the last entry that was looked at
+# the say entries no turn took yet, what goes on in the background as { id, ends }, and the id of the last entry that was looked at
 var says: []any = []
-var works: []int = []
+var works: []any = []
 var last_read: int = 0
 
 # read the journal's new entries for what is to be told to the model, and for what goes on in the
@@ -37,13 +36,16 @@ fun entry_read() do
             says = kept
         end
         or entry.kind == "work.start" do
-            works.push(entry.id as int)
+            works.push({ id: entry.id, ends: entry.data.ends == true })
         end
         or entry.kind == "work.end" do
-            var at: int = list.find(works, entry.data.work)
-            if at != 0 do
-                list.remove(works, at)
+            var kept: []any = []
+            for one in works do
+                if one.id != entry.data.work do
+                    kept.push(one)
+                end
             end
+            works = kept
         end
     end
 end
@@ -57,14 +59,27 @@ fun say_take() do
     says = []
 end
 
-# wait while something goes on in the background, until there is something to tell the model
+# whether something goes on in the background that is sure to end by itself
+# ---
+# ret: whether it does
+fun work_ends() bool do
+    for one in works do
+        if one.ends do
+            ret true
+        end
+    end
+    ret false
+end
+
+# wait while something goes on in the background, until there is something to tell the model. what
+# may never end is only waited for so long
 # ---
 # ret: whether there is
 fun work_wait() bool do
     var until: num = time.clock() + session.setting("hold")
     entry_read()
-    for says.len == 0 and works.len > 0 and time.clock() < until do
-        journal.wait("", last_read, until - time.clock())
+    for says.len == 0 and works.len > 0 and (time.clock() < until or work_ends()) do
+        journal.wait("", last_read, math.max(until - time.clock(), 1))
         entry_read()
     end
     ret says.len > 0

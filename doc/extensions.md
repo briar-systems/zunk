@@ -121,6 +121,7 @@ Grants are everything the extension may do outside slab:
 | `setting` | names of extensions whose settings it may see and change, and with them their grants |
 | `extension` | names of extensions it may see, switch, approve and remove, `*` being needed to add one |
 | `session` | folders of projects whose sessions it may see, write to and hear |
+| `agent` | names of extensions whose settings can be different for the agents it starts, `*` for any |
 
 `*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
@@ -132,6 +133,7 @@ Grants are everything the extension may do outside slab:
 | `slab.journal` | reading, appending and listening to entries |
 | `slab.session` | its own settings, the project folder, sleeping, leaving, and keeping something over a reopen |
 | `slab.peer` | the other sessions that are open on this machine, to list them and send them something |
+| `slab.agent` | agents: sessions that work for this one, to start, write to, read and stop them |
 | `slab.setting` | the settings of every extension, to show and change |
 | `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled, finding them by name and searching in them |
@@ -153,9 +155,9 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `context.model` | nothing | nothing. which model is asked is a `model` entry |
 | `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
-| `gate.*` | `{ role, by, value }` | nil to allow it, or the reason not to |
+| `gate.*` | `{ role, by, agent, value }`, `agent` being the name of the agent the call is for, if any. the gates of an agent are those of the session it works for | nil to allow it, or the reason not to |
 | `check.*` | `{ turn }` | nil when it passes, or what to fix |
-| `ask` | `{ id, tool, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }` |
+| `ask` | `{ id, tool, agent, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }`, and an `ask.end` entry takes the question back |
 | `command.*` | `{ text }` | nothing |
 | `panel.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `panel` entry |
 | `choice.*` | nothing | nothing. the values are a `choice` entry |
@@ -176,8 +178,8 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `message` | a message |
 | `say` | `{ text, from, by, work, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one. `by` is the extension when it is not the words of a person, and `work` the id of the `work.start` entry it is about |
 | `say.back` | `{ say }`: the `say` entry of this id is not to be told after all |
-| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `panel.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds |
-| `work.end` | `{ work, kind, title, ended, ok, output }`: it ended, `work` being the id of its `work.start` entry and `ended` a few words on how. tell the model first, with a `say` entry |
+| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `panel.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds. an agent has `agent`, its number, or none in the first entry, whose id that number is. `ends` says that it is sure to end by itself, so whoever waits for it needs no limit |
+| `work.end` | `{ work, kind, title, ended, ok, output }`: it ended, `work` being the id of its `work.start` entry and `ended` a few words on how. tell the model first, with a `say` entry. with `is_prose` the output is an answer to read and not what a program wrote |
 | `work.held` | nothing. a tool that runs can go on in the background, told and not stored |
 | `work.detach` | nothing. the person wants it to |
 | `mail` | `{ from, data }`: what another session sent, written by slab. `from` is `{ id, folder, about }` |
@@ -185,6 +187,9 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `process.end` | `{ job }`, a program that ended in the background, told by slab and not stored |
 | `process.part` | `{ text }`, the newest output of a running program, told and not stored |
 | `ask`, `answer` | a question and its answer |
+| `ask.end` | `{ ask }`: nobody waits for the answer to this question any more |
+| `agent.entry` | `{ agent, entry }`: what came into the journal of an agent, told by slab and not stored |
+| `agent.end` | `{ agent, result }`: the turn of an agent ended, `result` being what its `loop` returned, told by slab and not stored |
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
 | `model` | `{ name, why }`, the model that is asked, or why that is not known, told and not stored |
 | `check` | `{ command, ok, code, output }` |
@@ -195,7 +200,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
 | `extension` | what `slab.extension.look` found, told by slab and not stored |
 | `reopen` | nothing. slab is about to open the session again, so keep what is not in the journal. told and not stored |
-| `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab |
+| `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab. `agent` is the number of the agent that did it, if one did |
 | `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
 
 ## A page of the panel

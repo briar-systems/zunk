@@ -1,8 +1,9 @@
 # a gate that asks a person before a tool runs
 #
-# it appends an ask entry { tool, by, value, choices }, calls the ask role with the same and
+# it appends an ask entry { tool, by, agent, value, choices }, calls the ask role with the same and
 # the entry's id, and waits for an answer entry { ask, choice }. choices are { id, text }, so
-# whoever shows them needs to know nothing of what they mean.
+# whoever shows them needs to know nothing of what they mean. an ask.end entry { ask } takes a
+# question back.
 
 use slab.journal
 use slab.json
@@ -60,7 +61,7 @@ end
 
 # the gate role
 # ---
-# call: { role, by, value }, the call of a tool
+# call: { role, by, agent, value }, the call of a tool, agent being the one it is for, if any
 # ret:  nil to let it go ahead, or why not
 fun call_gate(call: any) any do
     var name: str = call.role
@@ -77,6 +78,7 @@ fun call_gate(call: any) any do
     var question: rec = {
         tool: tool,
         by: call.by,
+        agent: call.agent,
         value: call.value,
         choices: [
             { id: "yes", text: "yes, once" },
@@ -86,10 +88,19 @@ fun call_gate(call: any) any do
         ]
     }
     question.id = journal.append("ask", question)
-    role.call("ask", question)
+
+    # nobody has to answer once whoever asked was stopped
+    var choice: str = "no"
+    var failure: err = try do
+        role.call("ask", question)
+        choice = answer_wait(question.id as int, askers[1].by)
+    end
+    if failure != nil do
+        journal.append("ask.end", { ask: question.id })
+        fail failure
+    end
 
     # only a choice that says yes lets it go ahead
-    var choice: str = answer_wait(question.id as int, askers[1].by)
     if choice == "tool" do
         allowed_tools.push(tool)
         ret nil
