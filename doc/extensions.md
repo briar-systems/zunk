@@ -61,7 +61,7 @@ net = ["$url"]
 env = ["$key"]
 ```
 
-Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings panel shows. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
+Every setting has a default, which also says what kind of value it takes, and an `about`, which the settings page shows. `[setting.weather]` in slab.toml overrides the default, and so does `slab -s weather.unit=fahrenheit`.
 
 A person can change a setting while slab runs. Call `session.setting` when you need the value, and not once at the start, and the change counts at once. When you have to act on it, listen for the `setting` entry.
 
@@ -166,7 +166,8 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `check.*` | `{ turn }` | nil when it passes, or what to fix |
 | `ask` | `{ id, tool, agent, value, choices }` | nothing. the answer is an `answer` entry `{ ask, choice }`, and an `ask.end` entry takes the question back |
 | `command.*` | `{ text }` | nothing |
-| `panel.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `panel` entry |
+| `page.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `page` entry |
+| `side.*` | `{}`, once | nothing. what is in this part of the side view is a `side` entry, told again whenever it changes |
 | `choice.*` | nothing | nothing. the values are a `choice` entry |
 
 A tool that fails, fails with the text the model should see. A message is `{ role, text, calls, call, name, kept }`, role being `user`, `assistant` or `tool`.
@@ -185,7 +186,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `message` | a message |
 | `say` | `{ text, from, by, work, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one. `by` is the extension when it is not the words of a person, and `work` the id of the `work.start` entry it is about |
 | `say.back` | `{ say }`: the `say` entry of this id is not to be told after all |
-| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `panel.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds. an agent has `agent`, its number, or none in the first entry, whose id that number is. `ends` says that it is sure to end by itself, so whoever waits for it needs no limit |
+| `work.start` | `{ kind, title }`: something goes on in the background. the kind is one word, as `job`, and `page.jobs` is the page a click on it opens. a job has `job`, its number in `slab.process`, and `started`, in unix seconds. an agent has `agent`, its number, or none in the first entry, whose id that number is. `ends` says that it is sure to end by itself, so whoever waits for it needs no limit |
 | `work.end` | `{ work, kind, title, ended, ok, output }`: it ended, `work` being the id of its `work.start` entry and `ended` a few words on how. tell the model first, with a `say` entry. with `is_prose` the output is an answer to read and not what a program wrote |
 | `work.held` | nothing. a tool that runs can go on in the background, told and not stored |
 | `work.detach` | nothing. the person wants it to |
@@ -204,7 +205,8 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files, kept }`: this turn and every one after it were taken back, with so many files put back, or with the files kept |
 | `note` | `{ text }`, for the person |
-| `panel` | `{ name, items, mark }`, what a page of the panel shows, and the id of the item to go to, if any, told and not stored |
+| `page` | `{ name, items, mark }`, what a page shows, and the id of the item to go to, if any, told and not stored |
+| `side` | `{ name, sum, items }`, what a part of the side view shows, told and not stored |
 | `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |
 | `setting` | `{ extension, name, value, origin }`, a setting that was changed, written by slab |
 | `extension` | what `slab.extension.look` found, told by slab and not stored |
@@ -212,9 +214,18 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `effect.write`, `effect.run`, `effect.send` | what was done outside, written by slab. `agent` is the number of the agent that did it, if one did |
 | `refused`, `fault` | a grant that was missing, and an extension that failed, written by slab |
 
-## A page of the panel
+## A page, or a part of the side view
 
-An extension puts a page beside the settings by providing a role that starts with `panel.`:
+There are two places for an extension on the screen, and it can use both:
+
+- A **page** takes the whole screen, for as long as a person looks something up or changes it. It has items to act on, and it opens with a key, as a command by its name, or from a part of the side view.
+- A **part of the side view** is beside the conversation while a person works, for what is good to know at a glance and changes by itself. There is nothing to operate in it. A click leads to a page. Keep it to a few rows, and tell no items when there is nothing to know, since the part is gone then.
+
+[example/clock](../example/clock/main.mevl) has one of each.
+
+## A page
+
+An extension puts a page beside the settings by providing a role that starts with `page.`:
 
 ```
 use slab.journal
@@ -251,6 +262,37 @@ An item has an `id` nothing else on the page has, a `label` and an `about`, and 
 | any kind a setting can have | a `value` to change, with all a setting says about its values |
 
 `note` says more about the value, `sum` is what the row says in the place of it, and `is_fixed` keeps it from being changed.
+
+## A part of the side view
+
+A role that starts with `side.` is a part. Its about is `{ title, page }`, `page` being the page a click opens, if there is one:
+
+```
+role.provide("side.bell", side_ask, { title: "bell", page: "bell" })
+```
+
+It is sent `{}` once, when the side view is wanted for the first time. From then on the extension tells what is in the part, each time that changes:
+
+```
+journal.tell("side", { name: "bell", sum: "2 today", items: [
+    { label: "front door", since: rang_at, about: "nobody has answered yet" },
+    { label: "back door", value: "answered", fg: "muted" }
+] })
+```
+
+`sum` is a few words beside the title. An item can have any of these:
+
+| Member | Is |
+|---|---|
+| `label` | what it is, at the left |
+| `value` | how it is, at the right |
+| `about` | more about it, in at most two rows below |
+| `since` | when it began, in unix seconds. the screen counts from there by itself, so it need not be told every second |
+| `part` | how much of something is used, from 0 to 1, drawn as a bar that changes its color when little is left |
+| `fg` | the color of the label, by its name in the settings: `muted`, `accent`, `good`, `warn` or `bad` |
+| `page`, `id` | the page a click on it opens, where that is another than the part's, and the item to go to there |
+
+The person says in the settings of `terminal` whether the side view is shown, on which side, how wide it is, which parts come first and which are left out. It gives way where the window is too narrow, so do not have anything there that cannot be found elsewhere too.
 
 ## Replacing a carried one
 

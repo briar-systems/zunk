@@ -29,7 +29,9 @@ slab log                  # the session's journal
 slab list                 # the extensions here and what each may do
 ```
 
-On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
+On the terminal, f2 opens the settings over the whole screen, with every one and what it is for. Tab goes on to the other pages, f1 has the keys and commands, and esc leads back. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
+
+Beside the conversation is a view of what goes on: the model and how much of what it can take is used, what every agent does, the commands in the background, the last check, and the files changed in the session. F3 hides it, and a click on something leads to its page. The settings of `terminal` say on which side it is, how wide, and what is in it in which order, and any extension can add to it. A narrow window goes without.
 
 The message box shows the session's name at its top right and the model at its bottom right. A click on one changes it, and so do `/rename` and `/model`, with the new name after them if you like. Until a session has a name the start of its first message is there.
 
@@ -53,7 +55,7 @@ The model finds files by name and searches them with tools of slab's own, which 
 
 With a ChatGPT plan, write `/chatgpt` and choose "Continue with ChatGPT". Your browser opens, you allow slab to use the plan, and its models are there. This is the sign-in [OpenAI offers](https://developers.openai.com/siwc/token-sharing-open-source) to apps that run on your own computer: slab gets tokens of its own, never sees your password, and what you use counts toward your plan. The page has the account, how long the model thinks, a link to what was used, and signing out. When the browser is on another computer, paste the address it ended on there. The tokens are in a file only you can read, in `~/.local/state/slab/secret` on Linux, and never in the journal.
 
-Without that, slab asks an OpenAI style api on `localhost:11434`, which is where ollama listens. Any other is a setting, in the panel or by hand:
+Without that, slab asks an OpenAI style api on `localhost:11434`, which is where ollama listens. Any other is a setting, on the settings page or by hand:
 
 ```toml
 # slab.toml

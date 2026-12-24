@@ -656,7 +656,7 @@ test job__is_a_command_that_was_sent_there_and_can_be_stopped {
     bytes_append_str(?id, "{\"id\":\"stop.");
     bytes_append_int(?id, scenario_find_entry(?s, "work.start", "beta"));
     bytes_append_str(?id, "\"}");
-    if (!scenario_call(?s, "page.jobs", bytes_str(?id)))      { ret 8; }
+    if (!scenario_call(?s, "page.jobs", bytes_str(?id)))       { ret 8; }
     if (!scenario_gets_entry(?s, "work.end", "stopped after")) { ret 9; }
     if (!scenario_has_entry(?s, "say", "\"quiet\":true"))      { ret 10; }
 }
@@ -1173,6 +1173,45 @@ test browser__takes_the_answer_of_its_address {
     if (!scenario_open_services(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!scenario_call(?s, "browser", "null") || !scenario_said(?s, "404 200 a+b &c s true true")) { ret 2; }
+}
+
+# keeps what is told of the side view and its pages, so a test can find it
+#[testing]
+val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"side\", \"page\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
+# its manifest
+#[testing]
+val WATCHER_MANIFEST: [_]u8 = "name = \"watcher\"\nversion = \"1\"\nabout = \"\"\n";
+# the clock that doc/extensions.md leads to
+#[testing]
+#[embed("../../example/clock/main.mevl")]
+val CLOCK_MAIN: [_]u8;
+# its manifest
+#[testing]
+#[embed("../../example/clock/extension.toml")]
+val CLOCK_MANIFEST: [_]u8;
+
+test side__shows_what_the_carried_extensions_know {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\\ntwo\\n\"}},{\"id\":\"2\",\"name\":\"shell\",\"input\":{\"command\":\"exit 3\",\"background\":true}}]},{\"text\":\"done\",\"usage\":{\"input\":30000,\"output\":4000,\"window\":272000}}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "check", "command", "\"exit 0\""))                                                                 { ret 2; }
+    if (!scenario_add(?s, ?CLOCK_MANIFEST[0], $length_of(CLOCK_MANIFEST), ?CLOCK_MAIN[0], $length_of(CLOCK_MAIN), nil, nil))         { ret 3; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
+
+    # nothing is told before somebody asks
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))                                             { ret 6; }
+    if (scenario_has_entry(?s, "seen", ""))                                                                        { ret 7; }
+    if (!scenario_call(?s, "side.context", "{}") || !scenario_gets_entry(?s, "seen", "34k of 272k"))               { ret 8; }
+    if (!scenario_call(?s, "side.changes", "{}") || !scenario_gets_entry(?s, "seen", "a.txt"))                     { ret 9; }
+    if (!scenario_call(?s, "side.jobs", "{}") || !scenario_gets_entry(?s, "seen", "exit 3"))                       { ret 10; }
+    if (!scenario_call(?s, "side.check", "{}") || !scenario_gets_entry(?s, "seen", "passed"))                      { ret 11; }
+    if (!scenario_call(?s, "side.clock", "{}") || !scenario_gets_entry(?s, "seen", "since"))                       { ret 12; }
+    if (!scenario_call(?s, "page.clock", "{\"id\":\"again\"}") || !scenario_gets_entry(?s, "seen", "begin again")) { ret 13; }
+
+    # what is taken back is no change any more, and a part without items is not shown
+    if (!scenario_call(?s, "command.undo", "{}"))                                           { ret 14; }
+    if (!scenario_gets_entry(?s, "seen", "\"name\":\"changes\",\"sum\":\"\",\"items\":[]")) { ret 15; }
 }
 
 test agent__cannot_reach_secrets_as_files {

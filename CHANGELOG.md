@@ -9,7 +9,7 @@
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
-- A panel at the side of the terminal with settings and help, which extensions can add pages to. Values change in place, and open in a box with an editor for their kind, a color picker among them.
+- Pages over the whole terminal, with settings and help, which extensions can add their own to. Values change in place, and open in a box with an editor for their kind, a color picker among them.
 - A page with what the model is told: the system prompt as sent, the instruction files that were looked for, and the tools. The prompt is a template, can differ per model, and each tool can be turned off or described differently.
 - A page with every extension: its state, what it may do, the roles it answers, its settings and its files. One is added from a folder or a git repository, approved, turned on and off, copied out, removed, and chosen for a role, without leaving the conversation. `slab.extension` is the same for any extension.
 - An extension that cannot run no longer keeps slab from starting on the terminal. No tool runs until it is put right.
@@ -23,7 +23,8 @@
 - Agents. The model gives tasks to agents of its own, several at once, each with its own conversation and only its answer coming back. They are held to the same approvals, undo takes back what they changed, and a page shows what they do, writes to them and stops them. Their kinds are settings, with instructions, a model and tools for each. `slab.agent` is the same for any extension.
 - Signing in with ChatGPT, to use the models of your plan. `/model` offers the models of every service there is, and an extension can add one with a `service.*` role.
 - `slab.browser`, `slab.secret` and `slab.crypto`, for any extension that signs in to something, and forms in `slab.http`.
-- Every page of the panel can be opened as a command, as `/context`.
+- A view beside the conversation of what goes on: the model and how much of its context is used, agents, jobs, the last check and the changed files. Extensions add parts to it with a `side.*` role, and where it is, how wide and what is in it are settings.
+- Every page can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
 - A grant can take its scopes from a setting that is a list, and `~` is the home folder.
