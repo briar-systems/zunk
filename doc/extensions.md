@@ -176,7 +176,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
 | `model` | `{ name, why }`, the model that is asked, or why that is not known, told and not stored |
 | `check` | `{ command, ok, code, output }` |
-| `undo` | `{ turn, files }` |
+| `undo` | `{ turn, files, kept }`: this turn and every one after it were taken back, with so many files put back, or with the files kept |
 | `note` | `{ text }`, for the person |
 | `panel` | `{ name, items, mark }`, what a page of the panel shows, and the id of the item to go to, if any, told and not stored |
 | `choice` | `{ setting, choices, why }`, the values a setting can have, or why they are not known, told and not stored |

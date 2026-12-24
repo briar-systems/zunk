@@ -1,0 +1,100 @@
+# the page with the messages of the session, to go back to before one
+
+use history
+use slab.file
+use slab.journal
+use std.text
+
+# how much of a message is shown in the list
+var SAID_COLUMNS: int = 60
+
+# whether the page was opened, so it is told again when there is more to show
+var is_shown: bool = false
+
+# say how many files there are
+# ---
+# count: how many
+# ret:   the count and the word
+fun files_describe(count: int) str do
+    if count == 1 do
+        ret "1 file"
+    end
+    ret "{count} files"
+end
+
+# list what can be done to go back to before a turn
+# ---
+# t:     the turn
+# paths: the files that it and those after it changed
+# lost:  those of them that something else changed too
+# ret:   the items
+fun turn_items(t: history.turn, paths: []str, lost: []str) []any do
+    var items: []any = []
+    var put: str = "go back, with {files_describe(paths.len)} put back"
+    if lost.len > 0 do
+        items.push({ kind: "action", id: "over.{t.id}", label: put, about: "something else changed these since, which is lost: " + text.join(lost, ", "), confirm: "that is lost." })
+    end
+    or paths.len > 0 do
+        items.push({ kind: "action", id: "files.{t.id}", label: put, about: text.join(paths, ", ") })
+    end
+    if paths.len > 0 do
+        items.push({ kind: "action", id: "talk.{t.id}", label: "go back, and leave the files", about: "only the conversation is taken back" })
+    end
+    or do
+        items.push({ kind: "action", id: "talk.{t.id}", label: "go back", about: "no file was changed since" })
+    end
+    items.push({ kind: "view", id: "said.{t.id}", label: "message", value: t.said })
+    ret items
+end
+
+# tell what is on the page, if it was ever opened
+fun page_tell() do
+    if not is_shown do
+        ret
+    end
+    var items: []any = [{ kind: "title", label: "rewind", about: "go back to before a message. the model forgets it and what came after, and you get it back to change" }]
+
+    # from the last one back, each turn adds to what has to be put back
+    var turns: []history.turn = history.turn_read()
+    var changes: rec = {}
+    var held: rec = {}
+    var is_run: bool = false
+    for i in 1..turns.len do
+        var t: history.turn = turns[turns.len + 1 - i]
+        history.change_add(changes, t)
+        if t.is_gone do
+            cnt
+        end
+
+        var paths: []str = []
+        var lost: []str = []
+        for path, c in changes do
+            if held[path] == nil do
+                held[path] = { hash: file.hash(path) }
+            end
+            paths.push(path)
+            if history.change_is_lost(c as history.change, held[path].hash) do
+                lost.push(path)
+            end
+        end
+
+        var said: str = text.split(text.trim(t.said), "\n")[1]
+        if said.len > SAID_COLUMNS do
+            said = said[..SAID_COLUMNS] + "…"
+        end
+        var sum: str = ""
+        if paths.len > 0 do
+            sum = files_describe(paths.len)
+        end
+        var about: str = ""
+        is_run = is_run or t.is_run
+        if is_run do
+            about = "commands ran since, and what they changed stays"
+        end
+        items.push({ kind: "menu", id: "turn.{t.id}", label: said, value: sum, about: about, items: turn_items(t, paths, lost) })
+    end
+    if items.len == 1 do
+        items.push({ kind: "fact", id: "none", label: "", value: "nothing was said yet" })
+    end
+    journal.tell("panel", { name: "rewind", items: items })
+end
