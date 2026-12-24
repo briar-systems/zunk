@@ -8,6 +8,8 @@
 - 21 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
 - Terminal interface with full-screen pages, a sidebar, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add pages and sidebar sections.
+- shift+enter inserts a new line in terminals that report it (the kitty keyboard protocol).
+- Emoji made of several code points, flags and letters with marks are one character to the cursor, to a cut and to a line break.
 - Approval prompts spell out characters a terminal would hide and warn about them.
 - The choices of an approval prompt are dim until a keypress counts.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
