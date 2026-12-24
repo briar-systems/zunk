@@ -19,6 +19,7 @@ use slab.api.process.job.job_start;
 use slab.api.process.job.job_state;
 use slab.api.process.job.job_stop;
 use slab.api.process.job.job_wait;
+use slab.api.seen.seen_record;
 use slab.core.core.ExtensionHost;
 use slab.core.ext.instance.Resource;
 use slab.core.ext.instance.resource_find;
@@ -44,6 +45,7 @@ use slab.util.process.ProcessEnd;
 use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
+use std.types.bool.true;
 use std.types.string.str;
 use std.types.view.View;
 
@@ -88,10 +90,12 @@ fun process_api_read_args(call: *vm.Call, given: vm.Value, args: *Vector[str], d
 
 # start a command that a person's grants allow, and journal it
 # ---
-# call: the native call. its first argument is a list with a program and its arguments, or a
-#       command line for the shell
-# ret:  the job, which ends with the message unless it is kept, or nil when the call failed
-fun process_api_begin(call: *vm.Call) *Job {
+# call:     the native call. its first argument is a list with a program and its arguments, or a
+#           command line for the shell
+# is_quiet: it only reads something, so what it writes is not told, and the same one is
+#           journaled once
+# ret:      the job, which ends with the message unless it is kept, or nil when the call failed
+fun process_api_begin(call: *vm.Call, is_quiet: bool) *Job {
     val host:    *ExtensionHost = vm.host(call);
     val given:   vm.Value       = vm.arg_some(call, 0);
     val seconds: f64            = vm.arg_num(call, 1);
@@ -108,15 +112,16 @@ fun process_api_begin(call: *vm.Call) *Job {
     }
     or { ok = process_api_read_args(call, given, ?args, ?data); }
 
-    if (!ok)                                           { vector_drop[u8](?data); }
-    or (effect_record(call, "effect.run", ?data) == 0) { ok = false; }
+    if (!ok)      { vector_drop[u8](?data); }
+    or (is_quiet) { ok = seen_record(call, "effect.read", ?data); }
+    or            { ok = effect_record(call, "effect.run", ?data) != 0; }
     if (!ok) {
         job_drop_args(?args);
         ret nil;
     }
 
     var why: Bytes = vector_make[u8]();
-    val job: *Job  = job_start(host, args, vm.is_str(given), (seconds * 1000.0)::i64, ?why);
+    val job: *Job  = job_start(host, args, vm.is_str(given), is_quiet, (seconds * 1000.0)::i64, ?why);
     if (job == nil) {
         call_fail(call, ?why);
         ret nil;
@@ -145,17 +150,34 @@ fun process_api_result(call: *vm.Call, job: *Job) vm.Value {
     ret gave;
 }
 
+# run a command and wait for its end
+# ---
+# call:     the native call
+# is_quiet: it only reads something
+# ret:      { code, output, ended }
+fun process_api_finish(call: *vm.Call, is_quiet: bool) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val job:  *Job           = process_api_begin(call, is_quiet);
+    if (job == nil)                                       { ret vm.NIL; }
+    if (!job_wait(job, ?host.instance.mailbox.stop, nil)) { ret vm.fail(call, ROLE_STOPPED); }
+    if (job_state(job) == PROCESS_FLOODED)                { ret vm.fail(call, "stopped, output exceeded 64 MB"); }
+    ret process_api_result(call, job);
+}
+
 # slab.process.run and slab.process.shell
 # ---
 # call: the native call
 # ret:  { code, output, ended }
 fun process_api_run(call: *vm.Call) vm.Value {
-    val host: *ExtensionHost = vm.host(call);
-    val job:  *Job           = process_api_begin(call);
-    if (job == nil)                                       { ret vm.NIL; }
-    if (!job_wait(job, ?host.instance.mailbox.stop, nil)) { ret vm.fail(call, ROLE_STOPPED); }
-    if (job_state(job) == PROCESS_FLOODED)                { ret vm.fail(call, "stopped, output exceeded 64 MB"); }
-    ret process_api_result(call, job);
+    ret process_api_finish(call, false);
+}
+
+# slab.process.read
+# ---
+# call: the native call
+# ret:  { code, output, ended }
+fun process_api_read(call: *vm.Call) vm.Value {
+    ret process_api_finish(call, true);
 }
 
 # slab.process.start
@@ -163,7 +185,7 @@ fun process_api_run(call: *vm.Call) vm.Value {
 # call: the native call
 # ret:  the job's number
 fun process_api_start(call: *vm.Call) vm.Value {
-    val job: *Job = process_api_begin(call);
+    val job: *Job = process_api_begin(call, false);
     if (job == nil) { ret vm.NIL; }
     ret vm.int(call.vm, job.id);
 }
@@ -253,6 +275,7 @@ fun process_api_host(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun process_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.process.run", process_api_run);
+    vm.native(program, "slab.process.read", process_api_read);
     vm.native(program, "slab.process.shell", process_api_run);
     vm.native(program, "slab.process.start", process_api_start);
     vm.native(program, "slab.process.wait", process_api_wait);

@@ -1,0 +1,389 @@
+# signing in to a service on a page: what everything that needs an account does the same way
+#
+# a service says who it is and how a person signs in. this has the items for its page, with keys,
+# sign-ins and several accounts, and does what a person chooses there. slab.provider is built on it.
+
+use slab.account
+use slab.browser
+use slab.journal
+use slab.login
+use slab.session
+use slab.timer
+use std.text
+
+# a service
+# ---
+# name:     its name
+# title:    what a person calls it
+# page:     the command that opens the page to sign in on
+# key_name: what a person calls a key of it
+# secret:   the secret its accounts are in, or "" for one of its name
+# ways:     how a person signs in, the best one first. none when nobody has to
+# is_open:  it can be used without that
+# variable: an environment variable whose key is used while nobody signed in, or ""
+# ended:    the codes that say a sign-in is over for good
+# trouble:  says why an account cannot be used though it is signed in, "" when it can be
+# changed:  called when another account is used or none, with whether somebody just signed in
+# tell:     tells what is on the page now
+def service as {
+    name:     str
+    title:    str
+    page:     str
+    key_name: str = "API key"
+    secret:   str
+    ways:     []login.way
+    is_open:  bool
+    variable: str
+    ended:    []str = ["invalid_grant"]
+    trouble:  fun(any) str
+    changed:  fun(bool)
+    tell:     fun()
+}
+
+# what the last thing a person did led to when they have to know, by the name of the service
+var notices: rec = {}
+
+# find where the accounts of a service are
+# ---
+# of:  the service
+# ret: the store
+fun store_of(of: service) account.store do
+    var name: str = of.secret
+    if name == "" do
+        name = of.name
+    end
+    var on: account.store = account.store{ secret: name, title: of.title, variable: of.variable, ended: of.ended, trouble: of.trouble, page: of.page, key_name: of.key_name }
+    for by in of.ways do
+        if by.kind != "key" do
+            on.renew = fun(one: any) any do
+                ret login.token_renew(way_of(of, one), one)
+            end
+        end
+    end
+    ret on
+end
+
+# find the way an account signed in
+# ---
+# of:  the service
+# one: the account
+# ret: the way, the first one when it does not say
+fun way_of(of: service, one: any) login.way do
+    for by in of.ways do
+        if by.kind == one.by do
+            ret by
+        end
+    end
+    ret of.ways[1]
+end
+
+# find the account that is used
+# ---
+# of:  the service
+# ret: the account, or nil when there is none or it cannot be used
+fun account_of(of: service) any do
+    if of.ways.len == 0 do
+        ret nil
+    end
+    var on: account.store = store_of(of)
+    var one: any = account.active(on)
+    if account.problem(on, one) != "" do
+        ret nil
+    end
+    ret one
+end
+
+# say why a service cannot be used
+# ---
+# of:  the service
+# ret: the reason, "" when it can be
+fun problem(of: service) str do
+    if of.is_open or of.ways.len == 0 do
+        ret ""
+    end
+    var on: account.store = store_of(of)
+    ret account.problem(on, account.active(on))
+end
+
+# list what is shown while an attempt to sign in waits
+# ---
+# attempt: the attempt
+# ret:     the items
+fun wait_items(attempt: any) []any do
+    if attempt.code != nil do
+        ret [
+            { kind: "fact", id: "code", label: "Code", value: attempt.code, fg: "accent" },
+            { kind: "fact", id: "address", label: "Enter it at", value: attempt.url },
+            { kind: "fact", id: "wait", label: "", value: "Waiting for you to enter the code...", fg: "text" },
+            { kind: "action", id: "open", label: "Open browser again" },
+            { kind: "action", id: "cancel", label: "Cancel" }
+        ]
+    end
+    ret [
+        { kind: "fact", id: "wait", label: "", value: "Waiting for you to sign in in your browser...", fg: "text" },
+        { kind: "title", label: "Having trouble?", about: "" },
+        { kind: "action", id: "open", label: "Open browser again" },
+        { kind: "view", id: "address", label: "Show link", about: "Open it manually, on this or another computer. Valid for this sign-in only.", sum: "", value: attempt.url },
+        { kind: "text", id: "paste", label: "Paste redirect URL", value: "", sum: "", about: "If your browser is on another computer, paste the URL it was redirected to. It starts with http://127.0.0.1" },
+        { kind: "action", id: "cancel", label: "Cancel" }
+    ]
+end
+
+# list the ways to sign in
+# ---
+# of:  the service
+# ret: the items
+fun way_items(of: service) []any do
+    var items: []any = []
+    for i, by in of.ways do
+        if by.kind != "key" do
+            items.push({ kind: "action", id: "add/{i}", label: by.label, about: by.about })
+            cnt
+        end
+        if by.variable != "" and (session.env(by.variable) or "") != "" do
+            items.push({ kind: "action", id: "variable/{i}", label: "Use {by.variable}", about: "Read from your environment, never stored" })
+        end
+        items.push({ kind: "text", id: "key/{i}", label: by.label, value: "", sum: "", empty: "", about: by.about })
+        if by.page != "" do
+            items.push({ kind: "action", id: "make/{i}", label: "Create {of.key_name}", about: "Opens {by.page}" })
+        end
+    end
+    ret items
+end
+
+# list the accounts that are not used now
+# ---
+# of:   the service
+# used: the id of the one that is, or ""
+# ret:  the items
+fun other_items(of: service, used: str) []any do
+    var items: []any = []
+    for one in account.list_all(store_of(of)) do
+        if one.id == used do
+            cnt
+        end
+        var name: str = account.describe(one)
+        if account.is_open(one) do
+            items.push({ kind: "action", id: "use/{one.id}", label: "Switch to {name}" })
+            items.push({ kind: "action", id: "close/{one.id}", label: "Sign out {name}", confirm: "The stored credentials will be deleted." })
+        end
+        or do
+            items.push({ kind: "action", id: "again/{one.id}", label: "Sign in again as {name}", about: "Opens your browser" })
+        end
+    end
+    ret items
+end
+
+# find an account by its id
+# ---
+# on:  the store
+# id:  the id
+# ret: the account, or nil
+fun account_find(on: account.store, id: str) any do
+    ret account.read(on).accounts[id]
+end
+
+# list what a service has on its page
+# ---
+# of:   the service
+# more: called with the account that is used, or nil, for the items after it. they are left out
+#       while somebody signs in
+# ret:  { said, items }, said being a few words on who is signed in
+fun page_items(of: service, more: fun(any) []any) any do
+    if of.ways.len == 0 do
+        ret { said: "", items: more(nil) }
+    end
+    var on: account.store = store_of(of)
+    var one: any = account.active(on)
+    var is_used: bool = account.is_open(one)
+    var items: []any = []
+    var said: str = ""
+
+    var failed: any = login.problems[on.secret]
+    if failed != nil do
+        items.push({ kind: "fact", id: "problem", label: "", value: failed.why, fg: "bad" })
+        if failed.advice != nil do
+            items.push({ kind: "fact", id: "advice", label: "", value: failed.advice, fg: "text" })
+        end
+    end
+    if (notices[of.name] or "") != "" do
+        items.push({ kind: "fact", id: "notice", label: "", value: notices[of.name], fg: "warn" })
+    end
+
+    var attempt: any = login.attempts[on.secret]
+    if attempt != nil do
+        for item in wait_items(attempt) do
+            items.push(item)
+        end
+        ret { said: "Signing in", items: items }
+    end
+
+    if is_used do
+        said = account.describe(one)
+        items.push({ kind: "fact", id: "account", label: "Account", value: said, fg: "text" })
+        if account.problem(on, one) != "" do
+            items.push({ kind: "fact", id: "trouble", label: "", value: text.split(account.problem(on, one), ". ")[1], fg: "warn" })
+        end
+    end
+    or one != nil and one.has_ended == true do
+        said = "Sign-in expired"
+        items.push({ kind: "fact", id: "ended", label: "", value: "Your sign-in has expired", fg: "warn" })
+        items.push({ kind: "action", id: "again/{one.id}", label: way_of(of, one).label, about: "As {account.describe(one)}. Opens your browser" })
+    end
+    or not of.is_open do
+        said = "Not signed in"
+        if of.ways[1].kind == "key" do
+            said = "No {of.key_name}"
+        end
+        for by in of.ways do
+            if by.variable != "" and (session.env(by.variable) or "") != "" do
+                said = "{by.variable} is set"
+            end
+        end
+        for item in way_items(of) do
+            items.push(item)
+        end
+    end
+    for item in more(one) do
+        items.push(item)
+    end
+    if is_used and not one.is_fixed do
+        items.push({ kind: "action", id: "close/{one.id}", label: "Sign out", confirm: "The stored credentials will be deleted." })
+    end
+
+    # somebody else can sign in too
+    var others: []any = []
+    var used: str = ""
+    if is_used or (one != nil and one.has_ended == true) do
+        used = one.id
+    end
+    for item in other_items(of, used) do
+        others.push(item)
+    end
+    if used != "" or of.is_open do
+        for item in way_items(of) do
+            others.push(item)
+        end
+    end
+    if others.len > 0 do
+        var title: str = "Add another account"
+        if used == "" do
+            title = "Accounts"
+        end
+        items.push({ kind: "title", label: title, about: "" })
+        for item in others do
+            items.push(item)
+        end
+    end
+    ret { said: said, items: items }
+end
+
+# do what a person chose on the page
+# ---
+# of:    the service
+# id:    what it is
+# value: what they wrote
+# ret:   whether it was one of the items every service has
+fun page_act(of: service, id: str, value: any) bool do
+    var on: account.store = store_of(of)
+    var attempt: any = login.attempts[on.secret]
+    if id == "open" and attempt != nil do
+        login.open(on)
+        ret true
+    end
+    if id == "cancel" do
+        login.problems[on.secret] = nil
+        login.cancel(on)
+        ret true
+    end
+    if id == "paste" do
+        if login.take(on, login.address_read(value as str)) do
+            of.changed(true)
+        end
+        ret true
+    end
+
+    var at: int = text.find(id, "/")
+    if at == 0 do
+        ret false
+    end
+    var what: str = id[1..(at - 1)]
+    var which: str = id[(at + 1)..]
+    if what == "use" do
+        account.choose(on, which)
+        of.changed(false)
+        ret true
+    end
+    if what == "close" do
+        notices[of.name] = login.close(on, way_of(of, account_find(on, which) or {}), which)
+        of.changed(false)
+        ret true
+    end
+    if what == "again" do
+        var one: any = account_find(on, which)
+        login.begin(on, way_of(of, one), one)
+        ret true
+    end
+    for i, by in of.ways do
+        if "{i}" != which do
+            cnt
+        end
+        if what == "add" do
+            login.begin(on, by)
+            ret true
+        end
+        if what == "make" do
+            notices[of.name] = browser.open(by.page) or ""
+            ret true
+        end
+        if what == "variable" do
+            login.variable_take(on, by.variable)
+            of.changed(true)
+            ret true
+        end
+        if what == "key" do
+            if login.key_take(on, value as str) do
+                of.changed(true)
+            end
+            ret true
+        end
+    end
+    ret false
+end
+
+# take in what comes while somebody signs in. only while the program loads
+# ---
+# of: the service
+fun listen(of: service) do
+    var on: account.store = store_of(of)
+    journal.on("browser.answer", fun(entry: any) do
+        var got: any = login.answer_take(on, entry.data.id)
+        if got.is_open do
+            of.changed(true)
+        end
+        if got.is_mine do
+            of.tell()
+        end
+    end)
+
+    # a code is asked after every now and then, and whatever else comes is done in between
+    var wait: int = 0
+    wait = timer.make(fun() do
+        if login.attempts[on.secret] == nil do
+            ret
+        end
+        if login.code_ask(on) do
+            of.changed(true)
+        end
+        if login.attempts[on.secret] == nil do
+            of.tell()
+            ret
+        end
+        timer.set(wait, 1)
+    end)
+    journal.on("login.wait", fun(entry: any) do
+        if entry.data.login == on.secret do
+            timer.set(wait, 1)
+        end
+    end)
+end

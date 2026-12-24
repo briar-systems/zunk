@@ -1,0 +1,177 @@
+# the timers of an extension, and the thread that waits for them
+
+use slab.core.ext.instance.Instance;
+use slab.core.role.mailbox.mailbox_post;
+use slab.util.clock.clock_after;
+use slab.util.clock.clock_now;
+use slab.util.memory.memory_test_init;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.sync.condition;
+use std.sync.mutex;
+use std.sync.thread;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# a timer
+# ---
+# hook: the index of the function to call
+# due:  when it is, by clock_now, or 0 while it is not set
+pub rec Timer {
+    hook: usize;
+    due:  i64;
+}
+
+# all timers of an extension
+# ---
+# instance: the extension
+# lock:     guards the rest
+# changed:  signalled when a timer was set and when the thread should end
+# timers:   the timers. one is never removed, so its place names it
+# ended:    the thread should end
+# worker:   the thread
+pub rec TimerClock {
+    instance: *Instance;
+    lock:     mutex.Mutex;
+    changed:  condition.Condition;
+    timers:   Vector[Timer];
+    ended:    bool;
+    worker:   thread.Thread;
+}
+
+# start a clock without timers
+# ---
+# instance: the extension they are for
+# ret:      the clock, released with timer_clock_close, or nil when this host gave no thread
+pub fun timer_clock_open(instance: *Instance) *TimerClock {
+    val clock: *TimerClock = object_make[TimerClock]();
+    clock.instance = instance;
+    clock.lock     = mutex.make();
+    clock.changed  = condition.make();
+    clock.timers   = vector_make[Timer]();
+
+    val began: thread.Operation = thread.spawn_with(timer_clock_run, clock::*u8, ?clock.worker);
+    if (sel began.ok) { ret clock; }
+    vector_drop[Timer](?clock.timers);
+    object_drop[TimerClock](clock);
+    ret nil;
+}
+
+# end a clock and release it. nothing is called after this
+# ---
+# clock: the clock
+pub fun timer_clock_close(clock: *TimerClock) {
+    mutex.lock(?clock.lock);
+    clock.ended = true;
+    condition.broadcast(?clock.changed);
+    mutex.unlock(?clock.lock);
+    val joined: thread.Operation = thread.join(?clock.worker);
+    vector_drop[Timer](?clock.timers);
+    object_drop[TimerClock](clock);
+}
+
+# add a timer, not set
+# ---
+# clock: the clock
+# hook:  the index of the function to call
+# ret:   its number, from 1
+pub fun timer_clock_add(clock: *TimerClock, hook: usize) i64 {
+    mutex.lock(?clock.lock);
+    fin { mutex.unlock(?clock.lock); }
+    vector_push[Timer](?clock.timers, Timer{hook: hook, due: 0});
+    ret clock.timers.len::i64;
+}
+
+# change when a timer is due
+# ---
+# clock:  the clock
+# number: the timer's number
+# due:    when it is, by clock_now, or 0 for never
+# ret:    whether there is such a timer
+pub fun timer_clock_set(clock: *TimerClock, number: i64, due: i64) bool {
+    mutex.lock(?clock.lock);
+    fin { mutex.unlock(?clock.lock); }
+    if (number < 1 || number > clock.timers.len::i64) { ret false; }
+    clock.timers.data[number - 1].due = due;
+    condition.signal(?clock.changed);
+    ret true;
+}
+
+# take the timers that are due, which are not set after this
+# ---
+# timers: the timers
+# now:    the time, by clock_now
+# visit:  called with the hook of each
+# ctx:    its second argument
+# ret:    when the next one is due, or 0 when none is set
+fun timer_list_take(timers: *Vector[Timer], now: i64, visit: fun(usize, ptr), ctx: ptr) i64 {
+    var next: i64   = 0;
+    var i:    usize = 0;
+    for (i < timers.len) {
+        val timer: *Timer = ?timers.data[i];
+        i = i + 1;
+        if (timer.due == 0) { cnt; }
+        if (timer.due <= now) {
+            timer.due = 0;
+            visit(timer.hook, ctx);
+            cnt;
+        }
+        if (next == 0 || timer.due < next) { next = timer.due; }
+    }
+    ret next;
+}
+
+# send an extension the message that a timer is due, for timer_list_take
+# ---
+# hook: the index of the function to call
+# ctx:  the clock
+fun timer_clock_call(hook: usize, ctx: ptr) {
+    val clock: *TimerClock = ctx;
+    mailbox_post(?clock.instance.mailbox, hook, "null", nil);
+}
+
+# the thread of a clock
+# ---
+# arg: the clock
+fun timer_clock_run(arg: *u8) {
+    val clock: *TimerClock = arg::*TimerClock;
+    mutex.lock(?clock.lock);
+    fin { mutex.unlock(?clock.lock); }
+    for (!clock.ended) {
+        val now:  i64 = clock_now();
+        val next: i64 = timer_list_take(?clock.timers, now, timer_clock_call, clock);
+        if (next == 0) { condition.wait(?clock.changed, ?clock.lock); }
+        or             { condition.wait_until(?clock.changed, ?clock.lock, clock_after(next - now)); }
+    }
+}
+
+# add up the hooks of what is due
+# ---
+# hook: the hook
+# ctx:  a *usize with the sum
+#[testing]
+fun timer_test_sum(hook: usize, ctx: ptr) {
+    val sum: *usize = ctx;
+    @sum = @sum + hook;
+}
+
+test timer_list_take__takes_each_once {
+    if (!memory_test_init()) { ret 1; }
+    var timers: Vector[Timer] = vector_make[Timer]();
+    fin { vector_drop[Timer](?timers); }
+    vector_push[Timer](?timers, Timer{hook: 1, due: 10});
+    vector_push[Timer](?timers, Timer{hook: 2, due: 0});
+    vector_push[Timer](?timers, Timer{hook: 4, due: 30});
+    vector_push[Timer](?timers, Timer{hook: 8, due: 20});
+
+    var sum: usize = 0;
+    if (timer_list_take(?timers, 9, timer_test_sum, ?sum) != 10 || sum != 0)  { ret 2; }
+    if (timer_list_take(?timers, 20, timer_test_sum, ?sum) != 30 || sum != 9) { ret 3; }
+    if (timer_list_take(?timers, 40, timer_test_sum, ?sum) != 0 || sum != 13) { ret 4; }
+}

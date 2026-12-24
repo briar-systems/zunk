@@ -24,5 +24,5 @@
 - Messages between agents in different sessions.
 - File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.session`, `slab.setting`, `slab.store` and `slab.terminal`.
+- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal` and `slab.timer`.
 - Examples: `atomic`, `check`, `clock` and `provider`.

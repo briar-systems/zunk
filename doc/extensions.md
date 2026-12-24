@@ -128,7 +128,7 @@ If the possible values are only known at runtime, such as the models of an API, 
 | `browser` | `host:port` of pages it can open in the user's browser. Any scope also allows receiving callbacks |
 | `agent` | Extensions whose settings it can override for agents it starts, or `*` |
 
-In scopes, `*` matches anything, and names can end with `*` as a wildcard. `$name` expands to the value of a setting, or to each item of a list. `$name.field` expands to that field of every value in a table. `~` is the home folder. A scope starting with `!` is excluded: `write = [".", "!.git"]`.
+In scopes, `*` matches anything, and in names it can stand for any part, such as `logs*.example.com:443`. `$name` expands to the value of a setting, or to each item of a list. `$name.field` expands to that field of every value in a table. `~` is the home folder. A scope starting with `!` is excluded: `write = [".", "!.git"]`.
 
 ## Modules
 
@@ -143,12 +143,14 @@ In scopes, `*` matches anything, and names can end with `*` as a wildcard. `$nam
 | `slab.extension` | List, install and manage extensions |
 | `slab.file` | Read, write, find and search files. All changes are journaled |
 | `slab.process` | Run programs and shell commands, in the foreground or background |
+| `slab.timer` | Call a function after a delay, without blocking the extension |
 | `slab.http` | HTTP requests, response headers, streaming, server-sent events and forms |
 | `slab.browser` | Open a page in the user's browser and receive the callback |
 | `slab.secret` | Store credentials in files only the user can read |
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `slab.crypto` | Random values, hashes and signed tokens |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
+| `slab.service` | A page with accounts for any service, used by `slab.provider` |
 | `slab.login` | Sign-in with a browser, device code or API key |
 | `slab.account` | Accounts and token refresh |
 | `slab.terminal` | Screen, keyboard, mouse, clipboard and colors |
@@ -232,7 +234,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
 | `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
 | `reopen` | `{ is_other }`. slab is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
-| `effect.write`, `effect.run`, `effect.send` | An action outside slab, written by slab. `agent` is the id of the subagent that performed it, if any |
+| `effect.write`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any |
 | `refused`, `fault` | A denied permission, and an extension error. Written by slab |
 
 ## Interface

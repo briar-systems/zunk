@@ -1,0 +1,123 @@
+# native functions of slab.timer, which timer.mevl documents
+
+use mevl.vm;
+use slab.api.timer.clock.TimerClock;
+use slab.api.timer.clock.timer_clock_add;
+use slab.api.timer.clock.timer_clock_close;
+use slab.api.timer.clock.timer_clock_open;
+use slab.api.timer.clock.timer_clock_set;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.instance.instance_add_hook;
+use slab.util.clock.clock_now;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use std.collections.vector.Vector;
+use std.sync.mutex;
+use std.types.size.usize;
+
+# the declarations extensions import
+#[embed("timer.mevl")]
+pub val TIMER_API_DECLARATIONS: [_]u8;
+
+# the longest a timer can be set for, in seconds, which is a year
+val TIMER_API_MAX: f64 = 31536000.0;
+
+# guards timer_api_clocks
+var timer_api_lock: mutex.Mutex;
+# the clock of every extension that made a timer
+var timer_api_clocks: Vector[*TimerClock];
+
+# find the clock of an extension
+# ---
+# instance: the extension
+# ret:      the clock, or nil
+fun timer_api_find(instance: *Instance) *TimerClock {
+    mutex.lock(?timer_api_lock);
+    fin { mutex.unlock(?timer_api_lock); }
+    var i: usize = 0;
+    for (i < timer_api_clocks.len) {
+        if (timer_api_clocks.data[i].instance == instance) { ret timer_api_clocks.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# slab.timer.make
+# ---
+# call: the native call
+# ret:  the timer's number
+fun timer_api_make(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val f:    vm.Value       = vm.arg_some(call, 0);
+    if (call.failed) { ret vm.NIL; }
+
+    var clock: *TimerClock = timer_api_find(host.instance);
+    if (clock == nil) {
+        clock = timer_clock_open(host.instance);
+        if (clock == nil) { ret vm.fail(call, "could not create a thread"); }
+        mutex.lock(?timer_api_lock);
+        if (timer_api_clocks.data == nil) { timer_api_clocks = vector_make[*TimerClock](); }
+        vector_push[*TimerClock](?timer_api_clocks, clock);
+        mutex.unlock(?timer_api_lock);
+    }
+    ret vm.int(call.vm, timer_clock_add(clock, instance_add_hook(host.instance, f)));
+}
+
+# change when a timer is due. the call fails when there is no such timer
+# ---
+# call: the native call, whose first argument is the timer's number
+# due:  when it is, by clock_now, or 0 for never
+# ret:  nil
+fun timer_api_change(call: *vm.Call, due: i64) vm.Value {
+    val host:   *ExtensionHost = vm.host(call);
+    val number: i64            = vm.arg_int(call, 0);
+    if (call.failed) { ret vm.NIL; }
+    val clock: *TimerClock = timer_api_find(host.instance);
+    if (clock == nil || !timer_clock_set(clock, number, due)) { ret vm.fail(call, "unknown timer"); }
+    ret vm.NIL;
+}
+
+# slab.timer.set
+# ---
+# call: the native call
+# ret:  nil
+fun timer_api_set(call: *vm.Call) vm.Value {
+    val seconds: f64 = vm.arg_num(call, 1);
+    if (call.failed)                                   { ret vm.NIL; }
+    if (!(seconds >= 0.0 && seconds <= TIMER_API_MAX)) { ret vm.fail(call, "seconds must be between 0 and a year"); }
+    ret timer_api_change(call, clock_now() + (seconds * 1000.0)::i64);
+}
+
+# slab.timer.stop
+# ---
+# call: the native call
+# ret:  nil
+fun timer_api_stop(call: *vm.Call) vm.Value {
+    ret timer_api_change(call, 0);
+}
+
+# end the timers of an extension that is gone, for Module.drop
+# ---
+# instance: the extension
+pub fun timer_api_drop(instance: *Instance) {
+    val clock: *TimerClock = timer_api_find(instance);
+    if (clock == nil) { ret; }
+
+    mutex.lock(?timer_api_lock);
+    var i: usize = 0;
+    for (i < timer_api_clocks.len && timer_api_clocks.data[i] != clock) { i = i + 1; }
+    vector_remove[*TimerClock](?timer_api_clocks, i, 1);
+    mutex.unlock(?timer_api_lock);
+    timer_clock_close(clock);
+}
+
+# register the module's functions
+# ---
+# program: the vm to register the functions with
+pub fun timer_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.timer.make", timer_api_make);
+    vm.native(program, "slab.timer.set", timer_api_set);
+    vm.native(program, "slab.timer.stop", timer_api_stop);
+}
