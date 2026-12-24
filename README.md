@@ -83,6 +83,18 @@ dark  = { accent = "#d98a4e" } # any of the theme's colors
 
 `/model` lists the models of every provider that is ready, as `chatgpt/` or `ollama/` and the name. Until you choose one it is the first of the first provider that has any, ChatGPT before the others. slab never goes on to another provider by itself because one is down, a sign-in has ended or a limit is reached.
 
+## Usage
+
+`/usage` shows what was used: tokens, how many of them came from a cache, and what it cost, for the last turn, the conversation with its agents, and every session and project on your computer. The side view has the sum, the rate while a turn runs, and each limit you come close to. Limits and prices are what the providers tell. Where one does not, slab says that it is unknown, and a price can be set by the name of a model:
+
+```toml
+[setting.usage]
+budget = 50                                        # dollars in 30 days. shown and warned about, it stops nothing
+prices = { "qwen*" = { input = 0.3, output = 1.2 } } # for a million tokens
+```
+
+OpenAI does not tell apps how much of a ChatGPT plan is left, only when nothing is. The rest is on [its usage page](https://chatgpt.com/settings/usage).
+
 There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.
 
 ## Change it

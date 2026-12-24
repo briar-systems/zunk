@@ -9,6 +9,7 @@ src/core/      what no extension can replace
   role/        mailboxes and the calls between extensions
   grant.mach   what an extension may do outside slab
   core.mach    opens a session, loads extensions, delivers entries
+  shared.mach  values in the folder all slabs of a person share
 src/api/       the modules extensions import, one folder each
 src/project/   the workspace, and putting it all together
   config/      slab.toml: reading it, and changing it for a person
@@ -47,6 +48,7 @@ An extension provides a role by name, and others call the name.
 | `loop` | takes one turn | `loop` |
 | `context` | builds what the model is shown | `context` |
 | `context.model` | tells which model is asked | `context` |
+| `usage.look` | tells what each provider took | `usage` |
 | `model` | answers it | `models` |
 | `model.about`, `model.list` | which model is asked, and which there are | `models` |
 | `model.look`, `model.choose` | tells the models of every provider, and chooses one | `models` |
@@ -56,8 +58,8 @@ An extension provides a role by name, and others call the name.
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions` |
-| `page.*` | a page over the whole terminal | `provider`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
-| `side.*` | a part of the side view, with what goes on now | `context`, `agents`, `jobs`, `check`, `undo` |
+| `page.*` | a page over the whole terminal | `provider`, `usage`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `side.*` | a part of the side view, with what goes on now | `context`, `usage`, `agents`, `jobs`, `check`, `undo` |
 | `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
@@ -97,6 +99,12 @@ Gates are asked by the core and not by the loop. A replaced loop therefore canno
 What a person signs in with is theirs and not a project's, so it is in neither the settings nor the journal. `slab.secret` keeps it in files only they can read, in the folder their slabs share, for extensions with a `secret` grant for its name. No extension can reach these files as files, whatever its grants say, except by running a program, which can do anything the person can.
 
 A token that is renewed is often good for one use, while several slabs and agents share it. Whoever renews it holds the secret meanwhile, with a lock the host takes back should slab die, and reads it again first, since another may have been faster.
+
+## Usage
+
+An answer says what it took, and the loop journals that with it, so a session's sum is derived from its journal like everything else. What an agent used is appended there too, as a `usage` entry, because an agent has a journal of its own. The sums over all sessions are the one thing kept elsewhere, in the `slab.store` of `usage`: a value for each day with what every model took in each hour, so its size goes by the number of models and not of answers. An agent adds its own answers there, and the session it works for only those of itself, so nothing counts twice.
+
+Nobody in the chain guesses. A provider leaves out what its api does not say, `slab.provider` fills in what the list of models says, and `usage` what the person set.
 
 ## Models
 

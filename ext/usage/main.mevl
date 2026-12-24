@@ -14,8 +14,10 @@ use std.math
 use std.text
 use std.time
 
-# how far back the rate looks, in seconds
+# how far back the rate looks, and how long there have to have been answers before there is one,
+# in seconds
 var RATE_SECONDS: num = 1800
+var RATE_LEAST: num = 120
 
 # the spans on the page, by their names
 var SPANS: any = { hour: 1, day: 24, week: 168, month: 720 }
@@ -71,13 +73,14 @@ end
 
 # work out how fast it goes
 # ---
-# ret: { tokens, cost } for an hour, or nil when too little happened of late
+# ret: { tokens, cost, seconds } for an hour, going by so many seconds, or nil when too little
+#      happened of late
 fun rate_find() any do
     var now: num = time.now()
     for recent.len > 0 and recent[1].at < now - RATE_SECONDS do
         recent = recent[2..]
     end
-    if recent.len < 2 do
+    if recent.len < 2 or now - recent[1].at < RATE_LEAST do
         ret nil
     end
     var sum: any = { tokens: 0, cost: 0 }
@@ -85,10 +88,8 @@ fun rate_find() any do
         sum.tokens = sum.tokens + one.tokens
         sum.cost = sum.cost + one.cost
     end
-
-    # the first minute says little about an hour
-    var hours: num = math.max(now - recent[1].at, 60) / 3600
-    ret { tokens: sum.tokens / hours, cost: sum.cost / hours }
+    var seconds: num = now - recent[1].at
+    ret { tokens: sum.tokens * 3600 / seconds, cost: sum.cost * 3600 / seconds, seconds: seconds }
 end
 
 # write how fast it goes
@@ -99,7 +100,7 @@ fun rate_write(rate: any) str do
     if rate.cost > 0 do
         ret "{count.cost_write(rate.cost)} an hour"
     end
-    ret "{count.tokens_write(rate.tokens)} an hour"
+    ret "{count.tokens_write(rate.tokens)} tokens an hour"
 end
 
 # find how much of the budget is used
@@ -115,7 +116,7 @@ fun budget_find() any do
     var cost: num = sum.cost
     var one: any = { name: "budget", used: cost / budget, left: "{count.cost_write(math.max(budget - cost, 0))} left", about: "of {count.cost_write(budget)} in {days} days" }
     if sum.unknown > 0 do
-        one.about = "{one.about}, without {count.answers_write(sum.unknown)} of unknown cost"
+        one.about = "{one.about}, not counting {count.answers_write(sum.unknown)} of unknown cost"
     end
     var rate: any = rate_find()
     if is_running and rate != nil and rate.cost > 0 and cost < budget do
@@ -159,7 +160,7 @@ fun limit_write(one: any) str do
         said.push(one.left)
     end
     if one.until != nil do
-        said.push("anew in {count.until_write(one.until)}")
+        said.push("resets in {count.until_write(one.until)}")
     end
     ret text.join(said, ", ")
 end
@@ -185,9 +186,9 @@ fun side_tell() do
     end
     var items: []any = []
     if total.answers > 0 do
-        var about: str = ""
+        var about: str = "this conversation"
         if total.cached > 0 and total.input > 0 do
-            about = "{math.round(total.cached * 100 / total.input) as int}% from the cache"
+            about = "{about}, {math.round(total.cached * 100 / total.input) as int}% cached"
         end
         items.push({ label: "{count.tokens_write(total.input + total.output)} tokens", value: count.count_cost_write(total), about: about })
     end
@@ -199,13 +200,15 @@ fun side_tell() do
         if one.used == nil or one.used * 100 < session.setting("warn") do
             cnt
         end
-        var item: any = { label: text.trim("{one.provider} {one.name}"), value: "{math.round(one.used * 100) as int}%", part: math.clamp(one.used, 0, 1), fg: limit_color(one) }
+        var item: any = { label: text.trim("{one.provider} {one.name}"), value: "{math.round(one.used * 100) as int}% used", part: math.clamp(one.used, 0, 1), fg: limit_color(one) }
+        var more: []str = []
+        if one.left != nil do
+            more.push(one.left)
+        end
         if one.until != nil do
-            item.about = "anew in {count.until_write(one.until)}"
+            more.push("resets in {count.until_write(one.until)}")
         end
-        or one.left != nil do
-            item.about = one.left
-        end
+        item.about = text.join(more, ", ")
         items.push(item)
     end
     journal.tell("side", { name: "usage", items: items })
@@ -259,24 +262,27 @@ fun page_tell() do
     end
     var rate: any = rate_find()
     if rate != nil do
-        items.push({ kind: "fact", id: "rate", label: "rate", value: "{rate_write(rate)}, over the last half hour" })
+        items.push({ kind: "fact", id: "rate", label: "rate", value: "{rate_write(rate)}, going by the last {count.until_write(time.now() + rate.seconds)}" })
     end
 
-    items.push({ kind: "title", label: "limits", about: "as far as the providers tell them" })
+    items.push({ kind: "title", label: "limits", about: "your budget, and what the providers tell" })
+    items.push({ kind: "setting", setting: "usage.budget" })
     var held: []any = limit_list()
+    var is_unknown: bool = true
     for one in held do
         if one.provider == "" do
-            items.push({ kind: "fact", id: "spent", label: "spent", value: "{limit_write(one)}, {one.about}", fg: limit_color(one) })
+            items.push({ kind: "fact", id: "spent", label: "spent", value: "{limit_write(one)} {one.about}", fg: limit_color(one) })
             cnt
         end
         var about: str = one.about or ""
         if about != "" do
             about = ", " + about
         end
+        is_unknown = false
         items.push({ kind: "text", id: "limit/{one.provider}/{one.name}", label: text.trim("{one.provider} {one.name}"), value: limit_write(one) + about, is_fixed: true })
     end
-    if held.len == 0 do
-        items.push({ kind: "fact", id: "unlimited", label: "", value: "none is known. most tell theirs with the first answer" })
+    if is_unknown do
+        items.push({ kind: "fact", id: "unlimited", label: "", value: "no provider told one yet. most tell theirs with the first answer" })
     end
     for provided in role.list("provider.") do
         var page: str = (provided.about or {}).usage or ""
@@ -284,7 +290,6 @@ fun page_tell() do
             items.push({ kind: "fact", id: "see/{provided.name}", label: (provided.about or {}).title, value: "see {page}" })
         end
     end
-    items.push({ kind: "setting", setting: "usage.budget" })
 
     items.push({ kind: "title", label: "all of it", about: "every session and project on this computer" })
     items.push({ kind: "choice", id: "span", label: "in the last", value: span, choices: ["hour", "day", "week", "month"] })
@@ -293,6 +298,7 @@ fun page_tell() do
     for item in model_items(used.models) do
         items.push(item)
     end
+    items.push({ kind: "title", label: "your prices", about: "for models whose provider does not tell what they cost" })
     items.push({ kind: "setting", setting: "usage.prices" })
     journal.tell("page", { name: "usage", items: items })
 end

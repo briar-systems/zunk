@@ -13,6 +13,7 @@ use slab.json
 use slab.login
 use slab.role
 use slab.session
+use std.list
 use std.math
 use std.parse
 use std.text
@@ -41,6 +42,7 @@ var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, u
 # items:    more items for its page, given the account that is used
 # act:      called with { id, value } when one of these is chosen, and returns whether the models
 #           may be others now
+# final:    codes of errors that stay however often one tries again, next to the ones most apis have
 # billing:  who pays for an answer: use when it is paid by what is used, plan when it is a part of
 #           what the person has, free, or "" when that is not known
 # limits:   asks for the limits the account is held to, as limit_tell wants them. the ones every
@@ -63,6 +65,7 @@ def provider as {
     answer:   fun(any) any
     items:    fun(any) []any
     act:      fun(any) bool
+    final:    []str
     billing:  str
     limits:   fun() []any
     usage:    str
@@ -104,6 +107,9 @@ var limits_at: rec = {}
 
 # the providers that gave no list of models when an answer wanted to know more of its model
 var unlisted: rec = {}
+
+# how many seconds a person is kept waiting at most because an api asks for it
+var WAIT_SECONDS: num = 60
 
 # limits that are asked for are asked for again after so many seconds, while answers come
 var LIMIT_SECONDS: num = 300
@@ -256,14 +262,15 @@ end
 
 # whether another try can help
 # ---
+# of:     the provider
 # status: the status of the answer
 # failed: { code, message, passes }, passes telling it for sure when it is there
 # ret:    whether it can
-fun failure_passes(status: int, failed: any) bool do
+fun failure_passes(of: provider, status: int, failed: any) bool do
     if failed.passes != nil do
         ret failed.passes
     end
-    if FINAL[failed.code] do
+    if FINAL[failed.code] or list.find(of.final, failed.code) != 0 do
         ret false
     end
     ret status == 429 or status >= 500 or failed.code == "server_error" or failed.code == "server_is_overloaded" or failed.code == "overloaded_error" or failed.code == "rate_limit_exceeded"
@@ -466,11 +473,14 @@ fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str
             refused = token
             cnt
         end
-        if got.is_told or left == 0 or not failure_passes(status, got.failed) do
+
+        # an api that says when to come back is taken at its word, unless nobody would wait so long
+        var wait: num = duration_read(stream.headers["retry-after"] or "") or 0
+        if got.is_told or left == 0 or wait > WAIT_SECONDS or not failure_passes(of, status, got.failed) do
             fail failure_describe(of, status, got.failed, explain)
         end
         left = left - 1
-        session.sleep(pause)
+        session.sleep(math.max(pause, wait))
         pause = pause * 3
     end
 end

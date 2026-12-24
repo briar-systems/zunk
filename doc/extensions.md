@@ -141,9 +141,10 @@ Grants are everything the extension may do outside slab:
 | `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled, finding them by name and searching in them |
 | `slab.process` | programs and shell commands, waited for or in the background |
-| `slab.http` | requests, streams, server sent events and forms |
+| `slab.http` | requests and what is in the headers of an answer, streams, server sent events and forms |
 | `slab.browser` | opening a page in the person's browser, and taking the answer it sends back |
 | `slab.secret` | what a person trusts slab with, as the tokens of a sign-in, in files only they can read |
+| `slab.store` | what an extension remembers for the person, over their sessions and projects. each has its own, without a grant |
 | `slab.crypto` | random values, digests and signed tokens |
 | `slab.provider` | bringing the models of an api, with its page, its keys and its sign-ins |
 | `slab.login` | letting a person sign in with a browser, a code or a key |
@@ -159,13 +160,14 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 |---|---|---|
 | `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
 | `context` | nothing | `{ system, messages, tools }` |
-| `model` | what `context` returns | `{ text, calls, usage, model, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, window }` in tokens, `window` being how many the model can take, if that is known |
+| `model` | what `context` returns | `{ text, calls, usage, model, provider, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: the tokens it was told and answered, how many of the first were still known and how many of the second were spent on thinking, how many the model can take, and the dollars it cost. leave out what is not known |
 | `model.about` | nothing | `{ name, note, provider }` of the model that would be asked now, `note` being a few words to show beside it |
 | `model.look` | nothing | nothing. the models of each provider are a `models` entry |
 | `model.choose` | `{ provider, name }`, the model to ask from now on | nothing |
-| `provider.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again. its about can have `title`, `about`, `note`, a few words to show beside its models, and `more`, the setting others like it are added with |
-| `provider.*.models` | `{ fresh }`, whether to look again | `{ models, why }`, each model `{ name, window }`, or why it has none. it fails when it cannot tell |
+| `provider.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again. its about can have `title`, `about`, `note`, a few words to show beside its models, `more`, the setting others like it are added with, `billing`, who pays (`use`, `plan` or `free`), and `usage`, a page of the service with what was used. an answer that is not as it has to be is refused, with what is wrong with it |
+| `provider.*.models` | `{ fresh }`, whether to look again | `{ models, why }`, each model `{ name, window, price }`, or why it has none. `price` is `{ input, output, cached }` in dollars for a million tokens. it fails when it cannot tell |
 | `provider.*.page` | what `page.*` does | nothing. what it has on the page of the providers is a `provider` entry |
+| `usage.look` | nothing | nothing. what each provider took is a `usage.total` entry |
 | `context.model` | nothing | nothing. which model is asked is a `model` entry |
 | `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
@@ -209,6 +211,10 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `provider` | `{ name, said, items }`, what a provider has on the page of the providers, `said` being a few words on who is signed in, told and not stored. an item `{ kind: "models" }` is where its models go |
 | `provider.change` | `{ name }`, the models of this provider may be others now, as when somebody signed in, told and not stored |
 | `models` | `{ provider, models, why, has_failed }`, the models of a provider, told and not stored |
+| `limits` | `{ provider, limits }`, what an account is held to, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` in a few words, and `until` when it begins anew, in unix seconds. leave out what is not known. told and not stored |
+| `provider.answered` | `{ name }`, this provider gave an answer, so its limits may be others now, told by `slab.provider` for itself and not stored |
+| `usage` | `{ agent, provider, model, usage }`, what an answer to an agent took, `usage` being that of `model` |
+| `usage.total` | `{ days, providers }`, what each provider took in so many days, in a few words, told and not stored |
 | `login.wait` | `{ login }`, a sign-in with a code is waited for, told by `slab.login` for itself and not stored |
 | `browser.answer` | `{ id }`, a page sent an answer to an address of `slab.browser`, told by slab and not stored |
 | `model` | `{ name, provider, note, why }`, the model that is asked, or why that is not known, told and not stored |
@@ -361,6 +367,32 @@ There are three kinds of ways, and a provider can have several:
 | `code` | enters a code on a page, on any computer | `client`, `scope`, `device`, `token` |
 
 The last two are OAuth. Tokens are renewed before they end, by one slab for all of them, and `revoke` takes them back when the person signs out. What an api does in its own way goes into the functions of a way: `read` says who signed in, which has to have an `id` so that several accounts are told apart, and `begin`, `take`, `refused` and `leave` are there for the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
+
+What an answer took is in its `usage`, and all of it is optional. A `window` or a `cost` the api does not tell is filled in from `window` and `price` of the model, when `models` has them. Never put a guess there: the pages say that something is unknown, and a person can set a price in the settings of `usage`.
+
+Limits in the usual `x-ratelimit-*` headers are read from every answer. When the api has them elsewhere, set `limits` to a function that asks for them. It is called now and then once an answer is there, so nobody waits for it:
+
+```
+weather.limits = fun() []any do
+    var said: any = provider.send(weather, provider.request{ url: URL + "/account" }, body_read)
+    ret [{ name: "month", used: said.used / said.most, until: said.renewed_at }]
+end
+```
+
+Say with `billing` who pays for an answer, `use`, `plan` or `free`, and with `usage` where a person sees what they used. With that everything `usage` counts works for a new provider, without a word about it there.
+
+[example/check](../example/check/main.mevl) checks a provider while you write it. Name both in the slab.toml of an empty folder, and set the model:
+
+```toml
+[ext]
+weather        = "./weather"
+provider-check = "./check"
+
+[setting.models]
+model = "weather/large"
+```
+
+`slab run check` then asks the model twice, once for a call of a tool and once with its result, and prints what holds, what does not, and what the provider does not tell.
 
 A provider can have more on its page with `items`, act on them with `act`, and say why an account that is signed in cannot be used with `trouble`. Each is documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
 
