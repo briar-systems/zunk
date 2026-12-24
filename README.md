@@ -36,7 +36,6 @@ slab list                 # list extensions and their permissions
 | `f1` | Help, with all commands and shortcuts |
 | `f2` | Settings |
 | `f3` | Go to the sidebar. Again to hide it |
-| `tab` | Move between the input box, the sidebar and open details |
 | `esc` | Go back, or stop the turn. Twice while idle opens `/rewind` |
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
@@ -49,8 +48,12 @@ The sidebar shows what is going on: context, usage, subagents, background jobs, 
 | `enter` | Open its details in the conversation area. Again to scroll them |
 | `→` | Show its actions, such as stopping a job or mentioning a commit in your message |
 | `←` | Collapse the section |
+| `tab` | Go on to the open details, and back to the input box |
+| `ctrl+←` `ctrl+→` | Move the edge of the sidebar |
 | Type | Search all sections |
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
+
+The width of the sidebar follows the window. Drag its edge to change it, or double-click the edge to reset it.
 
 Every section is also a command, such as `/jobs` or `/changes`. Sections can be reordered or removed from the sidebar in the settings, and their commands keep working. Sending a message returns to the conversation.
 
