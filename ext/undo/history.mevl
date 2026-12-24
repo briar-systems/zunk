@@ -1,0 +1,149 @@
+# the turns of the session, and what they did to files
+#
+# the journal has the hash of every file before and after each change, which is all it takes to
+# put one back. what a command did is not in the journal, so all there is to say is that one ran.
+
+use slab.file
+use slab.journal
+
+# a turn
+# ---
+# id:      the id of its turn.start entry
+# said:    the message it began with
+# why:     why it failed, or ""
+# writes:  its changes to files, each { path, before, after }, the hashes nil for no file
+# is_run:  whether it ran a command, other than the project's check
+# is_gone: whether it was taken back
+# is_back: whether its files were put back
+def turn as {
+    id:      int
+    said:    str
+    why:     str
+    writes:  []any
+    is_run:  bool
+    is_gone: bool
+    is_back: bool
+}
+
+# what some turns in a row did to a file. each hash is nil for no file
+# ---
+# path:      the file
+# before:    what it held before the first change
+# prior:     what it held before the last change
+# after:     what it held after the last change
+# first:     the turn of the first change
+# is_broken: whether something else changed it from one turn to another
+def change as {
+    path:      str
+    before:    str = nil
+    prior:     str = nil
+    after:     str = nil
+    first:     int
+    is_broken: bool
+}
+
+# read the turns from the journal
+# ---
+# ret: every turn, those that were taken back too
+fun turn_read() []turn do
+    var turns: []turn = []
+
+    # a turn that slab died in has no end, and goes on to the next one
+    var open: turn = nil
+    for entry in journal.read(1) do
+        if entry.kind == "turn.start" do
+            open = turn{ id: entry.id as int }
+            turns.push(open)
+        end
+        or entry.kind == "undo" do
+            turn_mark(turns, entry.data)
+            open = nil
+        end
+        or open == nil do
+            cnt
+        end
+        or entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil and open.said == "" do
+            open.said = entry.data.text
+        end
+        or entry.kind == "effect.write" do
+            open.writes.push(entry.data)
+        end
+        or entry.kind == "effect.run" and entry.by != "check" do
+            open.is_run = true
+        end
+        or entry.kind == "turn.end" and entry.data.turn == open.id do
+            if entry.data.ended == "failed" do
+                open.why = entry.data.why
+            end
+            open = nil
+        end
+    end
+    ret turns
+end
+
+# mark the turns that were taken back
+# ---
+# turns:  the turns so far
+# undone: the undo entry's payload
+fun turn_mark(turns: []turn, undone: any) do
+    for t in turns do
+        if t.id >= undone.turn do
+            t.is_gone = true
+            t.is_back = t.is_back or not undone.kept
+        end
+    end
+end
+
+# add what a turn did to files to what the turns after it did
+# ---
+# changes: a change for each path, receives those of the turn
+# t:       the turn
+fun change_add(changes: rec, t: turn) do
+    # files that were put back are as if it never touched them
+    if t.is_back do
+        ret
+    end
+    for i in 1..t.writes.len do
+        var write: any = t.writes[t.writes.len + 1 - i]
+        var held: any = changes[write.path]
+        if held == nil do
+            changes[write.path] = change{ path: write.path, before: write.before, prior: write.before, after: write.after, first: t.id }
+            cnt
+        end
+
+        # within a turn it was most likely a command of its own
+        if held.first != t.id and write.after != held.before do
+            held.is_broken = true
+        end
+        held.before = write.before
+        held.first = t.id
+    end
+end
+
+# whether a file holds something the turns did not put there, which goes when it is put back
+# ---
+# c:   the change to take back
+# now: the hash of what the file holds
+# ret: whether it does
+fun change_is_lost(c: change, now: str) bool do
+    if now == c.before do
+        ret false
+    end
+
+    # a change is journaled before it is made, so slab may have died in between
+    ret c.is_broken or now != c.after and now != c.prior
+end
+
+# put a file back to what it held before
+# ---
+# c: the change to take back
+fun change_revert(c: change) do
+    if file.hash(c.path) == c.before do
+        ret
+    end
+    if c.before == nil do
+        file.remove(c.path)
+        ret
+    end
+    file.write(c.path, journal.blob(c.before))
+end

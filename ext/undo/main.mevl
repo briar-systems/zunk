@@ -1,159 +1,130 @@
-# taking back a turn's changes to files, all of them or none
+# taking turns back: the conversation, and their changes to files, all of them or none
 #
-# the journal has the hash of every file before and after each change. when a file was
-# changed by something else since, nothing is touched. what a command did is not in the
-# journal, so undo can only point out that one ran.
+# when a file was changed by something else since, nothing is touched unless the person says so.
 
+use history
+use page
 use slab.file
 use slab.journal
 use slab.role
 use std.text
 
-# a file a turn changed. each hash is nil for no file
-# ---
-# path:   the file
-# before: what it held before the turn's first change
-# prior:  what it held before the turn's last change
-# after:  what it held after the turn's last change
-def change as {
-    path:   str
-    before: str = nil
-    prior:  str = nil
-    after:  str = nil
-}
+# whether a turn runs, which has to end before anything is taken back
+var is_running: bool = false
 
-# find the last turn that was not undone
+# go back to before a turn
 # ---
-# entries: the whole journal
-# ret:     { first, last }, the ids of its first and last entry, or nil
-fun turn_find_last(entries: []any) any do
-    var undone: rec = {}
-    for entry in entries do
-        if entry.kind == "undo" do
-            undone[entry.data.turn] = true
+# turns: every turn
+# to:    the turn, which goes too
+# how:   "files" to put files back, "over" to do so even when something else changed them, and
+#        "talk" to leave them
+fun turn_rewind(turns: []history.turn, to: history.turn, how: str) do
+    if is_running do
+        fail "a turn is running, and has to end first"
+    end
+
+    var changes: rec = {}
+    var count: int = 0
+    var is_run: bool = false
+    for i in 1..turns.len do
+        var t: history.turn = turns[turns.len + 1 - i]
+        if t.id >= to.id do
+            if how != "talk" do
+                history.change_add(changes, t)
+            end
+            if not t.is_gone do
+                count = count + 1
+                is_run = is_run or t.is_run
+            end
         end
     end
 
-    # a turn that slab died in has no end, and goes on to the last entry
-    var found: any = nil
-    for id, entry in entries do
-        if entry.kind == "turn.start" and not undone[entry.id] do
-            found = { first: entry.id, last: entries.len }
-        end
-        or found != nil and entry.kind == "turn.end" and entry.data.turn == found.first do
-            found.last = id
+    # every file is checked before the first one is touched
+    var lost: []str = []
+    var files: int = 0
+    for path, c in changes do
+        files = files + 1
+        if history.change_is_lost(c as history.change, file.hash(path)) do
+            lost.push(path)
         end
     end
-    ret found
-end
+    if how == "files" and lost.len > 0 do
+        fail "changed since by something else, so nothing was undone: {text.join(lost, ", ")}\n/rewind can go back all the same"
+    end
+    for _, c in changes do
+        history.change_revert(c as history.change)
+    end
+    journal.append("undo", { turn: to.id, files: files, kept: how == "talk" })
 
-# find what a turn did to a file
-# ---
-# changes: the changes so far, receives a new one when the file is not among them
-# path:    the file
-# before:  the hash of what it holds, for a new one
-# ret:     the change
-fun change_find(changes: []change, path: str, before: str) change do
-    for c in changes do
-        if c.path == path do
-            ret c
-        end
+    # what is gone from the screen is worth a word on why
+    var summary: str = "undone"
+    if count > 1 do
+        summary = "{count} turns undone"
     end
-    var added: change = change{ path: path, before: before }
-    changes.push(added)
-    ret added
-end
-
-# collect what a turn did to files
-# ---
-# entries: the whole journal
-# turn:    { first, last }
-# ret:     one change for each file
-fun change_collect(entries: []any, turn: any) []change do
-    var changes: []change = []
-    for id in (turn.first as int)..(turn.last as int) do
-        var entry: any = entries[id]
-        if entry.kind == "effect.write" do
-            var c: change = change_find(changes, entry.data.path, entry.data.before)
-            c.prior = entry.data.before
-            c.after = entry.data.after
-        end
+    if how == "talk" do
+        summary = summary + ", and the files left as they are"
     end
-    ret changes
-end
-
-# whether a turn ran a command, other than the project's check
-# ---
-# entries: the whole journal
-# turn:    { first, last }
-# ret:     whether it did
-fun turn_ran_command(entries: []any, turn: any) bool do
-    for id in (turn.first as int)..(turn.last as int) do
-        if entries[id].kind == "effect.run" and entries[id].by != "check" do
-            ret true
-        end
+    or do
+        summary = summary + ", with {page.files_describe(files)} put back"
     end
-    ret false
-end
-
-# fail when a file holds something the turn did not leave in it
-# ---
-# changes: the changes to take back
-fun change_check(changes: []change) do
-    var changed: []str = []
-    for c in changes do
-        # a change is journaled before it is made, so slab may have died in between
-        var now: str = file.hash(c.path)
-        if now != c.after and now != c.before and now != c.prior do
-            changed.push(c.path)
-        end
+    if is_run do
+        summary = summary + ". commands ran too, and what they changed is still there"
     end
-    if changed.len > 0 do
-        fail "changed since by something else, so nothing was undone: " + text.join(changed, ", ")
+    if to.why != "" do
+        summary = summary + ". it had failed: " + to.why
     end
-end
-
-# put a file back to what it held before the turn
-# ---
-# c: the change to take back
-fun change_revert(c: change) do
-    if file.hash(c.path) == c.before do
-        ret
-    end
-    if c.before == nil do
-        file.remove(c.path)
-        ret
-    end
-    file.write(c.path, journal.blob(c.before))
+    journal.append("note", { text: summary })
 end
 
 # command.undo
 # ---
 # ret: nil. fails when there is no turn to undo or a file was changed since
 fun turn_undo(_: any) any do
-    var entries: []any = journal.read(1)
-    var turn: any = turn_find_last(entries)
-    if turn == nil do
+    var turns: []history.turn = history.turn_read()
+    var last: history.turn = nil
+    for t in turns do
+        if not t.is_gone do
+            last = t
+        end
+    end
+    if last == nil do
         fail "there is no turn to undo"
     end
+    turn_rewind(turns, last, "files")
+    page.page_tell()
+    ret nil
+end
 
-    # every file is checked before the first one is touched
-    var changes: []change = change_collect(entries, turn)
-    change_check(changes)
-    for c in changes do
-        change_revert(c)
+# panel.rewind
+# ---
+# sent: {} when the page opens, or { id } for what a person chose, how and the turn's id
+# ret:  nil
+fun page_take(sent: any) any do
+    page.is_shown = true
+    if sent.id is str do
+        var parts: []str = text.split(sent.id, ".")
+        var turns: []history.turn = history.turn_read()
+        for t in turns do
+            if "{t.id}" == parts[2] and not t.is_gone do
+                turn_rewind(turns, t, parts[1])
+            end
+        end
     end
-    journal.append("undo", { turn: turn.first, files: changes.len })
-
-    var summary: str = "undone, with {changes.len} files put back"
-    if changes.len == 1 do
-        summary = "undone, with 1 file put back"
-    end
-    if turn_ran_command(entries, turn) do
-        summary = summary + ". the turn also ran commands, and what they changed is still there"
-    end
-    journal.append("note", { text: summary })
+    page.page_tell()
     ret nil
 end
 
 role.provide("command.undo", turn_undo, { about: "take back the last turn and the files it changed" })
+role.provide("panel.rewind", page_take, { title: "rewind", about: "go back to an earlier message" })
+journal.on("turn.start", fun(_: any) do
+    is_running = true
+end)
+journal.on("turn.end", fun(_: any) do
+    is_running = false
+    page.page_tell()
+end)
+journal.on("fault", fun(entry: any) do
+    if entry.data.extension == "loop" do
+        is_running = false
+    end
+end)

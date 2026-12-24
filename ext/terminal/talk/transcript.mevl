@@ -37,6 +37,7 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 # width:  the width they were laid out for
 # space:  how many free rows are above it, 0 or 1
 # is_whole: show it in full
+# turn:   the id of the turn it came in, 0 between turns
 def block as {
     kind:   str
     text:   str
@@ -49,10 +50,14 @@ def block as {
     width:  int
     space:  int
     is_whole: bool
+    turn:   int
 }
 
 # the whole conversation, below the title it starts with
 var blocks: []block = [block{ kind: "title" }]
+
+# the turn that runs, 0 for none
+var turn_now: int = 0
 
 # the block the model is writing into, or nil
 var streaming: block = nil
@@ -68,7 +73,7 @@ var is_expanded: bool = false
 # detail: more text below it
 # ret:    the block
 fun block_add(kind: str, said: str, detail: str = "") block do
-    var b: block = block{ kind: kind, text: said, detail: detail }
+    var b: block = block{ kind: kind, text: said, detail: detail, turn: turn_now }
     blocks.push(b)
     ret b
 end
@@ -126,6 +131,34 @@ fun call_close_all() do
             b.rows = nil
         end
     end
+end
+
+# find the first message of a person
+# ---
+# turn: the turn to look from
+# ret:  its text, or "" when there is none
+fun message_find(turn: int) str do
+    for b in blocks do
+        if b.kind == "user" and b.turn >= turn do
+            ret b.text
+        end
+    end
+    ret ""
+end
+
+# take out a turn that was undone, and all that came after it
+# ---
+# turn: the turn's id
+fun turn_remove(turn: int) do
+    var kept: []block = []
+    for b in blocks do
+        if b.turn >= turn do
+            brk
+        end
+        kept.push(b)
+    end
+    blocks = kept
+    streaming = nil
 end
 
 # find the model's last answer
@@ -231,6 +264,7 @@ fun turn_take_end(turn: any) do
     or turn.ended == "failed" do
         block_add("bad", turn.why)
     end
+    turn_now = 0
 end
 
 # take in a journal entry, stored or told
@@ -238,7 +272,13 @@ end
 # entry: the entry
 fun entry_take(entry: any) do
     var data: any = entry.data
-    if entry.kind == "message.part" do
+    if entry.kind == "turn.start" do
+        turn_now = entry.id as int
+    end
+    or entry.kind == "undo" do
+        turn_remove(data.turn as int)
+    end
+    or entry.kind == "message.part" do
         answer_append(data.text)
     end
     or entry.kind == "process.part" do

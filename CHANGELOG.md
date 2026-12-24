@@ -15,6 +15,9 @@
 - An extension that cannot run no longer keeps slab from starting on the terminal. No tool runs until it is put right.
 - Tools to find files by name and to search them for a regular expression, on every system and without a shell. They follow `.gitignore`, and what they pass over and how much they give are settings. `slab.file` has both for any extension.
 - Names for sessions, with `/rename`, and `/model` to choose the model. The message box shows both in its corners, where a click changes them.
+- Going back to an earlier message, with `/rewind` or esc twice, with the files changed since put back or left. A turn that is undone is gone from the screen too, and its message is handed back.
+- A message that waits for the turn to end can be taken back, with up or a click.
+- Every page of the panel can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.
 - A grant can take its scopes from a setting that is a list, and `~` is the home folder.

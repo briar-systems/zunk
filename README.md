@@ -24,7 +24,7 @@ The `slab` command is left in `out/<target>/release/bin/`.
 slab                      # talk, on the terminal
 slab -c                   # go on with the newest session
 slab run "fix the tests"  # one turn, the answer on stdout
-slab undo                 # take back the files the last turn changed
+slab undo                 # take back the last turn and the files it changed
 slab log                  # the session's journal
 slab list                 # the extensions here and what each may do
 ```
@@ -32,6 +32,8 @@ slab list                 # the extensions here and what each may do
 On the terminal, tab opens a panel at the side with every setting and what it is for, and with the keys and commands. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
 
 The message box shows the session's name at its top right and the model at its bottom right. A click on one changes it, and so do `/rename` and `/model`, with the new name after them if you like. Until a session has a name the start of its first message is there.
+
+To go back further than `/undo` does, press esc twice or write `/rewind`. It lists your messages. Going back to one takes it and all that came after out of the conversation, puts back the files changed since or leaves them, and hands you the message to change. A message sent while a turn runs waits for it to end, and up or a click takes it back.
 
 Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
 

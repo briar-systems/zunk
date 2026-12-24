@@ -61,6 +61,10 @@ var turn_is_stopping: bool = false
 # ctrl+d was pressed while a turn runs, and leaves when it is pressed again
 var quit_is_asked: bool = false
 
+# the key to go back to an earlier message was pressed, and opens the page when it is pressed
+# again right away
+var rewind_is_asked: bool = false
+
 # what was kept from before slab opened the session again, or nil
 var kept: any = nil
 
@@ -74,9 +78,8 @@ var model_problem: str = ""
 # how many tokens the model was shown last
 var model_tokens: num = nil
 
-# the name a person gave the session, and the start of its first message
+# the name a person gave the session
 var session_name: str = ""
-var session_start: str = ""
 
 # the free rows of the message box as last drawn, with the name and the model, "" while the box
 # has none
@@ -89,13 +92,14 @@ var SIDE_MOST: int = 64
 
 # where things are, as last drawn: how many columns the conversation has, how many rows it
 # takes and which of its rows is the first, the first row and the part of the draft below it,
-# and the first of the commands that are offered. what is below counts from the conversation's
+# the first of the queued messages, and the first of the commands that are offered. what is below counts from the conversation's
 # end, and is -1 while it is not there
 var view_columns: int = 0
 var view_rows: int = 0
 var view_first: int = 1
 var view_draft: int = -1
 var view_draft_above: int = 0
+var view_queued: int = -1
 var view_offered: int = -1
 
 # the bar as last drawn
@@ -174,10 +178,7 @@ fun turn_finish(is_done: bool) do
         turn_send(message)
         ret
     end
-    if editor.draft.said != "" do
-        message = message + "\n" + editor.draft.said
-    end
-    editor.draft.set(message)
+    draft_give(message)
 end
 
 # name the session, or ask for the name
@@ -270,7 +271,7 @@ fun command_run(line: str) bool do
         model_change(rest)
         ret true
     end
-    if full == "help" or full == "settings" do
+    if full == "help" or full == "settings" or found[1].is_page do
         panel.panel_open(full)
         ret true
     end
@@ -376,6 +377,41 @@ fun question_answer(choice: str) do
     end
 end
 
+# whether the key to go back to an earlier message is one now, and not one of what is open
+# ---
+# ret: whether it is
+fun rewind_can() bool do
+    if turn_is_running or panel.is_open or question.asked != nil or editor.draft.said != "" do
+        ret false
+    end
+    ret transcript.message_find(0) != "" and role.list("panel.rewind").len > 0
+end
+
+# take a queued message back, to change it
+# ---
+# at: which one
+fun queued_take(at: int) do
+    var message: str = messages_queued[at]
+    var kept: []str = []
+    for i, one in messages_queued do
+        if i != at do
+            kept.push(one)
+        end
+    end
+    messages_queued = kept
+    draft_give(message)
+end
+
+# put a message back into the message box, before what is written there
+# ---
+# message: the message
+fun draft_give(message: str) do
+    if editor.draft.said != "" do
+        message = message + "\n" + editor.draft.said
+    end
+    editor.draft.set(message)
+end
+
 # take a key that works whatever is on the screen
 # ---
 # event: the key event
@@ -386,6 +422,8 @@ fun key_take_global(event: any) bool do
         ret true
     end
     quit_is_asked = false
+    var is_asked: bool = rewind_is_asked
+    rewind_is_asked = false
 
     if key.key_does(event, "cancel") do
         key_take_interrupt()
@@ -402,6 +440,14 @@ fun key_take_global(event: any) bool do
     end
     or key.key_does(event, "stop") and turn_is_running do
         turn_stop()
+    end
+    or key.key_does(event, "rewind") and rewind_can() do
+        rewind_is_asked = not is_asked
+        notice = "{key.key_show(key.keys.rewind)} again to go back to an earlier message"
+        if is_asked do
+            notice = ""
+            panel.panel_open("rewind")
+        end
     end
     or key.key_name(event) == "escape" do
         panel_leave()
@@ -475,6 +521,10 @@ fun key_take(event: any) do
         draft_send()
         ret
     end
+    if key.key_name(event) == "up" and editor.draft.said == "" and messages_queued.len > 0 do
+        queued_take(messages_queued.len)
+        ret
+    end
     editor.key_take(event)
 end
 
@@ -523,6 +573,10 @@ fun click_take_under(x: int, y: int, clicks: int) do
     var offered: []any = command_offer()
     if view_offered >= 0 and y >= view_offered and y - view_offered < offered.len do
         editor.draft.set("/" + offered[y - view_offered + 1].name + " ")
+        ret
+    end
+    if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(messages_queued.len, QUEUED_SHOWN) do
+        queued_take(y - view_queued + 1)
         ret
     end
     if question.asked != nil and y < question.rows_used do
@@ -905,10 +959,6 @@ fun session_take(entry: any) do
         model_problem = entry.data.why or ""
         ret
     end
-    if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil and session_start == "" do
-        session_start = text.split(text.trim(entry.data.text), "\n")[1]
-        ret
-    end
     if entry.kind != "message" or entry.data.role != "assistant" do
         ret
     end
@@ -921,10 +971,29 @@ fun session_take(entry: any) do
     end
 end
 
+# take in that turns were undone, before they go from the conversation. the message is handed
+# back, unless something else is being written
+# ---
+# turn: the first of them
+fun undo_take(turn: int) do
+    talk_span = nil
+    scroll_back = 0
+    model_tokens = nil
+    if editor.draft.said == "" do
+        editor.draft.set(transcript.message_find(turn))
+    end
+    if not turn_is_running do
+        panel_leave()
+    end
+end
+
 # take a journal entry
 # ---
 # entry: the entry
 fun entry_take(entry: any) do
+    if entry.kind == "undo" do
+        undo_take(entry.data.turn as int)
+    end
     transcript.entry_take(entry)
     session_take(entry)
     if entry.kind == "turn.end" do
@@ -1098,10 +1167,11 @@ end
 # columns: how wide it may be
 # ret:     the part, "" when there is nothing to show
 fun name_show(columns: int) any do
-    if list.find(session.setting("corners"), "name") == 0 or session_name + session_start == "" do
+    var start: str = text.split(text.trim(transcript.message_find(0)), "\n")[1]
+    if list.find(session.setting("corners"), "name") == 0 or session_name + start == "" do
         ret ""
     end
-    var shown: any = look.dim(plain.line_cut(session_start, math.min(columns, NAME_START_COLUMNS) as int))
+    var shown: any = look.dim(plain.line_cut(start, math.min(columns, NAME_START_COLUMNS) as int))
     if session_name != "" do
         shown = look.part(plain.line_cut(session_name, columns))
     end
@@ -1219,6 +1289,7 @@ end
 # rows:    receives the rows
 # columns: how wide a row may be
 fun notice_lay(rows: []any, columns: int) do
+    view_queued = rows.len
     for i, message in messages_queued do
         if i <= QUEUED_SHOWN do
             rows.push([look.part(look.margin + "next  ", look.color.accent), look.dim(plain.line_cut(text.replace(message, "\n", " "), columns - 10))])
@@ -1309,6 +1380,7 @@ fun main_lay(columns: int) any do
     draft_below = ""
     view_columns = columns
     view_draft = -1
+    view_queued = -1
     view_offered = -1
 
     # a question takes the place of an empty draft
