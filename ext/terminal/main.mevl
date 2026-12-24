@@ -7,6 +7,7 @@ use draw.clock
 use draw.look
 use draw.plain
 use draw.select
+use input.attach
 use input.command
 use input.key
 use menu.layer
@@ -14,6 +15,7 @@ use menu.menu
 use menu.modal
 use page.pages
 use page.settings
+use slab.attachment
 use slab.journal
 use slab.role
 use slab.session
@@ -44,6 +46,10 @@ var NAME_START_COLUMNS: int = 40
 
 # how many queued messages are shown at once
 var QUEUED_SHOWN: int = 3
+
+# how many attachments are shown at once, and how many where there is little room
+var ATTACHED_SHOWN: int = 4
+var ATTACHED_SHOWN_SMALL: int = 1
 
 # how many commands are offered at once
 var COMMANDS_OFFERED: int = 6
@@ -100,7 +106,8 @@ var draft_above: any = ""
 var draft_below: any = ""
 
 # where things are, as last drawn: the first column of the conversation, how many it has, how many rows it
-# takes and which of its rows is the first, the first row and the part of the draft below it,
+# takes and which of its rows is the first, the first row and the part of the draft below it, the
+# first of its files and their rows,
 # the first of the queued messages, and the first of the commands that are offered. what is below counts from the conversation's
 # end, and is -1 while it is not there
 var view_from: int = 0
@@ -109,6 +116,8 @@ var view_rows: int = 0
 var view_first: int = 1
 var view_draft: int = -1
 var view_draft_above: int = 0
+var view_files: int = -1
+var view_files_rows: []any = []
 var view_queued: int = -1
 var view_offered: int = -1
 
@@ -158,9 +167,10 @@ end
 
 # start a turn
 # ---
-# message: what the person asks, "" when all there is to it was said already
-fun turn_send(message: str) do
-    role.send("loop", { text: message })
+# message: what the person asks, { text, attachments }, with nothing in it when all there is to it
+#          was said already
+fun turn_send(message: any) do
+    role.send("loop", message)
     turn_is_running = true
     turn_is_stopping = false
     turn_is_pressed = false
@@ -191,10 +201,7 @@ fun turn_finish(is_done: bool) do
         end
         ret
     end
-    var message: str = queue.queue_take_all()
-    if message != "" do
-        draft_give(message)
-    end
+    editor.draft_give(queue.queue_take_all())
 end
 
 # name the session, or ask for the name
@@ -297,6 +304,10 @@ fun command_run(line: str) bool do
         model_change(rest)
         ret true
     end
+    if full == "attach" do
+        file_attach(rest)
+        ret true
+    end
     if found[1].is_view do
         area.view_focus(full)
         ret true
@@ -325,16 +336,18 @@ end
 
 # send the draft: run it as a command, start a turn with it, or queue it while one runs
 fun draft_send() do
-    var message: str = text.trim(editor.draft.said)
-    if message == "" do
+    var said: str = text.trim(editor.draft.said)
+    if said == "" and attach.files.len == 0 do
         queue_press()
         ret
     end
     scroll_back = 0
 
-    if text.starts(message, "/") do
-        if command_run(message[2..]) do
-            editor.draft_take()
+    # a command takes nothing but its line, so files stay for the message after it
+    if text.starts(said, "/") do
+        if command_run(said[2..]) do
+            editor.history_add(editor.draft.said)
+            editor.draft.set("")
         end
         ret
     end
@@ -342,12 +355,10 @@ fun draft_send() do
     # the answer is in the conversation
     area.area_leave()
     if not turn_is_running do
-        turn_send(message)
-        editor.draft_take()
+        turn_send(editor.draft_take())
         ret
     end
-    editor.draft_take()
-    queue.queue_add(message)
+    queue.queue_add(editor.draft_take())
     if session.setting("queue_mode") == "steer" do
         queue.queue_say()
     end
@@ -397,8 +408,8 @@ fun key_take_interrupt(is_again: bool) do
         area.input_focus()
         question_return()
     end
-    or editor.draft.said != "" do
-        editor.draft.set("")
+    or not editor.draft_is_empty() do
+        editor.draft_clear()
     end
     or do
         quit_is_asked = is_again
@@ -423,7 +434,7 @@ end
 
 # give the keyboard to the question that came while it was elsewhere
 fun question_return() do
-    if question.asked != nil and area.focus == "input" and editor.draft.said == "" do
+    if question.asked != nil and area.focus == "input" and editor.draft_is_empty() do
         question.question_focus()
     end
 end
@@ -464,30 +475,20 @@ end
 # ---
 # ret: whether it is
 fun rewind_can() bool do
-    if turn_is_running or pages.is_open or question.asked != nil or editor.draft.said != "" do
+    if turn_is_running or pages.is_open or question.asked != nil or not editor.draft_is_empty() do
         ret false
     end
-    ret transcript.message_find(0) != "" and views.view_find("rewind") != nil
+    ret transcript.message_find(0) != nil and views.view_find("rewind") != nil
 end
 
 # take a message that waits back, to change it
 # ---
 # one: the message
 fun queued_take(one: queue.waiting) do
-    var message: str = queue.queue_take(one)
-    if message != "" do
-        draft_give(message)
+    var message: any = queue.queue_take(one)
+    if message != nil do
+        editor.draft_give(message)
     end
-end
-
-# put a message back into the message box, before what is written there
-# ---
-# message: the message
-fun draft_give(message: str) do
-    if editor.draft.said != "" do
-        message = message + "\n" + editor.draft.said
-    end
-    editor.draft.set(message)
 end
 
 # put what an item is called into the message box, and go there to write on
@@ -506,7 +507,7 @@ end
 # event: the key event
 # ret:   whether it was one
 fun key_take_global(event: any) bool do
-    if key.key_does(event, "quit") and (pages.is_open or editor.draft.said == "") do
+    if key.key_does(event, "quit") and (pages.is_open or editor.draft_is_empty()) do
         key_take_quit()
         ret true
     end
@@ -631,7 +632,7 @@ fun key_take(event: any) do
         draft_send()
         ret
     end
-    if key.key_name(event) == "up" and editor.draft.said == "" and queue.queue_find_last() != nil do
+    if key.key_name(event) == "up" and editor.draft_is_empty() and queue.queue_find_last() != nil do
         queued_take(queue.queue_find_last())
         ret
     end
@@ -657,7 +658,61 @@ fun paste_take(said: str) do
     end
     question.is_focused = false
     area.input_focus()
-    editor.draft.insert(pasted)
+    var is_attached: bool = false
+    var failure: err = try do
+        is_attached = attach.paste_attach(pasted)
+    end
+    if failure != nil do
+        notice = failure.message
+    end
+    if not is_attached do
+        editor.draft.insert(pasted)
+    end
+end
+
+# take what is on the clipboard: a text as if the terminal had pasted it, or an image
+fun clipboard_take() do
+    var held: any = terminal.paste()
+    if held.image != nil and layer.layers.len == 0 and not pages.is_open do
+        area.input_focus()
+        var failure: err = try do
+            attach.image_paste(held.image)
+        end
+        if failure != nil do
+            notice = failure.message
+        end
+        ret
+    end
+    if held.text != "" do
+        paste_take(held.text)
+        ret
+    end
+    notice = "Nothing to paste"
+    if held.missing != nil do
+        notice = "Install {held.missing} to paste with this key"
+    end
+end
+
+# attach a file, or ask which one
+# ---
+# said: its path, or "" to ask for it
+fun file_attach(said: str) do
+    if said != "" do
+        var why: str = attach.path_attach(said)
+        if why != "" do
+            transcript.block_add("warn", why)
+        end
+        ret
+    end
+    layer.layer_open({
+        kind: "text", id: "attach", label: "Attach a file", value: "",
+        about: "Path to an image, PDF, audio, video or text file. You can also drop a file on the window or paste a copied image.",
+        apply: fun(wanted: any) do
+            if text.trim(wanted) != "" do
+                file_attach(text.trim(wanted))
+            end
+        end
+    })
 end
 
 # take a click below the conversation
@@ -674,6 +729,10 @@ fun click_take_under(x: int, y: int, clicks: int) do
         ret
     end
     if y == view_height_under() - 1 and look.row_click(draft_below, x) do
+        ret
+    end
+    if view_files >= 0 and y >= view_files and y - view_files < view_files_rows.len do
+        look.row_click(view_files_rows[y - view_files + 1], x - look.margin.len)
         ret
     end
     if view_draft >= 0 and y >= view_draft - 1 do
@@ -1035,7 +1094,7 @@ end
 # ret:   whether it was one
 fun key_take_clipboard(event: any) bool do
     if key.key_does(event, "paste") do
-        paste_take(terminal.paste())
+        clipboard_take()
         ret true
     end
     if selection_read() == "" do
@@ -1098,11 +1157,8 @@ end
 # ---
 # is_other: whether it is another
 fun screen_keep(is_other: bool) do
-    var said: str = queue.queue_drain()
-    if said != "" and editor.draft.said != "" do
-        said = said + "\n"
-    end
-    var held: any = { draft: said + editor.draft.said, area: area.area_keep() }
+    var message: any = editor.draft_join(queue.queue_drain())
+    var held: any = { draft: message.text, attachments: message.attachments, area: area.area_keep() }
     if not is_other do
         held.page = pages.page_keep()
     end
@@ -1120,6 +1176,7 @@ fun screen_restore() do
         ret
     end
     editor.draft.set(kept.draft)
+    attach.files_add(kept.attachments or [])
     if kept.area != nil do
         area.area_restore(kept.area)
     end
@@ -1209,7 +1266,13 @@ fun session_take(entry: any) do
         model_ask()
         ret
     end
+    if entry.kind == "model.inputs" do
+        attach.inputs = entry.data.inputs
+        attach.model = entry.data.name
+        ret
+    end
     if entry.kind == "model" do
+        attach.inputs_ask()
         model_name = entry.data.name
         model_note = entry.data.note or ""
         model_problem = entry.data.why or ""
@@ -1239,8 +1302,9 @@ fun undo_take(turn: int) do
     talk_span = nil
     scroll_back = 0
     model_tokens = nil
-    if editor.draft.said == "" do
-        editor.draft.set(transcript.message_find(turn))
+    var message: transcript.block = transcript.message_find(turn)
+    if editor.draft_is_empty() and message != nil do
+        editor.draft_give(message)
     end
     if not turn_is_running do
         area.area_leave()
@@ -1264,7 +1328,7 @@ fun entry_take(entry: any) do
         notice = plain.line_cut(plain.hidden_reveal(text.split(entry.data.text, "\n")[1]), look.band_room(view_columns) // 2)
     end
     if entry.kind == "say" and not turn_is_running and queue.queue_is_wanted() do
-        turn_send("")
+        turn_send({ text: "" })
     end
     or entry.kind == "turn.end" do
         turn_finish(entry.data.ended == "done")
@@ -1360,7 +1424,7 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
-    question.question_open(q, editor.draft.said == "" and not pages.is_open and area.focus == "input")
+    question.question_open(q, editor.draft_is_empty() and not pages.is_open and area.focus == "input")
     screen_draw()
     ret nil
 end
@@ -1493,13 +1557,13 @@ fun able_find() any do
     end
 
     # with nothing written it is about what waits
-    or editor.draft.said == "" and queue.queue_can_say() do
+    or editor.draft_is_empty() and queue.queue_can_say() do
         able.send = "send now"
     end
-    or editor.draft.said == "" and queue.queue_is_said() and not turn_is_pressed do
+    or editor.draft_is_empty() and queue.queue_is_said() and not turn_is_pressed do
         able.send = "stop and send"
     end
-    or editor.draft.said == "" do
+    or editor.draft_is_empty() do
         able.send = false
     end
     ret able
@@ -1510,7 +1574,10 @@ end
 # columns: how wide it may be
 # ret:     the part, "" when there is nothing to show
 fun name_show(columns: int) any do
-    var start: str = text.split(text.trim(transcript.message_find(0)), "\n")[1]
+    var start: str = ""
+    if transcript.message_find(0) != nil do
+        start = attachment.title(transcript.message_find(0))
+    end
     if list.find(session.setting("input_info"), "name") == 0 or session_name + start == "" do
         ret ""
     end
@@ -1595,6 +1662,17 @@ fun folder_name() str do
     ret parts[parts.len]
 end
 
+# find how many rows the files of the draft may have
+# ---
+# is_padded: whether there is room for free rows
+# ret:       how many
+fun files_shown(is_padded: bool) int do
+    if is_padded do
+        ret ATTACHED_SHOWN
+    end
+    ret ATTACHED_SHOWN_SMALL
+end
+
 # lay out the draft on its band
 # ---
 # rows:      receives the rows
@@ -1618,17 +1696,34 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
         place.y = place.y + 1
         view_draft = view_draft + 1
     end
+
+    # the files are above the text, on the same band
+    var inner: []any = []
+    attach.files_lay(inner, room, files_shown(is_padded))
+    view_files = view_draft
+    view_files_rows = inner[..]
+
+    # a free row says where the text begins
+    if is_padded and inner.len > 0 do
+        inner.push("")
+    end
+    view_draft = view_draft + inner.len
+    place.y = place.y + inner.len
     if last - above < lines.len do
         place.cut = "Lines {above + 1}-{last} of {lines.len}"
     end
 
-    var inner: []any = []
-    for i in (above + 1)..last do
-        inner.push(editor.draft.row_show(laid, i))
+    if editor.draft.said != "" do
+        for i in (above + 1)..last do
+            inner.push(editor.draft.row_show(laid, i))
+        end
     end
     if editor.draft.said == "" do
         var hint: str = "Ask anything"
-        inner = [[look.dim(plain.line_cut(hint, room))]]
+        if attach.files.len > 0 do
+            hint = "Add a message. Backspace removes the last attachment"
+        end
+        inner.push([look.dim(plain.line_cut(hint, room))])
     end
     var first: int = rows.len + 1
     look.band_lay(rows, inner, columns, look.color.inset, is_padded, name_show(room), model_show(room))
@@ -1653,6 +1748,9 @@ fun notice_lay(rows: []any, columns: int) do
                 when = "now   "
             end
             var said: str = text.replace(one.text, "\n", " ")
+            for file in (one.attachments or []) as []any do
+                said = text.trim("{said} [{file.name}]")
+            end
             if one.from != nil do
                 said = "{transcript.from_describe(one.from)}: {said}"
             end
@@ -1772,12 +1870,14 @@ fun main_lay(columns: int) any do
     draft_above = ""
     draft_below = ""
     view_draft = -1
+    view_files = -1
+    view_files_rows = []
     view_queued = -1
     view_offered = -1
 
     # a question takes the place of an empty draft
     var under: []any = []
-    var is_writing: bool = question.asked == nil or not question.is_focused or editor.draft.said != ""
+    var is_writing: bool = question.asked == nil or not question.is_focused or not editor.draft_is_empty()
     if question.asked != nil do
         var most: int = math.max(view_height() * 2 // 3, math.min(view_height() - 5, 14)) as int
         question.question_lay(under, columns, most, area.focus != "input")
@@ -1792,6 +1892,10 @@ fun main_lay(columns: int) any do
         var taken: int = 2
         if is_padded do
             taken = 4
+        end
+        taken = taken + math.min(attach.files.len, files_shown(is_padded)) as int
+        if is_padded and attach.files.len > 0 do
+            taken = taken + 1
         end
         var lines: int = math.clamp(view_height() - under.len - taken, 1, draft_lines) as int
         place = draft_lay(under, columns, lines, is_padded)
@@ -1900,7 +2004,6 @@ for entry in journal.read(1) do
     queue.entry_take(entry)
     work.entry_take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
-        editor.history.push(entry.data.text)
-        editor.history_at = editor.history.len + 1
+        editor.history_add(entry.data.text)
     end
 end

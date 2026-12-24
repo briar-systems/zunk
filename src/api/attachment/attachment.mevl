@@ -1,0 +1,135 @@
+# files that go to a model with a message: images, documents, sounds, videos and texts
+#
+# an attachment is { hash, name, path, type, size, width, height }: type is its media type, size
+# how many bytes it has, path where it was, or nil for one that was no file, and width and height
+# are there for an image. what is in it is stored by its hash, so the journal has only this, and a
+# session goes on when the file is gone.
+#
+# a message has a list of them as attachments, and so can the result of a tool, which is
+# { text, attachments } then. a model that does not take a kind is told that there was one.
+
+use slab.journal
+use std.math
+use std.text
+
+# what a file can be, each how its media type starts and what that is called here
+var KINDS: []any = [["image/", "image"], ["audio/", "audio"], ["video/", "video"], ["application/pdf", "pdf"], ["text/", "text"]]
+
+# look at a file without storing it
+# ---
+# path: the file
+# ret:  the attachment it would be, without a hash and with a type of "" when no model takes such
+#       a file, or nil when it is not there or may not be read
+fun look(path: str) any
+
+# store a file
+# ---
+# path: the file
+# ret:  the attachment. fails when it cannot be read, no model takes such a file, or it is larger
+#       than 50 MB
+fun add(path: str) any
+
+# store something that is no file, such as a copied image
+# ---
+# data: what is in it
+# name: what to call it
+# ret:  the attachment. fails as add does
+fun make(data: str, name: str) any
+
+# get what is in an attachment as base64, as most apis take it
+# ---
+# hash: its hash
+# ret:  the text. fails when it is not stored
+fun encode(hash: str) str
+
+# find what an attachment is
+# ---
+# one: the attachment
+# ret: "image", "audio", "video", "pdf" or "text", or "" when it is none of them
+fun kind(one: any) str do
+    for known in KINDS do
+        if text.starts(one.type or "", known[1]) do
+            ret known[2]
+        end
+    end
+    ret ""
+end
+
+# get what is in an attachment as a data url
+# ---
+# one: the attachment
+# ret: the url
+fun url(one: any) str do
+    ret "data:{one.type};base64,{encode(one.hash)}"
+end
+
+# read an attachment that is a text
+# ---
+# one: the attachment
+# ret: the text. fails when it is not stored
+fun read(one: any) str do
+    var said: str = journal.blob(one.hash)
+    if said == nil do
+        fail "{one.name} is not stored anymore"
+    end
+    ret said
+end
+
+# write how large something is
+# ---
+# size: how many bytes
+# ret:  it in a unit that suits it
+fun size_write(size: num) str do
+    if size < 1000 do
+        ret "{size as int} B"
+    end
+    if size < 1000000 do
+        ret "{math.round(size / 1000) as int} kB"
+    end
+    ret "{size / 1000000:.1} MB"
+end
+
+# say how large an attachment is
+# ---
+# one: the attachment
+# ret: its size in pixels, or in bytes when it is no image
+fun measure(one: any) str do
+    if one.width != nil do
+        ret "{one.width}x{one.height}"
+    end
+    ret size_write(one.size)
+end
+
+# find what stands for a message where there is only one line for it
+# ---
+# message: the message, { text, attachments }
+# ret:     its first line, or the names of its attachments when it has no text
+fun title(message: any) str do
+    var said: str = text.split(text.trim(message.text), "\n")[1]
+    if said != "" do
+        ret said
+    end
+    var names: []str = []
+    for one in (message.attachments or []) as []any do
+        names.push(one.name)
+    end
+    ret text.join(names, ", ")
+end
+
+# guess how many tokens an attachment takes, until an api has counted
+# ---
+# one: the attachment
+# ret: about how many
+fun tokens(one: any) num do
+    var said: str = kind(one)
+    if said == "image" do
+        ret math.clamp((one.width or 1000) * (one.height or 1000) / 750, 100, 1600)
+    end
+    if said == "text" do
+        ret one.size / 4
+    end
+    if said == "pdf" do
+        ret math.clamp(one.size / 50, 1500, 100000)
+    end
+    ret math.clamp(one.size / 500, 1000, 100000)
+end

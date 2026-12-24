@@ -1,7 +1,7 @@
 # the agent loop
 #
-# loop { text, hold } takes one turn and returns { turn, ended, text, why }, where ended is "done",
-# "stopped" or "failed". with hold the turn goes on until what runs in the background has ended,
+# loop { text, attachments, hold } takes one turn and returns { turn, ended, text, why }, where ended
+# is "done", "stopped" or "failed". attachments are as slab.attachment has them. with hold the turn goes on until what runs in the background has ended,
 # for whoever only takes the one turn. everything goes into the journal as it happens: turn.start, a
 # message entry for each thing that is said, and turn.end. what anyone appends as a say entry is
 # told to the model with the next thing it is asked, in this turn or the next.
@@ -54,7 +54,7 @@ end
 fun say_take() do
     entry_read()
     for say in says do
-        journal.append("message", { role: "user", text: say.data.text, from: say.data.from, by: say.data.by, work: say.data.work, say: say.id })
+        journal.append("message", { role: "user", text: say.data.text, attachments: say.data.attachments, from: say.data.from, by: say.data.by, work: say.data.work, say: say.id })
     end
     says = []
 end
@@ -89,7 +89,7 @@ end
 # ---
 # call:  the call, { id, name, input }
 # tools: the tools it was offered. it gets no other, so one that is turned off is off
-# ret:   { ok, text }, what the model is told of it
+# ret:   { ok, text, attachments }, what the model is told of it
 fun tool_call(call: any, tools: []any) any do
     if call.input == nil do
         ret { ok: false, text: "the tool input was not valid JSON" }
@@ -105,6 +105,9 @@ fun tool_call(call: any, tools: []any) any do
     var result: any = nil
     var failure: err = try do
         result = role.call("tool." + call.name, call.input)
+    end
+    if failure == nil and result is rec and result.attachments is []any do
+        ret { ok: true, text: "{result.text or ""}", attachments: result.attachments }
     end
     if failure == nil do
         ret { ok: true, text: "{result}" }
@@ -169,13 +172,14 @@ fun turn_run(turn: int, is_held: bool) str do
             usage: answer.usage,
             model: answer.model,
             provider: answer.provider,
-            kept: answer.kept
+            kept: answer.kept,
+            omitted: answer.omitted
         })
 
         var calls: []any = answer.calls as []any
         for call in calls do
             var result: any = tool_call(call, shown.tools as []any)
-            journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, ok: result.ok })
+            journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, attachments: result.attachments, ok: result.ok })
         end
         if calls.len > 0 do
             cnt
@@ -203,14 +207,18 @@ end
 
 # the loop role: take one turn
 # ---
-# request: { text, hold }, what the person asks, "" when all there is to it waits as say entries,
-#          and whether the turn goes on until what runs in the background has ended
+# request: { text, attachments, hold }, what the person asks, "" when all there is to it waits as say
+#          entries, the files that go with it, and whether the turn goes on until what runs in the background has ended
 # ret:     { turn, ended, text, why }
 fun turn_take(request: any) any do
     var turn: int = journal.append("turn.start")
     say_take()
-    if request.text != "" do
-        journal.append("message", { role: "user", text: request.text })
+    var attachments: []any = request.attachments or []
+    if request.text != "" or attachments.len > 0 do
+        if attachments.len == 0 do
+            attachments = nil
+        end
+        journal.append("message", { role: "user", text: request.text, attachments: attachments })
     end
 
     var result: any = { turn: turn, ended: "done", text: "" }

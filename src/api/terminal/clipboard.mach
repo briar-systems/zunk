@@ -3,7 +3,8 @@
 # a copy goes to the terminal, which keeps it for the machine the person sits at, over ssh too.
 # not every terminal does, so it goes to the host's own clipboard program as well. a terminal
 # does not let a program read the clipboard, so that is asked of the host's program alone, and
-# without one a paste is what was copied last.
+# without one a paste is what was copied last. a clipboard with a text and an image, as cells of a
+# table are, is a text.
 
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
@@ -16,6 +17,7 @@ use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.process.PROCESS_EXITED;
 use slab.util.process.ProcessCommand;
+use slab.util.process.process_is_installed;
 use slab.util.process.process_run;
 use fs:       std.filesystem;
 use io_error: std.io.error;
@@ -36,39 +38,74 @@ val CLIPBOARD_DIGITS: [64]u8 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv
 val CLIPBOARD_MS: i64 = 3000;
 
 # the most arguments a program is given, with its name and the nil at their end
-val CLIPBOARD_ARG_MAX: usize = 6;
+val CLIPBOARD_ARG_MAX: usize = 7;
 
 # a program that holds the clipboard
 # ---
 # copy:  how it is run to keep what it reads
-# paste: how it is run to write what it kept
+# paste: how it is run to write the text it kept, and to fail when there is none
+# image: how it is run to write the image it kept as a png, and to fail when there is none
 rec ClipboardProgram {
     copy:  [CLIPBOARD_ARG_MAX]str;
     paste: [CLIPBOARD_ARG_MAX]str;
+    image: [CLIPBOARD_ARG_MAX]str;
 }
 
-# the programs of the host, the first that is installed is used
+# what a clipboard has
+# ---
+# nothing: nothing that can be pasted
+# missing: no program of the host can tell, and nothing was copied here
+# text:    a text
+# image:   an image, as a png
+pub tag ClipboardFound: u8 {
+    nothing;
+    missing;
+    text;
+    image;
+}
+
+# the programs of the host, the first that is installed is used, and the one to install
 $if ($mach.build.sys == $mach.sys.windows) {
-    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
-    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+    pub val CLIPBOARD_WANTED:        str                                       = "PowerShell";
+    val     CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
+    val     CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
         ClipboardProgram{
-            copy:  [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Set-Clipboard ([Console]::In.ReadToEnd())", nil, nil},
-            paste: [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); [Console]::Out.Write((Get-Clipboard -Raw))", nil, nil}
+            copy:  [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); Set-Clipboard ([Console]::In.ReadToEnd())", nil, nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $t = Get-Clipboard -Raw; if (!$t) { exit 1 }; [Console]::Out.Write($t)", nil, nil, nil},
+            image: [CLIPBOARD_ARG_MAX]str{"powershell", "-NoProfile", "-STA", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $i = [Windows.Forms.Clipboard]::GetImage(); if (!$i) { exit 1 }; $m = New-Object IO.MemoryStream; $i.Save($m, [Drawing.Imaging.ImageFormat]::Png); $o = [Console]::OpenStandardOutput(); $m.WriteTo($o); $o.Flush()", nil, nil}
         }
     };
 }
 $or ($mach.build.sys == $mach.sys.darwin) {
-    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
-    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
-        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"pbcopy", nil, nil, nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"pbpaste", nil, nil, nil, nil, nil}}
+    pub val CLIPBOARD_WANTED:        str                                       = "pbpaste";
+    val     CLIPBOARD_PROGRAM_COUNT: usize                                     = 1;
+    val     CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+        ClipboardProgram{
+            copy:  [CLIPBOARD_ARG_MAX]str{"pbcopy", nil, nil, nil, nil, nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"pbpaste", nil, nil, nil, nil, nil, nil},
+            image: [CLIPBOARD_ARG_MAX]str{"osascript", "-l", "JavaScript", "-e", "ObjC.import('AppKit'); const i = $.NSImage.alloc.initWithPasteboard($.NSPasteboard.generalPasteboard); if (i.isNil()) throw new Error('no image'); const p = $.NSBitmapImageRep.imageRepWithData(i.TIFFRepresentation).representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $()); $.NSFileHandle.fileHandleWithStandardOutput.writeData(p);", nil, nil}
+        }
     };
 }
 $or {
-    val CLIPBOARD_PROGRAM_COUNT: usize                                     = 3;
-    val CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
-        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"wl-copy", nil, nil, nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"wl-paste", "--no-newline", nil, nil, nil, nil}},
-        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", "-o", nil, nil}},
-        ClipboardProgram{copy: [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--input", nil, nil, nil}, paste: [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--output", nil, nil, nil}}
+    pub val CLIPBOARD_WANTED:        str                                       = "wl-clipboard or xclip";
+    val     CLIPBOARD_PROGRAM_COUNT: usize                                     = 3;
+    val     CLIPBOARD_PROGRAMS:      [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram = [CLIPBOARD_PROGRAM_COUNT]ClipboardProgram{
+        ClipboardProgram{
+            copy:  [CLIPBOARD_ARG_MAX]str{"wl-copy", nil, nil, nil, nil, nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"wl-paste", "--no-newline", "-t", "text/plain", nil, nil, nil},
+            image: [CLIPBOARD_ARG_MAX]str{"wl-paste", "--no-newline", "-t", "image/png", nil, nil, nil}
+        },
+        ClipboardProgram{
+            copy:  [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", nil, nil, nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", "-o", nil, nil, nil},
+            image: [CLIPBOARD_ARG_MAX]str{"xclip", "-selection", "clipboard", "-t", "image/png", "-o", nil}
+        },
+        ClipboardProgram{
+            copy:  [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--input", nil, nil, nil, nil},
+            paste: [CLIPBOARD_ARG_MAX]str{"xsel", "--clipboard", "--output", nil, nil, nil, nil},
+            image: [CLIPBOARD_ARG_MAX]str{nil, nil, nil, nil, nil, nil, nil}
+        }
     };
 }
 
@@ -159,19 +196,37 @@ pub fun clipboard_copy(text: View) {
 
 # read the clipboard
 # ---
-# out: receives its text, or what was copied last when the host cannot tell, appended
-pub fun clipboard_paste(out: *Bytes) {
+# out: receives its text or image, or what was copied last when the host cannot tell, appended
+# ret: what it has
+pub fun clipboard_paste(out: *Bytes) ClipboardFound {
     val before: usize = out.len;
     var i:      usize = 0;
     for (i < CLIPBOARD_PROGRAM_COUNT) {
-        if (clipboard_run(?CLIPBOARD_PROGRAMS[i].paste[0], nil, out)) { ret; }
+        if (clipboard_run(?CLIPBOARD_PROGRAMS[i].paste[0], nil, out) && out.len > before) { ret ClipboardFound.text{}; }
         out.len = before;
         i       = i + 1;
+    }
+
+    i = 0;
+    for (i < CLIPBOARD_PROGRAM_COUNT) {
+        val args: *str = ?CLIPBOARD_PROGRAMS[i].image[0];
+        if (args[0] != nil && clipboard_run(args, nil, out) && out.len > before) { ret ClipboardFound.image{}; }
+        out.len = before;
+        i       = i + 1;
+    }
+
+    # a host whose program found nothing has nothing, whatever was copied here before
+    i = 0;
+    for (i < CLIPBOARD_PROGRAM_COUNT) {
+        if (process_is_installed(CLIPBOARD_PROGRAMS[i].paste[0])) { ret ClipboardFound.nothing{}; }
+        i = i + 1;
     }
 
     mutex.lock(?clipboard_state.lock);
     if (clipboard_state.text.data != nil) { bytes_append(out, clipboard_state.text.data, clipboard_state.text.len); }
     mutex.unlock(?clipboard_state.lock);
+    if (out.len > before) { ret ClipboardFound.text{}; }
+    ret ClipboardFound.missing{};
 }
 
 # check the sequence of a text

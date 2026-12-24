@@ -2,7 +2,7 @@
 #
 # context returns { system, messages, tools, size, limit, tokens, window, is_cut }, built from the
 # journal on every call, so it always matches what happened. a message is { id, role, text, calls,
-# call, name }, id being that of its entry, and the tools are the roles that start with tool. size is
+# call, name, attachments }, id being that of its entry, attachments as slab.attachment has them, and the tools are the roles that start with tool. size is
 # about how many characters all of it has, limit how many the person allows, tokens about what that
 # is for the model, window how many it can take, and is_cut whether earlier turns had to be left out.
 # of limit and window at least one is there, and the one that is not is not known.
@@ -12,10 +12,12 @@
 
 use page
 use used
+use slab.attachment
 use slab.file
 use slab.journal
 use slab.role
 use slab.session
+use slab.setting
 use std.list
 use std.math
 use std.text
@@ -73,7 +75,11 @@ fun message_size(message: any) int do
     if message.kept != nil do
         ret "{message.kept}".len
     end
-    ret "{message.text}{message.calls}".len
+    var size: num = "{message.text}{message.calls}".len
+    for one in (message.attachments or []) as []any do
+        size = size + attachment.tokens(one) * TOKEN_SIZE
+    end
+    ret size as int
 end
 
 # find the summary that is told
@@ -206,7 +212,7 @@ fun message_fill(message: any) any do
     var said: str = text.replace(session.setting("message_heading"), "\{id}", message.from.id)
     said = text.replace(said, "\{folder}", message.from.folder)
     said = text.replace(said, "\{name}", message.from.name)
-    ret { id: message.id, role: message.role, text: said + "\n\n" + message.text }
+    ret { id: message.id, role: message.role, text: said + "\n\n" + message.text, attachments: message.attachments }
 end
 
 # add a turn's messages, with a result for every call
@@ -264,32 +270,6 @@ fun date_show(seconds: num) str do
     ret "{year}-{month:02}-{day:02}"
 end
 
-# whether a name fits a pattern
-# ---
-# pattern: the pattern, * standing for anything
-# name:    the name
-# ret:     whether it does
-fun pattern_fits(pattern: str, name: str) bool do
-    var pieces: []str = text.split(pattern, "*")
-    if pieces.len == 1 do
-        ret pattern == name
-    end
-    if not text.starts(name, pieces[1]) do
-        ret false
-    end
-    name = name[(pieces[1].len + 1)..]
-
-    # each piece is looked for behind the one before, and the last one has to be at the end
-    for i in 2..(pieces.len - 1) do
-        var at: int = text.find(name, pieces[i])
-        if at == 0 and pieces[i] != "" do
-            ret false
-        end
-        name = name[(math.max(at, 1) + pieces[i].len)..]
-    end
-    ret text.ends(name, pieces[pieces.len])
-end
-
 # find the model that will be asked
 # ---
 # ret: { name, provider, note, why }, the name being "" when nobody can say it, and why the reason
@@ -321,13 +301,12 @@ end
 # name: the model
 # ret:  { pattern, system, add, limit, without }, the pattern being "" when nothing is
 fun rule_find(name: str) any do
-    var found: any = { pattern: "" }
-    for pattern, rule in session.setting("model_overrides") do
-        if pattern_fits(pattern, name) and (pattern as str).len > (found.pattern as str).len do
-            found = { pattern: pattern, system_prompt: rule.system_prompt, append_system_prompt: rule.append_system_prompt, max_chars: rule.max_chars, disabled_tools: rule.disabled_tools }
-        end
+    var pattern: str = setting.pattern_find(session.setting("model_overrides"), name)
+    if pattern == nil do
+        ret { pattern: "" }
     end
-    ret found
+    var rule: any = session.setting("model_overrides")[pattern]
+    ret { pattern: pattern, system_prompt: rule.system_prompt, append_system_prompt: rule.append_system_prompt, max_chars: rule.max_chars, disabled_tools: rule.disabled_tools }
 end
 
 # read an instruction file

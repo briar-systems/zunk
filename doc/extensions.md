@@ -144,6 +144,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.setting` | Read and change the settings of all extensions |
 | `slab.extension` | List, install and manage extensions |
 | `slab.file` | Read, write, find and search files. All changes are journaled |
+| `slab.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
 | `slab.process` | Run programs and shell commands, in the foreground or background |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
 | `slab.turn` | Count turns started by an extension, to limit how many follow each other |
@@ -167,21 +168,22 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 
 | Role | Input | Result |
 |---|---|---|
-| `loop` | `{ text, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why }`, where `ended` is `done`, `stopped` or `failed` |
+| `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why }`, where `ended` is `done`, `stopped` or `failed` |
 | `context` | none | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. Unknown values are omitted |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction |
 | `compact` | `{ instructions, is_all }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation | Whether anything was compacted. The result is a `compact` entry |
-| `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept }`. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values |
+| `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values |
 | `model.about` | none | `{ name, note, provider }` of the current model. `note` is a short text shown next to it |
+| `model.inputs` | none | none. Responds with a `model.inputs` entry |
 | `model.look` | none | none. Responds with a `models` entry per provider |
 | `model.choose` | `{ provider, name }` | none. Switches the model |
 | `provider.*` | `{ model, system, messages, tools }` | Same as `model`. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
-| `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price }`, with `price` as `{ input, output, cached }` in dollars per million tokens. `why` explains an empty list. Fails if the list cannot be loaded |
+| `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price, inputs }`, with `price` as `{ input, output, cached }` in dollars per million tokens, and `inputs` as the attachments it accepts: `image`, `audio`, `video` and `pdf`. Omit unknown values. `why` explains an empty list. Fails if the list cannot be loaded |
 | `provider.*.page` | Same as `page.*` | none. Responds with a `provider` entry |
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. The response is an `answer` entry `{ ask, choice }`. An `ask.end` entry withdraws the question |
@@ -191,7 +193,9 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 
-When a tool fails, its error message is returned to the model. A message is `{ role, text, calls, call, name, kept }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
+When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
+
+`attachments` is a list of what `slab.attachment.add` returns for a file: `{ hash, name, path, type, size, width, height }`. The content is stored under `hash`, and the journal only contains this record. A provider only receives attachments the model accepts, and gets their content with `attachment.url` or `attachment.encode`. The others, and text files, are part of the text by then.
 
 You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
 
@@ -203,7 +207,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 |---|---|
 | `turn.start`, `turn.end` | Nothing, and the result of `loop` |
 | `message` | A message |
-| `say` | `{ text, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
+| `say` | `{ text, attachments, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
 | `say.back` | `{ say }`. Withdraws the `say` entry with this id |
 | `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
@@ -225,6 +229,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `provider.answered` | `{ name }`. The provider returned a response, so its limits may have changed. Used internally by `slab.provider`. Transient |
 | `models` | `{ provider, models, why, has_failed }`. Models of a provider. Transient |
 | `model` | `{ name, provider, note, why }`. The current model, or why it is unknown. Transient |
+| `model.inputs` | `{ name, inputs }`. The attachments the current model accepts, without `inputs` if unknown. Transient |
 | `limits` | `{ provider, limits }`. Account limits, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` as text, `until` the reset time as a Unix timestamp. Omit unknown values. Transient |
 | `usage` | `{ agent, provider, model, usage }`. Usage of a response that is not a `message` in this journal, from a subagent or a compaction summary |
 | `usage.total` | `{ days, providers }`. Usage of each provider over this many days, as text. Transient |

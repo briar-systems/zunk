@@ -3,6 +3,7 @@
 # nothing is stored there, so everything the model has to know is sent each time. what it answered
 # is sent back the way it came, among it what it thought, which only OpenAI can read.
 
+use slab.attachment
 use slab.http
 use slab.journal
 use slab.json
@@ -45,17 +46,39 @@ fun item_keep(item: any) any do
     ret kept
 end
 
+# turn a text and attachments into the api's form
+# ---
+# said:        the text
+# attachments: the images and pdfs, or nil
+# ret:         the parts of a message
+fun content_convert(said: str, attachments: any) []any do
+    var parts: []any = [{ type: "input_text", text: said }]
+    for one in (attachments or []) as []any do
+        if attachment.kind(one) == "image" do
+            parts.push({ type: "input_image", image_url: attachment.url(one) })
+        end
+        or do
+            parts.push({ type: "input_file", filename: one.name, file_data: attachment.url(one) })
+        end
+    end
+    ret parts
+end
+
 # add a message to what is sent
 # ---
 # items:   receives its pieces
 # message: the message as context builds it
 fun message_add(items: []any, message: any) do
     if message.role == "tool" do
-        items.push({ type: "function_call_output", call_id: message.call, output: message.text })
+        var output: any = message.text
+        if message.attachments != nil do
+            output = content_convert(message.text, message.attachments)
+        end
+        items.push({ type: "function_call_output", call_id: message.call, output: output })
         ret
     end
     if message.role != "assistant" do
-        items.push({ type: "message", role: "user", content: [{ type: "input_text", text: message.text }] })
+        items.push({ type: "message", role: "user", content: content_convert(message.text, message.attachments) })
         ret
     end
     if message.kept != nil do

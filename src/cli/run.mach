@@ -1,5 +1,10 @@
 # slab run: take one turn. the answer goes to stdout and progress to stderr
+#
+#     slab run [-a file]... text...
+#
+# with -a a file goes with the message, as an image does.
 
+use slab.api.attachment.store.attachment_store_file;
 use slab.cli.follow.follow_call;
 use slab.cli.options.CliOptions;
 use slab.cli.options.cli_options_append_text;
@@ -12,13 +17,23 @@ use slab.util.json.json_doc_parse;
 use slab.util.json.json_doc_root;
 use slab.util.json.json_value_copy_text;
 use slab.util.json.json_value_get;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.path.path_current;
+use slab.util.path.path_resolve_written;
+use std.collections.vector.Vector;
 use std.print;
 use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
@@ -28,12 +43,20 @@ use std.types.string.str_equals;
 # options: the parsed command line
 # ret:     the exit status
 pub fun run_main(options: *CliOptions) i64 {
+    var paths: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?paths); }
+    for (options.count > 1 && str_equals(options.rest[0], "-a")) {
+        vector_push[str](?paths, options.rest[1]);
+        options.rest  = ?options.rest[2];
+        options.count = options.count - 2;
+    }
+
     var text: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?text); }
     cli_options_append_text(options, ?text);
 
     if (text.len == 0) {
-        print.eprintln("usage: slab run \"what does this project do?\"");
+        print.eprintln("usage: slab run [-a file]... \"what does this project do?\"");
         ret 2;
     }
 
@@ -52,12 +75,48 @@ pub fun run_main(options: *CliOptions) i64 {
         i = i + 1;
     }
 
-    val ok: bool = follow_call(?core, "loop", bytes_str(?text), ?why);
+    var files: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?files); }
+    if (!run_attach(?core, ?paths, ?files, ?why)) {
+        print.eprintlnf("slab: {}", bytes_str(?why));
+        ret 2;
+    }
+
+    val ok: bool = follow_call(?core, "loop", bytes_str(?text), bytes_str(?files), ?why);
     if (!ok) {
         print.eprintlnf("slab: {}", bytes_str(?why));
         ret 1;
     }
     ret run_print_result(?why);
+}
+
+# store the files that go with the message
+# ---
+# core:  the core
+# paths: their paths, from the folder slab was started in
+# out:   receives the attachments as a json list, appended
+# why:   receives why one cannot be attached, appended
+# ret:   whether all of them are stored
+fun run_attach(core: *Core, paths: *Vector[str], out: *Bytes, why: *Bytes) bool {
+    val here: str = path_current();
+    fin { text_drop(here); }
+
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < paths.len) {
+        val p: str = path_resolve_written(here, paths.data[i]);
+        fin { text_drop(p); }
+        var one: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?one); }
+        if (!attachment_store_file(core, p, ?one)) {
+            bytes_append_str(why, bytes_str(?one));
+            ret false;
+        }
+        json_write_raw(out, bytes_str(?one));
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+    ret true;
 }
 
 # print how a turn ended

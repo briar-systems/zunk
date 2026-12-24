@@ -9,6 +9,8 @@
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
+- Attachments: images, PDFs, audio, video and text files with a message, by pasting an image, dropping a file, `/attach` or `slab run -a`. slab shows which types the current model accepts.
+- The read tool opens images, PDFs, audio and video, and tools of extensions can return attachments.
 - tab types a tab in the input box.
 - shift+enter inserts a new line in terminals that report it (the kitty keyboard protocol).
 - Emoji made of several code points, flags and letters with marks are one character to the cursor, to a cut and to a line break.

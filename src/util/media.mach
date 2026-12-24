@@ -1,0 +1,250 @@
+# telling what a file holds by its first bytes, since a name can say anything
+#
+# each format is a row of MEDIA_MAGIC: the bytes that are at a place in it. what no row fits is
+# plain text when all of it can be shown, and unknown otherwise.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# what a file holds
+# ---
+# kind:   its media type, "" when it is not known
+# width:  how wide an image is in pixels, 0 when that is not known
+# height: how high it is
+pub rec Media {
+    kind:   str;
+    width:  u32;
+    height: u32;
+}
+
+# the media type of a text
+pub val MEDIA_TEXT: str = "text/plain";
+
+# bytes that tell a format
+# ---
+# kind: the media type
+# head: the bytes the file starts with, "" for any
+# at:   where the others are
+# more: the others, "" for none
+rec MediaMagic {
+    kind: str;
+    head: str;
+    at:   usize;
+    more: str;
+}
+
+# how many formats are told by their bytes
+val MEDIA_MAGIC_COUNT: usize = 17;
+# the formats, the first that fits counts
+val MEDIA_MAGIC: [MEDIA_MAGIC_COUNT]MediaMagic = [MEDIA_MAGIC_COUNT]MediaMagic{
+    MediaMagic{kind: "image/png", head: "\x89PNG\r\n\x1a\n", at: 0, more: ""},
+    MediaMagic{kind: "image/jpeg", head: "\xff\xd8\xff", at: 0, more: ""},
+    MediaMagic{kind: "image/gif", head: "GIF8", at: 0, more: ""},
+    MediaMagic{kind: "image/webp", head: "RIFF", at: 8, more: "WEBP"},
+    MediaMagic{kind: "application/pdf", head: "%PDF-", at: 0, more: ""},
+    MediaMagic{kind: "audio/wav", head: "RIFF", at: 8, more: "WAVE"},
+    MediaMagic{kind: "audio/mpeg", head: "ID3", at: 0, more: ""},
+    MediaMagic{kind: "audio/mpeg", head: "\xff\xfb", at: 0, more: ""},
+    MediaMagic{kind: "audio/mpeg", head: "\xff\xf3", at: 0, more: ""},
+    MediaMagic{kind: "audio/mpeg", head: "\xff\xf2", at: 0, more: ""},
+    MediaMagic{kind: "audio/flac", head: "fLaC", at: 0, more: ""},
+    MediaMagic{kind: "audio/ogg", head: "OggS", at: 0, more: ""},
+    MediaMagic{kind: "audio/mp4", head: "", at: 4, more: "ftypM4A"},
+    MediaMagic{kind: "video/quicktime", head: "", at: 4, more: "ftypqt"},
+    MediaMagic{kind: "video/mp4", head: "", at: 4, more: "ftypmp4"},
+    MediaMagic{kind: "video/mp4", head: "", at: 4, more: "ftypis"},
+    MediaMagic{kind: "video/webm", head: "\x1a\x45\xdf\xa3", at: 0, more: ""}
+};
+
+# whether some bytes are at a place
+# ---
+# data: the file
+# at:   the place
+# want: the bytes
+# ret:  whether they are
+fun media_has(data: View, at: usize, want: str) bool {
+    val n: usize = str_len(want);
+    if (at + n > data.len) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (data.data[at + i] != want[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# read a number whose first byte is the highest
+# ---
+# data: the file
+# at:   where it is
+# n:    how many bytes it has, 4 at most
+# ret:  the number, 0 past the end
+fun media_read_high(data: View, at: usize, n: usize) u32 {
+    if (at + n > data.len) { ret 0; }
+    var value: u32   = 0;
+    var i:     usize = 0;
+    for (i < n) {
+        value = (value << 8) | data.data[at + i]::u32;
+        i     = i + 1;
+    }
+    ret value;
+}
+
+# read a number whose first byte is the lowest
+# ---
+# data: the file
+# at:   where it is
+# n:    how many bytes it has, 4 at most
+# ret:  the number, 0 past the end
+fun media_read_low(data: View, at: usize, n: usize) u32 {
+    if (at + n > data.len) { ret 0; }
+    var value: u32   = 0;
+    var i:     usize = n;
+    for (i > 0) {
+        i     = i - 1;
+        value = (value << 8) | data.data[at + i]::u32;
+    }
+    ret value;
+}
+
+# find how large a jpeg is, which the segment of its frame says
+# ---
+# data:  the file
+# media: receives the size
+fun media_measure_jpeg(data: View, media: *Media) {
+    var at: usize = 2;
+    for (at + 9 < data.len) {
+        if (data.data[at] != 0xff) { ret; }
+        val mark: u8 = data.data[at + 1];
+
+        # a mark can have any number of these before it
+        if (mark == 0xff) {
+            at = at + 1;
+            cnt;
+        }
+
+        # c4, c8 and cc are no frames, though they are among them
+        if (mark >= 0xc0 && mark <= 0xcf && mark != 0xc4 && mark != 0xc8 && mark != 0xcc) {
+            media.height = media_read_high(data, at + 5, 2);
+            media.width  = media_read_high(data, at + 7, 2);
+            ret;
+        }
+        val size: u32 = media_read_high(data, at + 2, 2);
+        if (size < 2) { ret; }
+        at = at + 2 + size::usize;
+    }
+}
+
+# find how large a webp is, which each of its three forms says in its own way
+# ---
+# data:  the file
+# media: receives the size
+fun media_measure_webp(data: View, media: *Media) {
+    if (media_has(data, 12, "VP8X")) {
+        media.width  = media_read_low(data, 24, 3) + 1;
+        media.height = media_read_low(data, 27, 3) + 1;
+    }
+    or (media_has(data, 12, "VP8L")) {
+        val bits: u32 = media_read_low(data, 21, 4);
+        media.width  = (bits & 0x3fff) + 1;
+        media.height = ((bits >> 14) & 0x3fff) + 1;
+    }
+    or (media_has(data, 12, "VP8 ")) {
+        media.width  = media_read_low(data, 26, 2) & 0x3fff;
+        media.height = media_read_low(data, 28, 2) & 0x3fff;
+    }
+}
+
+# whether bytes are a text: utf-8 without control characters but the ones a text has
+# ---
+# data: the bytes
+# ret:  whether they are
+fun media_is_text(data: View) bool {
+    var i: usize = 0;
+    for (i < data.len) {
+        val c: u8 = data.data[i];
+        i = i + 1;
+        if (c < 0x20 && c != '\n' && c != '\r' && c != '\t' && c != 0x0c && c != 0x1b) { ret false; }
+        if (c < 0x80)                                                                  { cnt; }
+
+        # how many bytes come after the first one of a character
+        var more: usize = 0;
+        if (c >= 0xc2 && c <= 0xdf)           { more = 1; }
+        or (c >= 0xe0 && c <= 0xef)           { more = 2; }
+        or (c >= 0xf0 && c <= 0xf4)           { more = 3; }
+        if (more == 0 || i + more > data.len) { ret false; }
+        for (more > 0) {
+            if ((data.data[i] & 0xc0) != 0x80) { ret false; }
+            i    = i + 1;
+            more = more - 1;
+        }
+    }
+    ret true;
+}
+
+# find what a file holds
+# ---
+# data: all of the file
+# ret:  what it is
+pub fun media_find(data: View) Media {
+    var media: Media = Media{kind: "", width: 0, height: 0};
+    var i:     usize = 0;
+    for (i < MEDIA_MAGIC_COUNT && media.kind[0] == 0) {
+        val one: *MediaMagic = ?MEDIA_MAGIC[i];
+        if (media_has(data, 0, one.head) && media_has(data, one.at, one.more)) { media.kind = one.kind; }
+        i = i + 1;
+    }
+    if (media.kind[0] == 0) {
+        if (media_is_text(data)) { media.kind = MEDIA_TEXT; }
+        ret media;
+    }
+
+    if (str_equals(media.kind, "image/png")) {
+        media.width  = media_read_high(data, 16, 4);
+        media.height = media_read_high(data, 20, 4);
+    }
+    or (str_equals(media.kind, "image/gif")) {
+        media.width  = media_read_low(data, 6, 2);
+        media.height = media_read_low(data, 8, 2);
+    }
+    or (str_equals(media.kind, "image/jpeg")) { media_measure_jpeg(data, ?media); }
+    or (str_equals(media.kind, "image/webp")) { media_measure_webp(data, ?media); }
+    ret media;
+}
+
+# check what is found in some bytes
+# ---
+# data:   the bytes
+# n:      how many
+# kind:   the media type they should have
+# width:  how wide it should be
+# height: how high it should be
+# ret:    whether that is found
+#[testing]
+fun media_test(data: str, n: usize, kind: str, width: u32, height: u32) bool {
+    val got: Media = media_find(View{data: data, len: n});
+    ret str_equals(got.kind, kind) && got.width == width && got.height == height;
+}
+
+test media_find__tells_a_format_by_its_bytes {
+    if (!media_test("\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x02\x80\x00\x00\x01\xe0", 24, "image/png", 640, 480))                 { ret 1; }
+    if (!media_test("GIF89a\x40\x01\xf0\x00", 10, "image/gif", 320, 240))                                                                { ret 2; }
+    if (!media_test("\xff\xd8\xff\xe0\x00\x04ab\xff\xc0\x00\x11\x08\x01\xe0\x02\x80\x03\x01", 20, "image/jpeg", 640, 480))               { ret 3; }
+    if (!media_test("RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x7f\x02\x00\xdf\x01\x00", 30, "image/webp", 640, 480)) { ret 4; }
+    if (!media_test("RIFF\x00\x00\x00\x00WAVE", 12, "audio/wav", 0, 0))                                                                  { ret 5; }
+    if (!media_test("%PDF-1.7", 8, "application/pdf", 0, 0))                                                                             { ret 6; }
+    if (!media_test("\x00\x00\x00\x20ftypisom", 12, "video/mp4", 0, 0))                                                                  { ret 7; }
+}
+
+test media_find__takes_only_what_can_be_shown_for_text {
+    if (!media_test("h\xc3\xa9llo\n", 7, "text/plain", 0, 0)) { ret 1; }
+    if (!media_test("", 0, "text/plain", 0, 0))               { ret 2; }
+    if (!media_test("a\x00b", 3, "", 0, 0))                   { ret 3; }
+    if (!media_test("caf\xe9", 4, "", 0, 0))                  { ret 4; }
+}

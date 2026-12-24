@@ -3,18 +3,21 @@
 # one that was written while a turn runs goes out after it. one that was said is a say entry,
 # which the loop takes with the next thing it asks the model, and which any extension can add.
 
+use slab.attachment
 use slab.journal
 use std.text
 
 # a message that waits
 # ---
-# text:     the message
+# text:        the message
+# attachments: the files that go with it, or nil
 # say:      the id of its say entry, 0 while it was not said
 # from:     the session it is from, { id, name, folder }, or nil for the person at this one
 # by:       the extension that says it by itself, as the end of a command, or ""
 # is_quiet: it waits for a turn that something else begins
 def waiting as {
     text:     str
+    attachments: any
     say:      int
     from:     any
     by:       str
@@ -33,9 +36,39 @@ var queue: []waiting = []
 
 # add a message to send after the turn
 # ---
-# said: the message
-fun queue_add(said: str) do
-    queue.push(waiting{ text: said })
+# message: the message, { text, attachments }
+fun queue_add(message: any) do
+    queue.push(waiting{ text: message.text, attachments: message.attachments })
+end
+
+# make one message of several
+# ---
+# list: the messages
+# ret:  { text, attachments }, the attachments being nil when there are none
+fun message_join(list: []waiting) any do
+    var said: []str = []
+    var files: []any = []
+    for one in list do
+        if one.text != "" do
+            said.push(one.text)
+        end
+        for file in (one.attachments or []) as []any do
+            files.push(file)
+        end
+    end
+    var joined: any = { text: text.join(said, "\n"), attachments: files }
+    if files.len == 0 do
+        joined.attachments = nil
+    end
+    ret joined
+end
+
+# whether there is nothing in a message
+# ---
+# message: { text, attachments }
+# ret:     whether there is
+fun message_is_empty(message: any) bool do
+    ret message.text == "" and message.attachments == nil
 end
 
 # list the messages to show, those that somebody wrote. oldest first
@@ -89,43 +122,43 @@ end
 
 # take the messages that were not said, to send them or say them
 # ---
-# ret: the messages as one, "" when there is none
-fun queue_drain() str do
-    var said: []str = []
+# ret: the messages as one, with nothing in it when there is none
+fun queue_drain() any do
+    var said: []waiting = []
     var kept: []waiting = []
     for one in queue do
         if one.say == 0 do
-            said.push(one.text)
+            said.push(one)
         end
         or do
             kept.push(one)
         end
     end
     queue = kept
-    ret text.join(said, "\n")
+    ret message_join(said)
 end
 
 # say the messages that were not said, so the turn that runs takes them
 fun queue_say() do
-    var said: str = queue_drain()
-    if said != "" do
-        journal.append("say", { text: said })
+    var message: any = queue_drain()
+    if not message_is_empty(message) do
+        journal.append("say", message)
     end
 end
 
 # take a message of the person back
 # ---
 # one: the message, or nil
-# ret: its text, or "" when it is none of theirs
-fun queue_take(one: waiting) str do
+# ret: { text, attachments }, or nil when it is none of theirs
+fun queue_take(one: waiting) any do
     if one == nil or not one.is_own() do
-        ret ""
+        ret nil
     end
     queue_remove(one)
     if one.say != 0 do
         journal.append("say.back", { say: one.say })
     end
-    ret one.text
+    ret message_join([one])
 end
 
 # find the last message of the person
@@ -143,13 +176,18 @@ end
 
 # take every message of the person back
 # ---
-# ret: the messages as one, "" when there is none
-fun queue_take_all() str do
-    var said: str = queue_describe()
+# ret: the messages as one, with nothing in it when there is none
+fun queue_take_all() any do
+    var own: []waiting = []
+    for one in queue do
+        if one.is_own() do
+            own.push(one)
+        end
+    end
     for queue_find_last() != nil do
         queue_take(queue_find_last())
     end
-    ret said
+    ret message_join(own)
 end
 
 # show the messages of the person as they would be sent
@@ -159,7 +197,11 @@ fun queue_describe() str do
     var said: []str = []
     for one in queue do
         if one.is_own() do
-            said.push(one.text)
+            var shown: str = one.text
+            if shown == "" do
+                shown = attachment.title(one)
+            end
+            said.push(shown)
         end
     end
     ret text.join(said, "\n")
@@ -183,7 +225,7 @@ end
 # entry: the entry
 fun entry_take(entry: any) do
     if entry.kind == "say" do
-        queue.push(waiting{ text: entry.data.text, say: entry.id as int, from: entry.data.from, by: entry.data.by or "", is_quiet: entry.data.quiet == true })
+        queue.push(waiting{ text: entry.data.text, attachments: entry.data.attachments, say: entry.id as int, from: entry.data.from, by: entry.data.by or "", is_quiet: entry.data.quiet == true })
         ret
     end
 

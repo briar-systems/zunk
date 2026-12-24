@@ -59,13 +59,22 @@ Every section is also a command, such as `/jobs` or `/changes`. Sections can be 
 
 The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, right-click for actions, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
 
-Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `xclip` or `xsel` if installed. On Linux, `ctrl+v` needs one of these to paste text from other applications.
+Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `xclip` or `xsel` if installed. On Linux, `ctrl+v` needs one of these to paste from other applications, and `wl-clipboard` or `xclip` to paste images.
+
+### Attachments
+
+A message can have images, PDFs, audio, video and text files attached. Paste a copied image with `ctrl+v`, drop a file on the window, paste its path, or use `/attach path`. A dropped or pasted text file is inserted as its path, use `/attach` to include its content. Attachments are listed above the message. Remove one with a click on its `×`, or the last one with backspace at the start of the message. On the command line, use `slab run -a chart.png "what does this show?"`.
+
+Which types work depends on the model. If the current model does not accept one, slab says so next to the attachment, and the model is only told the file's name. The model can also open images and other files in the project by itself with the `read` tool. If a provider does not report what its models accept, set it under Accepted attachments in the settings.
+
+Attachments are copied to `.slab/blob` in the project, so a session still has them after the original is gone.
 
 ### Commands
 
 | Command | Action |
 |---|---|
 | `/model` | Switch models |
+| `/attach` | Attach a file to your message |
 | `/provider` | Manage providers, sign-in and API keys |
 | `/context` | Show and edit what is sent to the model |
 | `/compact` | Compact the conversation |

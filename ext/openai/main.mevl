@@ -8,6 +8,7 @@ use slab.json
 use slab.login
 use slab.provider
 use slab.session
+use std.list
 use std.math
 use std.parse
 use std.text
@@ -35,8 +36,12 @@ fun model_list(of: provider.provider, api: any) any do
         fail failure
     end
     var models: []any = []
+    var seen: rec = vision_list(of, api)
     for one in (listed.data or []) as []any do
-        models.push({ name: one.id, window: one.context_length or one.context_window or one.max_context_length, price: price_read(one.pricing) })
+        models.push({
+            name: one.id, window: one.context_length or one.context_window or one.max_context_length, price: price_read(one.pricing),
+            inputs: seen[one.id] or inputs_read(one) or api.inputs
+        })
     end
     ret { models: models, why: "no models available" }
 end
@@ -60,6 +65,90 @@ fun price_read(said: any) any do
         price.cached = cached * 1000000
     end
     ret price
+end
+
+# what an api calls the attachments a model takes
+var INPUT_NAMES: any = { image: "image", file: "pdf", audio: "audio", video: "video" }
+
+# read which attachments a model takes, which few apis tell
+# ---
+# one: the model as the api describes it
+# ret: their kinds, or nil when it does not say
+fun inputs_read(one: any) any do
+    if one.architecture is rec and one.architecture.input_modalities is []any do
+        var inputs: []str = []
+        for name in one.architecture.input_modalities as []any do
+            if INPUT_NAMES[name] != nil do
+                inputs.push(INPUT_NAMES[name])
+            end
+        end
+        ret inputs
+    end
+    if one.capabilities is rec and one.capabilities.vision is bool do
+        ret vision_inputs(one.capabilities.vision)
+    end
+    ret nil
+end
+
+# list the attachments of a model that only tells whether it takes images
+# ---
+# can_see: whether it does
+# ret:     their kinds
+fun vision_inputs(can_see: bool) []any do
+    if can_see do
+        ret ["image"]
+    end
+    ret []
+end
+
+# ask Ollama which attachments its models take
+# ---
+# of:  the provider
+# api: the api
+# ret: the kinds by the name of the model
+fun ollama_vision(of: provider.provider, api: any) rec do
+    var seen: rec = {}
+    for one in account_ask(of, server_find(api) + "/api/tags").models as []any do
+        if one.capabilities is []any do
+            seen[one.name] = vision_inputs(list.find(one.capabilities, "vision") != 0)
+        end
+    end
+    ret seen
+end
+
+# ask LM Studio which attachments its models take
+# ---
+# of:  the provider
+# api: the api
+# ret: the kinds by the name of the model
+fun lmstudio_vision(of: provider.provider, api: any) rec do
+    var seen: rec = {}
+    for one in account_ask(of, server_find(api) + "/api/v1/models").models as []any do
+        seen[one.key] = inputs_read(one)
+    end
+    ret seen
+end
+
+# how that is asked for, by the name of the api, where its list of models does not say
+var VISIONS: rec = { ollama: ollama_vision, lmstudio: lmstudio_vision }
+
+# ask which attachments the models of an api take, where that is asked for by itself
+# ---
+# of:  the provider
+# api: the api
+# ret: the kinds by the name of the model, empty when it cannot tell, as an older version of it
+fun vision_list(of: provider.provider, api: any) rec do
+    var seen: rec = {}
+    if VISIONS[api.name] == nil do
+        ret seen
+    end
+    var failure: err = try do
+        seen = VISIONS[api.name](of, api)
+    end
+    if failure != nil and failure.message == "stopped" do
+        fail failure
+    end
+    ret seen
 end
 
 # ask an api for something of the account

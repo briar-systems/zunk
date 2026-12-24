@@ -117,6 +117,8 @@ The loop calls `model` without knowing about providers. `models` resolves the se
 
 Some APIs require parts of a response to be sent back, such as encrypted reasoning. A provider returns these as `kept`, the loop stores them with the message, and `models` passes them back to the same provider for the same model. Other models only receive text and tool calls.
 
+An attachment is copied to `.slab/blob` when it is added, and messages only refer to it by its hash. `models` knows what the chosen model accepts and prepares each request for it: supported attachments are passed on, text files become part of the text, and for anything else the model is told that the file exists. The journal keeps the original, so switching to a model that accepts it makes it available again.
+
 Shared provider functionality is in four mevl modules: `slab.account` stores accounts and refreshes tokens, `slab.login` implements the sign-in methods, `slab.service` puts both on a page for any service, and `slab.provider` builds the roles of a provider on top. All of them are optional, since anything that provides the roles is a provider.
 
 The providers page is a separate extension, because `models` is blocked while a model responds. It has no knowledge of specific providers and shows the latest status each one sent.

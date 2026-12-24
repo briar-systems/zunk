@@ -8,9 +8,15 @@
 # say { title, about, note } about provider.NAME, note being a few words to show beside each of its
 # models. slab.provider has whatever most of them do.
 #
+# a model also has inputs, the kinds of attachments it takes, as slab.attachment names them: image, audio,
+# video and pdf. without it nobody knows, and all of them are sent. a provider is given a message with
+# attachments only when the model takes them. what it does not take is a line in the text that says so,
+# and a text file is a part of the text.
+#
 # kept is whatever a provider wants to have back with this message of the assistant later on. it
 # gets it only for the same model, since no other could make sense of it.
 
+use attached
 use contract
 use slab.journal
 use slab.role
@@ -131,10 +137,22 @@ end
 # ---
 # messages: the messages as context builds them
 # model:    the model that is asked
+# omitted:  receives the hashes of the attachments it does not take
 # ret:      the messages for its provider
-fun message_open(messages: []any, model: any) []any do
+fun message_open(messages: []any, model: any, omitted: []any) []any do
+    var inputs: any = nil
+    var is_known: bool = false
     var opened: []any = []
-    for message in messages do
+    for given in messages do
+        var message: any = given
+        if message.attachments != nil do
+            # finding out can take a request, so it is only done for a model that is shown something
+            if not is_known do
+                inputs = model_inputs(model)
+                is_known = true
+            end
+            message = attached.message_fill(message, inputs, omitted)
+        end
         var kept: any = message.kept
         if kept == nil do
             opened.push(message)
@@ -149,16 +167,51 @@ fun message_open(messages: []any, model: any) []any do
     ret opened
 end
 
+# find which attachments a model takes
+# ---
+# model: { provider, name }
+# ret:   their kinds, or nil when nobody knows
+fun model_inputs(model: any) any do
+    var pattern: str = setting.pattern_find(session.setting("accepted_attachments"), model.name)
+    if pattern != nil do
+        ret session.setting("accepted_attachments")[pattern]
+    end
+    for one in provider_models(model.provider, false).models as []any do
+        if one.name == model.name do
+            ret one.inputs
+        end
+    end
+    ret nil
+end
+
+# the model.inputs role: tell which attachments the model that is asked now takes
+# ---
+# _:   not used
+# ret: nil
+fun inputs_tell(_: any) any do
+    var told: any = { name: "", inputs: nil }
+    var failure: err = try do
+        var model: any = model_find(session.setting("model"))
+        told = { name: model.name, inputs: model_inputs(model) }
+    end
+    if failure != nil and failure.message == "stopped" do
+        fail failure
+    end
+    journal.tell("model.inputs", told)
+    ret nil
+end
+
 # the model role
 # ---
 # shown: what context built. with a model in it that one is asked, and not the one that is set
-# ret:   { text, calls, usage, model, provider, kept }
+# ret:   { text, calls, usage, model, provider, kept, omitted }
 fun model_answer(shown: any) any do
     var model: any = model_find(shown.model or session.setting("model"))
+    var omitted: []any = []
     var answer: any = role.call("provider." + model.provider, {
         model: model.name,
         system: shown.system,
-        messages: message_open(shown.messages as []any, model),
+        messages: message_open(shown.messages as []any, model, omitted),
         tools: shown.tools
     })
     var problem: str = contract.answer_check(answer)
@@ -166,6 +219,9 @@ fun model_answer(shown: any) any do
         fail "invalid response from provider {model.provider}. {problem}"
     end
     answer.provider = model.provider
+    if omitted.len > 0 do
+        answer.omitted = omitted
+    end
     if answer.kept != nil do
         answer.kept = { provider: model.provider, model: model.name, what: answer.kept }
     end
@@ -245,5 +301,6 @@ role.provide("model", model_answer)
 role.provide("model.look", model_look)
 role.provide("model.choose", model_choose)
 role.provide("model.about", about_answer)
+role.provide("model.inputs", inputs_tell)
 role.provide("model.list", list_answer)
 role.provide("choice.models.model", model_offer)
