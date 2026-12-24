@@ -1,0 +1,171 @@
+# writing the summary of a conversation that gets long
+#
+# the model is told everything it would be told otherwise, and to sum it up. what it says goes into
+# a compact entry, { to, text, was, tokens }, which context tells in the place of everything up to
+# the entry to. nothing is taken out of the journal. when it is done is up to who calls the role
+# compact, so an extension that takes the role, or wraps this one, only has the how.
+
+use slab.journal
+use slab.role
+use slab.session
+use std.text
+use words_kept
+
+# about how many characters a token has
+var TOKEN_SIZE: num = 4
+
+# without being asked it is done only when at least one part in so many of the room is won
+var GAIN_LEAST: num = 8
+
+# about how much room a message takes
+# ---
+# message: the message
+# ret:     how many characters
+fun message_size(message: any) int do
+    ret "{message.text}{message.calls}".len
+end
+
+# find how much the model can be told
+# ---
+# shown: what context built
+# ret:   about how many characters
+fun room_find(shown: any) num do
+    if shown.window != nil do
+        ret shown.window * TOKEN_SIZE
+    end
+    ret shown.limit or 0
+end
+
+# whether summing up would make enough room to be worth it. the prompt and the tools stay, however
+# little room they leave
+# ---
+# shown: what context built
+# to:    the last entry to sum up
+# ret:   whether it would
+fun gain_is_fair(shown: any, to: int) bool do
+    var size: int = 0
+    for message in shown.messages as []any do
+        if message.id != nil and message.id <= to do
+            size = size + message_size(message)
+        end
+    end
+    ret size * GAIN_LEAST >= room_find(shown)
+end
+
+# find the last message to sum up
+# ---
+# shown:  what context built
+# is_all: go to the last one when there is nothing to sum up otherwise
+# ret:    the id of its entry, or 0 when there is none
+fun last_find(shown: any, is_all: bool) int do
+    var messages: []any = shown.messages
+    var room: num = room_find(shown) * session.setting("newest") / 100
+    var first: int = messages.len + 1
+    for first > 1 do
+        # results are nothing without their call, so they stay or go with it
+        var begin: int = first - 1
+        var size: int = message_size(messages[begin])
+        for begin > 1 and messages[begin].role == "tool" do
+            begin = begin - 1
+            size = size + message_size(messages[begin])
+        end
+
+        # the newest is what the model works on, however long it is
+        room = room - size
+        if messages[begin].id == nil or room < 0 and first <= messages.len do
+            brk
+        end
+        first = begin
+    end
+    for at in 1..(first - 1) do
+        if messages[first - at].id != nil do
+            ret messages[first - at].id
+        end
+    end
+    if is_all and messages.len > 0 and messages[messages.len].id != nil do
+        ret messages[messages.len].id
+    end
+    ret 0
+end
+
+# have the model sum up what it is told
+# ---
+# shown: what context built
+# words: what the person wants of it, or ""
+# ret:   the summary
+fun summary_ask(shown: any, words: str) str do
+    var messages: []any = []
+    for message in shown.messages as []any do
+        messages.push(message)
+    end
+    var prompt: str = text.trim(text.replace(session.setting("prompt"), "\{words}", words))
+    messages.push({ role: "user", text: prompt })
+    var asked: any = { system: shown.system, messages: messages, tools: shown.tools }
+    if session.setting("model") != "" do
+        asked.model = session.setting("model")
+    end
+
+    # with the tools it is what the api had before, which costs less. some models call one all the
+    # same, and are asked again without
+    for tools in [shown.tools, []] do
+        asked.tools = tools
+        var answer: any = role.call("model", asked)
+        if answer.usage != nil do
+            journal.append("usage", { provider: answer.provider, model: answer.model, usage: answer.usage })
+        end
+        if text.trim(answer.text) != "" do
+            ret text.trim(answer.text)
+        end
+    end
+    fail "the model did not say anything"
+end
+
+# sum up the conversation
+# ---
+# words:  what the person wants of it, or ""
+# is_all: sum up all of it when it is short
+# ret:    whether there was something to sum up
+fun summary_make(words: str, is_all: bool) bool do
+    var shown: any = role.call("context")
+    var to: int = last_find(shown, is_all)
+    if to == 0 or not is_all and not gain_is_fair(shown, to) do
+        ret false
+    end
+    var said: str = summary_ask(shown, words)
+
+    # an undo in the meantime can have taken away what this tells of
+    for entry in journal.read(to + 1) do
+        if entry.kind == "undo" and entry.data.turn <= to do
+            fail "something was undone in the meantime, so the conversation was not summed up"
+        end
+    end
+
+    # a model may leave out just what mattered to the person, so their words are not left to it
+    var words_said: str = words_kept.words_write(to, room_find(shown) * session.setting("own_words") / 100)
+    if words_said != "" do
+        said = "What the user wrote, word by word:\n\n{words_said}What happened:\n\n{said}"
+    end
+    journal.append("compact", { to: to, text: said, tokens: shown.tokens })
+    ret true
+end
+
+# the compact role
+# ---
+# asked: { words, is_all }
+# ret:   whether there was something to sum up
+fun compact_take(asked: any) any do
+    ret summary_make(asked.words or "", asked.is_all == true)
+end
+
+role.provide("compact", compact_take)
+role.provide("choice.summary.model", fun(_: any) any do
+    var told: any = { setting: "summary.model", choices: [] }
+    var failure: err = try do
+        told.choices = role.call("model.list")
+    end
+    if failure != nil do
+        told.why = failure.message
+    end
+    journal.tell("choice", told)
+    ret nil
+end)

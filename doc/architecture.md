@@ -27,6 +27,8 @@ Each layer only uses the ones above it in this list, and `util`: `cli` uses `pro
 
 A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as one line of json each. It is the only state that matters. What the model is shown, what the screen draws, what undo restores and what `slab -c` continues from are all derived from it.
 
+A summary of a long conversation is an entry like any other. It says which entries it stands for, and `context` tells it in their place, so taking it back is one more entry and an undo that reaches behind it brings back what it covered.
+
 A session belongs to one slab at a time, which holds a lock under `.slab/lock` while it has it open. Another one is told that it is open and does not write to it.
 
 An entry is on disk before anyone hears of it. After a crash, a last line that was cut short is dropped and the session goes on from the entry before.
@@ -47,6 +49,8 @@ An extension provides a role by name, and others call the name.
 |---|---|---|
 | `loop` | takes one turn | `loop` |
 | `context` | builds what the model is shown | `context` |
+| `step.*` | sees to what the model is about to be told | `compact` |
+| `compact` | sums up the conversation | `summary` |
 | `context.model` | tells which model is asked | `context` |
 | `usage.look` | tells what each provider took | `usage` |
 | `model` | answers it | `models` |
@@ -57,10 +61,10 @@ An extension provides a role by name, and others call the name.
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
-| `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions` |
-| `page.*` | a page over the whole terminal | `provider`, `usage`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
+| `page.*` | a page over the whole terminal | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
 | `side.*` | a part of the side view, with what goes on now | `context`, `usage`, `agents`, `jobs`, `check`, `undo` |
-| `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
+| `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `summary`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
 

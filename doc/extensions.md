@@ -159,8 +159,10 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | Role | Takes | Returns |
 |---|---|---|
 | `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
-| `context` | nothing | `{ system, messages, tools }` |
-| `model` | what `context` returns | `{ text, calls, usage, model, provider, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: the tokens it was told and answered, how many of the first were still known and how many of the second were spent on thinking, how many the model can take, and the dollars it cost. leave out what is not known |
+| `context` | nothing | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. each message has the `id` of its entry. `size` is about how many characters all of it has and `limit` how many the person allows, `tokens` about what that is for the model and `window` how many it can take, and `is_cut` says that earlier turns did not fit. what is not known is left out |
+| `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before the model is asked in a turn | whether what `context` returns is another now, as after a `compact` entry |
+| `compact` | `{ words, is_all }`: sum up the conversation, `words` being what a person wants of it, and `is_all` whether to do so though it is short | whether there was something to sum up. what the model is told from then on is a `compact` entry |
+| `model` | what `context` returns, and `model` for another one than the person chose | `{ text, calls, usage, model, provider, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: the tokens it was told and answered, how many of the first were still known and how many of the second were spent on thinking, how many the model can take, and the dollars it cost. leave out what is not known |
 | `model.about` | nothing | `{ name, note, provider }` of the model that would be asked now, `note` being a few words to show beside it |
 | `model.look` | nothing | nothing. the models of each provider are a `models` entry |
 | `model.choose` | `{ provider, name }`, the model to ask from now on | nothing |
@@ -207,13 +209,15 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `ask.end` | `{ ask }`: nobody waits for the answer to this question any more |
 | `agent.entry` | `{ agent, entry }`: what came into the journal of an agent, told by slab and not stored |
 | `agent.end` | `{ agent, result }`: the turn of an agent ended, `result` being what its `loop` returned, told by slab and not stored |
+| `compact` | `{ to, text, was, tokens }`: the model is told `text` in the place of everything up to the entry `to`. `was` is the `compact` entry it takes the place of, and with no `text` that one is only taken back. an undo that reaches back to `to` takes it back too. `tokens` is about how many there were before |
+| `compact.start`, `compact.end` | nothing: the conversation is being summed up, and that is over, whether it worked or not. what the model says in between is no answer. told and not stored |
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
 | `provider` | `{ name, said, items }`, what a provider has on the page of the providers, `said` being a few words on who is signed in, told and not stored. an item `{ kind: "models" }` is where its models go |
 | `provider.change` | `{ name }`, the models of this provider may be others now, as when somebody signed in, told and not stored |
 | `models` | `{ provider, models, why, has_failed }`, the models of a provider, told and not stored |
 | `limits` | `{ provider, limits }`, what an account is held to, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` in a few words, and `until` when it begins anew, in unix seconds. leave out what is not known. told and not stored |
 | `provider.answered` | `{ name }`, this provider gave an answer, so its limits may be others now, told by `slab.provider` for itself and not stored |
-| `usage` | `{ agent, provider, model, usage }`, what an answer to an agent took, `usage` being that of `model` |
+| `usage` | `{ agent, provider, model, usage }`, what an answer took that is no `message` here: one to an agent, or a summary. `usage` is that of `model` |
 | `usage.total` | `{ days, providers }`, what each provider took in so many days, in a few words, told and not stored |
 | `login.wait` | `{ login }`, a sign-in with a code is waited for, told by `slab.login` for itself and not stored |
 | `browser.answer` | `{ id }`, a page sent an answer to an address of `slab.browser`, told by slab and not stored |
@@ -369,6 +373,8 @@ There are three kinds of ways, and a provider can have several:
 The last two are OAuth. Tokens are renewed before they end, by one slab for all of them, and `revoke` takes them back when the person signs out. What an api does in its own way goes into the functions of a way: `read` says who signed in, which has to have an `id` so that several accounts are told apart, and `begin`, `take`, `refused` and `leave` are there for the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
 
 What an answer took is in its `usage`, and all of it is optional. A `window` or a `cost` the api does not tell is filled in from `window` and `price` of the model, when `models` has them. Never put a guess there: the pages say that something is unknown, and a person can set a price in the settings of `usage`.
+
+A server that gives a model less room than it could take says so with `window`, a function that is asked once for a model that has answered.
 
 Limits in the usual `x-ratelimit-*` headers are read from every answer. When the api has them elsewhere, set `limits` to a function that asks for them. It is called now and then once an answer is there, so nobody waits for it:
 

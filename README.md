@@ -83,6 +83,10 @@ dark  = { accent = "#d98a4e" } # any of the theme's colors
 
 `/model` lists the models of every provider that is ready, as `chatgpt/` or `ollama/` and the name. Until you choose one it is the first of the first provider that has any, ChatGPT before the others. slab never goes on to another provider by itself because one is down, a sign-in has ended or a limit is reached.
 
+## Long conversations
+
+A model can only take so much. Before that is reached, slab has the model sum up the earlier part and tells it the summary in its place, also in the middle of a turn. What you wrote yourself is kept word by word beside it. You still see everything, nothing leaves the journal, and undo works across it. `/compact` does it when you want, with words on what matters if you like, and `/summary` shows what the model is told, where you can change it or take it back. When it happens, how much stays as it is, the model and the prompt are settings there.
+
 ## Usage
 
 `/usage` shows what was used: tokens, how many of them came from a cache, and what it cost, for the last turn, the conversation with its agents, and every session and project on your computer. The side view has the sum, the rate while a turn runs, and each limit you come close to. Limits and prices are what the providers tell. Where one does not, slab says that it is unknown, and a price can be set by the name of a model:

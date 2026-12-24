@@ -98,6 +98,16 @@ use std.types.string.str_contains;
 use std.types.string.str_equals;
 use std.types.string.str_len;
 
+# the manifest of an extension that sums up a conversation its own way
+#[testing]
+#[embed("../../test/ext/gist/extension.toml")]
+val GIST_MANIFEST: [_]u8;
+
+# its program
+#[testing]
+#[embed("../../test/ext/gist/main.mevl")]
+val GIST_MAIN: [_]u8;
+
 # the scripted model, its manifest
 #[testing]
 #[embed("../../test/ext/script/extension.toml")]
@@ -637,7 +647,7 @@ test file__is_found_and_searched {
 
 test job__goes_on_and_the_model_is_told_of_its_end {
     var s: Scenario;
-    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"shell\",\"input\":{\"command\":\"echo alpha && exit 3\",\"background\":true}}]},{\"text\":\"later\"},{\"text\":\"heard\"}]")) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"shell\",\"input\":{\"command\":\"(sleep 1 || ping -n 2 127.0.0.1) && echo alpha && exit 3\",\"background\":true}}]},{\"text\":\"later\"},{\"text\":\"heard\"}]")) { ret 1; }
     fin { scenario_close(?s); }
     if (!core_start(?s.core)) { ret 20; }
 
@@ -1321,6 +1331,85 @@ test provider__keeps_a_key_as_a_secret {
     # nothing of it is left once the person signs out
     if (!scenario_call(?s, "provider.my-box.page", "{\"id\":\"close/key-DrLL58Lw\"}"))                           { ret 10; }
     if (!scenario_file_is(?s, "shared/secret/api-my-box.json", "{\"active\":\"key-DrLL58Lw\",\"accounts\":{}}")) { ret 11; }
+}
+
+test compact__stands_for_what_came_before {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"alpha\"},{\"text\":\"the gist\"},{\"text\":\"beta\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", nil, nil) || !scenario_add_builtin(?s, "compact", nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                             { ret 3; }
+    if (scenario_call(?s, "command.compact", "{}"))                                                       { ret 4; }
+
+    # the model is told the summary and what follows, and the journal keeps all of it
+    if (!scenario_call(?s, "loop", "{\"text\":\"one\"}") || !scenario_call(?s, "command.compact", "{\"text\":\"mind the gap\"}")) { ret 5; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "the gist") || scenario_said(?s, "alpha"))                      { ret 6; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"two\"}") || !scenario_has_entry(?s, "message", "alpha"))                          { ret 7; }
+
+    # it is there as long as nothing it tells of is undone
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_call(?s, "context", "{}")) { ret 8; }
+    if (!scenario_said(?s, "the gist") || scenario_said(?s, "beta"))                     { ret 9; }
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_call(?s, "context", "{}")) { ret 10; }
+    if (scenario_said(?s, "the gist"))                                                   { ret 11; }
+}
+
+test compact__can_be_changed_and_taken_back {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"alpha\"},{\"text\":\"the gist\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", nil, nil) || !scenario_add_builtin(?s, "compact", nil, nil)) { ret 2; }
+    if (!core_start(?s.core) || !scenario_call(?s, "loop", "{\"text\":\"one\"}"))                         { ret 3; }
+    if (!scenario_call(?s, "page.summary", "{\"id\":\"now\"}"))                                           { ret 4; }
+    if (!scenario_call(?s, "page.summary", "{\"id\":\"text\",\"value\":\"my own words\"}"))               { ret 5; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "my own words"))                        { ret 6; }
+    if (scenario_said(?s, "the gist"))                                                                    { ret 7; }
+    if (!scenario_call(?s, "page.summary", "{\"id\":\"back\"}") || !scenario_call(?s, "context", "{}"))   { ret 8; }
+    if (!scenario_said(?s, "alpha") || scenario_said(?s, "my own words"))                                 { ret 9; }
+}
+
+test compact__makes_room_in_the_middle_of_a_turn {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one \"}}],\"usage\":{\"input\":100,\"output\":10,\"window\":1000}},{\"calls\":[{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"b.txt\",\"text\":\"two\"}}],\"usage\":{\"input\":800,\"output\":10,\"window\":1000}},{\"text\":\"the gist\"},{\"text\":\"done it\",\"usage\":{\"input\":100,\"output\":10,\"window\":1000}}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", "newest", "0") || !scenario_add_builtin(?s, "compact", nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                                  { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go on, and no tabs\"}"))                                       { ret 4; }
+    if (!scenario_said(?s, "done it"))                                                                         { ret 5; }
+
+    # what a person wrote is told word by word
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "> go on, and no tabs")) { ret 8; }
+
+    # the newest call and its result are never torn apart, and are still told
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "the gist"))  { ret 6; }
+    if (!scenario_said(?s, "b.txt") || scenario_said(?s, "\"path\":\"a.txt\"")) { ret 7; }
+}
+
+test compact__does_not_keep_what_was_long_ago {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one one \"}}],\"usage\":{\"input\":1000,\"output\":10,\"window\":3000}},{\"text\":\"alpha\",\"usage\":{\"input\":2500,\"output\":10,\"window\":3000}},{\"text\":\"the gist\"},{\"text\":\"beta\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", "newest", "5") || !scenario_add_builtin(?s, "compact", nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                                  { ret 3; }
+
+    # the long call is older than the answer after it, which still fits
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_call(?s, "loop", "{\"text\":\"on\"}")) { ret 4; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "the gist"))                              { ret 5; }
+    if (scenario_said(?s, "one one") || !scenario_said(?s, "alpha") || !scenario_said(?s, "beta"))          { ret 6; }
+}
+
+test compact__can_be_done_by_another_extension {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"alpha\"},{\"text\":\"the gist\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", nil, nil) || !scenario_add_builtin(?s, "compact", nil, nil))                { ret 2; }
+    if (!scenario_add(?s, ?GIST_MANIFEST[0], $length_of(GIST_MANIFEST), ?GIST_MAIN[0], $length_of(GIST_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                            { ret 4; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"one\"}"))                                                                { ret 7; }
+    if (!scenario_call(?s, "command.compact", "{}"))                                                                     { ret 8; }
+
+    # it says what stands for the conversation, and the model was not asked for it
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "my own way"))     { ret 5; }
+    if (scenario_said(?s, "alpha") || scenario_has_entry(?s, "compact", "the gist")) { ret 6; }
 }
 
 test side__shows_what_the_carried_extensions_know {
