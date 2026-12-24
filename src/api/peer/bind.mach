@@ -1,0 +1,194 @@
+# native functions of slab.peer, which peer.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_has_grant;
+use slab.api.call.call_is_granted;
+use slab.api.call.call_write_value;
+use slab.api.call.effect_add_text;
+use slab.api.call.effect_begin;
+use slab.api.call.effect_record;
+use slab.api.peer.post.Peer;
+use slab.api.peer.post.Post;
+use slab.api.peer.post.peer_drop;
+use slab.api.peer.post.peer_find;
+use slab.api.peer.post.peer_send;
+use slab.api.peer.post.peer_visit;
+use slab.api.peer.post.post_change;
+use slab.api.peer.post.post_close;
+use slab.api.peer.post.post_open;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.instance.Instance;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_SESSION;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use std.collections.vector.Vector;
+use std.sync.mutex;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the declarations extensions import
+#[embed("peer.mevl")]
+pub val PEER_API_DECLARATIONS: [_]u8;
+
+# guards peer_api_posts
+var peer_api_lock: mutex.Mutex;
+# every session that an extension opened to the others
+var peer_api_posts: Vector[*Post];
+
+# find the session an extension opened
+# ---
+# instance: the extension
+# ret:      the session, or nil
+fun peer_api_find(instance: *Instance) *Post {
+    mutex.lock(?peer_api_lock);
+    fin { mutex.unlock(?peer_api_lock); }
+    var i: usize = 0;
+    for (i < peer_api_posts.len) {
+        if (peer_api_posts.data[i].instance == instance) { ret peer_api_posts.data[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# find the session of the calling extension. without one the call fails
+# ---
+# call: the native call
+# ret:  the session, or nil
+fun peer_api_post(call: *vm.Call) *Post {
+    val host: *ExtensionHost = vm.host(call);
+    val post: *Post          = peer_api_find(host.instance);
+    if (post == nil) { vm.fail(call, "this session is not open to others"); }
+    ret post;
+}
+
+# slab.peer.open
+# ---
+# call: the native call
+# ret:  nil
+fun peer_api_open(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    var about: Bytes;
+    fin { vector_drop[u8](?about); }
+    if (!call_write_value(call, 0, ?about) || !call_is_granted(call, GRANT_SESSION, host.core.workspace)) { ret vm.NIL; }
+
+    val had: *Post = peer_api_find(host.instance);
+    if (had != nil) {
+        post_change(had, bytes_str(?about));
+        ret vm.NIL;
+    }
+    if (host.core.shared == nil) { ret vm.fail(call, "there is no folder that sessions share"); }
+
+    val post: *Post = post_open(host.core, host.instance, bytes_str(?about));
+    if (post == nil) { ret vm.fail(call, "this host gave no thread"); }
+    mutex.lock(?peer_api_lock);
+    if (peer_api_posts.data == nil) { peer_api_posts = vector_make[*Post](); }
+    vector_push[*Post](?peer_api_posts, post);
+    mutex.unlock(?peer_api_lock);
+    ret vm.NIL;
+}
+
+# take the session of an extension that is gone away from the others, for Module.drop
+# ---
+# instance: the extension
+pub fun peer_api_drop(instance: *Instance) {
+    val post: *Post = peer_api_find(instance);
+    if (post == nil) { ret; }
+
+    mutex.lock(?peer_api_lock);
+    var i: usize = 0;
+    for (i < peer_api_posts.len && peer_api_posts.data[i] != post) { i = i + 1; }
+    vector_remove[*Post](?peer_api_posts, i, 1);
+    mutex.unlock(?peer_api_lock);
+    post_close(post);
+}
+
+# a list of sessions that is being written
+# ---
+# call: the native call, whose extension may not see all of them
+# out:  receives them as json
+rec PeerList {
+    call: *vm.Call;
+    out:  *Bytes;
+}
+
+# add a session to a list, for peer_visit
+# ---
+# peer: the session
+# ctx:  the list
+fun peer_api_add(peer: *Peer, ctx: ptr) {
+    val found: *PeerList = ctx;
+    if (!call_has_grant(found.call, GRANT_SESSION, peer.folder)) { ret; }
+    json_write_open(found.out, '{');
+    json_write_key(found.out, "id");
+    json_write_string(found.out, peer.id);
+    json_write_key(found.out, "folder");
+    json_write_string(found.out, peer.folder);
+    json_write_key(found.out, "about");
+    json_write_raw(found.out, peer.about);
+    json_write_close(found.out, '}');
+}
+
+# slab.peer.list
+# ---
+# call: the native call
+# ret:  an array of { id, folder, about }
+fun peer_api_list(call: *vm.Call) vm.Value {
+    val post: *Post = peer_api_post(call);
+    if (post == nil) { ret vm.NIL; }
+
+    var json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?json); }
+    var found: PeerList = PeerList{call: call, out: ?json};
+    json_write_open(?json, '[');
+    peer_visit(post, peer_api_add, ?found);
+    json_write_close(?json, ']');
+    ret value_read(call.vm, json.data, json.len);
+}
+
+# slab.peer.send
+# ---
+# call: the native call
+# ret:  nil
+fun peer_api_send(call: *vm.Call) vm.Value {
+    val post: *Post = peer_api_post(call);
+    val id:   str   = call_copy_text(call, 0);
+    var data: Bytes;
+    fin {
+        text_drop(id);
+        vector_drop[u8](?data);
+    }
+    if (post == nil || !call_write_value(call, 1, ?data)) { ret vm.NIL; }
+
+    var peer: Peer;
+    if (!peer_find(post, id, ?peer)) { ret vm.fail(call, "that session is not open"); }
+    fin { peer_drop(?peer); }
+    if (!call_is_granted(call, GRANT_SESSION, peer.folder)) { ret vm.NIL; }
+
+    var sent: Bytes = effect_begin();
+    effect_add_text(?sent, "session", peer.id);
+    effect_add_text(?sent, "folder", peer.folder);
+    if (effect_record(call, "effect.send", ?sent) == 0) { ret vm.NIL; }
+    if (!peer_send(post, ?peer, bytes_str(?data)))      { ret vm.fail(call, "it could not be written"); }
+    ret vm.NIL;
+}
+
+# register the module's functions
+# ---
+# program: the vm
+pub fun peer_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.peer.open", peer_api_open);
+    vm.native(program, "slab.peer.list", peer_api_list);
+    vm.native(program, "slab.peer.send", peer_api_send);
+}

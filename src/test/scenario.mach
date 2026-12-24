@@ -53,6 +53,7 @@ use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_open;
 use slab.project.ext.manage.manage_copy_files;
 use slab.project.store.store_make;
+use slab.util.clock.clock_now;
 use slab.util.json.JsonDoc;
 use slab.util.json.JsonValue;
 use slab.util.json.json_doc_drop;
@@ -68,6 +69,7 @@ use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
 use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
@@ -140,7 +142,7 @@ rec Scenario {
 # ret:      whether it is open
 #[testing]
 fun scenario_open(scenario: *Scenario) bool {
-    if (!memory_test_init()) { ret false; }
+    if (memory_allocator == nil && !memory_test_init()) { ret false; }
     scenario.why = vector_make[u8]();
 
     # a temporary file has a name nobody else uses, so a folder can take it over
@@ -448,6 +450,94 @@ test turn__tells_the_model_what_was_said {
     val last: i64 = journal_last_id(?s.core.journal);
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                  { ret 8; }
     if (!str_contains(journal_get(?s.core.journal, last + 2).data, "go")) { ret 9; }
+}
+
+# wait until an entry of a kind has a text in its payload, which another thread appends
+# ---
+# scenario: the session
+# kind:     the kind
+# part:     the text
+# ret:      whether it came
+#[testing]
+fun scenario_gets_entry(scenario: *Scenario, kind: str, part: str) bool {
+    val until: i64 = clock_now() + 5000;
+    for (clock_now() < until) {
+        if (scenario_has_entry(scenario, kind, part)) { ret true; }
+        os.sleep(10000000);
+    }
+    ret false;
+}
+
+# open a session that shares a folder with another
+# ---
+# scenario: receives the session, released with scenario_close
+# other:    the other one, which has to be closed later, or nil for the first
+# folders:  the sessions extension's setting, as json text, or nil
+# ret:      whether it is open
+#[testing]
+fun scenario_open_shared(scenario: *Scenario, other: *Scenario, folders: str) bool {
+    if (!scenario_open_turns(scenario, "\"allow\"", "[{\"text\":\"heard\"}]")) { ret false; }
+    if (other == nil)                                                          { scenario.core.shared = path_resolve(scenario.root, "shared"); }
+    or                                                                         { scenario.core.shared = text_copy(other.core.shared); }
+    var setting: str = nil;
+    if (folders != nil) { setting = "folders"; }
+    ret scenario_add_builtin(scenario, "sessions", setting, folders) && core_start(?scenario.core);
+}
+
+test sessions__write_to_each_other {
+    var a: Scenario;
+    var b: Scenario;
+    if (!scenario_open_shared(?a, nil, nil)) { ret 2; }
+    if (!scenario_open_shared(?b, ?a, nil))  { ret 3; }
+
+    # a session is known by what it was first asked
+    if (!scenario_call(?b, "loop", "{\"text\":\"watch the oven\"}")) { ret 4; }
+    var tries: usize = 0;
+    for (tries < 100) {
+        if (!scenario_call(?a, "tool.sessions", "{}")) { ret 5; }
+        if (scenario_said(?a, "watch the oven"))       { brk; }
+        os.sleep(20000000);
+        tries = tries + 1;
+    }
+    if (!scenario_said(?a, b.root) || scenario_said(?a, a.root)) { ret 6; }
+
+    if (scenario_call(?a, "tool.message", "{\"session\":\"nobody\",\"text\":\"hi\"}"))                 { ret 7; }
+    if (!scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"is it hot\"}")) { ret 8; }
+    if (!scenario_gets_entry(?b, "say", "is it hot") || !scenario_has_entry(?b, "say", a.root))        { ret 9; }
+
+    # the model is told who wrote it
+    if (!scenario_call(?b, "loop", "{\"text\":\"\"}"))                                          { ret 10; }
+    if (!scenario_call(?b, "context", "{}") || !scenario_said(?b, "The user did not write it")) { ret 11; }
+
+    # one that ended is not there any more
+    scenario_close(?b);
+    if (scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"hi\"}")) { ret 12; }
+    if (!scenario_said(?a, "no other session is open"))                                        { ret 13; }
+    scenario_close(?a);
+}
+
+test sessions__only_reach_the_projects_they_may {
+    var a: Scenario;
+    var b: Scenario;
+
+    # a sees everyone, and b only hears its own project
+    if (!scenario_open_shared(?a, nil, nil)) { ret 2; }
+    if (!scenario_open_shared(?b, ?a, "[]")) { ret 3; }
+    fin {
+        scenario_close(?b);
+        scenario_close(?a);
+    }
+    if (!scenario_call(?b, "loop", "{\"text\":\"alone\"}")) { ret 4; }
+    var is_sent: bool  = false;
+    var tries:   usize = 0;
+    for (!is_sent && tries < 100) {
+        is_sent = scenario_call(?a, "tool.message", "{\"session\":\"alone\",\"text\":\"psst\"}");
+        if (!is_sent) { os.sleep(20000000); }
+        tries = tries + 1;
+    }
+    if (!is_sent)                                                                                { ret 5; }
+    if (!scenario_gets_entry(?b, "refused", "session") || scenario_has_entry(?b, "say", "psst")) { ret 6; }
+    if (!scenario_call(?b, "tool.sessions", "{}") || !scenario_said(?b, "no other"))             { ret 7; }
 }
 
 test turn__cannot_write_outside_its_grants {

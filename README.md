@@ -2,7 +2,7 @@
 
 A small agent harness made of replaceable extensions.
 
-slab carries ten extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
+slab carries eleven extensions: the agent loop, the context builder, a model client, file and shell tools, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
 
 The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
 
@@ -34,6 +34,8 @@ On the terminal, tab opens a panel at the side with every setting and what it is
 The message box shows the session's name at its top right and the model at its bottom right. A click on one changes it, and so do `/rename` and `/model`, with the new name after them if you like. Until a session has a name the start of its first message is there.
 
 To go back further than `/undo` does, press esc twice or write `/rewind`. It lists your messages. Going back to one takes it and all that came after out of the conversation, puts back the files changed since or leaves them, and hands you the message to change. A message sent while a turn runs waits for it to end. Enter once more sends it into the turn, where the model reads it with the next thing it is asked, and enter after that stops the turn to send it right away. Up or a click takes it back. The setting `queue` has every message go into the turn.
+
+Agents in different sessions can write to each other, in any project on this machine. Name the sessions with `/rename` and tell one to ask the other. The message is read at the next step of a turn that runs, and begins one when none does. Sending asks for approval like any tool. After ten turns in a row that other sessions began, what they send waits until you say something. The settings of `sessions` change that number, and which projects can be reached.
 
 Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
 

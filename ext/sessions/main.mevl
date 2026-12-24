@@ -1,0 +1,205 @@
+# messages between the agents of different sessions
+#
+# each session tells the others its name and whether a turn runs in it. what one sends arrives as
+# a mail entry, and is told to the model here as a say entry with the session it is from.
+
+use slab.journal
+use slab.peer
+use slab.role
+use slab.session
+use std.text
+
+# how much of a session's first message stands in for a name
+var START_COLUMNS: int = 60
+
+# the name a person gave this session, and the start of its first message
+var name: str = ""
+var start: str = ""
+
+# whether a turn runs, and whether it is still to be seen who began it
+var is_working: bool = false
+var is_new: bool = false
+
+# how many turns in a row other sessions began, and whether the person was told that it is enough
+var rounds: int = 0
+var is_told: bool = false
+
+# why this session cannot be open to the others, or ""
+var problem: str = ""
+
+# tell the others what this session is about
+fun session_tell() do
+    var shown: str = name
+    if shown == "" do
+        shown = start
+    end
+    var failure: err = try do
+        peer.open({ name: shown, is_working: is_working })
+    end
+    problem = ""
+    if failure != nil do
+        problem = failure.message
+    end
+end
+
+# say where another session is
+# ---
+# one: the session, as peer.list gives it
+# ret: a line with all there is to know of it
+fun peer_describe(one: any) str do
+    var state: str = "idle"
+    if one.about.is_working do
+        state = "working"
+    end
+    ret "{one.id}  {state}  \"{one.about.name}\"  {one.folder}"
+end
+
+# list the other sessions
+# ---
+# ret: a line for each
+fun peer_describe_all() str do
+    if problem != "" do
+        fail "other sessions cannot be reached: {problem}"
+    end
+    var lines: []str = []
+    for one in peer.list() do
+        lines.push(peer_describe(one))
+    end
+    if lines.len == 0 do
+        ret "no other session is open"
+    end
+    ret text.join(lines, "\n")
+end
+
+# find a session
+# ---
+# said: its id, or its name when only one has it
+# ret:  the session. fails when it is not clear which one is meant
+fun peer_find(said: str) any do
+    var named: []any = []
+    for one in peer.list() do
+        if one.id == said do
+            ret one
+        end
+        if one.about.name == said do
+            named.push(one)
+        end
+    end
+    if named.len == 1 do
+        ret named[1]
+    end
+    var why: str = "there is no open session {said}"
+    if named.len > 1 do
+        why = "more than one session is called {said}, so give its id"
+    end
+    fail "{why}. the others are:\n{peer_describe_all()}"
+end
+
+# the message tool
+# ---
+# input: { session, text }
+# ret:   what the model is told
+fun message_send(input: any) any do
+    if text.trim(input.text or "") == "" do
+        fail "there is no text to send"
+    end
+    var to: any = peer_find(input.session or "")
+    peer.send(to.id, { text: input.text })
+    ret "sent. an answer comes later, as a message, so do not wait for it"
+end
+
+# take in what another session sent
+# ---
+# entry: the mail entry
+fun mail_take(entry: any) do
+    # any extension can append one, and only slab knows who sent it
+    if entry.by != "slab" or not (entry.data.data.text is str) do
+        ret
+    end
+    var from: any = entry.data.from
+    var is_quiet: bool = rounds >= session.setting("rounds")
+    journal.append("say", {
+        text: entry.data.data.text,
+        from: { id: from.id, name: from.about.name, folder: from.folder },
+        quiet: is_quiet
+    })
+    if is_quiet and not is_told do
+        is_told = true
+        journal.append("note", { text: "other sessions began {rounds} turns here since you last said something. what they send waits for you now" })
+    end
+end
+
+# note who speaks to the model
+# ---
+# message: the message
+fun message_take(message: any) do
+    if message.role != "user" or message.by != nil do
+        ret
+    end
+    if message.from == nil do
+        rounds = 0
+        is_told = false
+        if start == "" do
+            start = text.split(text.trim(message.text), "\n")[1]
+            if start.len > START_COLUMNS do
+                start = start[..START_COLUMNS] + "…"
+            end
+        end
+    end
+    or is_new do
+        rounds = rounds + 1
+    end
+    is_new = false
+end
+
+# take in a journal entry
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    if entry.kind == "message" do
+        message_take(entry.data)
+    end
+    or entry.kind == "name" do
+        name = entry.data.text
+    end
+    or entry.kind == "turn.start" do
+        is_working = true
+        is_new = true
+    end
+    or entry.kind == "turn.end" do
+        is_working = false
+    end
+end
+
+role.provide("tool.sessions", fun(_: any) any do
+    ret peer_describe_all()
+end, {
+    about: "List the other sessions of this user that are open on this machine, in any project: the id, whether its agent is working, its name and its folder.",
+    input: { type: "object", properties: {} }
+})
+role.provide("tool.message", message_send, {
+    about: "Send a message to the agent of another session. It knows nothing of this conversation, so say who you are, what you need and where to look. An answer arrives later as a message in this conversation.",
+    input: {
+        type: "object",
+        properties: {
+            session: { type: "string", description: "the session's id or name, as the sessions tool gives them" },
+            text: { type: "string", description: "the message" }
+        },
+        required: ["session", "text"]
+    }
+})
+journal.on("mail", mail_take)
+journal.on("", fun(entry: any) do
+    var was: str = "{name}{start}{is_working}"
+    entry_take(entry)
+    if was != "{name}{start}{is_working}" do
+        session_tell()
+    end
+end)
+
+# a session that is continued has a name already. a turn slab died in runs no more
+for entry in journal.read(1) do
+    entry_take(entry)
+end
+is_working = false
+session_tell()

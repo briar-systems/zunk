@@ -183,6 +183,7 @@ pub rec ExtensionKept {
 # count:     how many modules there are
 # screen:    there is a terminal, so an extension that needs one can be loaded
 # started:   roles can be called
+# shared:    the folder every slab of the person shares, or nil
 # store:     keeps changed settings and extensions, its functions nil when nothing does
 # changing:  held while a setting changes or all are read
 # lock:      guards over, again, farewell and kept
@@ -202,6 +203,7 @@ pub rec Core {
     count:     usize;
     screen:    bool;
     started:   bool;
+    shared:    str;
     store:     Store;
     changing:  mutex.Mutex;
     lock:      mutex.Mutex;
@@ -242,6 +244,7 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.count   = count;
     core.screen  = false;
     core.started = false;
+    core.shared  = nil;
 
     core.store    = Store{};
     core.changing = mutex.make();
@@ -310,11 +313,7 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
 
     if (!instance_load(instance, files, core.modules, core.count, core_on_print, why)) {
         # whatever it took before it failed is free again
-        var i: usize = 0;
-        for (i < core.count) {
-            if (core.modules[i].drop != nil) { core.modules[i].drop(instance); }
-            i = i + 1;
-        }
+        core_release_modules(core, instance);
 
         # whatever it got to provide goes to the one below it
         role_table_forget(?core.roles, instance);
@@ -323,6 +322,18 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
     }
     vector_push[*Instance](?core.running, instance);
     ret true;
+}
+
+# have every module give back what an extension took
+# ---
+# core:     the core
+# instance: the extension, whose program does not run
+fun core_release_modules(core: *Core, instance: *Instance) {
+    var i: usize = 0;
+    for (i < core.count) {
+        if (core.modules[i].drop != nil) { core.modules[i].drop(instance); }
+        i = i + 1;
+    }
 }
 
 # release an extension whose thread has ended or was never started
@@ -526,6 +537,13 @@ pub fun core_end(core: *Core) {
         instance_finish(core.running.data[i]);
         i = i + 1;
     }
+
+    # what a module still does for one may use the others
+    i = 0;
+    for (i < core.running.len) {
+        core_release_modules(core, core.running.data[i]);
+        i = i + 1;
+    }
 }
 
 # end every extension and release the core
@@ -553,6 +571,7 @@ pub fun core_close(core: *Core) {
     journal_close(?core.journal);
     text_drop(core.workspace);
     text_drop(core.session);
+    text_drop(core.shared);
     text_drop(core.farewell);
 }
 

@@ -120,6 +120,7 @@ Grants are everything the extension may do outside slab:
 | `terminal` | `the screen` |
 | `setting` | names of extensions whose settings it may see and change, and with them their grants |
 | `extension` | names of extensions it may see, switch, approve and remove, `*` being needed to add one |
+| `session` | folders of projects whose sessions it may see, write to and hear |
 
 `*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
 
@@ -130,6 +131,7 @@ Grants are everything the extension may do outside slab:
 | `slab.role` | providing and calling roles |
 | `slab.journal` | reading, appending and listening to entries |
 | `slab.session` | its own settings, the project folder, sleeping, leaving, and keeping something over a reopen |
+| `slab.peer` | the other sessions that are open on this machine, to list them and send them something |
 | `slab.setting` | the settings of every extension, to show and change |
 | `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled, finding them by name and searching in them |
@@ -174,6 +176,7 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `message` | a message |
 | `say` | `{ text, from, quiet }`: something to tell the model. the loop takes it with the next thing the model is asked, as a message that has the entry's id in `say`. on the terminal a turn begins for it when none runs, unless it is quiet. `from` is the session it is from, when that is another one |
 | `say.back` | `{ say }`: the `say` entry of this id is not to be told after all |
+| `mail` | `{ from, data }`: what another session sent, written by slab. `from` is `{ id, folder, about }` |
 | `message.part` | `{ text }`, told and not stored |
 | `process.part` | `{ text }`, the newest output of a running program, told and not stored |
 | `ask`, `answer` | a question and its answer |
