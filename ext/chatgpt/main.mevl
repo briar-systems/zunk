@@ -13,6 +13,7 @@ use slab.login
 use slab.provider
 use slab.role
 use slab.session
+use std.text
 use wire
 
 # where the models are
@@ -21,10 +22,13 @@ var API: str = "https://api.openai.com/v1"
 # where a person sees how much of their plan was used
 var USAGE: str = "https://chatgpt.com/settings/usage"
 
+# what the limit of the plan is called
+var LIMIT: str = "plan"
+
 # what some errors mean, by their code
 var ERRORS: rec = {
-    subscription_sharing_usage_limit_exceeded: "a usage limit of your ChatGPT plan is reached. see {USAGE}, or ask another model with /model",
-    subscription_sharing_workplace_individual_usage_limit_exceeded: "a usage limit of your ChatGPT plan is reached. see {USAGE}, or ask another model with /model",
+    subscription_sharing_usage_limit_exceeded: "a usage limit of your ChatGPT plan is reached. until when is on {USAGE}. /model asks another model",
+    subscription_sharing_workplace_individual_usage_limit_exceeded: "a usage limit of your ChatGPT plan is reached. until when is on {USAGE}. /model asks another model",
     subscription_sharing_user_not_eligible: "this account cannot use its ChatGPT plan here",
     subscription_sharing_usage_unavailable: "OpenAI cannot tell how much of your plan is left right now. try again later",
     subscription_sharing_user_unavailable: "OpenAI cannot find your account right now. try again later",
@@ -42,6 +46,9 @@ var chatgpt: provider.provider = provider.provider{
     title: "ChatGPT",
     about: "the models of your ChatGPT plan",
     note: "ChatGPT plan",
+    final: ["subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded"],
+    billing: "plan",
+    usage: USAGE,
     ways: [signin.way_make()],
     ended: signin.ENDED,
     welcome: "You're using your ChatGPT plan. /model chooses the model, and /provider has the rest"
@@ -57,12 +64,20 @@ var chatgpt: provider.provider = provider.provider{
 fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
     var headers: rec = {}
     headers["content-type"] = "application/json"
-    ret provider.send(chatgpt, provider.request{
+    var got: any = provider.send(chatgpt, provider.request{
         method: method, url: API + path, headers: headers, body: body,
         quiet: session.setting("quiet"), tries: session.setting("tries") as int
     }, read, fun(failed: any) str do
+        # OpenAI tells nothing of a limit but that it is reached
+        if text.ends(failed.code, "usage_limit_exceeded") do
+            provider.limit_tell(chatgpt, [{ name: LIMIT, used: 1, about: "OpenAI does not tell until when" }])
+        end
         ret ERRORS[failed.code]
     end)
+    if method == "POST" do
+        provider.limit_tell(chatgpt, [{ name: LIMIT }])
+    end
+    ret got
 end
 
 # list how long a model can think
@@ -108,9 +123,6 @@ fun model_ask(asked: any) any do
         end
     end
     var answer: any = request_send("POST", "/responses", wire.request_build(asked, effort, cache), wire.answer_read)
-    if answer.usage != nil do
-        answer.usage.window = model.window
-    end
     answer.model = asked.model
     ret answer
 end

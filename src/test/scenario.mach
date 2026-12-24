@@ -1152,6 +1152,79 @@ test models__asks_the_one_that_was_chosen {
     if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "no provider has a model none")) { ret 11; }
 }
 
+test models__refuses_what_breaks_the_contract {
+    var s: Scenario;
+    if (!scenario_open_providers(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_change_setting(?s.core, "models", "model", "\"one/x\"", ?s.why)) { ret 2; }
+
+    # a count nobody knows is left out, and never written as something else
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":\\\"many\\\"}\"", ?s.why))                 { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_said(?s, "one breaks the contract. input in the usage")) { ret 4; }
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":1,\\\"cached\\\":2}\"", ?s.why))           { ret 5; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_said(?s, "cannot be more"))                              { ret 6; }
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":2}\"", ?s.why))                            { ret 7; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_said(?s, "x got back"))                                  { ret 8; }
+}
+
+test provider__reads_limits_and_works_out_costs {
+    var s: Scenario;
+    if (!scenario_open_providers(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    # of what is told in part or makes no sense, nothing is said
+    if (!scenario_call(?s, "limits", "{\"x-ratelimit-limit-requests\":\"1000\",\"x-ratelimit-remaining-requests\":\"380\",\"x-ratelimit-reset-requests\":\"soon\",\"x-ratelimit-limit-tokens\":\"60\",\"x-ratelimit-limit-other\":\"0\",\"x-ratelimit-remaining-other\":\"0\"}")) { ret 2; }
+    if (!scenario_said(?s, "requests 0.62 nil, 2.20"))                                                                                                                                                                                                                            { ret 3; }
+    if (!scenario_call(?s, "limits", "{\"x-ratelimit-limit-project-tokens\":\"10\",\"x-ratelimit-remaining-project-tokens\":\"0\",\"x-ratelimit-reset-project-tokens\":\"1h0m0s\"}"))                                                                                             { ret 4; }
+    if (!scenario_said(?s, "project tokens 1.00 3600") && !scenario_said(?s, "project tokens 1.00 3599"))                                                                                                                                                                         { ret 5; }
+}
+
+# open a session that counts what the first provider of the tests answers
+# ---
+# scenario: receives the session, released with scenario_close
+# billing:  who pays for it, as json text
+# ret:      whether it runs
+#[testing]
+fun scenario_open_usage(scenario: *Scenario, billing: str) bool {
+    if (!scenario_open(scenario)) { ret false; }
+    scenario.core.shared = path_resolve(scenario.root, "shared");
+    if (!scenario_add_builtin(scenario, "loop", "tries", "0"))                                                                                           { ret false; }
+    if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                                            { ret false; }
+    if (!scenario_add_builtin(scenario, "models", "model", "\"one/x\""))                                                                                 { ret false; }
+    if (!scenario_add_builtin(scenario, "usage", nil, nil))                                                                                              { ret false; }
+    if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), "billing", billing)) { ret false; }
+    if (!scenario_add(scenario, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))               { ret false; }
+    ret core_start(?scenario.core);
+}
+
+test usage__counts_what_is_told_and_guesses_nothing {
+    var s: Scenario;
+    if (!scenario_open_usage(?s, "\"use\"")) { ret 1; }
+    fin { scenario_close(?s); }
+
+    # what nobody knows the price of is said to be unknown
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":3000000,\\\"output\\\":100000,\\\"cached\\\":2000000}\"", ?s.why)) { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}"))                                                                                              { ret 3; }
+    if (!scenario_call(?s, "side.usage", "{}") || !scenario_gets_entry(?s, "seen", "cost unknown"))                                                  { ret 4; }
+
+    # the price a person set counts from then on, and a budget goes by it
+    if (!core_change_setting(?s.core, "usage", "budget", "4", ?s.why))                                                                        { ret 5; }
+    if (!core_change_setting(?s.core, "usage", "prices", "{\"x*\":{\"input\":1,\"output\":10,\"cached\":0.1}}", ?s.why))                      { ret 6; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"b\"}") || !scenario_gets_entry(?s, "seen", "at least $2.20"))                                 { ret 7; }
+    if (!scenario_call(?s, "page.usage", "{}") || !scenario_gets_entry(?s, "seen", "55% used, $1.80 left"))                                   { ret 8; }
+    if (!scenario_gets_entry(?s, "seen", "not counting 1 answer of unknown cost") || !scenario_gets_entry(?s, "seen", "\"label\":\"one/x\"")) { ret 9; }
+}
+
+test usage__of_a_plan_costs_nothing {
+    var s: Scenario;
+    if (!scenario_open_usage(?s, "\"plan\"")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_change_setting(?s.core, "provider-test", "usage", "\"{\\\"input\\\":2000,\\\"output\\\":100}\"", ?s.why)) { ret 2; }
+    if (!core_change_setting(?s.core, "usage", "prices", "{\"*\":{\"input\":1,\"output\":10}}", ?s.why))                { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_call(?s, "page.usage", "{}"))                       { ret 4; }
+    if (!scenario_gets_entry(?s, "seen", "nothing to pay by use"))                                                      { ret 5; }
+}
+
 test models__gives_back_only_what_a_model_kept_itself {
     var s: Scenario;
     if (!scenario_open_providers(?s)) { ret 1; }

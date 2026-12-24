@@ -1,0 +1,126 @@
+# checks a provider, for whoever writes one. it takes the place of the loop, so "slab run check"
+# asks the model that is set and says what it found. it asks twice, so it costs that much
+
+use slab.role
+use std.text
+
+# the tool the model has to call, and what it says
+var TOOL: any = {
+    name: "word_get", about: "get the secret word",
+    input: { type: "object", properties: { place: { type: "string", description: "always \"box\"" } }, required: ["place"] }
+}
+var WORD: str = "marmalade"
+
+# what was found
+var lines: []str = []
+var failures: int = 0
+
+# note what a check found
+# ---
+# is_fine: whether it holds
+# name:    what was checked
+# why:     what is there in its place
+fun result_add(is_fine: bool, name: str, why: str = "") do
+    if is_fine do
+        lines.push("ok      {name}")
+        ret
+    end
+    failures = failures + 1
+    lines.push("wrong   {name}. {why}")
+end
+
+# note something a provider does not have to tell
+# ---
+# value: what it told, or nil
+# name:  what it is
+fun fact_add(value: any, name: str) do
+    if value == nil do
+        lines.push("unknown {name}")
+        ret
+    end
+    lines.push("told    {name}: {value}")
+end
+
+# ask the model. what breaks the contract fails there already
+# ---
+# messages: the messages
+# ret:      the answer
+fun model_ask(messages: []any) any do
+    ret role.call("model", { system: "Do exactly what you are told.", messages: messages, tools: [TOOL] })
+end
+
+# check the models of the provider
+# ---
+# model: the model that is asked, { provider, name }
+fun models_check(model: any) do
+    var found: any = role.call("provider.{model.provider}.models", { fresh: true })
+    var one: any = nil
+    for each in found.models as []any do
+        if each.name == model.name do
+            one = each
+        end
+    end
+    result_add(one != nil, "it lists the model it is asked for", "there is no {model.name} among {(found.models as []any).len}")
+    if one != nil do
+        fact_add(one.window, "how much the model can take")
+        fact_add((one.price or {}).input, "the dollars for a million tokens it is told")
+    end
+end
+
+# check that a tool is called, and that its result is understood
+fun answer_check() do
+    var messages: []any = [{ role: "user", text: "Call word_get with the place \"box\", and then answer with nothing but the word it gives you." }]
+    var first: any = model_ask(messages)
+    var calls: []any = first.calls as []any
+    result_add(calls.len > 0, "it passes on a call of a tool", "the model said: {first.text}")
+    if calls.len > 0 do
+        var input: any = calls[1].input or {}
+        result_add(calls[1].name == TOOL.name, "the call has the name of the tool", "it is {calls[1].name}")
+        result_add(input.place == "box", "the call has its input", "place is {input.place}")
+        messages.push({ role: "assistant", text: first.text, calls: calls, kept: first.kept })
+        for call in calls do
+            messages.push({ role: "tool", call: call.id, name: call.name, text: WORD, ok: true })
+        end
+        var second: any = model_ask(messages)
+        result_add(word_is_in(second.text, WORD), "it gives the model the result of a tool", "the model said: {second.text}")
+        first = second
+    end
+    var usage: any = first.usage or {}
+    for part in ["input", "output", "cached", "thought", "window", "cost"] do
+        fact_add(usage[part], "{part} in the usage")
+    end
+end
+
+# whether a text has another in it, in letters of any size
+# ---
+# said: the text
+# word: the other, in small letters
+# ret:  whether it does
+fun word_is_in(said: str, word: str) bool do
+    ret text.find(text.lower(said), word) > 0
+end
+
+# the loop role
+# ---
+# _:   not used
+# ret: { ended, text, why }
+fun check_run(_: any) any do
+    lines = []
+    failures = 0
+    var failure: err = try do
+        var model: any = role.call("model.about")
+        lines.push("{model.provider}/{model.name}")
+        models_check(model)
+        answer_check()
+    end
+    if failure != nil do
+        result_add(false, "it answers", failure.message)
+    end
+    var said: str = text.join(lines, "\n")
+    if failures > 0 do
+        ret { turn: 0, ended: "failed", text: said, why: said }
+    end
+    ret { turn: 0, ended: "done", text: said }
+end
+
+role.provide("loop", check_run)

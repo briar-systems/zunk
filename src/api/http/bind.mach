@@ -1,6 +1,7 @@
 # native functions of slab.http, which http.mevl documents
 
 use fetch.events;
+use http.core.field;
 use mevl.vm;
 use slab.api.call.call_fail;
 use slab.api.call.call_is_granted;
@@ -33,6 +34,7 @@ use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
@@ -148,10 +150,33 @@ fun http_api_check_grant(call: *vm.Call, request: *HttpRequest) bool {
     ret effect_record(call, "effect.send", ?data) != 0;
 }
 
+# read the headers of an answer
+# ---
+# call: the native call
+# x:    the stream
+# ret:  a record of them by their names in small letters. of two with one name the last one counts
+fun http_api_headers(call: *vm.Call, x: *HttpStream) vm.Value {
+    val gave: vm.Value = vm.record(call.vm);
+    var i:    usize    = 0;
+    for (x.answer != nil && i < x.answer.len) {
+        val one:  *field.Field = ?x.answer.items[i];
+        var name: Bytes        = vector_make[u8]();
+        var k:    usize        = 0;
+        for (k < one.name.len) {
+            bytes_append_byte(?name, field.lower(one.name.data[k]));
+            k = k + 1;
+        }
+        vm.put(call.vm, gave, bytes_str(?name), value_from_text(call.vm, one.value.data, one.value.len));
+        vector_drop[u8](?name);
+        i = i + 1;
+    }
+    ret gave;
+}
+
 # slab.http.send
 # ---
 # call: the native call
-# ret:  { status, body }
+# ret:  { status, headers, body }
 fun http_api_send(call: *vm.Call) vm.Value {
     val x: *HttpStream = http_api_begin(call, true);
     if (x == nil) { ret vm.NIL; }
@@ -179,6 +204,7 @@ fun http_api_send(call: *vm.Call) vm.Value {
 
     val gave: vm.Value = vm.record(call.vm);
     vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
+    vm.put(call.vm, gave, "headers", http_api_headers(call, x));
     vm.put(call.vm, gave, "body", value_from_text(call.vm, out.data, out.len));
     ret gave;
 }
@@ -186,7 +212,7 @@ fun http_api_send(call: *vm.Call) vm.Value {
 # slab.http.open. the stream is a resource of the message being handled
 # ---
 # call: the native call
-# ret:  { id, status }
+# ret:  { id, status, headers }
 fun http_api_open(call: *vm.Call) vm.Value {
     val host: *ExtensionHost = vm.host(call);
     val x:    *HttpStream    = http_api_begin(call, false);
@@ -195,6 +221,7 @@ fun http_api_open(call: *vm.Call) vm.Value {
     val gave: vm.Value = vm.record(call.vm);
     vm.put(call.vm, gave, "id", vm.int(call.vm, resource_hold(host.instance, x, http_api_drop_stream)));
     vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
+    vm.put(call.vm, gave, "headers", http_api_headers(call, x));
     ret gave;
 }
 

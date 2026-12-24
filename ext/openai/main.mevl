@@ -8,7 +8,10 @@ use slab.json
 use slab.login
 use slab.provider
 use slab.session
+use std.math
+use std.parse
 use std.text
+use std.time
 use wire
 
 # list the models of an api
@@ -33,10 +36,87 @@ fun model_list(of: provider.provider, api: any) any do
     end
     var models: []any = []
     for one in (listed.data or []) as []any do
-        models.push({ name: one.id, window: one.context_length or one.context_window or one.max_context_length })
+        models.push({ name: one.id, window: one.context_length or one.context_window or one.max_context_length, price: price_read(one.pricing) })
     end
     ret { models: models, why: "it lists no models" }
 end
+
+# read the price of a model, which few apis tell
+# ---
+# said: { prompt, completion, input_cache_read }, each a text with the dollars for one token, or nil
+# ret:  { input, output, cached } in dollars for a million, or nil when it is not known
+fun price_read(said: any) any do
+    if not (said is rec) do
+        ret nil
+    end
+    var input: num = parse.num("{said.prompt or ""}")
+    var output: num = parse.num("{said.completion or ""}")
+    if input == nil or output == nil or input < 0 or output < 0 do
+        ret nil
+    end
+    var price: any = { input: input * 1000000, output: output * 1000000 }
+    var cached: num = parse.num("{said.input_cache_read or ""}")
+    if cached != nil and cached >= 0 do
+        price.cached = cached * 1000000
+    end
+    ret price
+end
+
+# ask an api for something of the account
+# ---
+# of:  the provider
+# url: where
+# ret: the answer
+fun account_ask(of: provider.provider, url: str) any do
+    ret provider.send(of, provider.request{ url: url, quiet: 20 }, fun(stream: rec) any do
+        ret json.parse(provider.stream_read(stream))
+    end)
+end
+
+# ask OpenRouter what is left of what the key may spend
+# ---
+# of:  the provider
+# api: the api
+# ret: the limits
+fun openrouter_limits(of: provider.provider, api: any) []any do
+    var said: any = account_ask(of, url_find(api) + "/key").data
+    var found: []any = []
+    if said.limit != nil and said.limit > 0 and said.limit_remaining != nil do
+        var one: any = { name: "key", used: math.clamp(1 - said.limit_remaining / said.limit, 0, 1), left: "${said.limit_remaining:.2} left" }
+        var day: num = math.floor(time.now() / 86400)
+        if said.limit_reset == "daily" do
+            one.until = (day + 1) * 86400
+        end
+
+        # its weeks begin on a monday, and the first day of unix time was a thursday
+        if said.limit_reset == "weekly" do
+            one.until = (day + 7 - (day + 3) % 7) * 86400
+        end
+        found.push(one)
+    end
+    var free: any = said.free_model_daily_requests
+    if free != nil and (free.limit or 0) > 0 and (free.used or 0) > 0 do
+        found.push({ name: "free requests", used: math.clamp(free.used / free.limit, 0, 1), left: "{free.remaining} left today" })
+    end
+    ret found
+end
+
+# ask DeepSeek what is left of what was paid
+# ---
+# of:  the provider
+# api: the api
+# ret: the limits
+fun deepseek_limits(of: provider.provider, api: any) []any do
+    var found: []any = []
+    for one in account_ask(of, "https://api.deepseek.com/user/balance").balance_infos as []any do
+        found.push({ name: "balance", left: "{one.total_balance} {one.currency} left" })
+    end
+    ret found
+end
+
+# how the limits of an account are asked for, by the name of the api. all others tell theirs with
+# an answer or not at all
+var LIMITS: rec = { openrouter: openrouter_limits, deepseek: deepseek_limits }
 
 # find where an api is, which can change while slab runs
 # ---
@@ -69,16 +149,6 @@ fun model_ask(of: provider.provider, api: any, asked: any) any do
         quiet: session.setting("quiet"), tries: session.setting("tries") as int
     }, wire.answer_read)
     answer.model = asked.model
-
-    # what it takes is known only when the models were listed, and is not worth a request
-    var last: any = provider.known[of.name]
-    if last != nil and answer.usage != nil do
-        for one in last.models as []any do
-            if one.name == asked.model do
-                answer.usage.window = one.window
-            end
-        end
-    end
     ret answer
 end
 
@@ -95,6 +165,17 @@ fun api_add(api: any) do
             kind: "key", label: "paste a key", about: "slab keeps it in a file only you can read",
             page: api.page or "", variable: api.variable or ""
         })
+    end
+    if api.is_local do
+        of.billing = "free"
+    end
+    or not api.is_own do
+        of.billing = "use"
+    end
+    if LIMITS[api.name] != nil and not api.is_own do
+        of.limits = fun() []any do
+            ret LIMITS[api.name](of, api)
+        end
     end
     of.models = fun() any do
         ret model_list(of, api)

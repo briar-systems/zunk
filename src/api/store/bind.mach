@@ -1,0 +1,100 @@
+# native functions of slab.store, which store.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.keep.keep_hold;
+use slab.api.keep.keep_read;
+use slab.api.keep.keep_release;
+use slab.api.keep.keep_write;
+use slab.core.core.ExtensionHost;
+use slab.core.shared.SHARED_STORES;
+use slab.core.shared.shared_is_name;
+use slab.util.memory.text_drop;
+use slab.util.path.path_resolve;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("store.mevl")]
+pub val STORE_API_DECLARATIONS: [_]u8;
+
+# how long a wait for a value outlasts a stop. slab closing is when an extension writes what it
+# still has to, and it is done well before slab gives up on it
+val STORE_AFTER_MS: i64 = 1000;
+
+# the name of the value a call is about
+# ---
+# call: the native call, whose first argument it is
+# ret:  the name, released with text_drop, or nil when the call failed
+fun store_api_name(call: *vm.Call) str {
+    val host: *ExtensionHost = vm.host(call);
+    val name: str            = call_copy_text(call, 0);
+    if (!call.failed && !shared_is_name(name))   { vm.fail(call, "a name here is of small letters, digits and -"); }
+    or (!call.failed && host.core.shared == nil) { vm.fail(call, "this host has no place to keep anything"); }
+    if (!call.failed)                            { ret name; }
+    text_drop(name);
+    ret nil;
+}
+
+# find the folder of the calling extension, which no other one is led to
+# ---
+# call: the native call
+# ret:  the folder in the shared one, released with text_drop
+fun store_api_folder(call: *vm.Call) str {
+    val host: *ExtensionHost = vm.host(call);
+    ret path_resolve(SHARED_STORES, host.instance.about.name);
+}
+
+# slab.store.read
+# ---
+# call: the native call
+# ret:  the value
+fun store_api_read(call: *vm.Call) vm.Value {
+    val name: str = store_api_name(call);
+    if (name == nil) { ret vm.NIL; }
+    val folder: str = store_api_folder(call);
+    fin {
+        text_drop(name);
+        text_drop(folder);
+    }
+    ret keep_read(call, folder, name);
+}
+
+# slab.store.write
+# ---
+# call: the native call
+# ret:  nil
+fun store_api_write(call: *vm.Call) vm.Value {
+    val name: str = store_api_name(call);
+    if (name == nil) { ret vm.NIL; }
+    val folder: str = store_api_folder(call);
+    fin {
+        text_drop(name);
+        text_drop(folder);
+    }
+    ret keep_write(call, folder, name);
+}
+
+# slab.store.hold
+# ---
+# call: the native call
+# ret:  its number
+fun store_api_hold(call: *vm.Call) vm.Value {
+    val name: str = store_api_name(call);
+    if (name == nil) { ret vm.NIL; }
+    val folder: str = store_api_folder(call);
+    fin {
+        text_drop(name);
+        text_drop(folder);
+    }
+    ret keep_hold(call, folder, name, STORE_AFTER_MS);
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun store_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.store.read", store_api_read);
+    vm.native(program, "slab.store.write", store_api_write);
+    vm.native(program, "slab.store.hold", store_api_hold);
+    vm.native(program, "slab.store.release", keep_release);
+}

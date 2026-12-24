@@ -13,7 +13,11 @@ use slab.json
 use slab.login
 use slab.role
 use slab.session
+use std.list
+use std.math
+use std.parse
 use std.text
+use std.time
 
 # errors that another try does not help against, though the status says it could
 var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, usage_limit_reached: true }
@@ -31,11 +35,19 @@ var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, u
 #           person has to choose first is a part of the way with a key
 # ended:    the codes that say a sign-in is over for good
 # trouble:  says why an account cannot be used though it is signed in, "" when it can be
-# models:   asks for its models, and returns { models, why } as provider.NAME.models does
+# models:   asks for its models, and returns { models, why } as provider.NAME.models does. a model
+#           is { name, window, price }, price having input, output and cached in dollars for a
+#           million tokens. only the name has to be there
 # answer:   asks one, as provider.NAME does
 # items:    more items for its page, given the account that is used
 # act:      called with { id, value } when one of these is chosen, and returns whether the models
 #           may be others now
+# final:    codes of errors that stay however often one tries again, next to the ones most apis have
+# billing:  who pays for an answer: use when it is paid by what is used, plan when it is a part of
+#           what the person has, free, or "" when that is not known
+# limits:   asks for the limits the account is held to, as limit_tell wants them. the ones every
+#           answer has in its headers are read without this
+# usage:    a page where the person sees what they used, or ""
 # more:     the setting a person adds others like it with, as "openai.apis", or ""
 # welcome:  what the person is told once they signed in, or ""
 def provider as {
@@ -53,6 +65,10 @@ def provider as {
     answer:   fun(any) any
     items:    fun(any) []any
     act:      fun(any) bool
+    final:    []str
+    billing:  str
+    limits:   fun() []any
+    usage:    str
     more:     str
     welcome:  str
 }
@@ -84,6 +100,19 @@ var known: rec = {}
 
 # the providers that can be open but let nobody in without a key, by their name
 var closed: rec = {}
+
+# the limits each provider is held to, by their names, and when they were asked for last
+var limits: rec = {}
+var limits_at: rec = {}
+
+# the providers that gave no list of models when an answer wanted to know more of its model
+var unlisted: rec = {}
+
+# how many seconds a person is kept waiting at most because an api asks for it
+var WAIT_SECONDS: num = 60
+
+# limits that are asked for are asked for again after so many seconds, while answers come
+var LIMIT_SECONDS: num = 300
 
 # what a person has to know about the last thing they did, by the provider
 var notices: rec = {}
@@ -233,17 +262,165 @@ end
 
 # whether another try can help
 # ---
+# of:     the provider
 # status: the status of the answer
 # failed: { code, message, passes }, passes telling it for sure when it is there
 # ret:    whether it can
-fun failure_passes(status: int, failed: any) bool do
+fun failure_passes(of: provider, status: int, failed: any) bool do
     if failed.passes != nil do
         ret failed.passes
     end
-    if FINAL[failed.code] do
+    if FINAL[failed.code] or list.find(of.final, failed.code) != 0 do
         ret false
     end
     ret status == 429 or status >= 500 or failed.code == "server_error" or failed.code == "server_is_overloaded" or failed.code == "overloaded_error" or failed.code == "rate_limit_exceeded"
+end
+
+# read how long something takes, as 6m0s, 7.66s, 120ms or a number of seconds
+# ---
+# said: the text
+# ret:  the seconds, or nil when it is something else
+fun duration_read(said: str) num do
+    var whole: num = parse.num(said)
+    if whole != nil do
+        ret whole
+    end
+    var sizes: any = { d: 86400, h: 3600, m: 60, s: 1, ms: 0.001 }
+    var total: num = 0
+    var digits: str = ""
+    var unit: str = ""
+    for i in 1..(said.len + 1) do
+        var letter: str = said[i..i]
+        var is_digit: bool = letter != "" and text.find("0123456789.", letter) != 0
+        if unit != "" and (is_digit or letter == "") do
+            if sizes[unit] == nil or parse.num(digits) == nil do
+                ret nil
+            end
+            total = total + parse.num(digits) * sizes[unit]
+            digits = ""
+            unit = ""
+        end
+        if is_digit do
+            digits = digits + letter
+        end
+        or do
+            unit = unit + letter
+        end
+    end
+    if digits != "" do
+        ret nil
+    end
+    ret total
+end
+
+# read the limits in the headers of an answer, x-ratelimit-limit-NAME, -remaining-NAME and
+# -reset-NAME, as most apis have them
+# ---
+# headers: the headers
+# ret:     the limits
+fun limit_read(headers: rec) []any do
+    var found: []any = []
+    var before: str = "x-ratelimit-limit-"
+    for header, value in headers do
+        if not text.starts(header, before) do
+            cnt
+        end
+        var name: str = header[(before.len + 1)..]
+        var most: num = parse.num(value)
+        var left: num = parse.num(headers["x-ratelimit-remaining-" + name] or "")
+        if most == nil or left == nil or most <= 0 do
+            cnt
+        end
+        var one: any = { name: text.replace(name, "-", " "), used: math.clamp(1 - left / most, 0, 1) }
+        var reset: num = duration_read(headers["x-ratelimit-reset-" + name] or "")
+        if reset != nil and reset < 40000000 do
+            one.until = time.now() + reset
+        end
+        found.push(one)
+    end
+    ret found
+end
+
+# tell the limits an account is held to, next to the ones that are known. each is { name, used,
+# left, until, about }: used from 0 to 1, left what is left in a few words, and until when it
+# begins anew, in unix seconds. leave out what is not known
+# ---
+# of:    the provider
+# found: the limits. one with neither used nor left is over
+fun limit_tell(of: provider, found: []any) do
+    if found.len == 0 do
+        ret
+    end
+    var all: rec = limits[of.name] or {}
+    for one in found do
+        all[one.name] = one
+        if one.used == nil and one.left == nil do
+            all[one.name] = nil
+        end
+    end
+    limits[of.name] = all
+    var told: []any = []
+    for _, one in all do
+        told.push(one)
+    end
+    journal.tell("limits", { provider: of.name, limits: told })
+end
+
+# ask for the limits, when a provider can be asked and it was not done just now
+# ---
+# of:    the provider
+# fresh: ask though it was
+fun limit_ask(of: provider, fresh: bool) do
+    if of.limits == nil or problem(of) != "" or (not fresh and (limits_at[of.name] or 0) > time.now() - LIMIT_SECONDS) do
+        ret
+    end
+    limits_at[of.name] = time.now()
+    try do
+        limit_tell(of, of.limits())
+    end
+end
+
+# add what the list of models says to what an answer took: how much the model can take, and what it
+# cost. neither is there when nobody knows
+# ---
+# of:     the provider
+# name:   the model that was asked, as an answer can name it in another way
+# answer: the answer, whose usage receives it
+fun usage_add(of: provider, name: str, answer: any) do
+    var usage: any = answer.usage
+    if usage == nil or usage.window != nil and usage.cost != nil or unlisted[of.name] do
+        ret
+    end
+    var one: any = nil
+    var failure: err = try do
+        one = model_find(of, name)
+    end
+
+    # the answer is there, so a list that is not has to wait for the next change of the account
+    if failure != nil do
+        if failure.message == "stopped" do
+            fail failure
+        end
+        unlisted[of.name] = true
+        ret
+    end
+    if usage.window == nil do
+        usage.window = one.window
+    end
+    if usage.cost == nil and one.price != nil do
+        usage.cost = cost_find(usage, one.price)
+    end
+end
+
+# work out what tokens cost
+# ---
+# usage: { input, output, cached }
+# price: { input, output, cached } in dollars for a million tokens
+# ret:   the dollars
+fun cost_find(usage: any, price: any) num do
+    var cached: num = usage.cached or 0
+    var fresh: num = (usage.input or 0) - cached
+    ret (fresh * (price.input or 0) + cached * (price.cached or price.input or 0) + (usage.output or 0) * (price.output or 0)) / 1000000
 end
 
 # send a request as the account that is used, again with growing pauses while the provider is
@@ -276,6 +453,7 @@ fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str
 
         var stream: rec = http.open(http.request{ method: asked.method, url: asked.url, headers: headers, body: asked.body, seconds: asked.quiet })
         var status: int = stream.status as int
+        limit_tell(of, limit_read(stream.headers))
         var got: any = {}
         if status >= 200 and status < 300 do
             got = read(stream)
@@ -295,11 +473,14 @@ fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str
             refused = token
             cnt
         end
-        if got.is_told or left == 0 or not failure_passes(status, got.failed) do
+
+        # an api that says when to come back is taken at its word, unless nobody would wait so long
+        var wait: num = duration_read(stream.headers["retry-after"] or "") or 0
+        if got.is_told or left == 0 or wait > WAIT_SECONDS or not failure_passes(of, status, got.failed) do
             fail failure_describe(of, status, got.failed, explain)
         end
         left = left - 1
-        session.sleep(pause)
+        session.sleep(math.max(pause, wait))
         pause = pause * 3
     end
 end
@@ -367,6 +548,10 @@ end
 # of: the provider
 fun change_tell(of: provider) do
     known[of.name] = nil
+    limits[of.name] = nil
+    limits_at[of.name] = nil
+    unlisted[of.name] = nil
+    journal.tell("limits", { provider: of.name, limits: [] })
     journal.tell("provider.change", { name: of.name })
 end
 
@@ -646,8 +831,13 @@ end
 fun add(of: provider) do
     var on: account.store = store_of(of)
     role.provide("provider.{of.name}", fun(asked: any) any do
-        ret of.answer(asked)
-    end, { title: of.title, about: of.about, note: of.note, more: of.more })
+        var answer: any = of.answer(asked)
+        usage_add(of, asked.model, answer)
+        if of.limits != nil do
+            journal.tell("provider.answered", { name: of.name })
+        end
+        ret answer
+    end, { title: of.title, about: of.about, note: of.note, more: of.more, billing: of.billing, usage: of.usage })
     role.provide("provider.{of.name}.models", fun(asked: any) any do
         var got: any = models(of, (asked or {}).fresh == true)
         ret { models: got.models, why: got.why }
@@ -662,7 +852,17 @@ fun add(of: provider) do
             end
         end
         page_tell(of)
+        if sent.id == nil do
+            limit_ask(of, true)
+        end
         ret nil
+    end)
+
+    # nobody waits for the limits, so they are asked for once the answer is on its way
+    journal.on("provider.answered", fun(entry: any) do
+        if entry.data.name == of.name do
+            limit_ask(of, false)
+        end
     end)
     if of.ways.len == 0 do
         ret
