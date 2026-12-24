@@ -57,13 +57,14 @@ Extensions provide roles by name, and other extensions call them.
 | `model.look`, `model.choose` | Reports the models of all providers, and switches models | `models` |
 | `provider.*` | Handles requests for one API | `chatgpt`, and `openai` for several |
 | `usage.look` | Reports usage per provider | `usage` |
-| `tool.*` | A tool available to the model | `files`, `shell`, `jobs`, `agents`, `sessions` |
+| `tool.*` | A tool available to the model | `files`, `shell`, `jobs`, `agents`, `sessions`, `git` |
 | `gate.*` | Can deny a tool call | `approve` |
 | `check.*` | Can prevent a turn from ending | `check` |
 | `ask` | Prompts the user | `terminal` |
 | `command.*` | A command, such as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
-| `page.*` | A full-screen page | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, and two in `terminal` |
-| `side.*` | A sidebar section | `context`, `usage`, `agents`, `jobs`, `check`, `undo` |
+| `page.*` | A full-screen page | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, `git`, `github`, and two in `terminal` |
+| `side.*` | A sidebar section | `context`, `usage`, `agents`, `jobs`, `check`, `undo`, `git` |
+| `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
 | `choice.*` | Possible values of a setting | `models`, `chatgpt`, `context`, `summary`, `approve`, `terminal` |
 
 An installed extension overrides built-in providers of the same role. If two installed extensions provide the same role, `[role]` in slab.toml has to select one. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
@@ -125,6 +126,16 @@ The providers page is a separate extension, because `models` is blocked while a 
 Running slab processes share a folder, `~/.local/state/slab` on Linux. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
 
 A `slab.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
+
+## Git and forges
+
+`git` and `github` are optional built-ins: part of the binary, but disabled until slab.toml or an extension that requires them enables them.
+
+`git` contains everything that is independent of the host: the log, the pages, the tools and watching. It reads the rest through the `forge.*` roles, so supporting another host takes one extension and no change to `git`.
+
+Nothing is polled unless something is watched or shown. A single timer reads every repository in use, more often while CI is running and less often after failures. `github` sends conditional requests, which do not count toward the rate limit if nothing changed, and only loads issues and pull requests again after one of them did.
+
+A watch stores the state it saw last in the journal. After reopening a session, the first check compares with that state, so the model also learns about changes made in the meantime. Updates are sent to the model as `say` entries, like the end of a background job.
 
 ## Subagents
 

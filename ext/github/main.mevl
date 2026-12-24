@@ -1,0 +1,380 @@
+# GitHub as a forge, which git finds by its roles
+#
+# forge.github says whether a repository is there, and the roles below it read what is in one.
+# doc/extensions.md has what each gives. nothing here changes anything on GitHub.
+
+use api
+use moment
+use read
+use slab.journal
+use slab.role
+use slab.service
+use std.list
+use std.text
+
+# what every issue and pull request is read with
+var ITEM: str = "number title url state createdAt updatedAt closedAt author\{login __typename} labels(first:10)\{nodes\{name}} comments\{totalCount}"
+
+# what a pull request has besides
+var PULL: str = "isDraft headRefName headRefOid baseRefName reviewDecision"
+
+# the checks of the newest commit, added up, and one by one
+var ROLLUP: str = "commits(last:1)\{nodes\{commit\{statusCheckRollup\{state}}}}"
+var CHECKS: str = "commits(last:1)\{nodes\{commit\{statusCheckRollup\{state contexts(first:100)\{nodes\{__typename ... on CheckRun\{databaseId name status conclusion detailsUrl checkSuite\{workflowRun\{databaseId workflow\{name}}}} ... on StatusContext\{context state targetUrl}}}}}}}"
+
+# what somebody wrote
+var NOTE: str = "databaseId author\{login __typename} authorAssociation createdAt url body"
+
+# the open issues and pull requests, and those that ended last
+var ITEMS: str = text.join([
+    "query($owner:String!,$name:String!)\{repository(owner:$owner,name:$name)\{url defaultBranchRef\{name} ",
+    "openIssues:issues(states:OPEN,first:100,orderBy:\{field:UPDATED_AT,direction:DESC})\{nodes\{{ITEM}}} ",
+    "endedIssues:issues(states:CLOSED,first:20,orderBy:\{field:UPDATED_AT,direction:DESC})\{nodes\{{ITEM}}} ",
+    "openPulls:pullRequests(states:OPEN,first:50,orderBy:\{field:UPDATED_AT,direction:DESC})\{nodes\{{ITEM} {PULL} {ROLLUP}}} ",
+    "endedPulls:pullRequests(states:[MERGED,CLOSED],first:20,orderBy:\{field:UPDATED_AT,direction:DESC})\{nodes\{{ITEM} {PULL}}}}}"
+])
+
+# all there is to one of them. a number is one or the other, and the other one is null
+var ONE: str = text.join([
+    "query($owner:String!,$name:String!,$number:Int!)\{repository(owner:$owner,name:$name)\{",
+    "issue(number:$number)\{{ITEM} authorAssociation body notes:comments(last:50)\{nodes\{{NOTE}}}} ",
+    "pullRequest(number:$number)\{{ITEM} {PULL} {CHECKS} authorAssociation body mergeable additions deletions changedFiles notes:comments(last:50)\{nodes\{{NOTE}}} ",
+    "reviews(last:30)\{nodes\{{NOTE} state}} threads:reviewThreads(last:30)\{nodes\{path line isResolved notes:comments(last:10)\{nodes\{{NOTE}}}}}}}}"
+])
+
+# what is known of each repository, by its id, as look gives it
+var known: rec = {}
+
+# whether somebody can write to a repository, by its id and their name
+var writers: rec = {}
+
+# read the repository out of a remote's address
+# ---
+# asked: { remote }, as git@github.com:owner/name.git or https://github.com/owner/name
+# ret:   its id, owner/name, or nil when it is not here
+fun remote_read(asked: any) any do
+    var said: str = text.trim(asked.remote)
+    for start in ["ssh://", "https://", "http://", "git://"] do
+        if text.starts(said, start) do
+            said = said[(start.len + 1)..]
+        end
+    end
+    var at: int = text.find(said, "@")
+    said = said[(at + 1)..]
+    var place: str = ""
+    for host in ["github.com:", "github.com/", "www.github.com/", "ssh.github.com:443/"] do
+        if text.starts(text.lower(said), host) do
+            place = said[(host.len + 1)..]
+        end
+    end
+    var parts: []str = text.split(place, "/")
+    if parts.len < 2 or parts[1] == "" or parts[2] == "" do
+        ret nil
+    end
+    var name: str = parts[2]
+    if text.ends(name, ".git") do
+        name = name[..(name.len - 4)]
+    end
+    ret "{parts[1]}/{name}"
+end
+
+# split the id of a repository
+# ---
+# repo: owner/name
+# ret:  { owner, name }. fails when it is something else
+fun repo_split(repo: any) rec do
+    var parts: []str = text.split(repo or "", "/")
+    if parts.len != 2 or parts[1] == "" or parts[2] == "" do
+        fail "a GitHub repository is written as owner/name"
+    end
+    ret { owner: parts[1], name: parts[2] }
+end
+
+# read the issues and pull requests of a repository
+# ---
+# repo: its id
+# one:  what is known of it, which receives them
+fun items_read(repo: str, one: any) do
+    var got: any = api.query(ITEMS, repo_split(repo)).repository
+    one.url = got.url
+    one.branch = (got.defaultBranchRef or {}).name or ""
+    one.issues = []
+    one.pulls = []
+    for said in got.openIssues.nodes do
+        one.issues.push(read.item(said, "issue"))
+    end
+    for said in got.endedIssues.nodes do
+        one.issues.push(read.item(said, "issue"))
+    end
+    for said in got.openPulls.nodes do
+        one.pulls.push(read.item(said, "pull"))
+    end
+    for said in got.endedPulls.nodes do
+        one.pulls.push(read.item(said, "pull"))
+    end
+end
+
+# whether the checks of an open pull request still run, which GitHub only tells whoever asks
+# ---
+# one: what is known of the repository
+# ret: whether any do
+fun ci_is_pending(one: any) bool do
+    for pull in one.pulls or [] do
+        if pull.state == "open" and pull.ci == "pending" do
+            ret true
+        end
+    end
+    ret false
+end
+
+# read a list of a repository when it changed
+# ---
+# one:  what is known of the repository, which receives it
+# name: what it is kept as
+# path: where it is
+# find: finds the list in the answer
+# item: reads one of them
+# ret:  whether it changed
+fun list_read(one: any, name: str, path: str, find: fun(any) any, item: fun(any) any) bool do
+    var got: any = api.get(path)
+    if got.is_same and one[name] != nil do
+        ret false
+    end
+    var items: []any = []
+    for said in find(got.value) do
+        items.push(item(said))
+    end
+    one[name] = items
+    ret true
+end
+
+# forge.github.look
+# ---
+# asked: { repo, wants, fresh }
+# ret:   the repository, or { is_same } when nothing changed since the last time
+fun repo_look(asked: any) any do
+    var repo: str = asked.repo
+    var one: any = known[repo] or {}
+    var wants: []any = asked.wants or ["items", "runs"]
+    var has_changed: bool = asked.fresh == true
+    var base: str = "/repos/" + repo
+    repo_split(repo)
+
+    # runs come first, since the checks of a pull request change with them
+    if list.find(wants, "runs") != 0 do
+        has_changed = list_read(one, "runs", base + "/actions/runs?per_page=50", fun(said: any) any do
+            ret said.workflow_runs
+        end, read.workflow_run) or has_changed
+    end
+    for want in ["releases", "tags"] do
+        if list.find(wants, want) != 0 do
+            var item: fun(any) any = read.release
+            if want == "tags" do
+                item = fun(said: any) any do
+                    ret { tag: said.name, head: said.commit.sha }
+                end
+            end
+            has_changed = list_read(one, want, "{base}/{want}?per_page=30", fun(said: any) any do
+                ret said
+            end, item) or has_changed
+        end
+    end
+
+    # the newest change to any of them says whether it is worth to read them all
+    if list.find(wants, "items") != 0 do
+        var newest: any = api.get(base + "/issues?state=all&sort=updated&direction=desc&per_page=1")
+        if not newest.is_same or has_changed or one.issues == nil or ci_is_pending(one) do
+            items_read(repo, one)
+            has_changed = true
+        end
+    end
+    var is_new: bool = known[repo] == nil
+    known[repo] = one
+    if not has_changed and not is_new do
+        ret { is_same: true }
+    end
+    ret one
+end
+
+# whether somebody can write to a repository
+# ---
+# repo:   its id
+# name:   who
+# member: what GitHub says they are to it, for when it does not tell more
+# ret:    whether they can
+fun author_is_writer(repo: str, name: str, member: any) bool do
+    var key: str = "{repo} {name}"
+    if writers[key] == nil do
+        writers[key] = member == "OWNER" or member == "MEMBER" or member == "COLLABORATOR"
+        try do
+            var may: str = api.get("/repos/{repo}/collaborators/{name}/permission").value.permission
+            writers[key] = may == "admin" or may == "write"
+        end
+    end
+    ret writers[key]
+end
+
+# read what somebody wrote
+# ---
+# repo: the repository
+# said: what GitHub has
+# kind: comment, review or thread
+# ret:  the comment
+fun note_read(repo: str, said: any, kind: str) any do
+    var who: any = read.author(said.author)
+    ret {
+        id: "{kind}-{said.databaseId}", kind: kind, author: who, text: said.body, at: moment.read(said.createdAt), url: said.url,
+        is_writer: not who.is_bot and author_is_writer(repo, who.name, said.authorAssociation), state: text.lower(said.state or "")
+    }
+end
+
+# forge.github.item
+# ---
+# asked: { repo, number }
+# ret:   the issue or pull request with { text, is_writer, notes }, and checks for a pull request
+fun item_look(asked: any) any do
+    var values: rec = repo_split(asked.repo)
+    values.number = asked.number
+    var got: any = api.query(ONE, values).repository
+    var said: any = got.issue or got.pullRequest
+    if said == nil do
+        fail "there is no issue or pull request {asked.number} in {asked.repo}"
+    end
+    var kind: str = "issue"
+    if got.issue == nil do
+        kind = "pull"
+    end
+    var one: any = read.item(said, kind)
+    one.text = said.body
+    one.is_writer = not one.author.is_bot and author_is_writer(asked.repo, one.author.name, said.authorAssociation)
+    one.notes = []
+    for note in said.notes.nodes do
+        one.notes.push(note_read(asked.repo, note, "comment"))
+    end
+    if kind == "issue" do
+        ret one
+    end
+
+    one.is_mergeable = said.mergeable == "MERGEABLE"
+    one.has_conflicts = said.mergeable == "CONFLICTING"
+    one.added = said.additions
+    one.removed = said.deletions
+    one.files = said.changedFiles
+    for review in said.reviews.nodes do
+        # one that only holds comments on lines comes with these
+        if review.body != "" or review.state != "COMMENTED" do
+            one.notes.push(note_read(asked.repo, review, "review"))
+        end
+    end
+    for thread in said.threads.nodes do
+        for note in thread.notes.nodes do
+            var made: any = note_read(asked.repo, note, "thread")
+            made.place = "{thread.path}:{thread.line or 0}"
+            made.is_resolved = thread.isResolved
+            one.notes.push(made)
+        end
+    end
+    list.sort(one.notes, fun(a: any, b: any) bool do
+        ret a.at < b.at
+    end)
+
+    var checks: []any = []
+    for commit in said.commits.nodes do
+        for check in ((commit.commit.statusCheckRollup or {}).contexts or {}).nodes or [] do
+            checks.push(read.check(check))
+        end
+    end
+    one.checks = read.check_filter(checks)
+    ret one
+end
+
+# forge.github.run
+# ---
+# asked: { repo, run }
+# ret:   the run with its jobs
+fun run_look(asked: any) any do
+    repo_split(asked.repo)
+    var path: str = "/repos/{asked.repo}/actions/runs/{asked.run}"
+    var one: any = read.workflow_run(api.get(path).value)
+    one.jobs = []
+    for said in api.get(path + "/jobs?per_page=100").value.jobs do
+        one.jobs.push(read.job(said))
+    end
+    ret one
+end
+
+# forge.github.log
+# ---
+# asked: { repo, job }
+# ret:   the log up to the last error in it
+fun log_look(asked: any) any do
+    repo_split(asked.repo)
+    ret read.log(api.text_get("/repos/{asked.repo}/actions/jobs/{asked.job}/logs"))
+end
+
+# find out whose token is used
+# ---
+# ret: their name, or "unknown" when GitHub does not say
+fun user_find() str do
+    var name: str = "unknown"
+    try do
+        name = api.get("/user").value.login
+    end
+    ret name
+end
+
+# tell what is on the page
+fun page_tell() do
+    var by_gh: bool = false
+    try do
+        by_gh = api.gh_ask() != ""
+    end
+    api.hub.is_open = by_gh
+    var shown: any = service.page_items(api.hub, fun(one: any) []any do
+        if one == nil and by_gh do
+            ret [{ kind: "fact", id: "gh", label: "Account", value: "{user_find()}, from the GitHub CLI", fg: "text" }, { kind: "setting", setting: "github.use_github_cli" }]
+        end
+        ret [{ kind: "setting", setting: "github.use_github_cli" }]
+    end)
+    var items: []any = [{ kind: "title", label: "GitHub", about: "Read-only access to issues, pull requests and CI" }]
+    for item in shown.items do
+        items.push(item)
+    end
+    journal.tell("page", { name: "github", items: items })
+end
+
+# page.github
+# ---
+# sent: {} when the page opens, or { id, value } for what a person did
+# ret:  nil
+fun page_take(sent: any) any do
+    if sent.id != nil and sent.open == nil do
+        service.notices[api.hub.name] = ""
+        service.page_act(api.hub, sent.id, sent.value)
+    end
+    page_tell()
+    ret nil
+end
+
+api.hub.tell = page_tell
+api.hub.changed = fun(_: bool) do
+    api.token_forget()
+    known = {}
+    writers = {}
+    journal.tell("forge.change", { forge: "github" })
+end
+service.listen(api.hub)
+
+journal.on("setting", fun(entry: any) do
+    if entry.data.extension == "github" do
+        api.hub.changed(false)
+        page_tell()
+    end
+end)
+
+role.provide("forge.github", remote_read, { title: "GitHub", page: "github", pull: "pull request" })
+role.provide("forge.github.look", repo_look)
+role.provide("forge.github.item", item_look)
+role.provide("forge.github.run", run_look)
+role.provide("forge.github.log", log_look)
+role.provide("page.github", page_take, { title: "GitHub", about: "Manage your GitHub account" })

@@ -1,0 +1,194 @@
+# the lanes of a commit graph: where each commit stands, and the lines between them
+#
+# commits come children first, as git log --topo-order gives them. a lane holds the commit it waits
+# for, and a commit takes the leftmost lane that waits for it, or the first free one. the other lanes
+# waiting for it end in it. its first parent goes on down its lane, even when another lane waits for
+# that parent too, so the two meet at the parent. each further parent joins the lane that waits for
+# it, or opens the first free one. lanes never move sideways, so a line keeps its lane and its color
+# from top to bottom.
+#
+# a row is drawn two columns a lane: the lane's own, then a gap that a line may cross.
+
+# a character of a row
+# ---
+# glyph: the character
+# lane:  the lane it is colored as, 0 for none
+def cell as {
+    glyph: str
+    lane:  int
+}
+
+# a commit
+var NODE: str = "●"
+
+# draw where lines meet
+# ---
+# up:    one goes up
+# down:  one goes down
+# left:  one goes left
+# right: one goes right
+# ret:   the character
+fun glyph_find(up: bool, down: bool, left: bool, right: bool) str do
+    var at: int = 1
+    var size: int = 1
+    for is_there in [up, down, left, right] do
+        if is_there do
+            at = at + size
+        end
+        size = size * 2
+    end
+    ret [" ", "╵", "╷", "│", "─", "╯", "╮", "┤", "─", "╰", "╭", "├", "─", "┴", "┬", "┼"][at]
+end
+
+# find the first lane that waits for a commit
+# ---
+# lanes: what each lane waits for, "" for a free one
+# oid:   the commit
+# ret:   the lane, or 0
+fun lane_find(lanes: []str, oid: str) int do
+    for i, one in lanes do
+        if one == oid do
+            ret i
+        end
+    end
+    ret 0
+end
+
+# find the first free lane, or add one
+# ---
+# lanes: the lanes
+# ret:   the lane
+fun lane_take(lanes: []str) int do
+    if lane_find(lanes, "") != 0 do
+        ret lane_find(lanes, "")
+    end
+    lanes.push("")
+    ret lanes.len
+end
+
+# whether a lane waits for something
+# ---
+# lanes: the lanes
+# at:    the lane, which can be past their end
+# ret:   whether it does
+fun lane_is_used(lanes: []str, at: int) bool do
+    ret at <= lanes.len and lanes[at] != ""
+end
+
+# find the lane a crossing is colored as: the nearest one past it, away from the commit, that a line
+# from the commit ends at
+# ---
+# at:    the lane left of the crossing
+# from:  the lane of the commit
+# ends:  whether a line from the commit ends at a lane, by the lane
+# wide:  how many lanes there are
+# ret:   the lane
+fun crossing_find(at: int, from: int, ends: rec, wide: int) int do
+    if at >= from do
+        for i in (at + 1)..wide do
+            if ends[i] do
+                ret i
+            end
+        end
+        ret from
+    end
+    for i in 1..at do
+        if ends[at + 1 - i] do
+            ret at + 1 - i
+        end
+    end
+    ret from
+end
+
+# draw a row
+# ---
+# from:   the lane of the commit
+# before: the lanes above it
+# after:  the lanes below it
+# ends:   whether a line from the commit ends at a lane, by the lane
+# ret:    its characters
+fun row_draw(from: int, before: []str, after: []str, ends: rec) []cell do
+    var low: int = from
+    var high: int = from
+    for at, _ in ends do
+        if at < low do
+            low = at as int
+        end
+        if at > high do
+            high = at as int
+        end
+    end
+    var wide: int = high
+    for lanes in [before, after] do
+        for i, one in lanes as []str do
+            if one != "" and i > wide do
+                wide = i
+            end
+        end
+    end
+
+    var cells: []cell = []
+    for i in 1..wide do
+        if i == from do
+            cells.push(cell{ glyph: NODE, lane: i })
+        end
+        or do
+            var left: bool = (i > from and i <= high) or (i < from and i > low)
+            var right: bool = (i > from and i < high) or (i < from and i >= low)
+            var glyph: str = glyph_find(lane_is_used(before, i), lane_is_used(after, i), left, right)
+            var lane: int = i
+            if glyph == "─" do
+                lane = crossing_find(i, from, ends, wide)
+            end
+            cells.push(cell{ glyph: glyph, lane: lane })
+        end
+        if i < wide and ((i >= from and i < high) or (i < from and i >= low)) do
+            cells.push(cell{ glyph: "─", lane: crossing_find(i, from, ends, wide) })
+        end
+        or do
+            cells.push(cell{ glyph: " ", lane: 0 })
+        end
+    end
+    ret cells
+end
+
+# lay out commits
+# ---
+# commits: the commits, each { oid, parents }, children first
+# ret:     the characters of a row for each
+fun layout(commits: []any) []any do
+    var rows: []any = []
+    var lanes: []str = []
+    for one in commits do
+        var before: []str = lanes[..]
+        var from: int = lane_find(lanes, one.oid)
+        if from == 0 do
+            from = lane_take(lanes)
+        end
+        var ends: rec = {}
+        for i, waits in lanes do
+            if waits == one.oid and i != from do
+                ends[i] = true
+                lanes[i] = ""
+            end
+        end
+        lanes[from] = ""
+
+        for i, parent in one.parents as []any do
+            var at: int = lane_find(lanes, parent)
+            if i == 1 do
+                lanes[from] = parent
+                cnt
+            end
+            if at == 0 do
+                at = lane_take(lanes)
+                lanes[at] = parent
+            end
+            if at != from do
+                ends[at] = true
+            end
+        end
+        rows.push(row_draw(from, before, lanes, ends))
+    end
+    ret rows
+end

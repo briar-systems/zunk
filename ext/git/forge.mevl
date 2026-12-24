@@ -1,0 +1,230 @@
+# where repositories are, besides on this computer: GitHub, or whatever has the roles of a forge
+#
+# a place is one repository on one forge. it is asked now and then for what is in it, and says
+# when nothing changed.
+
+use repo
+use slab.role
+use slab.session
+use std.text
+use std.time
+
+# a repository on a forge
+# ---
+# forge: the forge, as in forge.NAME
+# title: what a person calls it
+# page:  the page to sign in on
+# repo:  what the forge calls it
+# known: what is in it, as forge.NAME.look gave it last, or nil
+# at:    when it was asked last, in unix seconds
+# why:   why that failed, or ""
+def place as {
+    forge: str
+    title: str
+    page:  str
+    repo:  str
+    known: any
+    at:    num
+    why:   str
+}
+
+# every place that was asked for, by its forge and its repository
+var places: rec = {}
+
+# the one the project is in, or nil
+var home: place = nil
+
+# the commit that is checked out, whose push is no news
+var local_head: str = ""
+
+# list the forges there are
+# ---
+# ret: their roles, forge.NAME without those below them
+fun forge_list() []any do
+    var found: []any = []
+    for one in role.list("forge.") do
+        if text.split(one.name, ".").len == 2 do
+            found.push(one)
+        end
+    end
+    ret found
+end
+
+# get a place, the same one each time
+# ---
+# provided: the role of its forge
+# name:     what the forge calls the repository
+# ret:      the place
+fun place_get(provided: any, name: str) place do
+    var forge: str = (provided.name as str)[7..]
+    var key: str = "{forge} {text.lower(name)}"
+    if places[key] == nil do
+        var about: any = provided.about or {}
+        places[key] = place{ forge: forge, title: about.title or forge, page: about.page or "", repo: name }
+    end
+    ret places[key]
+end
+
+# find out where the project is
+# ---
+# now: the state of the repository on this computer
+fun home_find(now: repo.state) do
+    home = nil
+    var names: []str = [session.setting("remote"), "upstream", "origin", text.split(now.upstream, "/")[1]]
+    for name, _ in now.remotes do
+        names.push(name)
+    end
+    for name in names do
+        if now.remotes[name] == nil do
+            cnt
+        end
+        for provided in forge_list() do
+            var found: any = nil
+            try do
+                found = role.call(provided.name, { remote: now.remotes[name] })
+            end
+            if found != nil do
+                home = place_get(provided, found)
+                ret
+            end
+        end
+    end
+end
+
+# find the place somebody means
+# ---
+# said: owner/name, or nil for the project's own
+# ret:  the place. fails when there is none
+fun place_find(said: any) place do
+    # small models fill in the folder of the project, which means the same as nothing
+    var named: str = text.trim(said or "")
+    if text.starts(named, "/") or text.starts(named, ".") do
+        named = ""
+    end
+    if named == "" or home != nil and text.lower(named) == text.lower(home.repo) do
+        if home != nil do
+            ret home
+        end
+        if forge_list().len == 0 do
+            fail "no extension for a forge is enabled, such as github"
+        end
+        fail "the project has no remote on a supported forge"
+    end
+    if home != nil and text.split(named, "/").len != 2 do
+        fail "unknown repository \"{named}\". omit repo to use this project's, {home.repo}"
+    end
+    for provided in forge_list() do
+        if home == nil or provided.name == "forge." + home.forge do
+            ret place_get(provided, named)
+        end
+    end
+    fail "no extension for a forge is enabled, such as github"
+end
+
+# ask a forge for something
+# ---
+# on:    the place
+# what:  item, run or log
+# asked: what else to say
+# ret:   what it gave
+fun ask(on: place, what: str, asked: rec) any do
+    asked.repo = on.repo
+    ret role.call("forge.{on.forge}.{what}", asked)
+end
+
+# bring what is known of a place up to date
+# ---
+# on:    the place
+# wants: what is needed, of items, runs, releases and tags
+# fresh: read it all again
+# ret:   whether something changed. fails when the forge does
+fun place_look(on: place, wants: []str, fresh: bool = false) bool do
+    on.at = time.now()
+    var got: any = nil
+    var failure: err = try do
+        got = ask(on, "look", { wants: wants, fresh: fresh or on.known == nil })
+    end
+    if failure != nil do
+        on.why = failure.message
+        fail failure
+    end
+    on.why = ""
+    if got.is_same do
+        ret false
+    end
+    on.known = got
+    ret true
+end
+
+# find an issue or a pull request among those that are known
+# ---
+# on:     the place
+# number: its number
+# ret:    the item, or nil
+fun item_find(on: place, number: num) any do
+    for items in [on.known.issues or [], on.known.pulls or []] do
+        for one in items do
+            if one.number == number do
+                ret one
+            end
+        end
+    end
+    ret nil
+end
+
+# find the open pull request of a branch
+# ---
+# on:     the place
+# branch: the branch
+# ret:    the pull request, or nil
+fun pull_find(on: place, branch: str) any do
+    for one in on.known.pulls or [] do
+        if one.branch == branch and one.state == "open" and branch != "" do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# whether something still runs for a commit
+# ---
+# on:   the place
+# head: the commit
+# ret:  whether it does
+fun head_is_running(on: place, head: str) bool do
+    for one in on.known.runs or [] do
+        if one.head == head and (one.state == "queued" or one.state == "running") do
+            ret true
+        end
+    end
+    ret false
+end
+
+# add up the newest runs of a branch
+# ---
+# on:     the place
+# branch: the branch
+# ret:    { head, state, runs }: the commit they are for, pending, passed or failed, and the runs. nil
+#         when there are none
+fun branch_look(on: place, branch: str) any do
+    var sum: any = nil
+    var seen: rec = {}
+    for one in on.known.runs or [] do
+        # a pull request of somebody else can have a branch of the same name
+        if one.branch != branch or sum != nil and one.head != sum.head or seen[one.name] != nil do
+            cnt
+        end
+        if sum == nil do
+            sum = { head: one.head, state: "passed", runs: [] }
+        end
+        seen[one.name] = true
+        sum.runs.push(one)
+        if one.state == "queued" or one.state == "running" do
+            sum.state = "pending"
+        end
+        or (one.state == "failed" or one.state == "cancelled") and sum.state != "pending" do
+            sum.state = "failed"
+        end
+    end
+    ret sum
+end

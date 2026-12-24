@@ -26,6 +26,7 @@ use slab.project.config.config.config_read_sources;
 use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.builtin.builtin_is_optional;
 use slab.project.ext.builtin.builtin_open;
 use slab.util.json.json_write_bool;
 use slab.util.json.json_write_close;
@@ -38,6 +39,7 @@ use slab.util.json.json_write_string_n;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use std.types.bool.bool;
@@ -47,7 +49,7 @@ use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
 
-# read the config with an entry for every extension there is, the built-in ones first
+# read the config with an entry for every extension there is, and settle which of them run
 # ---
 # sources: where the config is from
 # held:    the project's file has to be approved
@@ -58,10 +60,63 @@ pub fun extension_read_config(sources: *ConfigSources, held: bool, out: *Config,
     if (!config_read_sources(out, sources, held, why)) { ret false; }
     var i: usize = 0;
     for (i < BUILTIN_COUNT) {
-        config_find_extension(out, BUILTIN_NAMES[i]);
+        val extension: *ExtensionConfig = config_find_extension(out, BUILTIN_NAMES[i]);
+        if (!extension.is_said && builtin_is_optional(extension.name)) { extension.off = true; }
         i = i + 1;
     }
+
+    # one that is switched on by another can require more
+    var changed: bool = true;
+    for (changed) {
+        changed = false;
+        i       = 0;
+        for (i < out.all.len) {
+            if (extension_settle(out, i)) { changed = true; }
+            i = i + 1;
+        }
+    }
     ret true;
+}
+
+# switch on what an extension requires, unless a slab.toml says not to. what it lacks then is noted
+# ---
+# config: the config, with every extension there is
+# at:     the extension's place in it
+# ret:    whether another extension was switched on
+fun extension_settle(config: *Config, at: usize) bool {
+    val extension: *ExtensionConfig = ?config.all.data[at];
+    var why:       Bytes            = vector_make[u8]();
+    var files:     Bundle;
+    fin { vector_drop[u8](?why); }
+    if (extension.off || !extension_open_files(extension, ?files, ?why)) { ret false; }
+
+    var manifest: Manifest;
+    fin {
+        manifest_drop(?manifest);
+        bundle_drop(?files);
+    }
+    val file: *BundleFile = bundle_find(?files, BUNDLE_MANIFEST);
+    if (!manifest_read(file.text, file.len, ?manifest, ?why)) { ret false; }
+
+    var changed: bool  = false;
+    var i:       usize = 0;
+    for (i < manifest.requires.len) {
+        val name: str              = manifest.requires.data[i];
+        var need: *ExtensionConfig = nil;
+        var k:    usize            = 0;
+        for (k < config.all.len) {
+            if (str_equals(config.all.data[k].name, name)) { need = ?config.all.data[k]; }
+            k = k + 1;
+        }
+        i = i + 1;
+
+        if (need != nil && need.off && !need.is_said) {
+            need.off = false;
+            changed  = true;
+        }
+        or (extension.lacks == nil && (need == nil || need.off)) { extension.lacks = text_copy(name); }
+    }
+    ret changed;
 }
 
 # read an extension's files, carried or from its folder
@@ -119,7 +174,7 @@ pub fun extension_read_manifest(files: *Bundle, extension: *ExtensionConfig, roo
 # files:     the files
 # extension: what the config says about the extension, or nil
 # root:      the workspace's folder
-# out:       receives version, about, hash, grants, settings and files as members of an open json object. name
+# out:       receives version, about, hash, requires, grants, settings and files as members of an open json object. name
 #            is one too when the config does not know the extension
 # why:       receives what is wrong with its manifest
 # ret:       whether the manifest is valid
@@ -143,9 +198,18 @@ pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root:
     json_write_key(out, "hash");
     json_write_string(out, bytes_str(?hash));
 
-    json_write_key(out, "grants");
+    json_write_key(out, "requires");
     json_write_open(out, '[');
     var i: usize = 0;
+    for (i < manifest.requires.len) {
+        json_write_string(out, manifest.requires.data[i]);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+
+    json_write_key(out, "grants");
+    json_write_open(out, '[');
+    i = 0;
     for (i < manifest.grants.len) {
         val grant: *Grant = ?manifest.grants.data[i];
         i = i + 1;
@@ -273,6 +337,8 @@ fun extension_write(core: *Core, extension: *ExtensionConfig, out: *Bytes) {
     json_write_bool(out, extension.dir != nil && extension.origin == SETTING_FROM_PROJECT);
     json_write_key(out, "carried");
     json_write_bool(out, builtin_exists(extension.name));
+    json_write_key(out, "optional");
+    json_write_bool(out, builtin_is_optional(extension.name));
     json_write_key(out, "running");
     json_write_bool(out, is_running);
 
@@ -287,6 +353,12 @@ fun extension_write(core: *Core, extension: *ExtensionConfig, out: *Bytes) {
         bundle_drop(?files);
     }
 
+    if (why.len == 0 && !extension.off && extension.lacks != nil) {
+        bytes_append_str(?why, "requires ");
+        bytes_append_str(?why, extension.lacks);
+        bytes_append_str(?why, ", which is not enabled");
+    }
+
     # the reason it did not start, unless what is wrong now says it already
     if (why.len == 0 && !is_running) {
         var i: usize = 0;
@@ -297,12 +369,12 @@ fun extension_write(core: *Core, extension: *ExtensionConfig, out: *Bytes) {
     }
 
     var state: str = "running";
-    if (extension.off) { state = "off"; }
-    or (!is_there)     { state = "broken"; }
-    or (!is_approved)  { state = "new"; }
-    or (is_running)    { state = "running"; }
-    or (why.len > 0)   { state = "broken"; }
-    or                 { state = "later"; }
+    if (extension.off)                        { state = "off"; }
+    or (!is_there)                            { state = "broken"; }
+    or (!is_approved)                         { state = "new"; }
+    or (is_running && extension.lacks == nil) { state = "running"; }
+    or (why.len > 0)                          { state = "broken"; }
+    or                                        { state = "later"; }
     json_write_key(out, "state");
     json_write_string(out, state);
     json_write_key(out, "why");

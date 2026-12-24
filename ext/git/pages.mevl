@@ -1,0 +1,427 @@
+# what the person sees: the part of the sidebar, and the pages with issues, pull requests and the
+# log. all of them only show something
+
+use forge
+use lanes
+use repo
+use slab.journal
+use slab.session
+use std.parse
+use std.text
+use view
+use watch
+use words
+
+# the pages that were opened, by their names
+var opened: rec = {}
+
+# whether the sidebar wants to know
+var is_beside: bool = false
+
+# what was read of single issues and pull requests, by their numbers, each { updated, item, why }
+var wholes: rec = {}
+
+# what was read of commits and of the logs of jobs, by their ids
+var texts: rec = {}
+
+# the commits of the log and their lanes, or nil while nobody asked
+var commits: []any = nil
+var graph: []any = nil
+
+# the colors of the lanes, one after the other
+var LANES: []str = ["accent", "good", "warn", "text", "bad", "muted"]
+
+# the colors of the names of commits, by what they are
+var REFS: rec = { head: "accent", branch: "good", tag: "warn", remote: "muted" }
+
+# tell what is in the sidebar
+# ---
+# now:     the repository on this computer
+# watches: what is watched
+fun side_tell(now: repo.state, watches: []watch.watch) do
+    if not is_beside do
+        ret
+    end
+    var items: []any = []
+    var shown: str = ""
+    var on: any = forge.home
+    if now.is_there do
+        var said: []str = []
+        if now.ahead > 0 do
+            said.push("↑{now.ahead}")
+        end
+        if now.behind > 0 do
+            said.push("↓{now.behind}")
+        end
+        var item: any = { label: now.branch or "", value: text.join(said, " "), page: "log" }
+        if now.branch == "" do
+            item.label = "detached at " + words.head(now.head)
+        end
+        if now.changes > 0 do
+            item.about = words.count(now.changes, "changed file")
+        end
+        items.push(item)
+    end
+    if on != nil and on.why != "" do
+        items.push({ label: on.title, about: on.why, fg: "warn", page: on.page })
+    end
+    or on != nil and on.known != nil do
+        var pull: any = forge.pull_find(on, now.branch)
+        var sum: any = forge.branch_look(on, now.branch)
+        if pull != nil do
+            shown = "{pull.number as int}"
+            var item: any = { label: "#{pull.number as int} {words.line(pull.title)}", page: "pulls", id: "pull/{pull.number as int}" }
+            if pull.ci != "" do
+                item.value = "CI " + words.CI[pull.ci].said
+                item.fg = words.CI[pull.ci].fg
+            end
+            if watch_find(watches, pull) != nil do
+                item.about = "watching"
+            end
+            items.push(item)
+        end
+        or sum != nil do
+            items.push({ label: "CI", value: words.CI[sum.state].said, fg: words.CI[sum.state].fg })
+        end
+    end
+    for one in watches do
+        # the pull request of the branch is there already
+        if shown == one.ref and one.kind == "pull_request" and one.repo == on.repo do
+            cnt
+        end
+        items.push({ label: watched_describe(one, on), value: "watching", fg: "muted", page: page_of(one), id: id_of(one) })
+    end
+    journal.tell("side", { name: "git", items: items })
+end
+
+# say what is watched, by its title when that is known
+# ---
+# one: the watch
+# on:  the place of the project, or nil
+# ret: a few words
+fun watched_describe(one: watch.watch, on: any) str do
+    var item: any = nil
+    if (one.kind == "issue" or one.kind == "pull_request") and on != nil and on.known != nil and on.repo == one.repo do
+        item = forge.item_find(on, which_number(one.ref))
+    end
+    if item == nil do
+        ret watch.describe(one, on)
+    end
+    ret "#{one.ref} {words.line(item.title)}"
+end
+
+# find the page something that is watched is on
+# ---
+# one: the watch
+# ret: the page's name
+fun page_of(one: watch.watch) str do
+    if one.kind == "issue" do
+        ret "issues"
+    end
+    ret "pulls"
+end
+
+# find the item for it there
+# ---
+# one: the watch
+# ret: its id
+fun id_of(one: watch.watch) str do
+    if one.kind == "issue" do
+        ret "issue/" + one.ref
+    end
+    if one.kind == "pull_request" do
+        ret "pull/" + one.ref
+    end
+    ret "watch/{one.id}"
+end
+
+# find the watch for an issue or a pull request
+# ---
+# watches: what is watched
+# item:    the item
+# ret:     the watch, or nil
+fun watch_find(watches: []watch.watch, item: any) any do
+    for one in watches do
+        if (one.kind == "issue" or one.kind == "pull_request") and one.ref == "{item.number as int}" and one.repo == forge.home.repo do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# make the row of an issue or a pull request
+# ---
+# item:    the item
+# watches: what is watched
+# ret:     its item on the page
+fun item_row(item: any, watches: []watch.watch) any do
+    var number: int = item.number as int
+    var id: str = "{item.kind}/{number}"
+    var whole: any = wholes["{number}"] or {}
+    var is_loaded: bool = whole.item != nil and whole.updated == item.updated
+    var body: str = nil
+    var checks: str = nil
+    if whole.why != nil do
+        body = whole.why
+        checks = whole.why
+        is_loaded = true
+    end
+    or is_loaded do
+        body = view.talk_describe(whole.item, false)
+        checks = view.check_show(whole.item.checks or [])
+    end
+
+    var state: str = item.state
+    if item.is_draft do
+        state = "draft"
+    end
+    var facts: []any = [
+        { kind: "fact", label: "Title", value: words.line(item.title) },
+        { kind: "fact", label: "State", value: state },
+        { kind: "fact", label: "Author", value: "{item.author.name}, {words.ago(item.created)}" }
+    ]
+    if item.labels.len > 0 do
+        facts.push({ kind: "fact", label: "Labels", value: words.line(text.join(item.labels, ", ")) })
+    end
+    if item.kind == "pull" do
+        facts.push({ kind: "fact", label: "Branch", value: words.line("{item.branch} into {item.base}") })
+        if item.review != "" do
+            facts.push({ kind: "fact", label: "Review", value: text.replace(item.review, "_", " ") })
+        end
+        if item.ci != "" do
+            facts.push({ kind: "fact", label: "CI", value: words.CI[item.ci].said, fg: words.CI[item.ci].fg })
+        end
+    end
+    facts.push({ kind: "fact", label: "URL", value: item.url })
+    var label: str = "Description"
+    if item.comments > 0 do
+        label = "Description and {words.count(item.comments, "comment")}"
+    end
+    facts.push({ kind: "view", id: "read/{id}", label: label, sum: "", value: body, is_loaded: is_loaded })
+    if item.kind == "pull" do
+        facts.push({ kind: "view", id: "check/{id}", label: "Checks", sum: "", value: checks, is_loaded: is_loaded })
+        for check in (whole.item or {}).checks or [] do
+            if check.job != nil and check.state == "failed" do
+                var job: str = "{check.job as int}"
+                facts.push({ kind: "view", id: "log/" + job, label: "Log of " + words.line(check.name), sum: "", value: texts[job], is_loaded: texts[job] != nil })
+            end
+        end
+    end
+    var watched: any = watch_find(watches, item)
+    if watched != nil do
+        facts.push({ kind: "action", id: "stop/{watched.id}", label: "Stop watching", about: "The agent is told of changes" })
+    end
+    or item.state == "open" do
+        facts.push({ kind: "action", id: "watch/{id}", label: "Watch", about: "Tell the agent about comments, new commits, CI and when it is closed" })
+    end
+
+    var row: any = { kind: "menu", id: id, label: "#{number} {words.line(item.title)}", value: words.age_pad(item.updated), items: facts }
+    if item.kind == "pull" and item.state == "open" and item.ci != "" do
+        row.value = "CI {words.CI[item.ci].said}  {row.value}"
+        if item.ci != "passed" do
+            row.fg = words.CI[item.ci].fg
+        end
+    end
+    or item.kind == "pull" and item.state != "open" do
+        row.value = "{item.state}  {row.value}"
+    end
+    if watched != nil do
+        row.value = "watching  {row.value}"
+    end
+    ret row
+end
+
+# list issues or pull requests, those that are open first
+# ---
+# name:    issues or pulls
+# watches: what is watched
+# ret:     the items of the page
+fun item_rows(name: str, watches: []watch.watch) []any do
+    var on: any = forge.home
+    if on == nil do
+        ret [{ kind: "fact", label: "", value: problem_find() }]
+    end
+    var items: []any = []
+    if on.why != "" do
+        items.push({ kind: "fact", label: "Error", value: on.why, fg: "bad" })
+    end
+    if on.known == nil do
+        if on.why == "" do
+            items.push({ kind: "fact", label: "", value: "Loading..." })
+        end
+        ret items
+    end
+    for is_open in [true, false] do
+        var rows: []any = []
+        for item in on.known[name] or [] do
+            if (item.state == "open") == is_open do
+                rows.push(item_row(item, watches))
+            end
+        end
+        var title: str = "Recently closed"
+        if is_open do
+            title = "Open"
+        end
+        if rows.len > 0 or is_open do
+            items.push({ kind: "title", label: title, about: "" })
+        end
+        if rows.len == 0 and is_open do
+            items.push({ kind: "fact", label: "", value: "None" })
+        end
+        for row in rows do
+            items.push(row)
+        end
+    end
+    if name == "issues" do
+        ret items
+    end
+
+    var others: []any = []
+    for one in watches do
+        if text.starts(id_of(one), "watch/") do
+            others.push({ kind: "action", id: "stop/{one.id}", label: "Stop watching " + watch.describe(one, on) })
+        end
+    end
+    if others.len > 0 do
+        items.push({ kind: "title", label: "Also watched by the agent", about: "" })
+    end
+    for one in others do
+        items.push(one)
+    end
+    ret items
+end
+
+# say why there is nothing from a forge
+# ---
+# ret: a sentence
+fun problem_find() str do
+    var said: str = ""
+    var failure: err = try do
+        forge.place_find(nil)
+    end
+    if failure != nil do
+        said = failure.message
+    end
+    ret text.upper(said[1..1]) + said[2..]
+end
+
+# make the row of a commit
+# ---
+# one:   the commit
+# cells: its characters in the graph
+# now:   the repository on this computer
+# ret:   its item on the page
+fun commit_row(one: any, cells: []any, now: repo.state) any do
+    var lead: []any = []
+    for cell in cells do
+        var fg: str = ""
+        if cell.lane > 0 do
+            fg = LANES[(cell.lane - 1) % LANES.len + 1]
+        end
+        if lead.len > 0 and lead[lead.len].fg == fg do
+            lead[lead.len].text = lead[lead.len].text + cell.glyph
+        end
+        or do
+            lead.push({ text: cell.glyph, fg: fg })
+        end
+    end
+    for ref in one.refs do
+        # what a remote has checked out is one of its branches anyway
+        if ref.kind != "remote" or not text.ends(ref.name, "/HEAD") do
+            lead.push({ text: "[{words.line(ref.name)}] ", fg: REFS[ref.kind] })
+        end
+    end
+    ret {
+        kind: "view", id: "commit/" + one.oid, label: words.line(one.title), lead: lead, sum: "{words.line(one.author)}  {words.age_pad(one.at)}",
+        value: texts[one.oid], is_loaded: texts[one.oid] != nil
+    }
+end
+
+# list the commits
+# ---
+# now: the repository on this computer
+# ret: the items of the page
+fun commit_rows(now: repo.state) []any do
+    if not now.is_there do
+        ret [{ kind: "fact", label: "", value: "The project is not in a git repository" }]
+    end
+    if commits == nil do
+        var failure: err = try do
+            commits = repo.log_read(session.setting("log_limit"))
+            graph = lanes.layout(commits)
+        end
+        if failure != nil do
+            commits = nil
+            ret [{ kind: "fact", label: "", value: failure.message }]
+        end
+    end
+    var items: []any = [{ kind: "title", label: "Log", about: "" }]
+    for i, one in commits do
+        items.push(commit_row(one, graph[i], now))
+    end
+    ret items
+end
+
+# tell what is on the pages that were opened
+# ---
+# now:     the repository on this computer
+# watches: what is watched
+# only:    the page, or "" for all of them
+fun page_tell(now: repo.state, watches: []watch.watch, only: str = "") do
+    for name, _ in opened do
+        if only != "" and only != name do
+            cnt
+        end
+        var items: []any = []
+        if name == "log" do
+            items = commit_rows(now)
+        end
+        or do
+            items = item_rows(name, watches)
+        end
+        journal.tell("page", { name: name, items: items })
+    end
+end
+
+# read what a person opened
+# ---
+# id: the id of the view
+fun text_load(id: str) do
+    var parts: []str = text.split(id, "/")
+    var which: str = parts[parts.len]
+    if parts[1] == "commit" do
+        texts[which] = repo.commit_read(which)
+        ret
+    end
+    var got: any = nil
+    var failure: err = try do
+        if parts[1] == "log" do
+            texts[which] = words.tail(forge.ask(forge.home, "log", { job: which }), (session.setting("output_limit") * 10) as int)
+        end
+        or do
+            got = forge.ask(forge.home, "item", { number: which_number(which) })
+        end
+    end
+    if parts[1] == "log" do
+        if failure != nil do
+            texts[which] = failure.message
+        end
+        ret
+    end
+    if failure != nil do
+        wholes[which] = { why: failure.message }
+        ret
+    end
+
+    # the list can be older than what was read just now
+    var known: any = forge.item_find(forge.home, got.number)
+    wholes[which] = { item: got, updated: (known or got).updated }
+end
+
+# read a number out of an id
+# ---
+# said: the number
+# ret:  it
+fun which_number(said: str) int do
+    ret parse.int(said) as int
+end

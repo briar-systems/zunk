@@ -42,7 +42,8 @@ var GROUPS: []any = [
     { name: "Installed", about: "" },
     { name: "Project", about: "Configured in this project's slab.toml" },
     { name: "Built-in", about: "Eject one to customize it" },
-    { name: "Disabled", about: "" }
+    { name: "Disabled", about: "" },
+    { name: "Optional", about: "Built-in extensions that are not enabled by default" }
 ]
 
 # say how large something is
@@ -212,16 +213,26 @@ end
 # ---
 # one:   the extension
 # roles: every role
+# all:   every extension there is
 # ret:   a sentence or two, to be confirmed
-fun loss_describe(one: any, roles: []any) str do
+fun loss_describe(one: any, roles: []any, all: []any) str do
     var said: str = ""
+    var users: []str = []
+    for other in all do
+        if other.state != "off" and list.find(other.requires or [], one.name) != 0 do
+            users.push(other.name)
+        end
+    end
+    if users.len > 0 do
+        said = "Required by {text.join(users, ", ")}. "
+    end
     for grant in one.grants or [] do
         if grant.kind == "terminal" do
-            said = "slab has no interface without it. To enable it again, edit slab.toml. "
+            said = said + "slab has no interface without it. To enable it again, edit slab.toml. "
         end
     end
     if one.name == "extensions" do
-        said = "This page will no longer be available. To enable it again, edit slab.toml. "
+        said = said + "This page will no longer be available. To enable it again, edit slab.toml. "
     end
     var lost: []str = role_only(one.name, roles)
     if lost.len > 0 do
@@ -230,22 +241,41 @@ fun loss_describe(one: any, roles: []any) str do
     ret text.trim(said)
 end
 
+# say what else is enabled together with an extension
+# ---
+# one: the extension
+# all: every extension there is
+# ret: a sentence, or "" when nothing is
+fun requires_describe(one: any, all: []any) str do
+    var names: []str = []
+    for other in all do
+        if other.state == "off" and list.find(one.requires or [], other.name) != 0 do
+            names.push(other.name)
+        end
+    end
+    if names.len == 0 do
+        ret ""
+    end
+    ret "Also enables {text.join(names, ", ")}"
+end
+
 # list what can be done with an extension
 # ---
 # one:   the extension
 # roles: every role
+# all:   every extension there is
 # ret:   an action for each thing
-fun action_items(one: any, roles: []any) []any do
+fun action_items(one: any, roles: []any, all: []any) []any do
     var items: []any = []
     var id: str = "/" + one.name
     if one.state == "new" do
         items.push({ kind: "action", id: "approve" + id, label: "Approve", about: "Allow it to run with the files and permissions below" })
     end
     if one.state == "off" do
-        items.push({ kind: "action", id: "on" + id, label: "Enable" })
+        items.push({ kind: "action", id: "on" + id, label: "Enable", about: requires_describe(one, all) })
     end
     or one.carried or one.folder != nil do
-        items.push({ kind: "action", id: "off" + id, label: "Disable", about: "Keep it installed but do not load it", confirm: loss_describe(one, roles) })
+        items.push({ kind: "action", id: "off" + id, label: "Disable", about: "Keep it installed but do not load it", confirm: loss_describe(one, roles, all) })
     end
     if one.from != nil do
         items.push({ kind: "action", id: "update" + id, label: "Check for updates", about: "Fetches {one.from} and shows what changed" })
@@ -267,8 +297,9 @@ end
 # ---
 # one:   the extension, as slab.extension gives it
 # roles: every role
+# all:   every extension there is
 # ret:   the item
-fun extension_item(one: any, roles: []any) any do
+fun extension_item(one: any, roles: []any, all: []any) any do
     var state: any = STATES[one.state]
     var items: []any = []
     if one.state == "new" do
@@ -289,7 +320,10 @@ fun extension_item(one: any, roles: []any) any do
     if one.folder != nil do
         items.push({ kind: "fact", label: "Folder", value: one.folder })
     end
-    for item in action_items(one, roles) do
+    if (one.requires or []).len > 0 do
+        items.push({ kind: "fact", label: "Requires", value: text.join(one.requires, ", ") })
+    end
+    for item in action_items(one, roles, all) do
         items.push(item)
     end
 
@@ -327,6 +361,9 @@ end
 # one: the extension
 # ret: its name in GROUPS
 fun group_find(one: any) str do
+    if one.state == "off" and one.optional do
+        ret "Optional"
+    end
     if STATES[one.state].group != "" do
         ret STATES[one.state].group
     end
@@ -455,7 +492,7 @@ fun page_tell(mark: str = nil) do
             if group.name == "Needs attention" and mark == "" do
                 mark = "extension/" + one.name
             end
-            items.push(extension_item(one, roles))
+            items.push(extension_item(one, roles, all))
         end
     end
     if mark == "" do

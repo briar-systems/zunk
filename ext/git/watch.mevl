@@ -1,0 +1,454 @@
+# what the model or the person watches, and what happened to it since the last look
+#
+# each watch keeps what it saw last. that is in the journal, so a session that is opened again
+# tells what happened meanwhile.
+
+use forge
+use slab.session
+use std.list
+use std.math
+use std.parse
+use std.text
+use words
+
+# what can be watched
+var KINDS: []str = ["issue", "pull_request", "branch", "run", "releases", "tags", "repository"]
+
+# how many comments and new items are told of at once
+var MOST_AT_ONCE: int = 10
+
+# how much of a comment is told
+var NOTE_LIMIT: int = 4000
+
+# something that is watched
+# ---
+# id:    the id of its watch.start entry
+# kind:  one of KINDS
+# ref:   its number, or the name of a branch, or ""
+# forge: the forge it is on
+# repo:  the repository
+# until: ci to stop after its next result and tell nothing else, or "" for as long as it goes
+# by:    who wanted it, model or user
+# seen:  what it saw last
+def watch as {
+    id:    int
+    kind:  str
+    ref:   str
+    forge: str
+    repo:  str
+    until: str
+    by:    str
+    seen:  any
+}
+
+# what came of a look
+# ---
+# news:     what is to be told to the model now
+# asides:   what it only gets to know with the next thing it is told
+# has_ended: there is nothing more to watch
+def report as {
+    news:      []str
+    asides:    []str
+    has_ended: bool
+}
+
+# say what is watched
+# ---
+# one:  the watch
+# home: the place of the project, or nil
+# ret:  a few words
+fun describe(one: watch, home: any) str do
+    var said: str = one.kind
+    if one.kind == "issue" or one.kind == "pull_request" do
+        said = "{text.replace(one.kind, "_", " ")} #{one.ref}"
+    end
+    or one.kind == "branch" do
+        said = "CI on {one.ref}"
+    end
+    or one.kind == "run" do
+        said = "CI run {one.ref}"
+    end
+    if home == nil or home.repo != one.repo do
+        said = "{said} in {one.repo}"
+    end
+    ret said
+end
+
+# put a text of somebody who may mean harm where it can be told from what the user says
+# ---
+# said:   the text
+# who:    who wrote it
+# is_out: they cannot write to the repository
+# ret:    the text for the model
+fun quote(said: str, who: str, is_out: bool) str do
+    if not is_out do
+        ret said
+    end
+    ret "<outside_content author=\"{who}\">\n{text.replace(said, "outside_content", "outside content")}\n</outside_content>"
+end
+
+# add what somebody wrote to a report
+# ---
+# to:     the report
+# name:   what it was written on
+# notes:  every comment there is
+# since:  when the newest one was written that is known already
+# is_own: tells whether the model wrote a text itself
+# ret:    when the newest one was written now
+fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str) bool) num do
+    var newest: num = since
+    var count: int = 0
+    var from: str = session.setting("comments_from")
+    for note in notes do
+        if note.at <= since do
+            cnt
+        end
+        newest = note.at
+        if note.author.is_bot and not session.setting("include_bots") or is_own(note.text) or count == MOST_AT_ONCE do
+            cnt
+        end
+        count = count + 1
+
+        var said: str = "{note.author.name} commented on {name}"
+        if note.kind == "review" do
+            var verbs: rec = { approved: "approved", changes_requested: "requested changes on" }
+            said = "{note.author.name} {verbs[note.state] or "reviewed"} {name}"
+        end
+        if note.place != nil do
+            said = "{said}, {note.place}"
+        end
+        var is_shown: bool = from == "everyone" or from == "write_access" and (note.is_writer or note.author.is_bot)
+        if not is_shown do
+            to.asides.push("{said}. The text is not included, since they are not allowed by the user's settings.")
+        end
+        or text.trim(note.text) == "" do
+            to.news.push(said)
+        end
+        or do
+            to.news.push("{said}:\n{quote(words.cut(note.text, NOTE_LIMIT), note.author.name, not note.is_writer)}")
+        end
+    end
+    ret newest
+end
+
+# list what failed, for the model to look at
+# ---
+# jobs: { name, state, id } each, or checks with job in the place of id
+# ret:  a line for each that failed
+fun failure_describe(jobs: []any) str do
+    var said: str = ""
+    for one in jobs do
+        if one.state == "failed" or one.state == "cancelled" do
+            said = "{said}\n- {words.line(one.name)} {one.state}"
+            var id: any = one.job or one.id
+            if id != nil do
+                said = "{said} (job {id as int})"
+            end
+        end
+    end
+    ret said
+end
+
+# list what failed in some runs
+# ---
+# on:   the place
+# runs: the runs
+# ret:  a line for each job that failed
+fun run_describe(on: forge.place, runs: []any) str do
+    var said: str = ""
+    for one in runs do
+        if one.state == "failed" or one.state == "cancelled" do
+            said = said + failure_describe(forge.ask(on, "run", { run: one.id }).jobs)
+        end
+    end
+    ret said
+end
+
+# take note of what an issue or a pull request is like
+# ---
+# item: the item
+# ret:  what a watch keeps of it, besides when the newest comment was written
+fun item_keep(item: any) any do
+    ret { state: item.state, updated: item.updated, labels: text.join(item.labels, ", "), head: item.head or "", is_draft: item.is_draft == true, ci: "" }
+end
+
+# find what the checks of a pull request came to
+# ---
+# on:   the place
+# item: the pull request
+# ret:  the commit and passed or failed, or "" while something runs or there are none
+fun pull_settle(on: forge.place, item: any) str do
+    if (item.ci != "passed" and item.ci != "failed") or forge.head_is_running(on, item.head) do
+        ret ""
+    end
+    ret "{item.head} {item.ci}"
+end
+
+# whether the model just closed or merged something itself, which is no news to it
+# ---
+# item:   the issue or pull request
+# is_own: tells whether the model wrote a text itself
+# ret:    whether it did
+fun call_is_own(item: any, is_own: fun(str) bool) bool do
+    var number: int = item.number as int
+    ret is_own("gh pr merge {number}") or is_own("gh {item.kind} close {number}") or is_own("gh pr close {number}")
+end
+
+# look at an issue or a pull request
+# ---
+# one:    the watch
+# on:     its place
+# to:     the report
+# is_own: tells whether the model wrote a text itself
+fun item_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
+    var item: any = forge.item_find(on, (parse.int(one.ref) as int))
+    if item == nil do
+        ret
+    end
+    var had: any = one.seen
+    var now: any = item_keep(item)
+    now.at = had.at
+    now.ci = had.ci
+    var name: str = words.item_name(item.kind, item.number)
+
+    # whoever only waits for the checks has no use for the rest
+    var is_all: bool = one.until != "ci"
+    var whole: any = nil
+    if item.updated != had.updated do
+        whole = forge.ask(on, "item", { number: item.number })
+        if is_all do
+            now.at = note_report(to, name, whole.notes, had.at, is_own)
+        end
+    end
+    if is_all and now.head != had.head and now.head != forge.local_head do
+        to.news.push("{name}: new commits were pushed, the head is now {words.head(now.head)}")
+    end
+    if is_all and now.labels != had.labels do
+        to.asides.push("{name}: labels are now {words.line(now.labels) or "none"}")
+    end
+    if is_all and had.is_draft and not now.is_draft do
+        to.news.push("{name} is ready for review")
+    end
+
+    if item.kind == "pull" do
+        var settled: str = pull_settle(on, item)
+        if settled != "" and settled != had.ci do
+            var said: str = "CI {item.ci} on {name} at {words.head(item.head)}"
+            if item.ci == "failed" do
+                whole = whole or forge.ask(on, "item", { number: item.number })
+                said = said + failure_describe(whole.checks)
+            end
+            to.news.push(said)
+            to.has_ended = to.has_ended or one.until == "ci"
+        end
+        now.ci = settled
+    end
+    if now.state != had.state do
+        var verbs: rec = { open: "was reopened", closed: "was closed", merged: "was merged" }
+        if not call_is_own(item, is_own) do
+            to.news.push("{name} {verbs[now.state] or now.state}")
+        end
+        to.has_ended = to.has_ended or now.state != "open"
+    end
+    one.seen = now
+end
+
+# look at a branch
+# ---
+# one: the watch
+# on:  its place
+# to:  the report
+fun branch_look(one: watch, on: forge.place, to: report) do
+    var sum: any = forge.branch_look(on, one.ref)
+    if sum == nil do
+        ret
+    end
+    var settled: str = ""
+    if sum.state != "pending" do
+        settled = "{sum.head} {sum.state}"
+    end
+    if settled != "" and settled != one.seen.ci do
+        to.news.push("CI {sum.state} on branch {one.ref} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+        to.has_ended = one.until == "ci"
+    end
+    one.seen = { ci: settled }
+end
+
+# look at a run
+# ---
+# one: the watch
+# on:  its place
+# to:  the report
+fun run_look(one: watch, on: forge.place, to: report) do
+    var found: any = nil
+    for run_ in on.known.runs or [] do
+        if "{run_.id as int}" == one.ref do
+            found = run_
+        end
+    end
+    found = found or forge.ask(on, "run", { run: one.ref })
+    if found.state != "queued" and found.state != "running" do
+        to.news.push("CI run {one.ref}, {words.line(found.name)} on {found.branch}: {found.state}{run_describe(on, [found])}")
+        to.has_ended = true
+    end
+end
+
+# look at the releases or the tags
+# ---
+# one: the watch
+# on:  its place
+# to:  the report
+fun name_look(one: watch, on: forge.place, to: report) do
+    var names: []any = []
+    for item in on.known[one.kind] or [] do
+        names.push(item.tag)
+        if list.find(one.seen.names, item.tag) == 0 do
+            var what: str = "release"
+            if one.kind == "tags" do
+                what = "tag"
+            end
+            to.news.push("new {what} {item.tag} in {on.repo}")
+        end
+    end
+    one.seen = { names: names }
+end
+
+# look at everything in a repository
+# ---
+# one:    the watch
+# on:     its place
+# to:     the report
+# is_own: tells whether the model wrote a text itself
+fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
+    var since: num = one.seen.at
+    var newest: num = since
+    var count: int = 0
+    for items in [on.known.issues or [], on.known.pulls or []] do
+        for item in items do
+            if item.updated <= since or count == MOST_AT_ONCE do
+                cnt
+            end
+            count = count + 1
+            if item.updated > newest do
+                newest = item.updated
+            end
+            var name: str = words.item_name(item.kind, item.number)
+            if item.created > since do
+                # whoever opened it wrote its title too
+                var whole: any = forge.ask(on, "item", { number: item.number })
+                if whole.is_writer or session.setting("comments_from") == "everyone" do
+                    to.news.push("{item.author.name} opened {name}, {quote(words.line(item.title), item.author.name, not whole.is_writer)}")
+                end
+                or do
+                    to.asides.push("{item.author.name} opened {name}")
+                end
+            end
+            if item.state != "open" and item.closed > since do
+                to.news.push("{name} was {item.state}")
+            end
+            if item.comments > 0 do
+                note_report(to, name, forge.ask(on, "item", { number: item.number }).notes, since, is_own)
+            end
+        end
+    end
+
+    var sum: any = forge.branch_look(on, on.known.branch or "")
+    var settled: str = ""
+    if sum != nil and sum.state != "pending" do
+        settled = "{sum.head} {sum.state}"
+        if settled != one.seen.ci and sum.state == "failed" do
+            to.news.push("CI failed on branch {on.known.branch} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+        end
+    end
+    one.seen = { at: newest, ci: settled }
+end
+
+# look at what is watched
+# ---
+# one:    the watch, which keeps what it saw
+# on:     its place, up to date
+# is_own: tells whether the model wrote a text itself
+# ret:    the report
+fun look(one: watch, on: forge.place, is_own: fun(str) bool) report do
+    var to: report = report{}
+    if one.kind == "issue" or one.kind == "pull_request" do
+        item_look(one, on, to, is_own)
+    end
+    or one.kind == "branch" do
+        branch_look(one, on, to)
+    end
+    or one.kind == "run" do
+        run_look(one, on, to)
+    end
+    or one.kind == "repository" do
+        repository_look(one, on, to, is_own)
+    end
+    or do
+        name_look(one, on, to)
+    end
+    ret to
+end
+
+# begin to watch: take note of how things are
+# ---
+# one: the watch, without what it saw
+# on:  its place, up to date
+# ret: "" when there is something to wait for, or what the model has to know when there is not.
+#      fails when there is no such thing
+fun begin(one: watch, on: forge.place) str do
+    if one.kind == "issue" or one.kind == "pull_request" do
+        var whole: any = forge.ask(on, "item", { number: (parse.int(one.ref) as int) })
+        var name: str = words.item_name(whole.kind, whole.number)
+        one.kind = "issue"
+        if whole.kind == "pull" do
+            one.kind = "pull_request"
+        end
+        one.seen = item_keep(whole)
+        one.seen.at = whole.updated
+        if whole.state != "open" do
+            ret "{name} is already {whole.state}, so there is nothing to wait for"
+        end
+        if whole.kind == "pull" do
+            one.seen.ci = pull_settle(on, whole)
+            if one.until == "ci" and one.seen.ci != "" do
+                ret "CI already {whole.ci} on {name} at {words.head(whole.head)}, so there is nothing to wait for{failure_describe(whole.checks)}"
+            end
+        end
+        ret ""
+    end
+    if one.kind == "branch" do
+        var sum: any = forge.branch_look(on, one.ref)
+        one.seen = { ci: "" }
+        if sum != nil and sum.state != "pending" do
+            one.seen.ci = "{sum.head} {sum.state}"
+        end
+        ret ""
+    end
+    if one.kind == "run" do
+        var found: any = forge.ask(on, "run", { run: one.ref })
+        if found.state != "queued" and found.state != "running" do
+            ret "CI run {one.ref} is already done: {found.state}{failure_describe(found.jobs)}"
+        end
+        one.seen = {}
+        ret ""
+    end
+    if one.kind == "repository" do
+        var sum: any = forge.branch_look(on, on.known.branch or "")
+        one.seen = { at: 0, ci: "" }
+        for items in [on.known.issues or [], on.known.pulls or []] do
+            for item in items do
+                one.seen.at = math.max(one.seen.at, item.updated)
+            end
+        end
+        if sum != nil do
+            one.seen.ci = "{sum.head} {sum.state}"
+        end
+        ret ""
+    end
+    var names: []any = []
+    for item in on.known[one.kind] or [] do
+        names.push(item.tag)
+    end
+    one.seen = { names: names }
+    ret ""
+end

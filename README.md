@@ -77,6 +77,27 @@ The model can run commands in the background, such as a dev server or a long bui
 
 The model can delegate tasks to subagents. Each has its own context window and returns only its final message. Two types are built in: `general` can do everything the main agent can, and `explore` is read-only. More can be defined in the `agents.types` setting, each with its own instructions, model and tools. Subagents ask for approval like the main agent, and undo covers their changes. By default they cannot start subagents of their own, see `agents.max_depth`.
 
+### Git
+
+The `git` and `github` extensions are included but disabled by default. Enable them on the extensions page, or in `slab.toml`:
+
+```toml
+[ext]
+github = true  # also enables git
+```
+
+| Command | Action |
+|---|---|
+| `/issues`, `/pulls` | Show issues, and pull requests with their CI checks and logs |
+| `/log` | Show the commit graph |
+| `/github` | Manage the GitHub account. slab uses the account of the GitHub CLI if it is installed, or an access token |
+
+The sidebar shows the current branch with its pull request and CI status. Nothing on these pages changes the repository or GitHub.
+
+The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item on its page. After ten turns in a row started by events, further ones wait for you.
+
+Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others is marked as such when it reads an issue. See `git.comments_from`.
+
 ### Messages between sessions
 
 Agents in different sessions can message each other, across projects on the same machine. Name your sessions with `/rename` and ask one agent to contact the other. Sending requires approval, and after ten turns in a row started by other sessions, further messages wait for you. See the settings of `sessions`.
