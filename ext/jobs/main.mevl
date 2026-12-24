@@ -1,0 +1,314 @@
+# the commands that run in the background
+#
+# whoever starts one appends a work.start entry { kind: "job", title, job, started } and keeps the job.
+# its end is told to the model here as a say entry, and then to everybody as a work.end entry.
+
+use slab.journal
+use slab.process
+use slab.role
+use slab.session
+use std.text
+use std.time
+
+# a command
+# ---
+# id:       the id of its work.start entry, which is what the model and the page call it
+# job:      its number in slab.process, 0 when it ran before slab was started
+# title:    the command
+# started:  when it did, in unix seconds
+# took:     how many seconds it ran
+# ended:    how it ended, "" while it runs
+# stopped:  who had it end, "model", "person" or ""
+def work as {
+    id:      int
+    job:     int
+    title:   str
+    started: num
+    took:    num
+    ended:   str
+    stopped: str
+}
+
+# every command, oldest first
+var works: []work = []
+
+# whether the page was opened, so it is told again when something changes
+var is_shown: bool = false
+
+# find a command
+# ---
+# id:  what it is called
+# ret: the command, or nil
+fun work_find(id: any) work do
+    for one in works do
+        if "{one.id}" == "{id}" do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# take the end of an output
+# ---
+# output: the output
+# most:   how many characters of it
+# ret:    the end, with a note when something is missing
+fun output_cut(output: str, most: int) str do
+    if output.len <= most do
+        ret output
+    end
+    ret "[{output.len - most} characters before this]\n" + output[(output.len - most + 1)..]
+end
+
+# read what a command wrote
+# ---
+# one:  the command
+# most: how many characters of it
+# ret:  the end of it, or a word on why there is none
+fun output_read(one: work, most: int) str do
+    if one.job == 0 do
+        ret "what it wrote is gone, since it ran before slab was started"
+    end
+    var output: str = process.look(one.job).output
+    if output == "" do
+        ret "it wrote nothing"
+    end
+    ret output_cut(output, most)
+end
+
+# write a time
+# ---
+# seconds: the time
+# ret:     as 42s, 3m 07s or 2h 05m
+fun duration_write(seconds: num) str do
+    var all: int = seconds as int
+    if all < 60 do
+        ret "{all}s"
+    end
+    if all < 3600 do
+        ret "{all // 60}m {all % 60:02}s"
+    end
+    ret "{all // 3600}h {all // 60 % 60:02}m"
+end
+
+# say how a command does
+# ---
+# one: the command
+# ret: how it ended and how long it ran
+fun state_describe(one: work) str do
+    if one.ended == "" do
+        ret "running for {duration_write(time.now() - one.started)}"
+    end
+    # how long one ran that slab did not see the end of is not known
+    if one.took == 0 do
+        ret one.ended
+    end
+    ret "{one.ended} after {duration_write(one.took)}"
+end
+
+# say how a command ended
+# ---
+# one:    the command
+# result: what process.look gave
+# ret:    a word or two
+fun end_describe(one: work, result: any) str do
+    if result.ended == "stopped" do
+        ret "stopped"
+    end
+    if result.ended == "flooded" do
+        ret "ended for writing more than 64 MB"
+    end
+    if result.ended == "" do
+        ret "not started"
+    end
+    ret "exit {result.code}"
+end
+
+# note the end of a command, and tell the model unless it was the one to stop it
+# ---
+# one:    the command
+# output: the end of what it wrote
+# is_ok:  whether it ended well
+fun work_end(one: work, output: str, is_ok: bool) do
+    var by: str = ""
+    if one.stopped == "person" do
+        by = ", which the user did"
+    end
+    if one.stopped != "model" do
+        journal.append("say", {
+            text: "job {one.id} in the background has ended: {state_describe(one)}{by}\n$ {one.title}\n{output}",
+            by: "jobs", work: one.id, quiet: one.stopped != "" or one.job == 0
+        })
+    end
+
+    # whoever waits for this one has to find the say entry before it
+    journal.append("work.end", { work: one.id, kind: "job", title: one.title, ended: state_describe(one), ok: is_ok, output: output })
+    page_tell()
+end
+
+# take in that a job has ended
+# ---
+# entry: the process.end entry
+fun job_take_end(entry: any) do
+    for one in works do
+        if one.job == entry.data.job and one.job != 0 and one.ended == "" do
+            var result: any = process.look(one.job)
+            one.took = time.now() - one.started
+            one.ended = end_describe(one, result)
+            var output: str = ""
+            if one.stopped != "model" do
+                output = output_read(one, session.setting("limit"))
+            end
+            work_end(one, output, result.ended == "stopped" or result.code == 0)
+        end
+    end
+end
+
+# take in a command that goes on in the background
+# ---
+# entry: the work.start entry
+fun work_take(entry: any) do
+    if entry.data.kind == "job" do
+        works.push(work{ id: entry.id as int, job: entry.data.job as int, title: entry.data.title, started: entry.data.started })
+        page_tell()
+    end
+end
+
+# say what there is
+# ---
+# ret: a line for each command
+fun work_describe_all() str do
+    var lines: []str = []
+    for one in works do
+        lines.push("{one.id}  {state_describe(one)}  {text.split(one.title, "\n")[1]}")
+    end
+    if lines.len == 0 do
+        ret "nothing was run in the background"
+    end
+    ret text.join(lines, "\n")
+end
+
+# tool.job
+# ---
+# input: { id, stop }
+# ret:   what the model is told
+fun job_read(input: any) any do
+    if input.id == nil do
+        ret work_describe_all()
+    end
+    var one: work = work_find(input.id)
+    if one == nil do
+        fail "there is no job {input.id}. there are:\n{work_describe_all()}"
+    end
+    if input.stop == true and one.ended == "" do
+        # its end is taken in after this
+        one.stopped = "model"
+        process.stop(one.job)
+        process.wait(one.job)
+        ret "stopped. at last it wrote:\n" + output_read(one, session.setting("limit"))
+    end
+    ret "{state_describe(one)}\n{output_read(one, session.setting("limit"))}"
+end
+
+# list what the page shows of a command
+# ---
+# one: the command
+# ret: its item
+fun work_item(one: work) any do
+    var items: []any = [
+        { kind: "fact", id: "state.{one.id}", label: "state", value: state_describe(one) },
+        { kind: "view", id: "title.{one.id}", label: "command", value: one.title }
+    ]
+    if one.job != 0 do
+        items.push({ kind: "view", id: "output.{one.id}", label: "output", sum: "read", value: output_read(one, session.setting("shown")), is_loaded: false })
+    end
+    if one.ended == "" do
+        items.push({ kind: "action", id: "stop.{one.id}", label: "stop", about: "end it, with everything it started" })
+    end
+    ret { kind: "menu", id: "work.{one.id}", label: text.split(one.title, "\n")[1], value: state_describe(one), items: items }
+end
+
+# tell what is on the page, if it was ever opened
+fun page_tell() do
+    if not is_shown do
+        ret
+    end
+    var items: []any = []
+    for is_running in [true, false] do
+        var listed: []any = []
+        for i in 1..works.len do
+            var one: work = works[works.len + 1 - i]
+            if (one.ended == "") == is_running do
+                listed.push(work_item(one))
+            end
+        end
+        if listed.len > 0 and is_running do
+            items.push({ kind: "title", label: "running", about: "they end when slab does" })
+        end
+        or listed.len > 0 do
+            items.push({ kind: "title", label: "ended", about: "" })
+        end
+        for item in listed do
+            items.push(item)
+        end
+    end
+    if items.len == 0 do
+        items = [
+            { kind: "title", label: "jobs", about: "commands that run in the background" },
+            { kind: "fact", id: "none", label: "", value: "nothing was run in the background" }
+        ]
+    end
+    journal.tell("panel", { name: "jobs", items: items })
+end
+
+# panel.jobs
+# ---
+# sent: {} when the page opens, or { id } for what a person chose or opened
+# ret:  nil
+fun page_take(sent: any) any do
+    is_shown = true
+    if sent.id is str and text.starts(sent.id, "stop.") do
+        var one: work = work_find(sent.id[6..])
+        if one != nil and one.ended == "" do
+            one.stopped = "person"
+            process.stop(one.job)
+        end
+    end
+    page_tell()
+    ret nil
+end
+
+role.provide("tool.job", job_read, {
+    about: "Look at the commands that run in the background. Without an id it lists them. With one it gives how the command does and the newest of its output, and with stop it ends it. You are told when one ends, so do not ask again and again.",
+    input: {
+        type: "object",
+        properties: {
+            id: { type: "integer", description: "the job's number" },
+            stop: { type: "boolean", description: "end it" }
+        }
+    }
+})
+role.provide("panel.jobs", page_take, { title: "jobs", about: "the commands that run in the background" })
+journal.on("process.end", job_take_end)
+journal.on("work.start", work_take)
+
+for entry in journal.read(1) do
+    if entry.kind == "work.start" and entry.data.kind == "job" do
+        work_take(entry)
+        works[works.len].job = 0
+    end
+    or entry.kind == "work.end" do
+        var one: work = work_find(entry.data.work)
+        if one != nil do
+            one.ended = entry.data.ended
+        end
+    end
+end
+
+# those of an earlier run of slab ended with it, and nobody could be told then
+for one in works do
+    if one.ended == "" do
+        one.ended = "closed with slab"
+        work_end(one, "", false)
+    end
+end

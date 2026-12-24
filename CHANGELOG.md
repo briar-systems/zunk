@@ -5,7 +5,7 @@
 ### Added
 
 - The core: a journal, grants, roles and extensions in their own vms.
-- Eleven carried extensions: loop, context, openai, files, shell, approve, check, undo, sessions, extensions and terminal.
+- Twelve carried extensions: loop, context, openai, files, shell, jobs, approve, check, undo, sessions, extensions and terminal.
 - `slab`, `slab run`, `slab log`, `slab list`, `slab approve` and `slab eject`, and every command an extension provides.
 - Settings that say what they are for, are checked, and can be changed while slab runs, with `slab.setting` for whoever shows them.
 - Settings that say what their values are, down to each name of a table and each item of a list, with their ranges, steps and units.
@@ -19,6 +19,7 @@
 - A message that waits for the turn to end can be taken back, with up or a click.
 - A message that waits can be sent into the turn that runs, or in its place, with enter. `say` entries do the same for any extension.
 - Agents can list the other sessions that are open and write to them, in any project. `slab.peer` is the same for any extension, with a grant for the projects it may reach.
+- Commands in the background. The model starts one there, or ctrl+b sends the one that runs, and the model is told when it ends. A page shows their output and stops them. `slab.process` can start, look at, wait for, keep and stop a program for any extension.
 - Every page of the panel can be opened as a command, as `/context`.
 - `session.keep` and `session.kept`, for what an extension wants back after slab opened its session again.
 - Instructions of your own for every project, in `~/.config/slab/AGENTS.md`.

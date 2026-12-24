@@ -1,21 +1,27 @@
 # the agent loop
 #
-# loop { text } takes one turn and returns { turn, ended, text, why }, where ended is "done",
-# "stopped" or "failed". everything goes into the journal as it happens: turn.start, a
+# loop { text, hold } takes one turn and returns { turn, ended, text, why }, where ended is "done",
+# "stopped" or "failed". with hold the turn goes on until what runs in the background has ended,
+# for whoever only takes the one turn. everything goes into the journal as it happens: turn.start, a
 # message entry for each thing that is said, and turn.end. what anyone appends as a say entry is
 # told to the model with the next thing it is asked, in this turn or the next.
 
 use slab.journal
 use slab.role
 use slab.session
+use std.list
 use std.text
+use std.time
 
-# the say entries no turn took yet, and the id of the last entry that was looked at
+# the say entries no turn took yet, what goes on in the background by the ids of the work.start
+# entries, and the id of the last entry that was looked at
 var says: []any = []
+var works: []int = []
 var last_read: int = 0
 
-# read the journal's new entries for what is to be told to the model
-fun say_read() do
+# read the journal's new entries for what is to be told to the model, and for what goes on in the
+# background
+fun entry_read() do
     for entry in journal.read(last_read + 1) do
         last_read = entry.id as int
         if entry.kind == "say" do
@@ -30,16 +36,38 @@ fun say_read() do
             end
             says = kept
         end
+        or entry.kind == "work.start" do
+            works.push(entry.id as int)
+        end
+        or entry.kind == "work.end" do
+            var at: int = list.find(works, entry.data.work)
+            if at != 0 do
+                list.remove(works, at)
+            end
+        end
     end
 end
 
 # tell the model what waits to be told
 fun say_take() do
-    say_read()
+    entry_read()
     for say in says do
-        journal.append("message", { role: "user", text: say.data.text, from: say.data.from, say: say.id })
+        journal.append("message", { role: "user", text: say.data.text, from: say.data.from, by: say.data.by, work: say.data.work, say: say.id })
     end
     says = []
+end
+
+# wait while something goes on in the background, until there is something to tell the model
+# ---
+# ret: whether there is
+fun work_wait() bool do
+    var until: num = time.clock() + session.setting("hold")
+    entry_read()
+    for says.len == 0 and works.len > 0 and time.clock() < until do
+        journal.wait("", last_read, until - time.clock())
+        entry_read()
+    end
+    ret says.len > 0
 end
 
 # do one call the model asked for
@@ -91,9 +119,10 @@ end
 
 # ask the model and do what it calls for, until it calls for nothing and the checks pass
 # ---
-# turn: the turn's id
-# ret:  the model's last text
-fun turn_run(turn: int) str do
+# turn:    the turn's id
+# is_held: it goes on until what runs in the background has ended
+# ret:     the model's last text
+fun turn_run(turn: int, is_held: bool) str do
     var tries: int = 0
     for _ in 1..(session.setting("steps") as int) do
         say_take()
@@ -117,8 +146,8 @@ fun turn_run(turn: int) str do
         end
 
         # it did not hear all of it yet
-        say_read()
-        if says.len > 0 do
+        entry_read()
+        if says.len > 0 or is_held and work_wait() do
             cnt
         end
 
@@ -138,7 +167,8 @@ end
 
 # the loop role: take one turn
 # ---
-# request: { text }, what the person asks, "" when all there is to it waits as say entries
+# request: { text, hold }, what the person asks, "" when all there is to it waits as say entries,
+#          and whether the turn goes on until what runs in the background has ended
 # ret:     { turn, ended, text, why }
 fun turn_take(request: any) any do
     var turn: int = journal.append("turn.start")
@@ -149,7 +179,7 @@ fun turn_take(request: any) any do
 
     var result: any = { turn: turn, ended: "done", text: "" }
     var failure: err = try do
-        result.text = turn_run(turn)
+        result.text = turn_run(turn, request.hold == true)
     end
     if failure != nil do
         result.ended = "failed"

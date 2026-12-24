@@ -1,0 +1,354 @@
+# commands that run on a thread of their own
+#
+# one belongs to the message that started it, and is ended with it, until it is kept. it is
+# ended with its extension at the latest.
+
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_tell;
+use slab.core.ext.instance.Instance;
+use slab.core.journal.journal.JournalEntry;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_kind_matches;
+use slab.core.journal.journal.journal_last_id;
+use slab.util.clock.clock_now;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string_n;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use slab.util.process.PROCESS_NOT_STARTED;
+use slab.util.process.ProcessCommand;
+use slab.util.process.ProcessEnd;
+use slab.util.process.process_read_output;
+use slab.util.process.process_run_into;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.view.View;
+
+# the state of a job that has not ended, besides the ends ProcessEnd has
+pub val JOB_RUNNING: ProcessEnd = 5;
+
+# the scope of a run grant that allows the host's shell
+pub val JOB_SHELL_SCOPE: str = "shell";
+
+# how long a wait sleeps before it looks again, in nanoseconds
+val JOB_POLL_NS: i64 = 4000000;
+
+# a command that was started
+# ---
+# id:       its number, which no other has while slab runs
+# host:     the extension that started it
+# began:    the id of the last journal entry before it was started
+# held:     the number of the resource that ends it with its message
+# args:     the program and its arguments ended by nil, or only the command line
+# is_shell: it is a command line for the shell
+# kept:     the file it writes to
+# until:    when its time is up, 0 for never
+# stop:     nonzero once it should end
+# code:     its exit code
+# why:      why it could not be started
+# worker:   the thread that waits for it
+# lock:     guards how and is_kept
+# how:      how it ended, or JOB_RUNNING
+# is_kept:  it outlives its message, and its end is told
+pub rec Job {
+    id:       i64;
+    host:     *ExtensionHost;
+    began:    i64;
+    held:     i64;
+    args:     Vector[str];
+    is_shell: bool;
+    kept:     fs.TempFile;
+    until:    i64;
+    stop:     i64;
+    code:     i64;
+    why:      Bytes;
+    worker:   thread.Thread;
+    lock:     mutex.Mutex;
+    how:      ProcessEnd;
+    is_kept:  bool;
+}
+
+# guards job_all and job_count
+var job_lock: mutex.Mutex;
+# every job that was not released
+var job_all: Vector[*Job];
+# how many were ever started
+var job_count: i64 = 0;
+
+# release arguments
+# ---
+# args: the arguments
+pub fun job_drop_args(args: *Vector[str]) {
+    var i: usize = 0;
+    for (i < args.len) {
+        text_drop(args.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](args);
+}
+
+# start a command
+# ---
+# host:     the extension that starts it
+# args:     the program and its arguments ended by nil, or only the command line. owned by the job
+#           from here, whatever is returned
+# is_shell: it is a command line for the shell
+# ms:       how many milliseconds it may run, 0 for as long as it wants
+# why:      receives the reason on failure, appended
+# ret:      the job, or nil when there is no thread or file for it
+pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, ms: i64, why: *Bytes) *Job {
+    val file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
+    if (sel file.err) {
+        job_drop_args(?args);
+        bytes_append_str(why, "there is nowhere to keep what it writes");
+        ret nil;
+    }
+
+    val job: *Job = object_make[Job]();
+    job.host     = host;
+    job.began    = journal_last_id(?host.core.journal);
+    job.args     = args;
+    job.is_shell = is_shell;
+    job.kept     = file.ok;
+    job.why      = vector_make[u8]();
+    job.lock     = mutex.make();
+    job.how      = JOB_RUNNING;
+    if (ms > 0) { job.until = clock_now() + ms; }
+
+    atomic.fetch_add(?host.core.working, 1);
+    val began: thread.Operation = thread.spawn_with(job_run, job::*u8, ?job.worker);
+    if (sel began.err) {
+        atomic.fetch_add(?host.core.working, -1);
+        job_drop(job);
+        bytes_append_str(why, "this host gave no thread");
+        ret nil;
+    }
+
+    mutex.lock(?job_lock);
+    fin { mutex.unlock(?job_lock); }
+    if (job_all.data == nil) { job_all = vector_make[*Job](); }
+    job_count = job_count + 1;
+    job.id    = job_count;
+    vector_push[*Job](?job_all, job);
+    ret job;
+}
+
+# release a job whose thread does not run
+# ---
+# job: the job
+fun job_drop(job: *Job) {
+    val gone: err[io_error.Error] = fs.temp_close_and_remove(?job.kept);
+    job_drop_args(?job.args);
+    vector_drop[u8](?job.why);
+    object_drop[Job](job);
+}
+
+# the thread of a job: run its command and tell of the end
+# ---
+# arg: the job
+fun job_run(arg: *u8) {
+    val job:     *Job           = arg::*Job;
+    var command: ProcessCommand = ProcessCommand.args{job.args.data};
+    if (job.is_shell) { command = ProcessCommand.shell{job.args.data[0]}; }
+    val how: ProcessEnd = process_run_into(?job.kept, command, job.host.core.workspace, nil, ?job.until, ?job.stop, ?job.code, ?job.why, job_on_output, job);
+
+    mutex.lock(?job.lock);
+    job.how = how;
+    val is_kept: bool = job.is_kept;
+    mutex.unlock(?job.lock);
+    if (is_kept) { job_tell_end(job); }
+    atomic.fetch_add(?job.host.core.working, -1);
+}
+
+# tell the listeners of process.end that a job has ended
+# ---
+# job: the job
+fun job_tell_end(job: *Job) {
+    var data: Bytes = vector_make[u8]();
+    json_write_open(?data, '{');
+    json_write_key(?data, "job");
+    json_write_int(?data, job.id);
+    json_write_close(?data, '}');
+    core_tell(job.host.core, job.host.instance.about.name, "process.end", bytes_str(?data));
+    vector_drop[u8](?data);
+}
+
+# tell the listeners of process.part what a job has written. one that is kept goes on without
+# anybody watching
+# ---
+# context: the job
+# piece:   the new output
+fun job_on_output(context: ptr, piece: View) {
+    val job: *Job = context;
+    mutex.lock(?job.lock);
+    val is_kept: bool = job.is_kept;
+    mutex.unlock(?job.lock);
+    if (is_kept) { ret; }
+
+    var data: Bytes = vector_make[u8]();
+    json_write_open(?data, '{');
+    json_write_key(?data, "text");
+    json_write_string_n(?data, piece.data, piece.len);
+    json_write_close(?data, '}');
+    core_tell(job.host.core, job.host.instance.about.name, "process.part", bytes_str(?data));
+    vector_drop[u8](?data);
+}
+
+# find a job. one that is not kept is only there for the extension that started it, since it can
+# be gone at any time for others
+# ---
+# host: the extension that asks
+# id:   its number
+# ret:  the job, or nil
+pub fun job_find(host: *ExtensionHost, id: i64) *Job {
+    mutex.lock(?job_lock);
+    fin { mutex.unlock(?job_lock); }
+    var i: usize = 0;
+    for (i < job_all.len) {
+        val job: *Job = job_all.data[i];
+        i = i + 1;
+        if (job.id != id || job.host.core != host.core) { cnt; }
+
+        mutex.lock(?job.lock);
+        val is_kept: bool = job.is_kept;
+        mutex.unlock(?job.lock);
+        if (is_kept || job.host.instance == host.instance) { ret job; }
+    }
+    ret nil;
+}
+
+# say what the run grant has to name for what a job runs
+# ---
+# job: the job
+# ret: the program's name, or JOB_SHELL_SCOPE
+pub fun job_scope(job: *Job) str {
+    if (job.is_shell) { ret JOB_SHELL_SCOPE; }
+    ret job.args.data[0];
+}
+
+# say how a job ended
+# ---
+# job: the job
+# ret: how, or JOB_RUNNING
+pub fun job_state(job: *Job) ProcessEnd {
+    mutex.lock(?job.lock);
+    fin { mutex.unlock(?job.lock); }
+    ret job.how;
+}
+
+# read what a job wrote so far, or why it was not started
+# ---
+# job: the job
+# out: receives it, appended
+pub fun job_read(job: *Job, out: *Bytes) {
+    if (job_state(job) == PROCESS_NOT_STARTED) { bytes_append(out, job.why.data, job.why.len); }
+    or                                         { process_read_output(?job.kept, out); }
+}
+
+# wait for the end of a job
+# ---
+# job:   the job
+# stop:  a flag another thread sets to nonzero to end the wait
+# until: also end it when an entry of this kind was appended since the job was started, or nil
+# ret:   false when it was stopped
+pub fun job_wait(job: *Job, stop: *i64, until: str) bool {
+    var seen: i64 = job.began;
+    for (job_state(job) == JOB_RUNNING) {
+        if (atomic.load(stop) != 0) { ret false; }
+
+        val last: i64 = journal_last_id(?job.host.core.journal);
+        for (until != nil && seen < last) {
+            seen = seen + 1;
+            val entry: *JournalEntry = journal_get(?job.host.core.journal, seen);
+            if (journal_kind_matches(entry.kind, until)) { ret true; }
+        }
+        os.sleep(JOB_POLL_NS);
+    }
+    ret true;
+}
+
+# let a job outlive its message, without a limit to its time
+# ---
+# job: the job
+pub fun job_keep(job: *Job) {
+    atomic.store(?job.until, 0);
+    mutex.lock(?job.lock);
+    val is_new:  bool = !job.is_kept;
+    val is_over: bool = job.how != JOB_RUNNING;
+    job.is_kept = true;
+    mutex.unlock(?job.lock);
+
+    # its thread told nobody
+    if (is_new && is_over) { job_tell_end(job); }
+}
+
+# have a job end
+# ---
+# job: the job
+pub fun job_stop(job: *Job) {
+    atomic.store(?job.stop, 1);
+}
+
+# end a job and release it
+# ---
+# job: the job
+fun job_end(job: *Job) {
+    job_stop(job);
+    val joined: thread.Operation = thread.join(?job.worker);
+    mutex.lock(?job_lock);
+    var i: usize = 0;
+    for (i < job_all.len && job_all.data[i] != job) { i = i + 1; }
+    if (i < job_all.len) { vector_remove[*Job](?job_all, i, 1); }
+    mutex.unlock(?job_lock);
+    job_drop(job);
+}
+
+# end a job whose message was handled, for resource_hold
+# ---
+# thing: the job
+pub fun job_end_unkept(thing: ptr) {
+    job_end(thing);
+}
+
+# end every job of an extension, for Module.drop
+# ---
+# instance: the extension
+pub fun job_end_all(instance: *Instance) {
+    for {
+        var found: *Job = nil;
+        mutex.lock(?job_lock);
+        var i: usize = 0;
+        for (i < job_all.len) {
+            if (job_all.data[i].host.instance == instance) { found = job_all.data[i]; }
+            i = i + 1;
+        }
+        mutex.unlock(?job_lock);
+        if (found == nil) { ret; }
+        job_end(found);
+    }
+}

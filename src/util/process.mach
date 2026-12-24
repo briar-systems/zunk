@@ -116,10 +116,41 @@ pub fun process_run(command: ProcessCommand, cwd: str, from: str, ms: i64, stop:
     }
     fin { fs.temp_close_and_remove(?kept.ok); }
 
+    var until: i64        = clock_now() + ms;
+    val how:   ProcessEnd = process_run_into(?kept.ok, command, cwd, from, ?until, stop, code, out, listener, context);
+    if (how != PROCESS_NOT_STARTED) { process_read_output(?kept.ok, out); }
+    ret how;
+}
+
+# read what a command wrote, also while it still runs
+# ---
+# kept: the file it writes to
+# out:  receives what it wrote to both outputs so far, appended
+pub fun process_read_output(kept: *fs.TempFile, out: *Bytes) {
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, kept.path);
+    if (sel got.err) { ret; }
+    bytes_append(out, got.ok.data, got.ok.len);
+    vector_drop[u8](?got.ok);
+}
+
+# run a command that writes to a file, and wait for its end
+# ---
+# kept:     the file it writes to
+# command:  the command
+# cwd:      the folder it runs in
+# from:     the path of a file it reads as its input, or nil for an empty input
+# until:    when its time is up, on the clock of clock_now, 0 for never. it may change meanwhile
+# stop:     ends it once this is not 0
+# code:     receives its exit code, or 128 plus the signal that ended it
+# why:      receives why it was not started, appended
+# listener: called with new output while it runs
+# context:  the listener's first argument
+# ret:      how it ended
+pub fun process_run_into(kept: *fs.TempFile, command: ProcessCommand, cwd: str, from: str, until: *i64, stop: *i64, code: *i64, why: *Bytes, listener: ProcessListener, context: ptr) ProcessEnd {
     if (from == nil) { from = PROCESS_NULL_DEVICE; }
     val opened: res[stream.File, io_error.Error] = fs.open(from);
     if (sel opened.err) {
-        bytes_append_str(out, "it could not be given its input");
+        bytes_append_str(why, "it could not be given its input");
         ret PROCESS_NOT_STARTED;
     }
 
@@ -129,38 +160,31 @@ pub fun process_run(command: ProcessCommand, cwd: str, from: str, ms: i64, stop:
     var options: exec.SpawnOptions = exec.spawn_options();
     options.cwd     = cwd;
     options.stdin   = input.handle.value;
-    options.stdout  = kept.ok.file.handle.value;
-    options.stderr  = kept.ok.file.handle.value;
+    options.stdout  = kept.file.handle.value;
+    options.stderr  = kept.file.handle.value;
     options.grouped = true;
 
     # one that asks for a password would otherwise do so on the screen slab draws on. a windows
     # program without a console opens a window of its own instead
     $if ($mach.build.sys != $mach.sys.windows) { options.detached = true; }
 
-    val began: opt[exec.Child] = process_spawn(command, options, out);
+    val began: opt[exec.Child] = process_spawn(command, options, why);
     if (sel began.none) { ret PROCESS_NOT_STARTED; }
 
-    val how: ProcessEnd = process_attend(began.some, clock_now() + ms, stop, kept.ok.path, code, listener, context);
-
-    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, kept.ok.path);
-    if (sel got.ok) {
-        bytes_append(out, got.ok.data, got.ok.len);
-        vector_drop[u8](?got.ok);
-    }
-    ret how;
+    ret process_attend(began.some, until, stop, kept.path, code, listener, context);
 }
 
 # wait for a child, and end it when its time is up, it is stopped or it writes too much
 # ---
 # child:    the child
-# until:    when its time is up, on the clock of clock_now
+# until:    when its time is up, on the clock of clock_now, 0 for never
 # stop:     a flag another thread sets to nonzero to end the wait
 # written:  the path of the file its output goes to
 # code:     receives its exit code, or 128 plus the signal that ended it
 # listener: called with new output while it runs
 # context:  the listener's first argument
 # ret:      how it ended
-fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
+fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
     var how:  ProcessEnd = PROCESS_EXITED;
     var next: i64        = clock_now() + PROCESS_FOLLOW_MS;
 
@@ -182,8 +206,9 @@ fun process_attend(child: exec.Child, until: i64, stop: *i64, written: str, code
         }
 
         if (how == PROCESS_EXITED) {
+            val last: i64 = atomic.load(until);
             if (atomic.load(stop) != 0)                            { how = PROCESS_STOPPED; }
-            or (clock_now() > until)                               { how = PROCESS_TIMED_OUT; }
+            or (last != 0 && clock_now() > last)                   { how = PROCESS_TIMED_OUT; }
             or (process_output_size(written) > PROCESS_OUTPUT_MAX) { how = PROCESS_FLOODED; }
 
             # end the whole group, so nothing it started outlives it

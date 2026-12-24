@@ -26,13 +26,14 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 
 # a piece of the conversation
 # ---
-# kind:   title, user, answer, call, note, warn or bad
+# kind:   title, user, peer, answer, call, work, note, warn or bad
 # text:   its text. for a call, the tool's name
 # detail: more text below it, which can be cut
 # call:   the id of a call
 # input:  the input of a call
 # live:   the end of what a running call has written so far
-# result: the message with a call's result, or nil while it runs
+# result: the message with a call's result, or nil while it runs. for work, the work.end entry's
+#         payload
 # rows:   its rows as last laid out, or nil
 # width:  the width they were laid out for
 # space:  how many free rows are above it, 0 or 1
@@ -297,6 +298,9 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "turn.end" do
         turn_take_end(data)
+    end
+    or entry.kind == "work.end" do
+        block_add("work", plain.output_clean(data.output)).result = data
     end
     or entry.kind == "note" or entry.kind == "print" do
         block_add("note", data.text)
@@ -592,6 +596,30 @@ fun call_lay(rows: []any, b: block, columns: int) do
     look.well_lay(rows, call_lay_body(b, look.well_room(columns)), columns, look.color.panel)
 end
 
+# lay out the end of something in the background: a chip with its kind, what it was and how it
+# ended, and a well for what it came to
+# ---
+# rows:    receives the rows
+# b:       the block
+# columns: how wide the screen is
+fun work_lay(rows: []any, b: block, columns: int) do
+    var shade: str = ""
+    if not b.result.ok do
+        shade = look.color.bad
+    end
+    var chip: any = look.chip("{b.result.kind:<5}", shade)
+    var ended: str = "  {b.result.ended}"
+    var room: int = look.band_room(columns) - terminal.width(chip.text) - terminal.width(ended) - 2
+    var title: str = plain.line_cut(plain.hidden_reveal(text.split(b.result.title, "\n")[1]), math.max(room, 8) as int)
+    rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), title, look.dim(ended)])
+
+    var inner: []any = []
+    if text.trim(b.text) != "" do
+        line_append(inner, text.trim(b.text), look.well_room(columns), "", look.color.muted, "start")
+    end
+    look.well_lay(rows, inner, columns, look.color.panel)
+end
+
 # lay out something slab says, with a well for more below it
 # ---
 # rows:    receives the rows
@@ -613,7 +641,7 @@ end
 # b:   the block, laid out, or nil
 # ret: whether it is
 fun block_is_line(b: block) bool do
-    ret b != nil and b.kind == "call" and b.rows.len == 1
+    ret b != nil and (b.kind == "call" or b.kind == "work") and b.rows.len == 1
 end
 
 # lay out what a session starts with
@@ -652,6 +680,9 @@ fun block_lay(b: block, columns: int) []any do
     end
     or b.kind == "call" do
         call_lay(rows, b, columns)
+    end
+    or b.kind == "work" do
+        work_lay(rows, b, columns)
     end
     or b.kind == "note" do
         saying_lay(rows, b, columns, look.color.muted)

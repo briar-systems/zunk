@@ -25,6 +25,7 @@ use talk.editor
 use talk.question
 use talk.queue
 use talk.transcript
+use talk.work
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
 # be for the panel to be beside the conversation, and whether there is a bar with the keys
@@ -59,7 +60,7 @@ var turn_is_running: bool = false
 var turn_started: num = 0
 var turn_is_stopping: bool = false
 
-# ctrl+d was pressed while a turn runs, and leaves when it is pressed again
+# leaving was asked for while something runs, and is done when it is asked for again
 var quit_is_asked: bool = false
 
 # the key to go back to an earlier message was pressed, and opens the page when it is pressed
@@ -103,7 +104,8 @@ var view_draft_above: int = 0
 var view_queued: int = -1
 var view_offered: int = -1
 
-# the bar as last drawn
+# the status and the bar as last drawn
+var status_row: any = ""
 var bar_row: []any = []
 
 # what is selected in the conversation, or nil
@@ -147,11 +149,11 @@ end
 # ---
 # message: what the person asks, "" when all there is to it was said already
 fun turn_send(message: str) do
+    role.send("loop", { text: message })
     turn_is_running = true
     turn_is_stopping = false
     turn_is_pressed = false
     turn_started = time.now()
-    role.send("loop", { text: message })
 end
 
 # tell the turn to stop
@@ -303,11 +305,12 @@ fun draft_send() do
         end
         ret
     end
-    editor.draft_take()
     if not turn_is_running do
         turn_send(message)
+        editor.draft_take()
         ret
     end
+    editor.draft_take()
     queue.queue_add(message)
     if session.setting("queue") == "into" do
         queue.queue_say()
@@ -345,7 +348,9 @@ fun screen_scroll(rows: int) do
 end
 
 # do what ctrl+c does: stop the turn, or clear the draft, or leave
-fun key_take_interrupt() do
+# ---
+# is_again: leaving was asked for right before
+fun key_take_interrupt(is_again: bool) do
     if turn_is_running do
         turn_stop()
     end
@@ -356,13 +361,14 @@ fun key_take_interrupt() do
         editor.draft.set("")
     end
     or do
-        screen_quit()
+        quit_is_asked = is_again
+        key_take_quit()
     end
 end
 
-# do what ctrl+d does: leave, but ask for it twice while a turn runs, since leaving ends it
+# do what ctrl+d does: leave, but ask for it twice while something runs, since leaving ends it
 fun key_take_quit() do
-    if turn_is_running and not quit_is_asked do
+    if (turn_is_running or work.works.len > 0) and not quit_is_asked do
         quit_is_asked = true
         ret
     end
@@ -410,9 +416,9 @@ end
 
 # take a message that waits back, to change it
 # ---
-# at: which one, 0 for the last
-fun queued_take(at: int = 0) do
-    var message: str = queue.queue_take(at)
+# one: the message
+fun queued_take(one: queue.waiting) do
+    var message: str = queue.queue_take(one)
     if message != "" do
         draft_give(message)
     end
@@ -437,12 +443,13 @@ fun key_take_global(event: any) bool do
         key_take_quit()
         ret true
     end
+    var is_leaving: bool = quit_is_asked
     quit_is_asked = false
     var is_asked: bool = rewind_is_asked
     rewind_is_asked = false
 
     if key.key_does(event, "cancel") do
-        key_take_interrupt()
+        key_take_interrupt(is_leaving)
     end
     or key.key_does(event, "expand") do
         talk_span = nil
@@ -456,6 +463,9 @@ fun key_take_global(event: any) bool do
     end
     or key.key_does(event, "stop") and turn_is_running do
         turn_stop()
+    end
+    or key.key_does(event, "background") and turn_is_running and work.is_held do
+        work.work_detach()
     end
     or key.key_does(event, "rewind") and rewind_can() do
         rewind_is_asked = not is_asked
@@ -537,8 +547,8 @@ fun key_take(event: any) do
         draft_send()
         ret
     end
-    if key.key_name(event) == "up" and editor.draft.said == "" and queue.queue_find_last() > 0 do
-        queued_take()
+    if key.key_name(event) == "up" and editor.draft.said == "" and queue.queue_find_last() != nil do
+        queued_take(queue.queue_find_last())
         ret
     end
     editor.key_take(event)
@@ -568,7 +578,9 @@ end
 # clicks: how often it was clicked
 fun click_take_under(x: int, y: int, clicks: int) do
     if y == view_height_under() do
-        panel.panel_open(panel.page_name)
+        if not look.row_click(status_row, x) do
+            panel.panel_open(panel.page_name)
+        end
         ret
     end
     if y == view_draft - 1 and look.row_click(draft_above, x) do
@@ -591,8 +603,8 @@ fun click_take_under(x: int, y: int, clicks: int) do
         editor.draft.set("/" + offered[y - view_offered + 1].name + " ")
         ret
     end
-    if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(queue.queue.len, QUEUED_SHOWN) do
-        queued_take(y - view_queued + 1)
+    if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(queue.queue_list().len, QUEUED_SHOWN) do
+        queued_take(queue.queue_list()[y - view_queued + 1])
         ret
     end
     if question.asked != nil and y < question.rows_used do
@@ -1013,6 +1025,7 @@ fun entry_take(entry: any) do
     transcript.entry_take(entry)
     session_take(entry)
     queue.entry_take(entry)
+    work.entry_take(entry)
     if entry.kind == "say" and not turn_is_running and queue.queue_is_wanted() do
         turn_send("")
     end
@@ -1122,7 +1135,14 @@ end
 # ret: the parts
 fun state_describe() []any do
     if quit_is_asked do
-        ret [look.chip("leave?", look.color.warn), look.dim("  {key.key_show(key.keys.leave)} again ends the turn")]
+        var ends: []str = []
+        if turn_is_running do
+            ends.push("the turn")
+        end
+        if work.works.len > 0 do
+            ends.push(work.work_describe())
+        end
+        ret [look.chip("leave?", look.color.warn), look.dim("  once more ends {text.join(ends, " and ")}")]
     end
     if question.asked != nil do
         ret [look.chip("your turn", look.color.warn)]
@@ -1136,6 +1156,29 @@ fun state_describe() []any do
         ret [look.chip("ready"), look.dim("  " + session_name)]
     end
     ret [look.chip("ready"), look.dim("  " + folder_name())]
+end
+
+# say what goes on in the background. a click on it opens its page
+# ---
+# ret: the parts, none when nothing does
+fun work_show() []any do
+    # the question whether to leave names it already
+    var parts: []any = []
+    if quit_is_asked do
+        ret parts
+    end
+    for held in work.kind_list() do
+        var part: any = look.part(work.kind_describe(held), look.color.accent)
+        var page: str = work.kind_page(held.kind)
+        if page != "" do
+            part.act = fun(_: int) do
+                panel.panel_open(page)
+            end
+        end
+        parts.push("   ")
+        parts.push(part)
+    end
+    ret parts
 end
 
 # say where the keyboard is, for the bar
@@ -1171,7 +1214,7 @@ end
 
 # say what can be done with the marked item, for the bar
 # ---
-# ret: what menu.able_find says, or what send does while the keyboard is at no menu
+# ret: what menu.able_find says, or what send and background do while the keyboard is at no menu
 fun able_find() any do
     if layer.layers.len > 0 do
         ret modal.modal_able()
@@ -1180,17 +1223,17 @@ fun able_find() any do
         ret panel.page.able_find()
     end
     if editor.draft.said != "" or not turn_is_running do
-        ret { send: "send next" }
+        ret { send: "send next", background: work.is_held }
     end
 
     # with nothing written it is about what waits
     if queue.queue_can_say() do
-        ret { send: "send it now" }
+        ret { send: "send it now", background: work.is_held }
     end
     if queue.queue_is_said() and not turn_is_pressed do
-        ret { send: "stop the turn and send it" }
+        ret { send: "stop the turn and send it", background: work.is_held }
     end
-    ret { send: false }
+    ret { send: false, background: work.is_held }
 end
 
 # show the session's name, which a click changes
@@ -1257,7 +1300,8 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     or scroll_back > 0 do
         right = [look.dim("scrolled back")]
     end
-    look.band_lay(rows, [look.row_split(state_describe(), right, look.band_room(columns))], columns, look.color.panel)
+    look.band_lay(rows, [look.row_split(look.row_join(state_describe(), work_show()), right, look.band_room(columns))], columns, look.color.panel)
+    status_row = rows[rows.len]
 end
 
 # name the project
@@ -1321,7 +1365,8 @@ end
 # columns: how wide a row may be
 fun notice_lay(rows: []any, columns: int) do
     view_queued = rows.len
-    for i, one in queue.queue do
+    var waiting: []queue.waiting = queue.queue_list()
+    for i, one in waiting do
         if i <= QUEUED_SHOWN do
             var when: str = "next  "
             if one.say != 0 and turn_is_running do
@@ -1334,10 +1379,10 @@ fun notice_lay(rows: []any, columns: int) do
             rows.push([look.part(look.margin + when, look.color.accent), look.dim(plain.line_cut(said, columns - 10))])
         end
     end
-    if queue.queue.len > QUEUED_SHOWN do
-        rows.push([look.dim(look.margin + "and {queue.queue.len - QUEUED_SHOWN} more")])
+    if waiting.len > QUEUED_SHOWN do
+        rows.push([look.dim(look.margin + "and {waiting.len - QUEUED_SHOWN} more")])
     end
-    if queue.queue.len > 0 do
+    if waiting.len > 0 do
         rows.push("")
     end
 
@@ -1511,6 +1556,7 @@ for entry in journal.read(1) do
     transcript.entry_take(entry)
     session_take(entry)
     queue.entry_take(entry)
+    work.entry_take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
         editor.history.push(entry.data.text)
         editor.history_at = editor.history.len + 1

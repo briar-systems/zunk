@@ -11,13 +11,22 @@ use std.text
 # text:     the message
 # say:      the id of its say entry, 0 while it was not said
 # from:     the session it is from, { id, name, folder }, or nil for the person at this one
+# by:       the extension that says it by itself, as the end of a command, or ""
 # is_quiet: it waits for a turn that something else begins
 def waiting as {
     text:     str
     say:      int
     from:     any
+    by:       str
     is_quiet: bool
 }
+
+# whether the person at this session wrote it
+# ---
+# ret: whether they did
+fun waiting.is_own() bool do
+    ret this.from == nil and this.by == ""
+end
 
 # every message that waits, oldest first
 var queue: []waiting = []
@@ -27,6 +36,19 @@ var queue: []waiting = []
 # said: the message
 fun queue_add(said: str) do
     queue.push(waiting{ text: said })
+end
+
+# list the messages to show, those that somebody wrote. oldest first
+# ---
+# ret: the messages
+fun queue_list() []waiting do
+    var listed: []waiting = []
+    for one in queue do
+        if one.by == "" do
+            listed.push(one)
+        end
+    end
+    ret listed
 end
 
 # whether a message that was not said waits
@@ -46,7 +68,7 @@ end
 # ret: whether one was
 fun queue_is_said() bool do
     for one in queue do
-        if one.say != 0 and one.from == nil do
+        if one.say != 0 and one.is_own() do
             ret true
         end
     end
@@ -91,19 +113,15 @@ fun queue_say() do
     end
 end
 
-# take the last message of the person back, or the one at a place
+# take a message of the person back
 # ---
-# at:  which one, 0 for the last
-# ret: the message, or "" when it is not theirs
-fun queue_take(at: int = 0) str do
-    if at == 0 do
-        at = queue_find_last()
-    end
-    if at == 0 or queue[at].from != nil do
+# one: the message, or nil
+# ret: its text, or "" when it is none of theirs
+fun queue_take(one: waiting) str do
+    if one == nil or not one.is_own() do
         ret ""
     end
-    var one: waiting = queue[at]
-    queue_remove(at)
+    queue_remove(one)
     if one.say != 0 do
         journal.append("say.back", { say: one.say })
     end
@@ -112,12 +130,12 @@ end
 
 # find the last message of the person
 # ---
-# ret: which one it is, 0 for none
-fun queue_find_last() int do
-    var last: int = 0
-    for i, one in queue do
-        if one.from == nil do
-            last = i as int
+# ret: the message, or nil
+fun queue_find_last() waiting do
+    var last: waiting = nil
+    for one in queue do
+        if one.is_own() do
+            last = one
         end
     end
     ret last
@@ -128,8 +146,8 @@ end
 # ret: the messages as one, "" when there is none
 fun queue_take_all() str do
     var said: str = queue_describe()
-    for queue_find_last() != 0 do
-        queue_take()
+    for queue_find_last() != nil do
+        queue_take(queue_find_last())
     end
     ret said
 end
@@ -140,7 +158,7 @@ end
 fun queue_describe() str do
     var said: []str = []
     for one in queue do
-        if one.from == nil do
+        if one.is_own() do
             said.push(one.text)
         end
     end
@@ -149,11 +167,11 @@ end
 
 # take a message out
 # ---
-# at: which one
-fun queue_remove(at: int) do
+# gone: the message
+fun queue_remove(gone: waiting) do
     var kept: []waiting = []
-    for i, one in queue do
-        if i != at do
+    for one in queue do
+        if one != gone do
             kept.push(one)
         end
     end
@@ -165,7 +183,7 @@ end
 # entry: the entry
 fun entry_take(entry: any) do
     if entry.kind == "say" do
-        queue.push(waiting{ text: entry.data.text, say: entry.id as int, from: entry.data.from, is_quiet: entry.data.quiet == true })
+        queue.push(waiting{ text: entry.data.text, say: entry.id as int, from: entry.data.from, by: entry.data.by or "", is_quiet: entry.data.quiet == true })
         ret
     end
 
@@ -177,9 +195,9 @@ fun entry_take(entry: any) do
     if id == nil do
         ret
     end
-    for i, one in queue do
+    for one in queue do
         if one.say == id do
-            queue_remove(i as int)
+            queue_remove(one)
             ret
         end
     end

@@ -8,6 +8,7 @@
 # told of it, so nothing acts on an entry a crash could lose.
 
 use slab.util.clock.clock_after;
+use slab.util.clock.clock_now;
 use slab.util.clock.clock_wall;
 use slab.util.json.JsonDoc;
 use slab.util.json.JsonValue;
@@ -280,9 +281,10 @@ pub fun journal_kind_matches(kind: str, asked: str) bool {
 # journal: the journal
 # kind:    the kind it has or is below
 # after:   only entries with a later id count
+# until:   when to give up, on the clock of clock_now, 0 for never
 # stop:    a flag another thread sets to nonzero to end the wait
-# ret:     the first such entry, or nil when the wait was stopped
-pub fun journal_wait(journal: *Journal, kind: str, after: i64, stop: *i64) *JournalEntry {
+# ret:     the first such entry, or nil when the wait was stopped or given up
+pub fun journal_wait(journal: *Journal, kind: str, after: i64, until: i64, stop: *i64) *JournalEntry {
     var seen: i64 = after;
     if (seen < 0) { seen = 0; }
 
@@ -296,7 +298,8 @@ pub fun journal_wait(journal: *Journal, kind: str, after: i64, stop: *i64) *Jour
             if (journal_kind_matches(entry.kind, kind)) { ret entry; }
         }
 
-        if (atomic.load(stop) != 0) { ret nil; }
+        if (atomic.load(stop) != 0)            { ret nil; }
+        if (until != 0 && clock_now() > until) { ret nil; }
         condition.wait_until(?journal.grown, ?journal.lock, clock_after(JOURNAL_WAIT_SLICE_MS));
     }
     ret nil;

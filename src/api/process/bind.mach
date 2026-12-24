@@ -7,8 +7,22 @@ use slab.api.call.call_is_granted;
 use slab.api.call.effect_add_text;
 use slab.api.call.effect_begin;
 use slab.api.call.effect_record;
+use slab.api.process.job.JOB_SHELL_SCOPE;
+use slab.api.process.job.Job;
+use slab.api.process.job.job_drop_args;
+use slab.api.process.job.job_end_unkept;
+use slab.api.process.job.job_find;
+use slab.api.process.job.job_keep;
+use slab.api.process.job.job_read;
+use slab.api.process.job.job_scope;
+use slab.api.process.job.job_start;
+use slab.api.process.job.job_state;
+use slab.api.process.job.job_stop;
+use slab.api.process.job.job_wait;
 use slab.core.core.ExtensionHost;
-use slab.core.core.core_tell;
+use slab.core.ext.instance.Resource;
+use slab.core.ext.instance.resource_find;
+use slab.core.ext.instance.resource_hold;
 use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.core.grant.GRANT_RUN;
@@ -26,13 +40,10 @@ use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.process.PROCESS_FLOODED;
 use slab.util.process.PROCESS_NOT_STARTED;
-use slab.util.process.PROCESS_STOPPED;
-use slab.util.process.PROCESS_TIMED_OUT;
-use slab.util.process.ProcessCommand;
 use slab.util.process.ProcessEnd;
-use slab.util.process.process_run;
 use std.collections.vector.Vector;
-use std.types.size.usize;
+use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.string.str;
 use std.types.view.View;
 
@@ -40,114 +51,193 @@ use std.types.view.View;
 #[embed("process.mevl")]
 pub val PROCESS_API_DECLARATIONS: [_]u8;
 
-# the scope of a run grant that allows the host's shell
-val PROCESS_API_SHELL_SCOPE: str = "shell";
+# what the ends of a program are called, by ProcessEnd. what is not started has no name
+val PROCESS_API_ENDS: [6]str = [6]str{"", "exit", "time", "stopped", "flooded", "running"};
 
 # the host's name as extensions see it
 $if ($mach.build.sys == $mach.sys.windows) { val PROCESS_API_HOST: str = "windows"; }
 $or ($mach.build.sys == $mach.sys.darwin)  { val PROCESS_API_HOST: str = "macos"; }
 $or                                        { val PROCESS_API_HOST: str = "linux"; }
 
-# slab.process.run
+# read a program with its arguments
 # ---
-# call: the native call
-# ret:  { code, output, ended }
-fun process_api_run(call: *vm.Call) vm.Value {
-    val given:   vm.Value = vm.arg_some(call, 0);
-    val seconds: f64      = vm.arg_num(call, 1);
-    if (call.failed)        { ret vm.NIL; }
-    if (vm.len(given) == 0) { ret vm.fail(call, "a program to run is a list that starts with its name"); }
-
-    # collect the arguments, for the program and for the journal
-    var args: Vector[str] = vector_make[str]();
-    fin {
-        var k: usize = 0;
-        for (k < args.len) {
-            text_drop(args.data[k]);
-            k = k + 1;
-        }
-        vector_drop[str](?args);
+# call:  the native call
+# given: the array that names it
+# args:  receives its name and arguments, each owned, ended by nil
+# data:  receives the effect's payload, released by the caller either way
+# ret:   whether it may run
+fun process_api_read_args(call: *vm.Call, given: vm.Value, args: *Vector[str], data: *Bytes) bool {
+    if (vm.len(given) == 0) {
+        vm.fail(call, "a program to run is a list that starts with its name");
+        ret false;
     }
-
-    var data: Bytes = effect_begin();
-    json_write_key(?data, "args");
-    json_write_open(?data, '[');
+    json_write_key(data, "args");
+    json_write_open(data, '[');
 
     var i: u64 = 0;
     for (i < vm.len(given)) {
         val one: View = vm.as_str(vm.item(call.vm, given, i));
-        vector_push[str](?args, text_copy_n(one.data, one.len));
-        json_write_string_n(?data, one.data, one.len);
+        vector_push[str](args, text_copy_n(one.data, one.len));
+        json_write_string_n(data, one.data, one.len);
         i = i + 1;
     }
-
-    json_write_close(?data, ']');
-    vector_push[str](?args, nil);
-
-    if (!call_is_granted(call, GRANT_RUN, args.data[0])) {
-        vector_drop[u8](?data);
-        ret vm.NIL;
-    }
-    if (effect_record(call, "effect.run", ?data) == 0) { ret vm.NIL; }
-
-    ret process_api_run_command(call, ProcessCommand.args{args.data}, seconds);
+    json_write_close(data, ']');
+    vector_push[str](args, nil);
+    ret call_is_granted(call, GRANT_RUN, args.data[0]);
 }
 
-# slab.process.shell
+# start a command that a person's grants allow, and journal it
+# ---
+# call: the native call. its first argument is a list with a program and its arguments, or a
+#       command line for the shell
+# ret:  the job, which ends with the message unless it is kept, or nil when the call failed
+fun process_api_begin(call: *vm.Call) *Job {
+    val host:    *ExtensionHost = vm.host(call);
+    val given:   vm.Value       = vm.arg_some(call, 0);
+    val seconds: f64            = vm.arg_num(call, 1);
+    if (call.failed) { ret nil; }
+
+    var data: Bytes       = effect_begin();
+    var args: Vector[str] = vector_make[str]();
+    var ok:   bool        = false;
+    if (vm.is_str(given)) {
+        val line: View = vm.as_str(given);
+        vector_push[str](?args, text_copy_n(line.data, line.len));
+        effect_add_text(?data, "shell", args.data[0]);
+        ok = call_is_granted(call, GRANT_RUN, JOB_SHELL_SCOPE);
+    }
+    or { ok = process_api_read_args(call, given, ?args, ?data); }
+
+    if (!ok)                                           { vector_drop[u8](?data); }
+    or (effect_record(call, "effect.run", ?data) == 0) { ok = false; }
+    if (!ok) {
+        job_drop_args(?args);
+        ret nil;
+    }
+
+    var why: Bytes = vector_make[u8]();
+    val job: *Job  = job_start(host, args, vm.is_str(given), (seconds * 1000.0)::i64, ?why);
+    if (job == nil) {
+        call_fail(call, ?why);
+        ret nil;
+    }
+    vector_drop[u8](?why);
+    job.held = resource_hold(host.instance, job, job_end_unkept);
+    ret job;
+}
+
+# make a value of what a job came to
+# ---
+# call: the native call
+# job:  the job
+# ret:  { code, output, ended }. the call fails when it could not run or was stopped
+fun process_api_result(call: *vm.Call, job: *Job) vm.Value {
+    val how: ProcessEnd = job_state(job);
+    var out: Bytes      = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    job_read(job, ?out);
+    if (how == PROCESS_NOT_STARTED) { ret vm.fail(call, bytes_str(?out)); }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "code", vm.int(call.vm, job.code));
+    vm.put(call.vm, gave, "output", value_from_text(call.vm, out.data, out.len));
+    vm.put(call.vm, gave, "ended", value_from_str(call.vm, PROCESS_API_ENDS[how]));
+    ret gave;
+}
+
+# slab.process.run and slab.process.shell
 # ---
 # call: the native call
 # ret:  { code, output, ended }
-fun process_api_shell(call: *vm.Call) vm.Value {
-    val seconds: f64 = vm.arg_num(call, 1);
-    val command: str = call_copy_text(call, 0);
-    fin { text_drop(command); }
-
-    if (call.failed || !call_is_granted(call, GRANT_RUN, PROCESS_API_SHELL_SCOPE)) { ret vm.NIL; }
-
-    var data: Bytes = effect_begin();
-    effect_add_text(?data, "shell", command);
-    if (effect_record(call, "effect.run", ?data) == 0) { ret vm.NIL; }
-    ret process_api_run_command(call, ProcessCommand.shell{command}, seconds);
-}
-
-# tell the listeners of process.part what a running program has written
-# ---
-# context: the ExtensionHost of the extension that runs it
-# piece:   the new output
-fun process_api_on_output(context: ptr, piece: View) {
-    val host: *ExtensionHost = context;
-    var data: Bytes          = effect_begin();
-    json_write_key(?data, "text");
-    json_write_string_n(?data, piece.data, piece.len);
-    json_write_close(?data, '}');
-    core_tell(host.core, host.instance.about.name, "process.part", bytes_str(?data));
-    vector_drop[u8](?data);
-}
-
-# run a command that is granted and journaled
-# ---
-# call:    the native call
-# command: the command
-# seconds: how long it may run
-# ret:     { code, output, ended }. the call fails when it could not run or was stopped
-fun process_api_run_command(call: *vm.Call, command: ProcessCommand, seconds: f64) vm.Value {
+fun process_api_run(call: *vm.Call) vm.Value {
     val host: *ExtensionHost = vm.host(call);
-    var out:  Bytes          = vector_make[u8]();
-    var code: i64            = 0;
+    val job:  *Job           = process_api_begin(call);
+    if (job == nil)                                       { ret vm.NIL; }
+    if (!job_wait(job, ?host.instance.mailbox.stop, nil)) { ret vm.fail(call, ROLE_STOPPED); }
+    if (job_state(job) == PROCESS_FLOODED)                { ret vm.fail(call, "the program wrote more than 64 MB and was ended"); }
+    ret process_api_result(call, job);
+}
 
-    val how: ProcessEnd = process_run(command, host.core.workspace, nil, (seconds * 1000.0)::i64, ?host.instance.mailbox.stop, ?code, ?out, process_api_on_output, host);
+# slab.process.start
+# ---
+# call: the native call
+# ret:  the job's number
+fun process_api_start(call: *vm.Call) vm.Value {
+    val job: *Job = process_api_begin(call);
+    if (job == nil) { ret vm.NIL; }
+    ret vm.int(call.vm, job.id);
+}
 
-    if (how == PROCESS_NOT_STARTED) { ret call_fail(call, ?out); }
-    fin { vector_drop[u8](?out); }
-    if (how == PROCESS_STOPPED) { ret vm.fail(call, ROLE_STOPPED); }
-    if (how == PROCESS_FLOODED) { ret vm.fail(call, "the program wrote more than 64 MB and was ended"); }
+# find the job an argument names. the call fails without one, and when it is of another extension
+# and this one could not have started it
+# ---
+# call: the native call, whose first argument is the job's number
+# ret:  the job, or nil
+fun process_api_job(call: *vm.Call) *Job {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   i64            = vm.arg_int(call, 0);
+    if (call.failed) { ret nil; }
+    val job: *Job = job_find(host, id);
+    if (job == nil) {
+        vm.fail(call, "there is no such job");
+        ret nil;
+    }
+    if (job.host.instance != host.instance && !call_is_granted(call, GRANT_RUN, job_scope(job))) { ret nil; }
+    ret job;
+}
 
-    val gave: vm.Value = vm.record(call.vm);
-    vm.put(call.vm, gave, "code", vm.int(call.vm, code));
-    vm.put(call.vm, gave, "output", value_from_text(call.vm, out.data, out.len));
-    if (how == PROCESS_TIMED_OUT) { vm.put(call.vm, gave, "ended", value_from_str(call.vm, "time")); }
-    or                            { vm.put(call.vm, gave, "ended", value_from_str(call.vm, "exit")); }
-    ret gave;
+# slab.process.wait
+# ---
+# call: the native call
+# ret:  { code, output, ended }
+fun process_api_wait(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    val job:   *Job           = process_api_job(call);
+    val until: str            = call_copy_text(call, 1);
+    fin { text_drop(until); }
+    if (job == nil) { ret vm.NIL; }
+
+    var kind: str = until;
+    if (until[0] == 0)                                     { kind = nil; }
+    if (!job_wait(job, ?host.instance.mailbox.stop, kind)) { ret vm.fail(call, ROLE_STOPPED); }
+    ret process_api_result(call, job);
+}
+
+# slab.process.look
+# ---
+# call: the native call
+# ret:  { code, output, ended }
+fun process_api_look(call: *vm.Call) vm.Value {
+    val job: *Job = process_api_job(call);
+    if (job == nil) { ret vm.NIL; }
+    ret process_api_result(call, job);
+}
+
+# slab.process.keep
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_keep(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val job:  *Job           = process_api_job(call);
+    if (job == nil)                         { ret vm.NIL; }
+    if (job.host.instance != host.instance) { ret vm.fail(call, "only the extension that started a job can keep it"); }
+
+    # the message lets go of it
+    val held: *Resource = resource_find(host.instance, job.held, job_end_unkept);
+    if (held != nil && held.thing == job) { held.thing = nil; }
+    job_keep(job);
+    ret vm.NIL;
+}
+
+# slab.process.stop
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_stop(call: *vm.Call) vm.Value {
+    val job: *Job = process_api_job(call);
+    if (job != nil) { job_stop(job); }
+    ret vm.NIL;
 }
 
 # slab.process.host
@@ -163,6 +253,11 @@ fun process_api_host(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun process_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.process.run", process_api_run);
-    vm.native(program, "slab.process.shell", process_api_shell);
+    vm.native(program, "slab.process.shell", process_api_run);
+    vm.native(program, "slab.process.start", process_api_start);
+    vm.native(program, "slab.process.wait", process_api_wait);
+    vm.native(program, "slab.process.look", process_api_look);
+    vm.native(program, "slab.process.keep", process_api_keep);
+    vm.native(program, "slab.process.stop", process_api_stop);
     vm.native(program, "slab.process.host", process_api_host);
 }
