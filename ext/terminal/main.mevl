@@ -11,8 +11,9 @@ use input.key
 use menu.layer
 use menu.menu
 use menu.modal
-use page.panel
+use page.pages
 use page.settings
+use page.side
 use slab.journal
 use slab.role
 use slab.session
@@ -28,9 +29,9 @@ use talk.transcript
 use talk.work
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
-# be for the panel to be beside the conversation, and whether there is a bar with the keys
+# be for the side view, and whether there is a bar with the keys
 var draft_lines: int = 0
-var beside_from: int = 0
+var side_from: int = 0
 var bar_is_shown: bool = true
 
 # how much of its first message stands in for the name of a session
@@ -89,14 +90,11 @@ var session_name: str = ""
 var draft_above: any = ""
 var draft_below: any = ""
 
-# the least and the most columns the panel takes beside the conversation
-var SIDE_LEAST: int = 44
-var SIDE_MOST: int = 64
-
-# where things are, as last drawn: how many columns the conversation has, how many rows it
+# where things are, as last drawn: the first column of the conversation, how many it has, how many rows it
 # takes and which of its rows is the first, the first row and the part of the draft below it,
 # the first of the queued messages, and the first of the commands that are offered. what is below counts from the conversation's
 # end, and is -1 while it is not there
+var view_from: int = 0
 var view_columns: int = 0
 var view_rows: int = 0
 var view_first: int = 1
@@ -116,6 +114,9 @@ var talk_span: select.span = nil
 # whether it was moved since it was pressed
 var drag: fun(int, int) = nil
 var drag_is_moved: bool = false
+
+# the column that is the first one for it
+var drag_from: int = 0
 
 # something to say in the status until the next key
 var notice: str = ""
@@ -275,7 +276,7 @@ fun command_run(line: str) bool do
         ret true
     end
     if full == "help" or full == "settings" or found[1].is_page do
-        panel.panel_open(full)
+        pages.page_open(full)
         ret true
     end
     if full == "quit" do
@@ -354,8 +355,8 @@ fun key_take_interrupt(is_again: bool) do
     if turn_is_running do
         turn_stop()
     end
-    or panel.is_open do
-        panel_leave()
+    or pages.is_open do
+        page_leave()
     end
     or editor.draft.said != "" do
         editor.draft.set("")
@@ -375,20 +376,20 @@ fun key_take_quit() do
     screen_quit()
 end
 
-# close the panel, and go to the question that came in the meantime
-fun panel_leave() do
-    panel.panel_close()
+# close the page, and go to the question that came in the meantime
+fun page_leave() do
+    pages.page_close()
     if question.asked != nil and editor.draft.said == "" do
         question.question_focus()
     end
 end
 
-# run a command that was picked in the panel. the panel makes room for what it says
+# run a command that was picked on a page, which makes room for what it says
 # ---
 # name: the command's name
-fun panel_run_command(name: str) do
+fun page_run_command(name: str) do
     if name != "settings" and name != "help" do
-        panel_leave()
+        page_leave()
     end
     command_run(name)
 end
@@ -408,10 +409,10 @@ end
 # ---
 # ret: whether it is
 fun rewind_can() bool do
-    if turn_is_running or panel.is_open or question.asked != nil or editor.draft.said != "" do
+    if turn_is_running or pages.is_open or question.asked != nil or editor.draft.said != "" do
         ret false
     end
-    ret transcript.message_find(0) != "" and role.list("panel.rewind").len > 0
+    ret transcript.message_find(0) != "" and role.list("page.rewind").len > 0
 end
 
 # take a message that waits back, to change it
@@ -434,12 +435,23 @@ fun draft_give(message: str) do
     editor.draft.set(message)
 end
 
+# switch the side view on or off, and say so when there is nothing to see of it
+fun side_toggle() do
+    side.side_switch(not side.is_on)
+    if side.is_on and screen_width < side_from do
+        notice = "the side view needs a window of {side_from} columns"
+    end
+    or side.is_on and not side.side_has_any() do
+        notice = "the side view is on, and there is nothing in it yet"
+    end
+end
+
 # take a key that works whatever is on the screen
 # ---
 # event: the key event
 # ret:   whether it was one
 fun key_take_global(event: any) bool do
-    if key.key_does(event, "leave") and (panel.is_focused or editor.draft.said == "") do
+    if key.key_does(event, "leave") and (pages.is_open or editor.draft.said == "") do
         key_take_quit()
         ret true
     end
@@ -456,10 +468,13 @@ fun key_take_global(event: any) bool do
         transcript.block_toggle_all()
     end
     or key.key_does(event, "settings") do
-        panel.panel_open("settings")
+        pages.page_open("settings")
     end
     or key.key_does(event, "help") do
-        panel.panel_open("help")
+        pages.page_open("help")
+    end
+    or key.key_does(event, "side") do
+        side_toggle()
     end
     or key.key_does(event, "stop") and turn_is_running do
         turn_stop()
@@ -472,11 +487,11 @@ fun key_take_global(event: any) bool do
         notice = "{key.key_show(key.keys.rewind)} again to go back to an earlier message"
         if is_asked do
             notice = ""
-            panel.panel_open("rewind")
+            pages.page_open("rewind")
         end
     end
     or key.key_name(event) == "escape" do
-        panel_leave()
+        page_leave()
     end
     or key.key_does(event, "back") do
         screen_scroll(-(screen_height // 2))
@@ -506,14 +521,14 @@ fun key_take(event: any) do
         modal.modal_key_take(event)
         ret
     end
-    if panel.is_focused and not is_way_out and panel.panel_key_take(event) do
+    if pages.is_open and not is_way_out and pages.page_key_take(event) do
         quit_is_asked = false
-        if not panel.is_open do
-            panel_leave()
+        if not pages.is_open do
+            page_leave()
         end
         ret
     end
-    if key_take_global(event) or panel.is_focused do
+    if key_take_global(event) or pages.is_open do
         ret
     end
 
@@ -526,16 +541,13 @@ fun key_take(event: any) do
         end
     end
 
-    if key.key_does(event, "panel") do
+    if key.key_does(event, "pages") do
         var offered: []any = command_offer()
         if offered.len > 0 do
             editor.draft.set("/" + offered[1].name + " ")
         end
-        or panel.is_open do
-            panel.is_focused = true
-        end
         or do
-            panel.panel_open(panel.page_name)
+            pages.page_open(pages.page_name)
         end
         ret
     end
@@ -563,8 +575,8 @@ fun paste_take(said: str) do
         modal.modal_paste_take(pasted)
         ret
     end
-    if panel.is_focused do
-        panel.page.search(panel.page.filter + text.replace(pasted, "\n", " "))
+    if pages.is_open do
+        pages.page.search(pages.page.filter + text.replace(pasted, "\n", " "))
         ret
     end
     question.is_focused = false
@@ -579,7 +591,7 @@ end
 fun click_take_under(x: int, y: int, clicks: int) do
     if y == view_height_under() do
         if not look.row_click(status_row, x) do
-            panel.panel_open(panel.page_name)
+            pages.page_open(pages.page_name)
         end
         ret
     end
@@ -706,18 +718,24 @@ fun mouse_press(x: int, y: int, clicks: int) do
         end
         ret
     end
-    if panel_is_at(x, y) do
-        is_menu_pressed = true
-        panel.panel_click(x - view_panel_from(), y)
+    if pages.is_open do
+        if y < view_height() - 1 do
+            is_menu_pressed = true
+            pages.page_click(x, y)
+        end
+        or not look.row_click(status_row, x) do
+            page_leave()
+        end
+        ret
+    end
+    if x < view_from or x >= view_from + view_columns do
+        side.side_click(x - view_side_from(), y)
         ret
     end
 
-    # the keyboard goes where the click went
-    panel.is_focused = false
-    if panel_is_covering() do
-        panel_leave()
-        ret
-    end
+    # the conversation counts from its own first column
+    drag_from = view_from
+    x = x - view_from
     if y >= view_rows do
         click_take_under(x, y - view_rows, clicks)
     end
@@ -735,11 +753,12 @@ fun mouse_take(event: any) do
     if event.act == "press" and event.button == "left" do
         drag_is_moved = false
         drag = nil
+        drag_from = 0
         mouse_press(x, y, event.clicks as int)
     end
     or event.act == "move" and drag != nil do
         drag_is_moved = true
-        drag(x, y)
+        drag(x - drag_from, y)
     end
     or event.act == "release" do
         mouse_release()
@@ -842,33 +861,14 @@ fun view_height() int do
     ret screen_height
 end
 
-# whether the panel is shown in place of the conversation
-# ---
-# ret: whether it is
-fun panel_is_covering() bool do
-    ret panel.is_open and screen_width < beside_from
-end
-
-# say where the panel starts
+# say where the side view starts
 # ---
 # ret: its first column, from 0
-fun view_panel_from() int do
-    if panel_is_covering() do
+fun view_side_from() int do
+    if view_from > 0 do
         ret 0
     end
     ret view_columns
-end
-
-# whether a place on the screen is on the panel
-# ---
-# x:   the column, from 0
-# y:   the row, from 0
-# ret: whether it is
-fun panel_is_at(x: int, y: int) bool do
-    if panel_is_covering() do
-        ret y < view_height() - 1
-    end
-    ret panel.is_open and x >= view_columns
 end
 
 # take a turn of the wheel, which scrolls what is under the pointer
@@ -883,8 +883,13 @@ fun wheel_take(event: any) do
         modal.modal_scroll(rows)
         ret
     end
-    if panel_is_at(event.x as int, event.y as int) do
-        panel.page.scroll(rows)
+    if pages.is_open do
+        pages.page.scroll(rows)
+        ret
+    end
+    var x: int = event.x as int
+    if x < view_from or x >= view_from + view_columns do
+        side.side_scroll(rows)
         ret
     end
     screen_scroll(rows)
@@ -896,7 +901,7 @@ fun screen_keep() do
     if said != "" and editor.draft.said != "" do
         said = said + "\n"
     end
-    session.keep({ draft: said + editor.draft.said, panel: panel.panel_keep() })
+    session.keep({ draft: said + editor.draft.said, page: pages.page_keep(), side: side.is_on })
 end
 
 # show again what was kept
@@ -905,8 +910,11 @@ fun screen_restore() do
         ret
     end
     editor.draft.set(kept.draft)
-    if kept.panel != nil do
-        panel.panel_restore(kept.panel)
+    if kept.side != nil do
+        side.side_switch(kept.side)
+    end
+    if kept.page != nil do
+        pages.page_restore(kept.page)
     end
     kept = nil
 end
@@ -923,6 +931,7 @@ fun event_take(event: any) do
         # nothing can be called before the first event
         if not is_begun do
             is_begun = true
+            side.side_switch(session.setting("side"))
             screen_restore()
             model_ask()
         end
@@ -944,7 +953,7 @@ end
 # take the screen's own settings again
 fun screen_load() do
     draft_lines = session.setting("draft")
-    beside_from = session.setting("beside")
+    side_from = session.setting("side_from")
     bar_is_shown = session.setting("bar")
     look.look_load()
     key.key_load()
@@ -969,8 +978,8 @@ fun setting_take(extension: str) do
         # any other can change which model that is
         model_ask()
     end
-    if panel.is_open do
-        panel.page_load()
+    if pages.is_open do
+        pages.page_load()
     end
 end
 
@@ -1016,7 +1025,7 @@ fun undo_take(turn: int) do
         editor.draft.set(transcript.message_find(turn))
     end
     if not turn_is_running do
-        panel_leave()
+        page_leave()
     end
 end
 
@@ -1052,9 +1061,25 @@ fun entry_take(entry: any) do
     or entry.kind == "reopen" do
         screen_keep()
     end
-    or entry.kind == "panel" do
-        panel.page_take(entry.data)
+    or entry.kind == "page" do
+        pages.page_take(entry.data)
     end
+    or entry.kind == "side" do
+        side.side_take(entry.data)
+    end
+end
+
+# tell which parts the side view can have
+# ---
+# _:   not used
+# ret: nil
+fun part_offer(_: any) any do
+    var names: []str = []
+    for provided in role.list("side.") do
+        names.push(provided.name[6..])
+    end
+    journal.tell("choice", { setting: "terminal.side_parts", choices: names })
+    ret nil
 end
 
 # do something and draw the result. slab does not tell an extension of its own faults, so
@@ -1074,7 +1099,7 @@ fun screen_update(take: fun(any), with: any) do
         screen_draw()
     end
     if failure != nil do
-        panel.panel_close()
+        pages.page_close()
         transcript.block_add("bad", "the screen could not be drawn: {failure.message}", "{failure.file}:{failure.line}")
         screen_draw()
     end
@@ -1084,8 +1109,8 @@ end
 # ---
 # event: the event
 fun screen_on_event(event: any) do
-    # a tick only moves the clock of a running turn
-    if event.kind == "tick" and not turn_is_running do
+    # a tick only moves clocks
+    if event.kind == "tick" and not turn_is_running and not side.is_counting do
         ret
     end
     screen_update(event_take, event)
@@ -1104,21 +1129,9 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
-    question.question_open(q, editor.draft.said == "" and not panel.is_focused)
+    question.question_open(q, editor.draft.said == "" and not pages.is_open)
     screen_draw()
     ret nil
-end
-
-# write a time
-# ---
-# seconds: the time
-# ret:     as 42s or 3m 07s
-fun duration_write(seconds: num) str do
-    var all: int = seconds as int
-    if all < 60 do
-        ret "{all}s"
-    end
-    ret "{all // 60}m {all % 60:02}s"
 end
 
 # say what the turn is doing
@@ -1156,7 +1169,7 @@ fun state_describe() []any do
         ret [look.chip("your turn", look.color.warn)]
     end
     if turn_is_running do
-        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {duration_write(time.now() - turn_started)}")]
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - turn_started)}")]
     end
 
     # a small window has no room for the name in the message box
@@ -1180,7 +1193,7 @@ fun work_show() []any do
         var page: str = work.kind_page(held.kind)
         if page != "" do
             part.act = fun(_: int) do
-                panel.panel_open(page)
+                pages.page_open(page)
             end
         end
         parts.push("   ")
@@ -1202,8 +1215,8 @@ fun place_describe() str do
     if layer.layers.len > 0 do
         ret modal.modal_place()
     end
-    if panel.is_focused do
-        ret "panel"
+    if pages.is_open do
+        ret "page"
     end
     if question.asked != nil and question.is_focused do
         ret "question"
@@ -1228,8 +1241,8 @@ fun able_find() any do
     if layer.layers.len > 0 do
         ret modal.modal_able()
     end
-    if panel.is_focused do
-        ret panel.page.able_find()
+    if pages.is_open do
+        ret pages.page.able_find()
     end
     var able: any = { send: "send next", background: work.is_held, stop: turn_is_running }
     if not turn_is_running do
@@ -1302,7 +1315,7 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     if draft_below == "" do
         right.push(model_show(columns // 2))
     end
-    if model_tokens != nil do
+    if model_tokens != nil and not view_has_side() do
         right.push(look.dim("  {model_tokens / 1000:.1}k tokens"))
     end
     if notice != "" do
@@ -1362,9 +1375,6 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
     end
     if editor.draft.said == "" do
         var hint: str = "say what to do"
-        if panel.is_focused do
-            hint = "esc or a click to write here"
-        end
         inner = [[look.dim(plain.line_cut(hint, room))]]
     end
     var first: int = rows.len + 1
@@ -1479,7 +1489,6 @@ fun main_lay(columns: int) any do
     var is_padded: bool = view_height() >= 20
     draft_above = ""
     draft_below = ""
-    view_columns = columns
     view_draft = -1
     view_queued = -1
     view_offered = -1
@@ -1520,10 +1529,17 @@ fun main_lay(columns: int) any do
         rows.push(row)
     end
     status_lay(rows, columns, draft_cut)
-    if place == nil or panel.is_focused or (question.asked != nil and question.is_focused) do
+    if place == nil or (question.asked != nil and question.is_focused) do
         ret { rows: rows, x: -1, y: -1 }
     end
     ret { rows: rows, x: place.x, y: (place.y as int) + room }
+end
+
+# whether the side view is shown. a narrow window has no room for it
+# ---
+# ret: whether it is
+fun view_has_side() bool do
+    ret side.is_on and screen_width >= side_from and side.side_has_any()
 end
 
 # draw the whole screen
@@ -1533,37 +1549,54 @@ fun screen_draw() do
         ret
     end
 
-    # the status stays below a panel that covers the rest
-    if panel_is_covering() do
-        var covered: []any = panel.panel_lay(screen_width, view_height() - 1)[..]
+    # the status stays below a page
+    if pages.is_open do
+        var covered: []any = pages.page_lay(screen_width, view_height() - 1)[..]
         draft_below = ""
         status_lay(covered, screen_width, "")
         screen_show(covered)
         ret
     end
 
-    var columns: int = screen_width
-    if panel.is_open do
-        columns = screen_width - (math.clamp(screen_width * 2 // 5, SIDE_LEAST, SIDE_MOST) as int)
-    end
-    var main: any = main_lay(columns)
-    if not panel.is_open do
-        screen_show(main.rows as []any, main.x as int, main.y as int)
+    view_from = 0
+    view_columns = screen_width
+    if not view_has_side() do
+        side.is_counting = false
+        var alone: any = main_lay(screen_width)
+        screen_show(alone.rows as []any, alone.x as int, alone.y as int)
         ret
     end
 
-    # put the two side by side, row by row
-    var beside: []any = panel.panel_lay(screen_width - columns, view_height())
+    # the two side by side, row by row
+    var wide: int = math.min(session.setting("side_columns"), screen_width // 2) as int
+    view_columns = screen_width - wide
+    var is_left: bool = session.setting("side_at") == "left"
+    if is_left do
+        view_from = wide
+    end
+    var main: any = main_lay(view_columns)
+    var beside: []any = side.side_lay(wide, view_height())
     var rows: []any = []
     for i, row in main.rows as []any do
-        rows.push(look.row_join(look.row_shade(row, columns, look.color.page), beside[i]))
+        var own: []any = look.row_shade(row, view_columns, look.color.page)
+        if is_left do
+            rows.push(look.row_join(look.row_join([], beside[i]), own))
+        end
+        or do
+            rows.push(look.row_join(own, beside[i]))
+        end
     end
-    screen_show(rows, main.x as int, main.y as int)
+    var x: int = main.x as int
+    if x >= 0 do
+        x = x + view_from
+    end
+    screen_show(rows, x, main.y as int)
 end
 
 role.provide("ask", screen_ask)
+role.provide("choice.terminal.side_parts", part_offer)
 journal.on("", screen_on_entry)
-panel.command_run = panel_run_command
+pages.command_run = page_run_command
 screen_load()
 kept = session.kept()
 terminal.open(screen_on_event)

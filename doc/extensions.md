@@ -226,14 +226,14 @@ fun page_tell(sent: any) any do
     if sent.id == "loud" do
         is_loud = sent.value
     end
-    journal.tell("panel", { name: "bell", items: [
+    journal.tell("page", { name: "bell", items: [
         { kind: "title", label: "bell", about: "how it rings" },
         { kind: "switch", id: "loud", label: "loud", value: is_loud, about: "wake the neighbours" }
     ] })
     ret nil
 end
 
-role.provide("panel.bell", page_tell, { title: "bell" })
+role.provide("page.bell", page_tell, { title: "bell" })
 ```
 
 It is sent `{}` when the page opens, `{ id, value }` when a person changes an item, `{ id, reset: true }` when they put one back that said `is_changed`, `{ id }` for an action, and `{ id, open: true }` when they open a view that said `is_loaded = false`. It tells its items after that, and at any other time they change. The screen does not wait for it.

@@ -47,6 +47,9 @@ var helpers: []helper = []
 # whether the page was opened, so it is told again when something changes
 var is_shown: bool = false
 
+# whether the side view wants to know too
+var is_beside: bool = false
+
 # find an agent
 # ---
 # id:  its number
@@ -320,8 +323,53 @@ fun helper_item(one: helper) any do
     ret { kind: "menu", id: "agent.{one.id}", label: one.title, value: state_describe(one), about: text.split(one.doing, "\n")[1], items: items }
 end
 
+# how many that have ended the side view still shows
+var SIDE_ENDED: int = 3
+
+# tell what is in the side view, if it was ever asked for: what each that works does, and which
+# ended last
+fun side_tell() do
+    if not is_beside do
+        ret
+    end
+    var items: []any = []
+    var ended: []any = []
+    for i in 1..helpers.len do
+        var one: helper = helpers[helpers.len + 1 - i]
+        var item: any = { label: one.title, id: "agent.{one.id}" }
+        if one.ended == "" do
+            item.since = one.started
+            item.about = text.split(text.trim(one.doing), "\n")[1]
+            items.push(item)
+        end
+        or ended.len < SIDE_ENDED do
+            item.value = one.ended
+            item.fg = "muted"
+            if one.ended == "failed" do
+                item.fg = "bad"
+            end
+            ended.push(item)
+        end
+    end
+    for item in ended do
+        items.push(item)
+    end
+    journal.tell("side", { name: "agents", items: items })
+end
+
+# side.agents
+# ---
+# _:   not used
+# ret: nil
+fun side_ask(_: any) any do
+    is_beside = true
+    side_tell()
+    ret nil
+end
+
 # tell what is on the page, if it was ever opened
 fun page_tell() do
+    side_tell()
     if not is_shown do
         ret
     end
@@ -350,10 +398,10 @@ fun page_tell() do
             { kind: "fact", id: "none", label: "", value: "no agent was started. ask for some when there is a lot to find out or several things to do" }
         ]
     end
-    journal.tell("panel", { name: "agents", items: items })
+    journal.tell("page", { name: "agents", items: items })
 end
 
-# panel.agents
+# page.agents
 # ---
 # sent: {} when the page opens, or { id, value } for what a person did
 # ret:  nil
@@ -434,7 +482,8 @@ if agent.depth() < session.setting("depth") do
             }
         }
     })
-    role.provide("panel.agents", page_take, { title: "agents", about: "what the model has others do" })
+    role.provide("side.agents", side_ask, { title: "agents", page: "agents" })
+    role.provide("page.agents", page_take, { title: "agents", about: "what the model has others do" })
 end
 journal.on("agent.entry", entry_take)
 journal.on("agent.end", turn_take_end)

@@ -18,6 +18,7 @@ use std.time
 # started:  when it did, in unix seconds
 # took:     how many seconds it ran
 # ended:    how it ended, "" while it runs
+# is_bad:   whether it ended badly
 # stopped:  who had it end, "model", "person" or ""
 def work as {
     id:      int
@@ -26,6 +27,7 @@ def work as {
     started: num
     took:    num
     ended:   str
+    is_bad:  bool
     stopped: str
 }
 
@@ -34,6 +36,9 @@ var works: []work = []
 
 # whether the page was opened, so it is told again when something changes
 var is_shown: bool = false
+
+# whether the side view wants to know too
+var is_beside: bool = false
 
 # find a command
 # ---
@@ -130,6 +135,7 @@ end
 # output: the end of what it wrote
 # is_ok:  whether it ended well
 fun work_end(one: work, output: str, is_ok: bool) do
+    one.is_bad = not is_ok
     var by: str = ""
     if one.stopped == "person" do
         by = ", which the user did"
@@ -228,8 +234,51 @@ fun work_item(one: work) any do
     ret { kind: "menu", id: "work.{one.id}", label: text.split(one.title, "\n")[1], value: state_describe(one), items: items }
 end
 
+# how many that have ended the side view still shows
+var SIDE_ENDED: int = 3
+
+# tell what is in the side view, if it was ever asked for: what runs, and what ended last
+fun side_tell() do
+    if not is_beside do
+        ret
+    end
+    var items: []any = []
+    var ended: []any = []
+    for i in 1..works.len do
+        var one: work = works[works.len + 1 - i]
+        var item: any = { label: text.split(one.title, "\n")[1], id: "work.{one.id}" }
+        if one.ended == "" do
+            item.since = one.started
+            items.push(item)
+        end
+        or one.job != 0 and ended.len < SIDE_ENDED do
+            item.value = one.ended
+            item.fg = "muted"
+            if one.is_bad do
+                item.fg = "bad"
+            end
+            ended.push(item)
+        end
+    end
+    for item in ended do
+        items.push(item)
+    end
+    journal.tell("side", { name: "jobs", items: items })
+end
+
+# side.jobs
+# ---
+# _:   not used
+# ret: nil
+fun side_ask(_: any) any do
+    is_beside = true
+    side_tell()
+    ret nil
+end
+
 # tell what is on the page, if it was ever opened
 fun page_tell() do
+    side_tell()
     if not is_shown do
         ret
     end
@@ -258,10 +307,10 @@ fun page_tell() do
             { kind: "fact", id: "none", label: "", value: "nothing was run in the background" }
         ]
     end
-    journal.tell("panel", { name: "jobs", items: items })
+    journal.tell("page", { name: "jobs", items: items })
 end
 
-# panel.jobs
+# page.jobs
 # ---
 # sent: {} when the page opens, or { id } for what a person chose or opened
 # ret:  nil
@@ -288,7 +337,8 @@ role.provide("tool.job", job_read, {
         }
     }
 })
-role.provide("panel.jobs", page_take, { title: "jobs", about: "the commands that run in the background" })
+role.provide("side.jobs", side_ask, { title: "jobs", page: "jobs" })
+role.provide("page.jobs", page_take, { title: "jobs", about: "the commands that run in the background" })
 journal.on("process.end", job_take_end)
 journal.on("work.start", work_take)
 

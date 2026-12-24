@@ -1,0 +1,131 @@
+# the part of the side view with the files that were changed in the session
+
+use history
+use slab.journal
+use slab.session
+use std.text
+
+# whether somebody wants to know
+var is_shown: bool = false
+
+# the lines each change added and removed, by the hashes before and after
+var counts: any = {}
+
+# a file is only compared up to this size
+var COMPARED_BYTES: int = 400000
+
+# count the lines of a file
+# ---
+# hash: the hash of what it held, or nil for no file
+# ret:  how often each line is in it, or nil when it cannot be compared
+fun line_count(hash: any) any do
+    var lines: any = {}
+    if hash == nil do
+        ret lines
+    end
+    var held: str = journal.blob(hash)
+    if held == nil or held.len > COMPARED_BYTES do
+        ret nil
+    end
+    if held == "" do
+        ret lines
+    end
+    for line in text.split(held, "\n") do
+        lines[line] = (lines[line] or 0) + 1
+    end
+    ret lines
+end
+
+# count what a change added and removed. a line that only moved is neither
+# ---
+# before: the hash of the file before, or nil for no file
+# after:  the hash after, or nil
+# ret:    { added, removed }, or nil when the two cannot be compared
+fun change_count(before: any, after: any) any do
+    var key: str = "{before} {after}"
+    if counts[key] != nil do
+        ret counts[key]
+    end
+    var old: any = line_count(before)
+    var new_: any = line_count(after)
+    if old == nil or new_ == nil do
+        ret nil
+    end
+    var found: any = { added: 0, removed: 0 }
+    for line, count in new_ do
+        var more: int = (count as int) - ((old[line] or 0) as int)
+        if more > 0 do
+            found.added = found.added + more
+        end
+    end
+    for line, count in old do
+        var more: int = (count as int) - ((new_[line] or 0) as int)
+        if more > 0 do
+            found.removed = found.removed + more
+        end
+    end
+    counts[key] = found
+    ret found
+end
+
+# name a file the way a person would
+# ---
+# path: its path
+# ret:  the path from the project's folder, if it is in there
+fun path_show(path: str) str do
+    var folder: str = session.folder()
+    if text.starts(path, folder) and path.len > folder.len + 1 do
+        ret path[(folder.len + 2)..]
+    end
+    ret path
+end
+
+# tell what is in the part
+fun side_tell() do
+    if not is_shown do
+        ret
+    end
+    var changes: rec = {}
+    var turns: []history.turn = history.turn_read()
+    for i in 1..turns.len do
+        history.change_add(changes, turns[turns.len + 1 - i])
+    end
+
+    var items: []any = []
+    var added: int = 0
+    var removed: int = 0
+    for path, c in changes do
+        # put back by something else is no change
+        if c.before != c.after do
+            var item: any = { label: path_show(path) }
+            var count: any = change_count(c.before, c.after)
+            if count != nil do
+                item.value = "+{count.added} -{count.removed}"
+                added = added + (count.added as int)
+                removed = removed + (count.removed as int)
+            end
+            if c.after == nil do
+                item.value = "deleted"
+            end
+            or c.before == nil and count != nil do
+                item.value = "new +{count.added}"
+            end
+            items.push(item)
+        end
+    end
+    var sum: str = ""
+    if items.len > 1 do
+        sum = "+{added} -{removed}"
+    end
+    journal.tell("side", { name: "changes", sum: sum, items: items })
+end
+
+# side.changes
+# ---
+# _:   not used
+# ret: nil
+fun side_ask(_: any) any do
+    is_shown = true
+    side_tell()
+    ret nil
+end
