@@ -153,7 +153,11 @@ fun news_tell(news: []str, asides: []str) do
         journal.append("note", { text: "Watched events have started {rounds.rounds} turns in a row. Further ones wait until you reply." })
     end
     for one in all do
-        journal.append("note", { text: words.line(text.split(one, "\n")[1]) })
+        var said: str = words.line(text.split(one, "\n")[1])
+        if text.ends(said, ":") do
+            said = said[..(said.len - 1)]
+        end
+        journal.append("note", { text: said })
     end
 end
 
@@ -360,7 +364,7 @@ fun watch_describe_all() str do
     for one in watches do
         var said: str = "{one.id}  {watch.describe(one, forge.home)}"
         if one.until != "" do
-            said = "{said}, until {one.until}"
+            said = said + ", only the next CI result"
         end
         lines.push(said)
     end
@@ -375,7 +379,7 @@ end
 # kind:  one of watch.KINDS
 # ref:   its number or branch
 # on:    its place
-# until: closed, ci or ""
+# until: ci to stop after its next result, or ""
 # by:    model or user
 # ret:   what the model is told
 fun watch_start(kind: str, ref: str, on: forge.place, until: str, by: str) str do
@@ -394,7 +398,11 @@ fun watch_start(kind: str, ref: str, on: forge.place, until: str, by: str) str d
     watches.push(one)
     timer.set(clock, session.setting("active_interval"))
     show()
-    ret "watching {watch.describe(one, forge.home)} (watch {one.id}). you get a message when something happens, so do not poll or wait"
+    var what: str = "something happens"
+    if one.until == "ci" do
+        what = "CI is done, and about nothing else"
+    end
+    ret "watching {watch.describe(one, forge.home)} (watch {one.id}). you get a message when {what}, so do not poll or wait"
 end
 
 # say what a watch needs of its place
@@ -410,10 +418,10 @@ end
 
 # tool.watch
 # ---
-# input: { type, id, until, repo, stop }
+# input: { type, id, only_ci, repo, stop }
 # ret:   what the model is told
 fun watch_take(input: any) any do
-    if input.stop != nil do
+    if number_is_given(input.stop) do
         for one in watches do
             if "{one.id}" == "{input.stop}" do
                 watch_end(one)
@@ -444,7 +452,11 @@ fun watch_take(input: any) any do
     or input.type == "issue" or input.type == "pull_request" or input.type == "run" do
         ref = number_read(input.id or pull_default(input.type, on))
     end
-    ret watch_start(input.type, ref, on, input.until or "", "model")
+    var until: str = ""
+    if input.only_ci == true do
+        until = "ci"
+    end
+    ret watch_start(input.type, ref, on, until, "model")
 end
 
 # find the pull request that is meant when none is named
@@ -711,13 +723,13 @@ role.provide("tool.ci", ci_take, {
 if not is_agent do
     role.provide("tool.watch", watch_take, {
         is_read_only: true,
-        about: "Get a message when something happens to an issue, pull request, CI run or branch. Use it instead of polling or sleeping: after pushing, watch the pull request or branch with until \"ci\", then end your turn. Without arguments, lists what is watched.",
+        about: "Get a message when something happens to an issue, pull request, CI run or branch. Use it instead of polling or sleeping: after pushing, watch the pull request, then end your turn. Without arguments, lists what is watched.",
         input: {
             type: "object",
             properties: {
                 type: { type: "string", enum: watch.KINDS, description: "What to watch. branch reports CI results, repository reports new and closed issues and pull requests, comments and failed CI" },
                 id: { type: "string", description: "Number of the issue or pull request, ID of the CI run, or name of the branch. Defaults to the current branch and its pull request" },
-                until: { type: "string", enum: ["closed", "ci"], description: "ci stops after the next CI result and reports nothing else. closed, the default for issues and pull requests, reports everything until then" },
+                only_ci: { type: "boolean", description: "Report only the next CI result, then stop. By default everything is reported, including comments, until it is closed" },
                 repo: REPO_SCHEMA,
                 stop: { type: "integer", description: "ID of a watch to stop" }
             }
