@@ -159,6 +159,19 @@ val PROVIDER_MANIFEST: [_]u8;
 #[embed("../../test/ext/provider/main.mevl")]
 val PROVIDER_MAIN: [_]u8;
 
+# tests of texts, appended to the terminal's program
+#[testing]
+#[embed("../../test/terminal/text.mevl")]
+val TERMINAL_TEXT_TEST: [_]u8;
+# tests of keys, the mouse and dialogs, appended to it
+#[testing]
+#[embed("../../test/terminal/input.mevl")]
+val TERMINAL_INPUT_TEST: [_]u8;
+# tests of a question's guard, appended to it
+#[testing]
+#[embed("../../test/terminal/question.mevl")]
+val TERMINAL_QUESTION_TEST: [_]u8;
+
 # a session under test
 # ---
 # core: its core
@@ -219,6 +232,38 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
     if (setting != nil) { setting_list_set(?settings, setting, json, SETTING_FROM_RUN); }
+    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+}
+
+# add the terminal's extension with a test at the end of its program, which fails to load when
+# the test does. it has a screen it never enters, so nothing is shown
+# ---
+# scenario: the session
+# test:     what is appended
+# n:        its length
+# ret:      whether the test passed
+#[testing]
+fun scenario_add_terminal(scenario: *Scenario, test_: *u8, n: usize) bool {
+    scenario.core.screen = true;
+    var files: Bundle = builtin_open("terminal");
+    fin { bundle_drop(?files); }
+    val main: *BundleFile = bundle_find(?files, BUNDLE_MAIN);
+
+    var program: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?program); }
+    bytes_append_str(?program, "use input.box\nuse slab.utf8\n");
+    bytes_append_str(?program, main.text);
+    var i: usize = 0;
+    for (i < n) {
+        vector_push[u8](?program, test_[i]);
+        i = i + 1;
+    }
+    text_drop(main.text);
+    main.text = text_copy_n(program.data, program.len);
+    main.len  = program.len;
+
+    var settings: Vector[Setting] = vector_make[Setting]();
+    fin { setting_list_drop(?settings); }
     ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
 }
 
@@ -1550,4 +1595,31 @@ test approve__lets_tools_run_that_only_read {
 
     if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.read\",\"by\":\"loop\",\"value\":{}}") || !scenario_said(?s, "null"))      { ret 4; }
     if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"by\":\"loop\",\"value\":{}}") || !scenario_said(?s, "approval")) { ret 5; }
+}
+
+test terminal__shows_any_text_safely {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_terminal(?s, ?TERMINAL_TEXT_TEST[0], $length_of(TERMINAL_TEXT_TEST))) { ret 2; }
+}
+
+test terminal__takes_keys_and_the_mouse_in_dialogs {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_terminal(?s, ?TERMINAL_INPUT_TEST[0], $length_of(TERMINAL_INPUT_TEST))) { ret 2; }
+    if (!core_start(?s.core))                                                                 { ret 3; }
+
+    # the settings can only be listed once every extension has loaded
+    if (!scenario_call(?s, "test.shortcuts", "{}")) { ret 4; }
+}
+
+test terminal__guards_a_question_and_draws_again_when_it_counts {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_terminal(?s, ?TERMINAL_QUESTION_TEST[0], $length_of(TERMINAL_QUESTION_TEST))) { ret 2; }
+    if (!core_start(?s.core))                                                                       { ret 3; }
+    if (!scenario_gets_entry(?s, "note", "the question counts"))                                    { ret 4; }
 }

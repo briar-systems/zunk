@@ -2,12 +2,16 @@
 #
 # nobody may agree to anything by accident. nothing is chosen at first, only the arrows and
 # enter answer, and they do so only while the question has the keyboard. it has that from the
-# start when the draft is empty. somebody who is writing keeps it, and gives it with tab.
+# start when the draft is empty. somebody who is writing keeps it, and gives it with the key
+# for pages. the keys count once the question was in sight for a moment with nothing pressed,
+# and its choices are dim until then.
 
 use draw.look
 use draw.plain
+use input.key
 use slab.json
 use slab.terminal
+use slab.timer
 use std.math
 use std.text
 use std.time
@@ -21,9 +25,18 @@ var asked: any = nil
 # the question has the keyboard, and not the draft
 var is_focused: bool = false
 
-# whether its keys count yet, and when it appeared or a key was last pressed before that
+# whether its keys count yet, and when it came in sight or a key was last pressed before that,
+# nil until either
 var is_armed: bool = false
-var pressed_at: num = 0
+var pressed_at: num = nil
+
+# draws again once the keys count, which the screen sets
+var redraw: fun() = nil
+
+# calls when the keys of the question count
+var guard: int = timer.make(fun() do
+    guard_end()
+end)
 
 # the choice that is marked, 0 for none, and which one each row at the question's end is
 var marked: int = 0
@@ -45,7 +58,7 @@ fun question_open(q: any, focus: bool) do
     asked = q
     is_focused = focus
     is_armed = false
-    pressed_at = time.clock()
+    pressed_at = nil
     marked = 0
     top = 1
 end
@@ -67,11 +80,46 @@ fun question_scroll(rows: int) bool do
     ret true
 end
 
-# give the question the keyboard. its keys count again once nothing was pressed for a moment
+# give the question the keyboard. keys that count already go on doing so
 fun question_focus() do
     is_focused = true
-    is_armed = false
+    question_is_armed()
+end
+
+# how much of that moment is left, once it was begun
+# ---
+# ret: seconds, none or less when it is over
+fun guard_left() num do
+    ret GUARD_SECONDS - (time.clock() - pressed_at)
+end
+
+# whether the keys of the question do not count yet
+# ---
+# ret: whether they do not
+fun question_is_waiting() bool do
+    ret not is_armed and (pressed_at == nil or guard_left() > 0)
+end
+
+# start the moment in which nothing may be pressed
+fun guard_start() do
     pressed_at = time.clock()
+    timer.set(guard, GUARD_SECONDS)
+end
+
+# draw the question again when its keys count, or wait on when the call came early
+fun guard_end() do
+    if asked == nil or pressed_at == nil do
+        ret
+    end
+    # the clock is read once, since a timer is never set to less than nothing
+    var left: num = guard_left()
+    if left > 0 do
+        timer.set(guard, left)
+        ret
+    end
+    if redraw != nil do
+        redraw()
+    end
 end
 
 # whether what a person does now can be meant for the question, which it cannot while they are
@@ -80,8 +128,10 @@ end
 # ret: whether it can
 fun question_is_armed() bool do
     if not is_armed do
-        is_armed = time.clock() - pressed_at >= GUARD_SECONDS
-        pressed_at = time.clock()
+        is_armed = not question_is_waiting()
+        if not is_armed do
+            guard_start()
+        end
     end
     ret is_armed
 end
@@ -116,11 +166,11 @@ end
 
 # take a key
 # ---
-# key: the key event
-# ret: the id of the choice that was made, "" when the key was used, or nil when it was not
-fun question_take_key(key: any) str do
-    var name: str = key.key
-    if name == "tab" do
+# event: the key event
+# ret:   the id of the choice that was made, "" when the key was used, or nil when it was not
+fun question_take_key(event: any) str do
+    var name: str = event.key
+    if key.key_does(event, "pages") do
         if is_focused do
             is_focused = false
         end
@@ -134,7 +184,7 @@ fun question_take_key(key: any) str do
     end
 
     # writing takes the keyboard back
-    if (name != "up" and name != "down" and name != "enter") or key.alt or key.shift do
+    if (name != "up" and name != "down" and name != "enter") or event.alt or event.shift do
         is_focused = false
         ret nil
     end
@@ -166,9 +216,13 @@ end
 fun choice_lay(columns: int) []any do
     choice_rows = []
     var rows: []any = []
+    var fg: str = ""
+    if question_is_waiting() do
+        fg = look.color.muted
+    end
     for i, choice in asked.choices as []any do
         for line in terminal.wrap(choice.text, columns - 2) do
-            var row: any = [look.part(" " + line)]
+            var row: any = [look.part(" " + line, fg)]
             if i == marked and is_focused do
                 row = look.row_shade([look.part(" " + line, look.color.page, true)], columns, look.color.warn)
             end
@@ -209,6 +263,10 @@ end
 # columns: how wide a row may be
 # height:  how many rows there are for it. it takes more when the choices need them
 fun question_lay(rows: []any, columns: int, height: int) do
+    if pressed_at == nil do
+        guard_start()
+    end
+
     var value: str = ""
     if asked.value is rec and asked.value.command is str do
         value = asked.value.command
@@ -255,10 +313,13 @@ fun question_lay(rows: []any, columns: int, height: int) do
     # that some of it is out of sight is always said, on a row of its own if it has to be
     var head: []any = [title]
     if top_last > 1 do
-        var note: any = look.part("{top}-{top + left - 1} of {lines.len} lines, page up/down to scroll", look.color.warn)
-        head = [look.row_split(title as []any, [note], room)]
+        var scroll: str = "{key.key_show(key.keys.page_up)}/{key.key_show(key.keys.page_down)}"
+        var note: any = look.part("{top}-{top + left - 1} of {lines.len} lines, {scroll} to scroll", look.color.warn)
         if look.row_width([note]) + look.row_width(title) + 2 > room do
-            head = [title, [note]]
+            head.push([note])
+        end
+        or do
+            head[1] = look.row_split(title as []any, [note], room)
         end
     end
 

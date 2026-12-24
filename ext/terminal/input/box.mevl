@@ -3,8 +3,8 @@
 # the cursor is the number of bytes before it, so it is always between two characters.
 
 use draw.look
-use draw.plain
 use slab.terminal
+use slab.utf8
 use std.math
 use std.text
 
@@ -18,11 +18,13 @@ var MOVES: any = { left: true, right: true, up: true, down: true, home: true, en
 # anchor:  how many come before where a selection was begun, -1 when none was. what is selected
 #          is what lies between the two
 # columns: how wide a row is, as last laid out
+# is_line: it holds one line, so no key or paste breaks it
 def textbox as {
     said:    str
     cursor:  int
     anchor:  int = -1
     columns: int = 80
+    is_line: bool
 }
 
 # whether a character separates words
@@ -83,6 +85,9 @@ end
 # ---
 # piece: what to insert
 fun textbox.insert(piece: str) do
+    if this.is_line do
+        piece = text.replace(piece, "\n", " ")
+    end
     this.selection_remove()
     this.anchor = -1
     this.said = this.said[..this.cursor] + piece + this.said[(this.cursor + 1)..]
@@ -191,7 +196,7 @@ fun textbox.cursor_set_row(laid: any, row: int, column: int) do
     var at: int = starts[row]
     var used: int = 0
     for at < this.said.len and this.said[at + 1] != "\n" do
-        var size: int = plain.character_size(this.said, at + 1)
+        var size: int = utf8.character_size(this.said, at + 1)
         used = used + terminal.width(this.said[(at + 1)..(at + size)])
 
         # the end of a wrapped row is the start of the next one
@@ -227,7 +232,13 @@ fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
         ret false
     end
 
-    if name == "a" do
+    # a terminal that cannot tell ctrl+h from backspace sends it as that
+    if name == "h" do
+        if not this.selection_remove() do
+            this.remove(this.character_start(), this.cursor)
+        end
+    end
+    or name == "a" do
         this.anchor = 0
         this.cursor = this.said.len
     end
@@ -240,7 +251,7 @@ fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
     or name == "k" do
         this.remove(this.cursor, this.line_end(this.cursor))
     end
-    or name == "j" do
+    or name == "j" and not this.is_line do
         this.insert("\n")
     end
     or do
@@ -270,6 +281,9 @@ end
 fun textbox.key_take(key: any) bool do
     var name: str = key.key
     if name == "enter" do
+        if this.is_line do
+            ret false
+        end
         this.insert("\n")
         ret true
     end
@@ -277,6 +291,10 @@ fun textbox.key_take(key: any) bool do
     # shift selects up to where the cursor goes. without it, an arrow leaves the selection at
     # the end it points to
     if MOVES[name] do
+        # with alt only left and right move, and the others leave the selection alone
+        if key.alt and name != "left" and name != "right" do
+            ret false
+        end
         var held: any = this.selection_find()
         var was_selected: bool = this.is_selected()
         if key.shift and this.anchor < 0 do
@@ -285,11 +303,11 @@ fun textbox.key_take(key: any) bool do
         or not key.shift do
             this.anchor = -1
         end
-        if was_selected and not key.shift and not key.ctrl and name == "left" do
+        if was_selected and not key.shift and not key.ctrl and not key.alt and name == "left" do
             this.cursor = held.from
             ret true
         end
-        if was_selected and not key.shift and not key.ctrl and name == "right" do
+        if was_selected and not key.shift and not key.ctrl and not key.alt and name == "right" do
             this.cursor = held.to
             ret true
         end
@@ -348,7 +366,7 @@ fun textbox.lay(columns: int) any do
 
     var at: int = 0
     for at < this.said.len do
-        var size: int = plain.character_size(this.said, at + 1)
+        var size: int = utf8.character_size(this.said, at + 1)
         var character: str = this.said[(at + 1)..(at + size)]
         var wide: int = terminal.width(character)
         if character == "\n" do
