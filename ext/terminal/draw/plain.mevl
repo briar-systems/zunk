@@ -8,10 +8,10 @@ use slab.terminal
 use slab.utf8
 use std.text
 
-# the number of a character of up to three bytes, which every character that hides has
+# the number of a character
 # ---
-# character: the character
-# ret:       its unicode number, or 0 for a longer one
+# character: the character, as utf8.character_size measures it
+# ret:       its unicode number, or that of the replacement character for bytes that are none
 fun character_code(character: str) int do
     var first: int = text.byte(character, 1)
     if character.len == 1 do
@@ -23,22 +23,29 @@ fun character_code(character: str) int do
     if character.len == 3 do
         ret (first - 224) * 4096 + (text.byte(character, 2) - 128) * 64 + text.byte(character, 3) - 128
     end
-    ret 0
+    if character.len == 4 do
+        ret (first - 240) * 262144 + (text.byte(character, 2) - 128) * 4096 + (text.byte(character, 3) - 128) * 64 + text.byte(character, 4) - 128
+    end
+    ret 0xfffd
 end
 
 # whether a character is acted on or left out by a terminal: controls, marks that turn the
-# direction of text around, and characters without a width
+# direction of text around, and characters without a width, the tags and the variation
+# selectors of the supplement among them, which a model still reads
 # ---
 # code: its number
 # ret:  whether it is, false for a newline and a tab
 fun code_is_hidden(code: int) bool do
     if code < 32 do
-        ret code != 10 and code != 9 and code != 0
+        ret code != 10 and code != 9
     end
     if code >= 127 and code < 160 do
         ret true
     end
     if code == 173 or code == 1564 or code == 65279 do
+        ret true
+    end
+    if (code >= 0xe0000 and code <= 0xe007f) or (code >= 0xe0100 and code <= 0xe01ef) do
         ret true
     end
     ret (code >= 8203 and code <= 8207) or (code >= 8234 and code <= 8238) or (code >= 8288 and code <= 8303)
@@ -47,7 +54,8 @@ end
 # spell out every hidden character
 # ---
 # said: the text
-# ret:  the text, with \u202e in place of the character of that number
+# ret:  the text, with \u202e in place of the character of that number, and \u{e0041} for one
+#       that four digits cannot hold
 fun hidden_reveal(said: str) str do
     var parts: []str = []
     var at: int = 1
@@ -57,6 +65,9 @@ fun hidden_reveal(said: str) str do
         var code: int = character_code(character)
         if code_is_hidden(code) do
             character = "\\u{code:04x}"
+            if code > 0xffff do
+                character = "\\u\{{code:x}\}"
+            end
         end
         parts.push(character)
         at = at + size
