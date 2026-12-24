@@ -23,6 +23,7 @@ use std.text
 use std.time
 use talk.editor
 use talk.question
+use talk.queue
 use talk.transcript
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
@@ -68,8 +69,8 @@ var rewind_is_asked: bool = false
 # what was kept from before slab opened the session again, or nil
 var kept: any = nil
 
-# messages to send once the turn has ended
-var messages_queued: []str = []
+# the turn is stopped to send what waits
+var turn_is_pressed: bool = false
 
 # the model that is asked, and why it is not known, "" when it is or nobody said yet
 var model_name: str = ""
@@ -136,18 +137,19 @@ fun screen_quit() do
             farewell = answer + "\n\n" + farewell
         end
     end
-    if messages_queued.len > 0 do
-        farewell = farewell + "\nnot sent: " + text.join(messages_queued, "\n")
+    if queue.queue_describe() != "" do
+        farewell = farewell + "\nnot sent: " + queue.queue_describe()
     end
     session.quit(farewell)
 end
 
 # start a turn
 # ---
-# message: what the person asks
+# message: what the person asks, "" when all there is to it was said already
 fun turn_send(message: str) do
     turn_is_running = true
     turn_is_stopping = false
+    turn_is_pressed = false
     turn_started = time.now()
     role.send("loop", { text: message })
 end
@@ -160,25 +162,24 @@ fun turn_stop() do
     end
 end
 
-# note that the turn has ended, and send the message that waited for it. after a turn that
-# did not end well it goes back into the box, since the person may want to change it
+# note that the turn has ended, and begin one for what waited. after a turn that did not end
+# well it goes back into the box, since the person may want to change it
 # ---
 # is_done: whether the turn ended as it should
 fun turn_finish(is_done: bool) do
     turn_is_running = false
     question.question_close()
     quit_is_asked = false
-    var message: str = text.join(messages_queued, "\n")
-    messages_queued = []
-    if message == "" do
+    if is_done or turn_is_pressed do
+        if queue.queue_is_wanted() do
+            turn_send(queue.queue_drain())
+        end
         ret
     end
-
-    if is_done do
-        turn_send(message)
-        ret
+    var message: str = queue.queue_take_all()
+    if message != "" do
+        draft_give(message)
     end
-    draft_give(message)
 end
 
 # name the session, or ask for the name
@@ -291,6 +292,7 @@ end
 fun draft_send() do
     var message: str = text.trim(editor.draft.said)
     if message == "" do
+        queue_press()
         ret
     end
     scroll_back = 0
@@ -306,7 +308,26 @@ fun draft_send() do
         turn_send(message)
         ret
     end
-    messages_queued.push(message)
+    queue.queue_add(message)
+    if session.setting("queue") == "into" do
+        queue.queue_say()
+    end
+end
+
+# send what waits right away: into the turn that runs, or, when it is there already and the model
+# is not asked soon enough, in the place of the turn
+fun queue_press() do
+    if not turn_is_running do
+        ret
+    end
+    if queue.queue_can_say() do
+        queue.queue_say()
+        ret
+    end
+    if queue.queue_is_said() do
+        turn_stop()
+        turn_is_pressed = true
+    end
 end
 
 # scroll the question when it is too long to show, or else the conversation
@@ -387,19 +408,14 @@ fun rewind_can() bool do
     ret transcript.message_find(0) != "" and role.list("panel.rewind").len > 0
 end
 
-# take a queued message back, to change it
+# take a message that waits back, to change it
 # ---
-# at: which one
-fun queued_take(at: int) do
-    var message: str = messages_queued[at]
-    var kept: []str = []
-    for i, one in messages_queued do
-        if i != at do
-            kept.push(one)
-        end
+# at: which one, 0 for the last
+fun queued_take(at: int = 0) do
+    var message: str = queue.queue_take(at)
+    if message != "" do
+        draft_give(message)
     end
-    messages_queued = kept
-    draft_give(message)
 end
 
 # put a message back into the message box, before what is written there
@@ -521,8 +537,8 @@ fun key_take(event: any) do
         draft_send()
         ret
     end
-    if key.key_name(event) == "up" and editor.draft.said == "" and messages_queued.len > 0 do
-        queued_take(messages_queued.len)
+    if key.key_name(event) == "up" and editor.draft.said == "" and queue.queue_find_last() > 0 do
+        queued_take()
         ret
     end
     editor.key_take(event)
@@ -575,7 +591,7 @@ fun click_take_under(x: int, y: int, clicks: int) do
         editor.draft.set("/" + offered[y - view_offered + 1].name + " ")
         ret
     end
-    if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(messages_queued.len, QUEUED_SHOWN) do
+    if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(queue.queue.len, QUEUED_SHOWN) do
         queued_take(y - view_queued + 1)
         ret
     end
@@ -864,7 +880,7 @@ end
 
 # keep what is not in the journal, since slab opens the session again
 fun screen_keep() do
-    var said: str = text.join(messages_queued, "\n")
+    var said: str = queue.queue_drain()
     if said != "" and editor.draft.said != "" do
         said = said + "\n"
     end
@@ -996,7 +1012,11 @@ fun entry_take(entry: any) do
     end
     transcript.entry_take(entry)
     session_take(entry)
-    if entry.kind == "turn.end" do
+    queue.entry_take(entry)
+    if entry.kind == "say" and not turn_is_running and queue.queue_is_wanted() do
+        turn_send("")
+    end
+    or entry.kind == "turn.end" do
         turn_finish(entry.data.ended == "done")
     end
     or entry.kind == "fault" and entry.data.extension == "loop" do
@@ -1151,7 +1171,7 @@ end
 
 # say what can be done with the marked item, for the bar
 # ---
-# ret: what menu.able_find says, or nil when the keyboard is at no menu
+# ret: what menu.able_find says, or what send does while the keyboard is at no menu
 fun able_find() any do
     if layer.layers.len > 0 do
         ret modal.modal_able()
@@ -1159,7 +1179,18 @@ fun able_find() any do
     if panel.is_focused do
         ret panel.page.able_find()
     end
-    ret nil
+    if editor.draft.said != "" or not turn_is_running do
+        ret { send: "send next" }
+    end
+
+    # with nothing written it is about what waits
+    if queue.queue_can_say() do
+        ret { send: "send it now" }
+    end
+    if queue.queue_is_said() and not turn_is_pressed do
+        ret { send: "stop the turn and send it" }
+    end
+    ret { send: false }
 end
 
 # show the session's name, which a click changes
@@ -1290,15 +1321,19 @@ end
 # columns: how wide a row may be
 fun notice_lay(rows: []any, columns: int) do
     view_queued = rows.len
-    for i, message in messages_queued do
+    for i, one in queue.queue do
         if i <= QUEUED_SHOWN do
-            rows.push([look.part(look.margin + "next  ", look.color.accent), look.dim(plain.line_cut(text.replace(message, "\n", " "), columns - 10))])
+            var when: str = "next  "
+            if one.say != 0 and turn_is_running do
+                when = "now   "
+            end
+            rows.push([look.part(look.margin + when, look.color.accent), look.dim(plain.line_cut(text.replace(one.text, "\n", " "), columns - 10))])
         end
     end
-    if messages_queued.len > QUEUED_SHOWN do
-        rows.push([look.dim(look.margin + "and {messages_queued.len - QUEUED_SHOWN} more")])
+    if queue.queue.len > QUEUED_SHOWN do
+        rows.push([look.dim(look.margin + "and {queue.queue.len - QUEUED_SHOWN} more")])
     end
-    if messages_queued.len > 0 do
+    if queue.queue.len > 0 do
         rows.push("")
     end
 
@@ -1471,6 +1506,7 @@ terminal.open(screen_on_event)
 for entry in journal.read(1) do
     transcript.entry_take(entry)
     session_take(entry)
+    queue.entry_take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
         editor.history.push(entry.data.text)
         editor.history_at = editor.history.len + 1
