@@ -1,0 +1,252 @@
+# native functions of slab.agent, which agent.mevl documents
+
+use mevl.vm;
+use slab.api.agent.agent.Agent;
+use slab.api.agent.agent.agent_append;
+use slab.api.agent.agent.agent_find_own;
+use slab.api.agent.agent.agent_run;
+use slab.api.agent.agent.agent_stop;
+use slab.api.agent.agent.agent_visit;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.call_write_value;
+use slab.core.core.AgentStart;
+use slab.core.core.Core;
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_find_agent_file;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_AGENT;
+use slab.core.journal.journal.Journal;
+use slab.core.journal.journal.journal_close;
+use slab.core.journal.journal.journal_entry_write;
+use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_last_id;
+use slab.core.journal.journal.journal_open;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_key;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("agent.mevl")]
+pub val AGENT_API_DECLARATIONS: [_]u8;
+
+# read the settings an agent is given, each of which needs a grant for its extension
+# ---
+# call:     the native call, whose fourth argument they are
+# settings: receives each as ext.key=value
+# ret:      whether they can be given
+fun agent_api_read_settings(call: *vm.Call, settings: *Vector[str]) bool {
+    var json: Bytes;
+    fin { vector_drop[u8](?json); }
+    if (!call_write_value(call, 3, ?json)) { ret false; }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(json.data, json.len, ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+    val given: *JsonValue = json_doc_root(?doc);
+    if (!json_value_is_object(given)) {
+        vm.fail(call, "the settings of an agent are a record");
+        ret false;
+    }
+
+    var i: usize = 0;
+    for (i < json_value_count(given)) {
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        json_value_append_key(given, i, ?said);
+
+        # the extension is the first part of the name
+        var dot: usize = 0;
+        for (dot < said.len && said.data[dot] != '.') { dot = dot + 1; }
+        val name: str = text_copy_n(said.data, dot);
+        fin { text_drop(name); }
+        if (!call_is_granted(call, GRANT_AGENT, name)) { ret false; }
+
+        # written on its own, since what is written behind other json gets a comma
+        var value: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?value); }
+        json_write_value(?value, json_value_at(given, i));
+        bytes_append_byte(?said, '=');
+        bytes_append(?said, value.data, value.len);
+        vector_push[str](settings, text_copy(bytes_str(?said)));
+        i = i + 1;
+    }
+    ret true;
+}
+
+# slab.agent.run
+# ---
+# call: the native call
+# ret:  nil
+fun agent_api_run(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   i64            = vm.arg_int(call, 0);
+    val name: str            = call_copy_text(call, 1);
+    val said: str            = call_copy_text(call, 2);
+    fin { text_drop(said); }
+
+    var start: AgentStart = AgentStart{id: id, name: name, settings: vector_make[str]()};
+    if (call.failed || !call_is_granted(call, GRANT_AGENT, nil) || !agent_api_read_settings(call, ?start.settings)) {
+        agent_api_drop_start(?start);
+        ret vm.NIL;
+    }
+
+    var why: Bytes = vector_make[u8]();
+    if (!agent_run(host, start, said, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# release what an agent was to be
+# ---
+# start: what it was to be
+fun agent_api_drop_start(start: *AgentStart) {
+    var i: usize = 0;
+    for (i < start.settings.len) {
+        text_drop(start.settings.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?start.settings);
+    text_drop(start.name);
+}
+
+# slab.agent.append
+# ---
+# call: the native call
+# ret:  whether it was appended
+fun agent_api_append(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   i64            = vm.arg_int(call, 0);
+    val kind: str            = call_copy_text(call, 1);
+    var data: Bytes;
+    fin {
+        text_drop(kind);
+        vector_drop[u8](?data);
+    }
+    if (!call_write_value(call, 2, ?data) || call.failed) { ret vm.NIL; }
+
+    val agent: *Agent = agent_find_own(host, id);
+    if (agent == nil) { ret vm.bool(false); }
+    ret vm.bool(agent_append(agent, kind, bytes_str(?data)));
+}
+
+# slab.agent.stop
+# ---
+# call: the native call
+# ret:  nil
+fun agent_api_stop(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    val agent: *Agent         = agent_find_own(host, vm.arg_int(call, 0));
+    if (agent != nil) { agent_stop(agent); }
+    ret vm.NIL;
+}
+
+# what is read of a journal
+# ---
+# from: the first id
+# out:  receives the entries as a json array, appended
+rec AgentReading {
+    from: i64;
+    out:  *Bytes;
+}
+
+# write the entries of a journal, for agent_visit
+# ---
+# journal: the journal
+# ctx:     the AgentReading
+fun agent_api_write_entries(journal: *Journal, ctx: ptr) {
+    val reading: *AgentReading = ctx;
+    val out:     *Bytes        = reading.out;
+    var at:      i64           = reading.from;
+    if (at < 1) { at = 1; }
+    json_write_open(out, '[');
+    for (at <= journal_last_id(journal)) {
+        var line: Bytes = vector_make[u8]();
+        journal_entry_write(journal_get(journal, at), ?line);
+        json_write_raw(out, bytes_str(?line));
+        vector_drop[u8](?line);
+        at = at + 1;
+    }
+    json_write_close(out, ']');
+}
+
+# slab.agent.read
+# ---
+# call: the native call
+# ret:  an array of entries
+fun agent_api_read(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   i64            = vm.arg_int(call, 0);
+    val from: i64            = vm.arg_int(call, 1);
+    if (call.failed) { ret vm.NIL; }
+
+    var json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?json); }
+    var reading: AgentReading = AgentReading{from: from, out: ?json};
+    val agent:   *Agent       = agent_find_own(host, id);
+    if (agent != nil && agent_visit(agent, agent_api_write_entries, ?reading)) { ret value_read(call.vm, json.data, json.len); }
+
+    # between its turns there is only the file
+    val file: str = core_find_agent_file(host.core, id);
+    if (file == nil) { ret vm.array(call.vm); }
+    fin { text_drop(file); }
+    var journal: Journal;
+    fin { journal_close(?journal); }
+    if (!journal_open(?journal, file, host.core.journal.blobs)) { ret vm.fail(call, "what the agent said cannot be read"); }
+
+    agent_api_write_entries(?journal, ?reading);
+    ret value_read(call.vm, json.data, json.len);
+}
+
+# slab.agent.depth
+# ---
+# call: the native call
+# ret:  how many cores there are above this one
+fun agent_api_depth(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    var at:    *Core          = host.core.owner;
+    var count: i64            = 0;
+    for (at != nil) {
+        count = count + 1;
+        at    = at.owner;
+    }
+    ret vm.int(call.vm, count);
+}
+
+# register the module's functions
+# ---
+# program: the vm
+pub fun agent_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.agent.run", agent_api_run);
+    vm.native(program, "slab.agent.append", agent_api_append);
+    vm.native(program, "slab.agent.stop", agent_api_stop);
+    vm.native(program, "slab.agent.read", agent_api_read);
+    vm.native(program, "slab.agent.depth", agent_api_depth);
+}

@@ -12,6 +12,8 @@
 # a call waits for its answer. a call that would make extensions wait for each other in a
 # cycle is refused, naming both.
 #
+# an agent has a table of its own, which belongs to that of the session it works for.
+#
 # a tool acts with its own extension's grants for anyone who calls it, so approval is
 # checked here and not by the caller: every gate.* role is asked before any tool.* role is
 # called, and each of them can refuse.
@@ -20,6 +22,7 @@ use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.instance_stop;
 use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Request;
+use slab.core.role.mailbox.mailbox_cancel;
 use slab.core.role.mailbox.mailbox_post;
 use slab.core.role.mailbox.request_make;
 use slab.core.role.mailbox.request_wait;
@@ -84,17 +87,24 @@ pub rec RoleChoice {
     name: str;
 }
 
+# guards every table, and every instance's waiting and asked. there is one lock for all, since a
+# call can cross from the table of an agent into that of its owner
+var role_lock: mutex.Mutex;
+
 # every role
 # ---
-# lock:    guards all, and every instance's waiting
 # all:     the roles, in the order they were first provided
 # choices: the providers slab.toml names
 # barred:  why no tool may be called, or nil
+# owner:   the table of the session an agent belongs to, whose gates are asked and not its own, or
+#          nil
+# agent:   what a person calls the agent, or nil
 pub rec RoleTable {
-    lock:    mutex.Mutex;
     all:     Vector[Role];
     choices: Vector[RoleChoice];
     barred:  str;
+    owner:   *RoleTable;
+    agent:   str;
 }
 
 # the reason a call fails with when it was told to stop
@@ -104,7 +114,7 @@ pub val ROLE_STOPPED: str = "stopped";
 # ---
 # ret: the table, released with role_table_drop
 pub fun role_table_make() RoleTable {
-    ret RoleTable{lock: mutex.make(), all: vector_make[Role](), choices: vector_make[RoleChoice](), barred: nil};
+    ret RoleTable{all: vector_make[Role](), choices: vector_make[RoleChoice](), barred: nil};
 }
 
 # release a table
@@ -150,8 +160,8 @@ pub fun role_table_bar(table: *RoleTable, why: str) {
 # table:    the role table
 # instance: the extension
 pub fun role_table_forget(table: *RoleTable, instance: *Instance) {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
     var i: usize = 0;
     for (i < table.all.len) {
         val role: *Role = ?table.all.data[i];
@@ -230,8 +240,8 @@ fun role_table_choice(table: *RoleTable, role: str) str {
 # ret:      false when another extension the person added has the role and slab.toml names
 #           neither
 pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: usize, about: str, why: *Bytes) bool {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
     val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
 
     val had: *Role = role_table_find(table, name);
@@ -306,8 +316,8 @@ fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
 # why:     receives the reason on failure, appended
 # ret:     whether it was accepted
 fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
     val role: *Role = role_table_find(table, name);
     if (role == nil) {
         bytes_append_str(why, "no extension provides the role ");
@@ -342,7 +352,10 @@ fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request:
         bytes_append_str(why, "slab is ending");
         ret false;
     }
-    if (request != nil && from != nil) { from.waiting = to.owner; }
+    if (request != nil && from != nil) {
+        from.waiting = to.owner;
+        from.asked   = request;
+    }
     ret true;
 }
 
@@ -371,20 +384,28 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
     if (from == nil) { json_write_raw(?asked, "null"); }
     or               { json_write_string(?asked, from.about.name); }
 
+    if (table.agent != nil) {
+        json_write_key(?asked, "agent");
+        json_write_string(?asked, table.agent);
+    }
     json_write_key(?asked, "value");
     json_write_raw(?asked, data);
     json_write_close(?asked, '}');
 
+    # what is allowed in a session is settled in one place, for its agents too
+    var judge: *RoleTable = table;
+    for (judge.owner != nil) { judge = judge.owner; }
+
     # the providers are settled before the first call, so the table can be read without its lock
     var i: usize = 0;
-    for (i < table.all.len) {
-        val gate: str = table.all.data[i].name;
+    for (i < judge.all.len) {
+        val gate: str = judge.all.data[i].name;
         i = i + 1;
         if (!str_starts_with(gate, ROLE_GATE_PREFIX)) { cnt; }
 
         # nil from the gate means go on
         var said: Bytes = vector_make[u8]();
-        val went: bool  = role_deliver(table, from, gate, bytes_str(?asked), ?said);
+        val went: bool  = role_deliver(judge, from, gate, bytes_str(?asked), ?said);
         if (went && str_equals(bytes_str(?said), "null")) {
             vector_drop[u8](?said);
             cnt;
@@ -442,9 +463,10 @@ fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, out: 
 
     # the caller waits for nobody now
     if (from != nil) {
-        mutex.lock(?table.lock);
+        mutex.lock(?role_lock);
         from.waiting = nil;
-        mutex.unlock(?table.lock);
+        from.asked   = nil;
+        mutex.unlock(?role_lock);
     }
 
     bytes_append(out, request.reply.data, request.reply.len);
@@ -474,8 +496,8 @@ pub fun role_send(table: *RoleTable, name: str, data: str, why: *Bytes) bool {
 # name:  the role's name
 # ret:   whether it has not, true when nobody provides it
 pub fun role_is_idle(table: *RoleTable, name: str) bool {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
     val role: *Role = role_table_find(table, name);
     if (role == nil) { ret true; }
 
@@ -485,21 +507,22 @@ pub fun role_is_idle(table: *RoleTable, name: str) bool {
     ret atomic.load(?mailbox.busy) == 0 && mailbox.queue.len == 0;
 }
 
-# stop a role's provider and every extension it waits for in turn. a second stop interrupts
-# whichever ignored the first
+# stop a role's provider and every extension it waits for in turn, as far as they work on this
+# call. a second stop interrupts whichever ignored the first
 # ---
 # table: the role table
 # name:  the role's name
 pub fun role_stop(table: *RoleTable, name: str) {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
     val role: *Role = role_table_find(table, name);
     if (role == nil) { ret; }
 
     var at: *Instance = role_top_provider(role).owner;
-    for (at != nil) {
-        instance_stop(at);
+    instance_stop(at);
+    for (at.waiting != nil && mailbox_cancel(?at.waiting.mailbox, at.asked, ROLE_STOPPED)) {
         at = at.waiting;
+        instance_stop(at);
     }
 }
 
@@ -510,8 +533,8 @@ pub fun role_stop(table: *RoleTable, name: str) {
 # prefix: what their names start with
 # out:    receives the array, appended
 pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
-    mutex.lock(?table.lock);
-    fin { mutex.unlock(?table.lock); }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
 
     json_write_open(out, '[');
     var i: usize = 0;

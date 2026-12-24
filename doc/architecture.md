@@ -47,12 +47,12 @@ An extension provides a role by name, and others call the name.
 | `context.model` | tells which model is asked | `context` |
 | `model` | answers it | `openai` |
 | `model.name`, `model.list` | which model is asked, and which there are | `openai` |
-| `tool.*` | a tool the model can call | `files`, `shell`, `sessions` |
+| `tool.*` | a tool the model can call | `files`, `shell`, `jobs`, `agents`, `sessions` |
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
-| `panel.*` | a page of the panel at the side of the terminal | `context`, `extensions`, and `terminal` has two of its own |
+| `panel.*` | a page of the panel at the side of the terminal | `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
 | `choice.*` | tells which values a setting can have | `openai`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
@@ -92,6 +92,12 @@ Gates are asked by the core and not by the loop. A replaced loop therefore canno
 Slabs that run at the same time share a folder of the person's, `~/.local/state/slab` on Linux. Each session that is open keeps a file there that says so, and has a folder for what is sent to it. Files are the same on every host, need no port, and what is sent to a session that just ended is there when it is opened again.
 
 A thread of `slab.peer` looks into that folder and journals what came as `mail`. The rest is the `sessions` extension: the tools an agent has for it, what the others are told, and turning `mail` into something the model is told. It gives the model's side no more rights than any message, and the session that receives one asks for approval as always.
+
+## Agents
+
+An agent is a second core in the same process, with a journal of its own under `.slab/agent` and the same extensions as the session it works for, except for the terminal and whatever needs other sessions. It is opened for a turn and closed after it, and goes on from its journal the next time. The core knows its owner, which is what keeps it to the same rules: its tools ask the gates of the session a person sits at, however deep it is, and each of its effects is journaled there too, so undo finds them.
+
+`slab.agent` runs them. Which kinds there are, what they are told and how their answer comes back is the `agents` extension. It tells the model with the same `say` and `work.end` entries as a command in the background, so the loop and the terminal need to know nothing of agents.
 
 ## Threads
 

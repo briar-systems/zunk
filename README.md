@@ -2,7 +2,7 @@
 
 A small agent harness made of replaceable extensions.
 
-slab carries twelve extensions: the agent loop, the context builder, a model client, file and shell tools, commands in the background, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
+slab carries thirteen extensions: the agent loop, the context builder, a model client, file and shell tools, commands in the background, agents for parts of the work, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
 
 The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
 
@@ -44,6 +44,8 @@ The context page shows what the model is told: the system prompt and the tools a
 The extensions page lists everything slab is made of, and what each part may do, answers to, can be set to and has in its files. Add one there from a folder or the address of a git repository, with `#folder` at its end for one that is not at the top. You see what it asks for and what the compiler says against it, and can read its files, before it runs. Files that are replaced or removed are kept beside it. One can be turned off, removed, copied out to be changed, or chosen over another for a role. The conversation goes on after each change. An extension that cannot run does not keep slab from starting on the terminal, but no tool runs until it is put right or turned off.
 
 The model can run a command in the background, such as a server or a long build, and ctrl+b sends the one that runs now there. The turn goes on or ends without it, and the model is told once the command has ended. The status says how many run, and a click on that, or `/jobs`, shows what each wrote and stops it. They end when slab does, which asks before it leaves. `slab run` waits up to ten minutes for them, which is the setting `hold` of `loop`.
+
+The model can also give tasks to agents of its own, several at once. Each has its own conversation, so what it reads does not fill the first one, and only its last message comes back. `/agents` shows what each does, lets you read along, write to it and stop it. An agent asks for the same approvals, and the question says which one asks. What it changes is taken back with the turn that began it. The setting `kinds` of `agents` says which kinds there are, each with its instructions, its model and its tools. "work" can do everything, and "look" only reads. An agent has no agents of its own unless `depth` allows it. `slab run` waits until all of them are done.
 
 The model finds files by name and searches them with tools of slab's own, which work the same on every system and need no shell. They pass over what the project's `.gitignore` files name, and a list of your own. That and how much they give back are settings of `files`.
 

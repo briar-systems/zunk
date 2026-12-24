@@ -57,6 +57,7 @@ use slab.util.json.json_doc_root;
 use slab.util.json.json_value_copy_text;
 use slab.util.json.json_value_get;
 use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
 use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
 use slab.util.json.json_write_raw;
@@ -142,6 +143,10 @@ pub val CORE_NO_STORE: str = "extensions cannot be changed here";
 # extension_look:   looks at an extension in a folder or a git repository, and tells what it found
 #                   as an extension entry
 # extension_change: changes which extensions run once the core is opened again
+# agent_open:       puts a core for an agent together and starts it, given its owner and what it is
+#                   to be. the core is released with core_close
+# agent_file:       gives the path of the journal an agent has, by its owner and its id, released
+#                   with text_drop
 # drop:             releases the context
 pub rec Store {
     context:          ptr;
@@ -150,7 +155,23 @@ pub rec Store {
     extension_files:  fun(ptr, str, *Bytes, *Bytes) bool;
     extension_look:   fun(ptr, *Core, str, *Bytes) bool;
     extension_change: fun(ptr, ExtensionChange, *Bytes) bool;
+    agent_open:       fun(ptr, *Core, *AgentStart, *Core, *Bytes) bool;
+    agent_file:       fun(ptr, *Core, i64) str;
     drop:             fun(ptr);
+}
+
+# what an agent is to be: a session that works for another one, its owner, in the same folder. it
+# has a journal of its own, asks the gates of its owner, and what it does outside is journaled in
+# both
+# ---
+# id:       its number, which no other agent of its owner has
+# name:     what a person calls it
+# settings: settings that are different for it, each as ext.key=value. those the command line gave
+#           are added when it is opened
+pub rec AgentStart {
+    id:       i64;
+    name:     str;
+    settings: Vector[str];
 }
 
 # an extension that cannot run
@@ -185,6 +206,8 @@ pub rec ExtensionKept {
 # started:   roles can be called
 # working:   how many things go on whatever the extensions do, as a command in the background
 # shared:    the folder every slab of the person shares, or nil
+# owner:     the core an agent works for, which outlives it, or nil
+# agent:     what the agent is, or nil
 # store:     keeps changed settings and extensions, its functions nil when nothing does
 # changing:  held while a setting changes or all are read
 # lock:      guards over, again, farewell and kept
@@ -206,6 +229,8 @@ pub rec Core {
     started:   bool;
     working:   i64;
     shared:    str;
+    owner:     *Core;
+    agent:     *AgentStart;
     store:     Store;
     changing:  mutex.Mutex;
     lock:      mutex.Mutex;
@@ -248,6 +273,8 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.started = false;
     core.working = 0;
     core.shared  = nil;
+    core.owner   = nil;
+    core.agent   = nil;
 
     core.store    = Store{};
     core.changing = mutex.make();
@@ -263,6 +290,47 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.journal.listener = core_on_entry;
     core.journal.context  = core;
     ret true;
+}
+
+# make a core that of an agent, before any extension is added
+# ---
+# core:  the core
+# owner: the core it works for, which has to outlive it
+# start: what it is to be, which has to outlive it
+pub fun core_belong(core: *Core, owner: *Core, start: *AgentStart) {
+    core.owner       = owner;
+    core.agent       = start;
+    core.roles.owner = ?owner.roles;
+    core.roles.agent = start.name;
+}
+
+# open a core for an agent and start it
+# ---
+# owner: the core it is to work for
+# start: what it is to be, which has to outlive it
+# core:  receives the core, released with core_close
+# why:   receives why it could not be, appended
+# ret:   whether it runs
+pub fun core_open_agent(owner: *Core, start: *AgentStart, core: *Core, why: *Bytes) bool {
+    mutex.lock(?owner.changing);
+    fin { mutex.unlock(?owner.changing); }
+    if (owner.store.agent_open == nil) {
+        bytes_append_str(why, "no agent can be started here");
+        ret false;
+    }
+    ret owner.store.agent_open(owner.store.context, owner, start, core, why);
+}
+
+# find where the journal of an agent is
+# ---
+# owner: the core it works for
+# id:    its number
+# ret:   the path, released with text_drop, or nil when no agent can be here
+pub fun core_find_agent_file(owner: *Core, id: i64) str {
+    mutex.lock(?owner.changing);
+    fin { mutex.unlock(?owner.changing); }
+    if (owner.store.agent_file == nil) { ret nil; }
+    ret owner.store.agent_file(owner.store.context, owner, id);
 }
 
 # add an extension: read its manifest, apply its settings and load its program. one that needs a
@@ -525,9 +593,12 @@ fun core_is_busy(core: *Core) bool {
 # ---
 # core: the core, which only core_close can be used on from here
 pub fun core_end(core: *Core) {
-    # what the store still does may tell the extensions something
-    if (core.store.drop != nil) { core.store.drop(core.store.context); }
+    # what the store still does may tell the extensions something. nobody is given it from here on
+    mutex.lock(?core.changing);
+    val store: Store = core.store;
     core.store = Store{};
+    mutex.unlock(?core.changing);
+    if (store.drop != nil) { store.drop(store.context); }
 
     # a second stop interrupts whichever ignored the first
     core_stop_extensions(core);
@@ -761,8 +832,26 @@ fun core_on_entry(ctx: ptr, entry: *JournalEntry) {
     }
 
     core_broadcast(core, entry.kind, bytes_str(?line), except);
+    if (core.owner != nil) { core_tell_owner(core, bytes_str(?line)); }
     text_drop(except);
     vector_drop[u8](?line);
+}
+
+# tell the owner of an agent what came into the agent's journal, as an agent.entry entry that is
+# not stored
+# ---
+# core: the agent's core
+# line: the entry as json text
+fun core_tell_owner(core: *Core, line: str) {
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    json_write_open(?data, '{');
+    json_write_key(?data, "agent");
+    json_write_int(?data, core.agent.id);
+    json_write_key(?data, "entry");
+    json_write_raw(?data, line);
+    json_write_close(?data, '}');
+    core_tell(core.owner, CORE_NAME, "agent.entry", bytes_str(?data));
 }
 
 # journal the failure of a message nobody waited on

@@ -1,0 +1,318 @@
+# the turns of agents, each on a thread of its own
+#
+# the core of an agent is put together for a turn and released after it. its journal has all
+# there is to go on with.
+
+use slab.core.core.AgentStart;
+use slab.core.core.Core;
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_close;
+use slab.core.core.core_open_agent;
+use slab.core.core.core_tell;
+use slab.core.ext.instance.Instance;
+use slab.core.journal.journal.Journal;
+use slab.core.journal.journal.journal_append;
+use slab.core.role.role.ROLE_STOPPED;
+use slab.core.role.role.role_call;
+use slab.core.role.role.role_stop;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use std.collections.vector.Vector;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+
+# the time between two stops of an agent that has to end, in nanoseconds
+val AGENT_STOP_NS: i64 = 50000000;
+
+# an agent that takes a turn
+# ---
+# host:    the extension that runs it
+# start:   what it is
+# said:    what it is told
+# core:    its core, while is_open
+# worker:  the thread of the turn
+# stop:    nonzero once it was told to stop
+# is_over: nonzero once its thread has nothing left to do
+# lock:    guards is_open, and the core as it is released
+# is_open: its turn has not ended, so there is a core
+pub rec Agent {
+    host:    *ExtensionHost;
+    start:   AgentStart;
+    said:    str;
+    core:    Core;
+    worker:  thread.Thread;
+    stop:    i64;
+    is_over: i64;
+    lock:    mutex.Mutex;
+    is_open: bool;
+}
+
+# guards agent_all
+var agent_lock: mutex.Mutex;
+# every agent that was not released
+var agent_all: Vector[*Agent];
+
+# have an agent take a turn
+# ---
+# host:  the extension that runs it
+# start: what it is, owned by the agent from here, whatever is returned
+# said:  what it is told, copied
+# why:   receives the reason on failure, appended
+# ret:   whether it does
+pub fun agent_run(host: *ExtensionHost, start: AgentStart, said: str, why: *Bytes) bool {
+    agent_release_over(host.instance);
+
+    val agent: *Agent = object_make[Agent]();
+    agent.host  = host;
+    agent.start = start;
+    agent.said  = text_copy(said);
+    agent.lock  = mutex.make();
+    if (agent_find(host.core, start.id) != nil) {
+        bytes_append_str(why, "this agent takes a turn already");
+        agent_drop(agent);
+        ret false;
+    }
+    if (!core_open_agent(host.core, ?agent.start, ?agent.core, why)) {
+        agent_drop(agent);
+        ret false;
+    }
+
+    agent.is_open = true;
+    atomic.fetch_add(?host.core.working, 1);
+    val began: thread.Operation = thread.spawn_with(agent_take_turn, agent::*u8, ?agent.worker);
+    if (sel began.err) {
+        atomic.fetch_add(?host.core.working, -1);
+        core_close(?agent.core);
+        agent_drop(agent);
+        bytes_append_str(why, "this host gave no thread");
+        ret false;
+    }
+
+    mutex.lock(?agent_lock);
+    if (agent_all.data == nil) { agent_all = vector_make[*Agent](); }
+    vector_push[*Agent](?agent_all, agent);
+    mutex.unlock(?agent_lock);
+    ret true;
+}
+
+# release an agent whose thread does not run
+# ---
+# agent: the agent
+fun agent_drop(agent: *Agent) {
+    var i: usize = 0;
+    for (i < agent.start.settings.len) {
+        text_drop(agent.start.settings.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?agent.start.settings);
+    text_drop(agent.start.name);
+    text_drop(agent.said);
+    object_drop[Agent](agent);
+}
+
+# the thread of an agent: take the turn, release the core and tell of the end
+# ---
+# arg: the agent
+fun agent_take_turn(arg: *u8) {
+    val agent: *Agent = arg::*Agent;
+    val owner: *Core  = agent.host.core;
+    var asked: Bytes  = vector_make[u8]();
+    var gave:  Bytes  = vector_make[u8]();
+    var data:  Bytes  = vector_make[u8]();
+    fin {
+        vector_drop[u8](?asked);
+        vector_drop[u8](?gave);
+        vector_drop[u8](?data);
+    }
+    json_write_open(?asked, '{');
+    json_write_key(?asked, "text");
+    json_write_string(?asked, agent.said);
+    json_write_key(?asked, "hold");
+    json_write_raw(?asked, "true");
+    json_write_close(?asked, '}');
+
+    var ok: bool = false;
+    if (atomic.load(?agent.stop) != 0) { bytes_append_str(?gave, ROLE_STOPPED); }
+    or                                 { ok = role_call(?agent.core.roles, nil, "loop", bytes_str(?asked), ?gave); }
+
+    # whoever wants to read the journal waits until nothing is added to it any more
+    mutex.lock(?agent.lock);
+    agent.is_open = false;
+    core_close(?agent.core);
+    mutex.unlock(?agent.lock);
+
+    json_write_open(?data, '{');
+    json_write_key(?data, "agent");
+    json_write_int(?data, agent.start.id);
+    json_write_key(?data, "result");
+    if (ok) { json_write_raw(?data, bytes_str(?gave)); }
+    or {
+        json_write_open(?data, '{');
+        json_write_key(?data, "ended");
+        json_write_string(?data, "failed");
+        json_write_key(?data, "text");
+        json_write_string(?data, "");
+        json_write_key(?data, "why");
+        json_write_string(?data, bytes_str(?gave));
+        json_write_close(?data, '}');
+    }
+    json_write_close(?data, '}');
+
+    atomic.store(?agent.is_over, 1);
+    core_tell(owner, agent.host.instance.about.name, "agent.end", bytes_str(?data));
+    atomic.fetch_add(?owner.working, -1);
+}
+
+# find an agent that takes a turn
+# ---
+# owner: the core it works for
+# id:    its number
+# ret:   the agent, or nil
+fun agent_find(owner: *Core, id: i64) *Agent {
+    mutex.lock(?agent_lock);
+    fin { mutex.unlock(?agent_lock); }
+    var i: usize = 0;
+    for (i < agent_all.len) {
+        val agent: *Agent = agent_all.data[i];
+        if (agent.host.core == owner && agent.start.id == id && atomic.load(?agent.is_over) == 0) { ret agent; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# find an agent of the calling extension that takes a turn. it is only released by that one, so it
+# stays for as long as the message that is handled
+# ---
+# host: the extension
+# id:   its number
+# ret:  the agent, or nil
+pub fun agent_find_own(host: *ExtensionHost, id: i64) *Agent {
+    val agent: *Agent = agent_find(host.core, id);
+    if (agent == nil)                         { ret nil; }
+    if (agent.host.instance != host.instance) { ret nil; }
+    ret agent;
+}
+
+# append an entry to the journal of an agent
+# ---
+# agent: the agent
+# kind:  the entry's kind
+# data:  its payload as json text
+# ret:   whether it was, which it is not once the turn has ended
+pub fun agent_append(agent: *Agent, kind: str, data: str) bool {
+    mutex.lock(?agent.lock);
+    fin { mutex.unlock(?agent.lock); }
+    if (!agent.is_open) { ret false; }
+    ret journal_append(?agent.core.journal, agent.host.instance.about.name, kind, data) != 0;
+}
+
+# tell an agent to end its turn
+# ---
+# agent: the agent
+pub fun agent_stop(agent: *Agent) {
+    atomic.store(?agent.stop, 1);
+    mutex.lock(?agent.lock);
+    if (agent.is_open) { role_stop(?agent.core.roles, "loop"); }
+    mutex.unlock(?agent.lock);
+}
+
+# take the agents of an extension out of the list
+# ---
+# instance: the extension
+# is_any:   also those whose turn has not ended
+# ret:      the agents, released with vector_drop
+fun agent_take(instance: *Instance, is_any: bool) Vector[*Agent] {
+    var taken: Vector[*Agent] = vector_make[*Agent]();
+    mutex.lock(?agent_lock);
+    fin { mutex.unlock(?agent_lock); }
+    var i: usize = 0;
+    for (i < agent_all.len) {
+        val agent: *Agent = agent_all.data[i];
+        if (agent.host.instance == instance && (is_any || atomic.load(?agent.is_over) != 0)) {
+            vector_push[*Agent](?taken, agent);
+            vector_remove[*Agent](?agent_all, i, 1);
+        }
+        or { i = i + 1; }
+    }
+    ret taken;
+}
+
+# wait for the threads of agents and release them
+# ---
+# agents: the agents, taken out of the list, whose turns have ended or are about to
+fun agent_release(agents: *Vector[*Agent]) {
+    var i: usize = 0;
+    for (i < agents.len) {
+        val joined: thread.Operation = thread.join(?agents.data[i].worker);
+        agent_drop(agents.data[i]);
+        i = i + 1;
+    }
+    vector_drop[*Agent](agents);
+}
+
+# read the journal of an agent whose turn may not have ended
+# ---
+# agent: the agent
+# read:  called with the journal and the context
+# ctx:   the second argument
+# ret:   whether there was one to read. the file has all of it once the turn has ended
+pub fun agent_visit(agent: *Agent, read: fun(*Journal, ptr), ctx: ptr) bool {
+    mutex.lock(?agent.lock);
+    fin { mutex.unlock(?agent.lock); }
+    if (agent.is_open) { read(?agent.core.journal, ctx); }
+    ret agent.is_open;
+}
+
+# release the agents of an extension whose turns have ended
+# ---
+# instance: the extension
+fun agent_release_over(instance: *Instance) {
+    var over: Vector[*Agent] = agent_take(instance, false);
+    agent_release(?over);
+}
+
+# end every agent of an extension, for Module.drop
+# ---
+# instance: the extension
+pub fun agent_end_all(instance: *Instance) {
+    var all: Vector[*Agent] = agent_take(instance, true);
+
+    # all of them hear of it before the first is waited for. another stop interrupts one that
+    # ignored the first
+    var is_waiting: bool = all.len > 0;
+    for (is_waiting) {
+        is_waiting = false;
+        var i: usize = 0;
+        for (i < all.len) {
+            if (atomic.load(?all.data[i].is_over) == 0) {
+                agent_stop(all.data[i]);
+                is_waiting = true;
+            }
+            i = i + 1;
+        }
+        if (is_waiting) { os.sleep(AGENT_STOP_NS); }
+    }
+    agent_release(?all);
+}

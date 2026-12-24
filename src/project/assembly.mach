@@ -1,8 +1,11 @@
 # putting a slab together: a workspace, its config, and a core with every extension in it
 
+use slab.core.core.AgentStart;
 use slab.core.core.Core;
 use slab.core.core.ExtensionKept;
+use slab.core.core.Store;
 use slab.core.core.core_add_extension;
+use slab.core.core.core_belong;
 use slab.core.core.core_close;
 use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
@@ -26,8 +29,10 @@ use slab.project.ext.builtin.builtin_exists;
 use slab.project.ext.describe.extension_is_approved;
 use slab.project.ext.describe.extension_open_files;
 use slab.project.store.store_make;
+use slab.project.store.store_sources;
 use slab.project.workspace.WORKSPACE_CONFIG_NAME;
 use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_agent_path;
 use slab.project.workspace.workspace_drop;
 use slab.project.workspace.workspace_find;
 use slab.project.workspace.workspace_make_session_id;
@@ -36,6 +41,7 @@ use slab.project.workspace.workspace_prepare;
 use slab.project.workspace.workspace_session_path;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
@@ -169,12 +175,114 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
         ret false;
     }
 
-    core.store = store_make(sources);
+    core.store = assembly_make_store(sources);
     is_kept    = true;
 
     core.shared = assembly_find_shared();
     core.screen = options.screen;
     if (kept != nil) { core_take_kept(core, kept); }
+    ret assembly_start(core, ?config, why);
+}
+
+# make the store of a core
+# ---
+# sources: where its config is from, owned by the store from here
+# ret:     the store
+fun assembly_make_store(sources: ConfigSources) Store {
+    var store: Store = store_make(sources);
+    store.agent_open = assembly_open_agent;
+    store.agent_file = assembly_find_agent_file;
+    ret store;
+}
+
+# put a core for an agent together and start it, for Store.agent_open. it has the config its
+# owner has now, and neither a terminal nor other sessions
+# ---
+# context: not used
+# owner:   the core it works for
+# start:   what it is to be
+# core:    receives the core, released with core_close
+# why:     receives why it could not be, appended
+# ret:     whether it runs
+fun assembly_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *Core, why: *Bytes) bool {
+    # what the command line said goes first, so what is said for the agent counts more
+    val from:     *ConfigSources = store_sources(?owner.store);
+    var settings: Vector[str]    = vector_make[str]();
+    var i:        usize          = 0;
+    for (i < from.run.len) {
+        vector_push[str](?settings, text_copy(from.run.data[i]));
+        i = i + 1;
+    }
+    i = 0;
+    for (i < start.settings.len) {
+        vector_push[str](?settings, start.settings.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?start.settings);
+    start.settings = settings;
+
+    var sources: ConfigSources = ConfigSources{person: nil, project: text_copy(from.project), run: ?start.settings};
+    if (from.person != nil) { sources.person = text_copy(from.person); }
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!config_read_sources(?config, ?sources, true, why)) {
+        config_sources_drop(?sources);
+        ret false;
+    }
+
+    val id:   str = assembly_make_agent_session_id(owner, start.id);
+    val file: str = assembly_find_agent_file(context, owner, start.id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+    if (!core_open(core, owner.workspace, id, file, owner.journal.blobs, owner.modules, owner.count)) {
+        config_sources_drop(?sources);
+        bytes_append_str(why, "what the agent said before cannot be read");
+        ret false;
+    }
+    core.store = assembly_make_store(sources);
+    core_belong(core, owner, start);
+    ret assembly_start(core, ?config, why);
+}
+
+# make the id of an agent's session
+# ---
+# owner: the core it works for
+# id:    its number
+# ret:   the id, released with text_drop
+fun assembly_make_agent_session_id(owner: *Core, id: i64) str {
+    var name: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?name); }
+    bytes_append_str(?name, owner.session);
+    bytes_append_str(?name, "-");
+    bytes_append_int(?name, id);
+    ret text_copy(bytes_str(?name));
+}
+
+# find the session file of an agent, for Store.agent_file
+# ---
+# context: not used
+# owner:   the core it works for
+# id:      its number
+# ret:     the path, released with text_drop
+fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
+    var workspace: Workspace = workspace_find(owner.workspace);
+    val session:   str       = assembly_make_agent_session_id(owner, id);
+    fin {
+        workspace_drop(?workspace);
+        text_drop(session);
+    }
+    ret workspace_agent_path(?workspace, session);
+}
+
+# add the extensions the config asks for and start them. the core is released when that fails
+# ---
+# core:   the core
+# config: the config
+# why:    receives why it could not be, appended
+# ret:    whether it runs
+fun assembly_start(core: *Core, config: *Config, why: *Bytes) bool {
     var i: usize = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
@@ -185,7 +293,7 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
     # carried extensions load first, so any other can take a role from them
     i = 0;
     for (i < BUILTIN_COUNT) {
-        if (!assembly_add_extension(core, config_find_extension(?config, BUILTIN_NAMES[i]), why)) {
+        if (!assembly_add_extension(core, config_find_extension(config, BUILTIN_NAMES[i]), why)) {
             core_close(core);
             ret false;
         }

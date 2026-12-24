@@ -1,0 +1,132 @@
+# the journal of an agent as text
+
+use slab.json
+use std.text
+
+# how much of the input of a call is shown, and how many lines of its result
+var INPUT_COLUMNS: int = 200
+var RESULT_LINES: int = 6
+
+# write a time
+# ---
+# seconds: the time
+# ret:     as 42s, 3m 07s or 2h 05m
+fun duration_write(seconds: num) str do
+    var all: int = seconds as int
+    if all < 60 do
+        ret "{all}s"
+    end
+    if all < 3600 do
+        ret "{all // 60}m {all % 60:02}s"
+    end
+    ret "{all // 3600}h {all // 60 % 60:02}m"
+end
+
+# take the start of a text
+# ---
+# said: the text
+# most: how many characters of it
+# ret:  the start, with a note when something is missing
+fun text_cut(said: str, most: int) str do
+    if said.len <= most do
+        ret said
+    end
+    ret said[..most] + "\n[{said.len - most} characters left out]"
+end
+
+# write a message of the model
+# ---
+# message: the message
+# ret:     what it said, and a line for each call
+fun message_write(message: any) str do
+    var lines: []str = []
+    if text.trim(message.text) != "" do
+        lines.push(text.trim(message.text))
+    end
+    for call in message.calls as []any do
+        var input: str = json.write(call.input)
+        if input.len > INPUT_COLUMNS do
+            input = input[..INPUT_COLUMNS] + "…"
+        end
+        lines.push("$ {call.name} {input}")
+    end
+    ret text.join(lines, "\n")
+end
+
+# write the result of a call
+# ---
+# message: the message with it
+# ret:     its first lines, set in
+fun result_write(message: any) str do
+    var lines: []str = text.split(text.trim(message.text), "\n")
+    var said: []str = []
+    for i, line in lines do
+        if i <= RESULT_LINES do
+            said.push("    " + line)
+        end
+    end
+    if lines.len > RESULT_LINES do
+        said.push("    [{lines.len - RESULT_LINES} more lines]")
+    end
+    ret text.join(said, "\n")
+end
+
+# write all that was said
+# ---
+# entries: the journal
+# ret:     the conversation
+fun talk_write(entries: []any) str do
+    var said: []str = []
+    for entry in entries do
+        if entry.kind == "message" and entry.data.role == "assistant" do
+            said.push(message_write(entry.data))
+        end
+        or entry.kind == "message" and entry.data.role == "tool" do
+            said.push(result_write(entry.data))
+        end
+        or entry.kind == "message" do
+            said.push("> " + text.replace(text.trim(entry.data.text), "\n", "\n> "))
+        end
+        or entry.kind == "turn.end" and entry.data.ended != "done" do
+            said.push("[{entry.data.ended}] {entry.data.why}")
+        end
+    end
+    ret text.join(said, "\n\n")
+end
+
+# find the last thing the model said
+# ---
+# entries: the journal
+# ret:     its text, or ""
+fun answer_find_last(entries: []any) str do
+    var last: str = ""
+    for entry in entries do
+        if entry.kind == "message" and entry.data.role == "assistant" and text.trim(entry.data.text) != "" do
+            last = text.trim(entry.data.text)
+        end
+    end
+    ret last
+end
+
+# whether something was said to the model that it was not told yet
+# ---
+# entries: the journal
+# ret:     whether there is
+fun say_is_waiting(entries: []any) bool do
+    var waiting: []any = []
+    for entry in entries do
+        if entry.kind == "say" and entry.data.quiet != true do
+            waiting.push(entry.id)
+        end
+        or entry.kind == "say.back" or entry.kind == "message" and entry.data.say != nil do
+            var kept: []any = []
+            for id in waiting do
+                if id != entry.data.say do
+                    kept.push(id)
+                end
+            end
+            waiting = kept
+        end
+    end
+    ret waiting.len > 0
+end

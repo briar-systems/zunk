@@ -170,7 +170,6 @@ end
 # is_done: whether the turn ended as it should
 fun turn_finish(is_done: bool) do
     turn_is_running = false
-    question.question_close()
     quit_is_asked = false
     if is_done or turn_is_pressed do
         if queue.queue_is_wanted() do
@@ -1041,6 +1040,9 @@ fun entry_take(entry: any) do
     or entry.kind == "choice" do
         layer.layer_take_offer(entry.data)
     end
+    or entry.kind == "ask.end" and question.asked != nil and question.asked.id == entry.data.ask do
+        question.question_close()
+    end
     or entry.kind == "reopen" do
         screen_keep()
     end
@@ -1134,7 +1136,7 @@ end
 # ---
 # ret: the parts
 fun state_describe() []any do
-    if quit_is_asked do
+    if quit_is_asked and (turn_is_running or work.works.len > 0) do
         var ends: []str = []
         if turn_is_running do
             ends.push("the turn")
@@ -1142,7 +1144,7 @@ fun state_describe() []any do
         if work.works.len > 0 do
             ends.push(work.work_describe())
         end
-        ret [look.chip("leave?", look.color.warn), look.dim("  once more ends {text.join(ends, " and ")}")]
+        ret [look.chip("leave?", look.color.warn), look.dim("  {key.key_show(key.keys.leave)} again ends {text.join(ends, " and ")}")]
     end
     if question.asked != nil do
         ret [look.chip("your turn", look.color.warn)]
@@ -1214,7 +1216,8 @@ end
 
 # say what can be done with the marked item, for the bar
 # ---
-# ret: what menu.able_find says, or what send and background do while the keyboard is at no menu
+# ret: what menu.able_find says, or what send, background and stop do while the keyboard is at no
+#      menu
 fun able_find() any do
     if layer.layers.len > 0 do
         ret modal.modal_able()
@@ -1222,18 +1225,22 @@ fun able_find() any do
     if panel.is_focused do
         ret panel.page.able_find()
     end
-    if editor.draft.said != "" or not turn_is_running do
-        ret { send: "send next", background: work.is_held }
+    var able: any = { send: "send next", background: work.is_held, stop: turn_is_running }
+    if not turn_is_running do
+        able.send = "send"
     end
 
     # with nothing written it is about what waits
-    if queue.queue_can_say() do
-        ret { send: "send it now", background: work.is_held }
+    or editor.draft.said == "" and queue.queue_can_say() do
+        able.send = "send it now"
     end
-    if queue.queue_is_said() and not turn_is_pressed do
-        ret { send: "stop the turn and send it", background: work.is_held }
+    or editor.draft.said == "" and queue.queue_is_said() and not turn_is_pressed do
+        able.send = "stop the turn and send it"
     end
-    ret { send: false, background: work.is_held }
+    or editor.draft.said == "" do
+        able.send = false
+    end
+    ret able
 end
 
 # show the session's name, which a click changes
