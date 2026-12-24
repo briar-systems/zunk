@@ -38,6 +38,7 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 # space:  how many free rows are above it, 0 or 1
 # is_whole: show it in full
 # turn:   the id of the turn it came in, 0 between turns
+# from:   the session a message is from, { id, name, folder }
 def block as {
     kind:   str
     text:   str
@@ -51,7 +52,11 @@ def block as {
     space:  int
     is_whole: bool
     turn:   int
+    from:   any
 }
+
+# how much of a session's name is shown over its message
+var NAME_COLUMNS: int = 40
 
 # the whole conversation, below the title it starts with
 var blocks: []block = [block{ kind: "title" }]
@@ -246,6 +251,9 @@ fun message_take(message: any) do
     or message.role == "tool" do
         result_take(message)
     end
+    or message.from != nil do
+        block_add("peer", message.text).from = message.from
+    end
     or message.by == nil do
         # one with a by is from a check, which has shown its outcome already
         block_add("user", message.text)
@@ -328,22 +336,54 @@ fun path_shorten(said: str) str do
     ret text.replace(said, session.folder() + "/", "")
 end
 
-# say what a call is about on one line
+# name the session a message is from
+# ---
+# from: the session, { id, name, folder }
+# ret:  its name, or its id when it has none
+fun from_describe(from: any) str do
+    if from.name == "" do
+        ret from.id
+    end
+    ret plain.line_cut(from.name, NAME_COLUMNS)
+end
+
+# find the text a call is about, which is worth reading in full
 # ---
 # input: the call's input
-# ret:   the first line of its command, or what it looks for and where, or else all of it as json
-fun input_describe(input: any) str do
+# ret:   its command, or whom it writes to and what, or ""
+fun input_find_text(input: any) str do
     if not (input is rec) do
         ret ""
     end
     if input.command is str do
-        ret plain.hidden_reveal(text.split(input.command, "\n")[1])
+        ret input.command
+    end
+    if input.session is str and input.text is str do
+        ret "{input.session}  {text.trim(input.text)}"
+    end
+    ret ""
+end
+
+# say what a call is about on one line
+# ---
+# input: the call's input
+# ret:   the first line of its command, or what it looks for and where, or whom it writes to and
+#        what, or else all of it as json
+fun input_describe(input: any) str do
+    if not (input is rec) do
+        ret ""
+    end
+    if input_find_text(input) != "" do
+        ret plain.hidden_reveal(text.split(input_find_text(input), "\n")[1])
     end
     var said: []str = []
     for part in [input.pattern, input.name, input.path] do
         if part is str do
             said.push(path_shorten(part))
         end
+    end
+    if said.len == 0 and json.write(input) == "\{}" do
+        ret ""
     end
     if said.len == 0 do
         ret plain.hidden_reveal(json.write(input))
@@ -517,10 +557,9 @@ fun call_lay(rows: []any, b: block, columns: int) do
     var chip: any = look.chip("{b.text:<5}", shade)
     var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
 
-    var command: str = ""
+    var command: str = input_find_text(b.input)
     var more: str = ""
-    if b.input is rec and b.input.command is str do
-        command = b.input.command
+    if command != "" do
         var lines: int = text.split(command, "\n").len
         if lines > 1 do
             more = "  +{lines - 1} lines"
@@ -600,6 +639,13 @@ fun block_lay(b: block, columns: int) []any do
     end
     or b.kind == "user" do
         look.band_lay(rows, look.text_lay(b.text, look.band_room(columns)), columns, look.color.person)
+    end
+    or b.kind == "peer" do
+        var inner: []any = [[look.part("from {from_describe(b.from)}", look.color.accent), look.dim("  " + b.from.folder)]]
+        for row in look.text_lay(b.text, look.band_room(columns)) do
+            inner.push(row)
+        end
+        look.band_lay(rows, inner, columns, look.color.person)
     end
     or b.kind == "answer" do
         rows = markdown.markdown_lay(b.text, columns)

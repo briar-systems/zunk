@@ -1,0 +1,495 @@
+# how sessions reach each other: files in a folder that every slab of a person shares
+#
+#     open/ID.json      a session that is open: { id, folder, at, about }, written again every few
+#                       seconds. one that was not for a while belongs to a slab that is gone
+#     mail/ID/NAME.json something sent to it: { from, data }. names sort by when they were sent
+#
+# a file is whole once it has its name, so nobody reads half of one. it is removed after its
+# journal entry is on disk, so a crash can deliver twice but never lose anything.
+
+use slab.core.core.CORE_NAME;
+use slab.core.core.Core;
+use slab.core.ext.instance.Instance;
+use slab.core.grant.GRANT_SESSION;
+use slab.core.grant.grant_list_allows;
+use slab.core.journal.blob.blob_hash;
+use slab.core.journal.journal.journal_append;
+use slab.util.clock.clock_now;
+use slab.util.clock.clock_wall;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_int;
+use slab.util.json.json_value_is_object;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_raw;
+use slab.util.json.json_write_string;
+use slab.util.json.json_write_value;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_compare;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+
+# how often a session says that it is still open
+val POST_BEAT_MS: i64 = 5000;
+# after how long without that it is not listed any more
+val POST_GONE_MS: i64 = 20000;
+# after how long its file is removed
+val POST_SWEEP_MS: i64 = 60000;
+
+# how long the thread sleeps before it looks whether it has to end, in nanoseconds
+val POST_SLICE_NS: i64 = 50000000;
+# how many of these are between two looks for mail
+val POST_SLICES: i64 = 5;
+
+# how much of the hash of its folder is in a session's id. ids of sessions are times, and two
+# projects can have the same
+val POST_HASH_LEN: usize = 4;
+
+# what the name of every file ends with. one that is being written has another name
+val POST_SUFFIX: str = ".json";
+
+# a session that is open to the others
+# ---
+# core:     its core
+# instance: the extension that opened it, whose grant says whom it hears
+# id:       the id the others know it by
+# about:    what they are told of it, as json text
+# lock:     guards about
+# worker:   the thread that takes its mail
+# changed:  nonzero while the others were not told the newest about
+# stop:     nonzero once the thread should end
+# sent:     how many messages it sent, which keeps their names apart
+pub rec Post {
+    core:     *Core;
+    instance: *Instance;
+    id:       str;
+    about:    str;
+    lock:     mutex.Mutex;
+    worker:   thread.Thread;
+    changed:  i64;
+    stop:     i64;
+    sent:     i64;
+}
+
+# make the path of something in the shared folder
+# ---
+# core: the core
+# kind: open or mail
+# id:   a session
+# name: what comes after its id
+# ret:  the path, released with text_drop
+fun post_path(core: *Core, kind: str, id: str, name: str) str {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    bytes_append_str(?said, kind);
+    bytes_append_byte(?said, '/');
+    bytes_append_str(?said, id);
+    bytes_append_str(?said, name);
+    ret path_resolve(core.shared, bytes_str(?said));
+}
+
+# write a file others read, whole or not at all
+# ---
+# path: the path
+# data: what goes into it
+# ret:  whether it was written
+fun post_write_file(path: str, data: *Bytes) bool {
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, path, data.data, data.len, 0o600, 0o700);
+    ret sel wrote.ok;
+}
+
+# what is in a file of the shared folder
+# ---
+# text: the file's text
+# doc:  the text parsed, which points into it
+rec PostFile {
+    text: Bytes;
+    doc:  JsonDoc;
+}
+
+# read a file of the shared folder
+# ---
+# path: the path
+# file: receives what is in it, released with post_drop_file when this returned true
+# ret:  whether it is there and an object
+fun post_read_file(path: str, file: *PostFile) bool {
+    val got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, path);
+    if (sel got.err) { ret false; }
+    file.text = got.ok;
+    if (!json_doc_parse(file.text.data, file.text.len, ?file.doc)) {
+        vector_drop[u8](?file.text);
+        ret false;
+    }
+    if (json_value_is_object(json_doc_root(?file.doc))) { ret true; }
+    post_drop_file(file);
+    ret false;
+}
+
+# release what was read from a file
+# ---
+# file: what was read
+fun post_drop_file(file: *PostFile) {
+    json_doc_drop(?file.doc);
+    vector_drop[u8](?file.text);
+}
+
+# write what the others are told of a session
+# ---
+# post: the session
+# out:  receives { id, folder, at, about }, appended
+fun post_write_about(post: *Post, out: *Bytes) {
+    json_write_open(out, '{');
+    json_write_key(out, "id");
+    json_write_string(out, post.id);
+    json_write_key(out, "folder");
+    json_write_string(out, post.core.workspace);
+    json_write_key(out, "at");
+    json_write_int(out, clock_wall());
+    json_write_key(out, "about");
+    mutex.lock(?post.lock);
+    json_write_raw(out, post.about);
+    mutex.unlock(?post.lock);
+    json_write_close(out, '}');
+}
+
+# open a session to the others
+# ---
+# core:     its core, whose shared folder is not nil
+# instance: the extension that opens it
+# about:    what they are told of it, as json text
+# ret:      the session, released with post_close, or nil when this host gave no thread
+pub fun post_open(core: *Core, instance: *Instance, about: str) *Post {
+    val post: *Post = object_make[Post]();
+    post.core     = core;
+    post.instance = instance;
+    post.about    = text_copy(about);
+    post.lock     = mutex.make();
+    post.changed  = 1;
+
+    var hash: Bytes = vector_make[u8]();
+    var id:   Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?hash);
+        vector_drop[u8](?id);
+    }
+    var n: usize = 0;
+    for (core.workspace[n] != 0) { n = n + 1; }
+    blob_hash(core.workspace, n, ?hash);
+    bytes_append_str(?id, core.session);
+    bytes_append_byte(?id, '-');
+    bytes_append(?id, hash.data, POST_HASH_LEN);
+    post.id = text_copy(bytes_str(?id));
+
+    val began: thread.Operation = thread.spawn_with(post_run, post::*u8, ?post.worker);
+    if (sel began.ok) { ret post; }
+    post_drop(post);
+    ret nil;
+}
+
+# release a session whose thread does not run
+# ---
+# post: the session
+fun post_drop(post: *Post) {
+    text_drop(post.id);
+    text_drop(post.about);
+    object_drop[Post](post);
+}
+
+# take a session away from the others, and release it
+# ---
+# post: the session
+pub fun post_close(post: *Post) {
+    atomic.store(?post.stop, 1);
+    val joined: thread.Operation = thread.join(?post.worker);
+    post_drop(post);
+}
+
+# change what the others are told of a session
+# ---
+# post:  the session
+# about: what they are told, as json text
+pub fun post_change(post: *Post, about: str) {
+    mutex.lock(?post.lock);
+    text_drop(post.about);
+    post.about = text_copy(about);
+    mutex.unlock(?post.lock);
+    atomic.store(?post.changed, 1);
+}
+
+# the thread of a session: say that it is open, and take its mail
+# ---
+# arg: the session
+fun post_run(arg: *u8) {
+    val post: *Post = arg::*Post;
+    val file: str   = post_path(post.core, "open", post.id, POST_SUFFIX);
+    fin { text_drop(file); }
+
+    var told:  i64 = 0;
+    var slice: i64 = 0;
+    for (atomic.load(?post.stop) == 0) {
+        if (atomic.load(?post.changed) != 0 || clock_now() - told >= POST_BEAT_MS) {
+            atomic.store(?post.changed, 0);
+            told = clock_now();
+
+            var data: Bytes = vector_make[u8]();
+            post_write_about(post, ?data);
+            val wrote: bool = post_write_file(file, ?data);
+            vector_drop[u8](?data);
+        }
+
+        # nobody could be told of an entry while extensions still load
+        if (slice % POST_SLICES == 0 && post.core.started) { post_take_mail(post); }
+        slice = slice + 1;
+        os.sleep(POST_SLICE_NS);
+    }
+    val gone: err[io_error.Error] = fs.remove_file(file);
+
+    # what was not taken stays for when the session is opened again
+    val dir:   str                 = post_path(post.core, "mail", post.id, "");
+    val empty: err[io_error.Error] = fs.remove_dir(dir);
+    text_drop(dir);
+}
+
+# find the file that comes after another one
+# ---
+# names: the files of a folder
+# last:  the one before, "" for the first
+# ret:   its name, or nil when there is none
+fun post_find_next(names: *Vector[fs.Listed], last: str) str {
+    var next: str   = nil;
+    var i:    usize = 0;
+    for (i < names.len) {
+        val item: *fs.Listed = ?names.data[i];
+        i = i + 1;
+        if (!sel item.name)                                  { cnt; }
+        if (!str_ends_with(item.name, POST_SUFFIX))          { cnt; }
+        if (str_compare(item.name, last) <= 0)               { cnt; }
+        if (next == nil || str_compare(item.name, next) < 0) { next = item.name; }
+    }
+    ret next;
+}
+
+# journal everything that was sent to a session, oldest first
+# ---
+# post: the session
+fun post_take_mail(post: *Post) {
+    val dir: str = post_path(post.core, "mail", post.id, "");
+    fin { text_drop(dir); }
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, dir);
+    if (sel got.err) { ret; }
+    fin { fs.listed_dnit(?got.ok); }
+
+    var name: str = post_find_next(?got.ok, "");
+    for (name != nil) {
+        val file: str = path_resolve(dir, name);
+        if (post_take_file(post, file)) { val gone: err[io_error.Error] = fs.remove_file(file); }
+        text_drop(file);
+        name = post_find_next(?got.ok, name);
+    }
+}
+
+# journal something that was sent to a session
+# ---
+# post: the session
+# file: its file
+# ret:  whether the file is done with
+fun post_take_file(post: *Post, file: str) bool {
+    var had: PostFile;
+    if (!post_read_file(file, ?had)) { ret true; }
+    fin { post_drop_file(?had); }
+    val root: *JsonValue = json_doc_root(?had.doc);
+
+    val from: str = json_value_copy_text(json_value_get(json_value_get(root, "from"), "folder"));
+    fin { text_drop(from); }
+    mutex.lock(?post.instance.guard);
+    val is_heard: bool = grant_list_allows(?post.instance.about.grants, GRANT_SESSION, from);
+    mutex.unlock(?post.instance.guard);
+
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    if (is_heard) {
+        json_write_value(?data, root);
+        ret journal_append(?post.core.journal, CORE_NAME, "mail", bytes_str(?data)) != 0;
+    }
+    json_write_open(?data, '{');
+    json_write_key(?data, "grant");
+    json_write_string(?data, GRANT_SESSION);
+    json_write_key(?data, "subject");
+    json_write_string(?data, from);
+    json_write_close(?data, '}');
+    ret journal_append(?post.core.journal, post.instance.about.name, "refused", bytes_str(?data)) != 0;
+}
+
+# a session that is found
+# ---
+# id:     its id
+# folder: the folder it works in
+# about:  what it says of itself, as json text
+pub rec Peer {
+    id:     str;
+    folder: str;
+    about:  str;
+}
+
+# release a session that was found
+# ---
+# peer: the session
+pub fun peer_drop(peer: *Peer) {
+    text_drop(peer.id);
+    text_drop(peer.folder);
+    text_drop(peer.about);
+}
+
+# read what an open session told, and remove what one left behind that is gone
+# ---
+# file: its file
+# peer: receives the session, released with peer_drop when this returned true
+# ret:  whether it is open
+fun peer_read(file: str, peer: *Peer) bool {
+    var had: PostFile;
+    if (!post_read_file(file, ?had)) { ret false; }
+    fin { post_drop_file(?had); }
+
+    val root: *JsonValue = json_doc_root(?had.doc);
+    val age:  i64        = clock_wall() - json_value_int(json_value_get(root, "at"));
+    if (age > POST_SWEEP_MS) { val gone: err[io_error.Error] = fs.remove_file(file); }
+    if (age > POST_GONE_MS)  { ret false; }
+
+    var about: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?about); }
+    json_write_value(?about, json_value_get(root, "about"));
+    @peer = Peer{
+        id:     json_value_copy_text(json_value_get(root, "id")),
+        folder: json_value_copy_text(json_value_get(root, "folder")),
+        about:  text_copy(bytes_str(?about))
+    };
+    ret true;
+}
+
+# list the sessions that are open besides one
+# ---
+# post:  the session
+# visit: called with each, which is released after it
+# ctx:   its second argument
+pub fun peer_visit(post: *Post, visit: fun(*Peer, ptr), ctx: ptr) {
+    val dir: str = path_resolve(post.core.shared, "open");
+    fin { text_drop(dir); }
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, dir);
+    if (sel got.err) { ret; }
+    fin { fs.listed_dnit(?got.ok); }
+
+    var name: str = post_find_next(?got.ok, "");
+    for (name != nil) {
+        val file: str = path_resolve(dir, name);
+        var peer: Peer;
+        if (peer_read(file, ?peer)) {
+            if (!str_equals(peer.id, post.id)) { visit(?peer, ctx); }
+            peer_drop(?peer);
+        }
+        text_drop(file);
+        name = post_find_next(?got.ok, name);
+    }
+}
+
+# a search for a session by its id
+# ---
+# id:    the id
+# peer:  receives the session
+# found: whether it was found
+rec PeerSearch {
+    id:    str;
+    peer:  *Peer;
+    found: bool;
+}
+
+# compare a session with the one that is looked for, for peer_visit
+# ---
+# peer: the session
+# ctx:  the search
+fun peer_compare(peer: *Peer, ctx: ptr) {
+    val search: *PeerSearch = ctx;
+    if (search.found || !str_equals(peer.id, search.id)) { ret; }
+    @search.peer = Peer{id: text_copy(peer.id), folder: text_copy(peer.folder), about: text_copy(peer.about)};
+    search.found = true;
+}
+
+# find another session that is open
+# ---
+# post: the session that looks
+# id:   the id of the one it looks for
+# peer: receives it, released with peer_drop when this returned true
+# ret:  whether it is open
+pub fun peer_find(post: *Post, id: str, peer: *Peer) bool {
+    var search: PeerSearch = PeerSearch{id: id, peer: peer};
+    peer_visit(post, peer_compare, ?search);
+    ret search.found;
+}
+
+# send something to another session
+# ---
+# post: the session it is from
+# to:   the session it is for, as peer_find gives it
+# json: what to send, as json text
+# ret:  whether it is on its way
+pub fun peer_send(post: *Post, to: *Peer, json: str) bool {
+    var name: Bytes = vector_make[u8]();
+    var data: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?name);
+        vector_drop[u8](?data);
+    }
+
+    # the time has as many digits for the next centuries, so names sort by it
+    post.sent = post.sent + 1;
+    bytes_append_byte(?name, '/');
+    bytes_append_int(?name, clock_wall() * 1000 + post.sent % 1000);
+    bytes_append_byte(?name, '-');
+    bytes_append_str(?name, post.id);
+    bytes_append_str(?name, POST_SUFFIX);
+
+    json_write_open(?data, '{');
+    json_write_key(?data, "from");
+    post_write_about(post, ?data);
+    json_write_key(?data, "data");
+    json_write_raw(?data, json);
+    json_write_close(?data, '}');
+
+    val file: str = post_path(post.core, "mail", to.id, bytes_str(?name));
+    fin { text_drop(file); }
+    ret post_write_file(file, ?data);
+}

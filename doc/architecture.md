@@ -47,7 +47,7 @@ An extension provides a role by name, and others call the name.
 | `context.model` | tells which model is asked | `context` |
 | `model` | answers it | `openai` |
 | `model.name`, `model.list` | which model is asked, and which there are | `openai` |
-| `tool.*` | a tool the model can call | `files`, `shell` |
+| `tool.*` | a tool the model can call | `files`, `shell`, `sessions` |
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
@@ -86,6 +86,12 @@ Every function that reaches outside slab checks a grant, then writes a journal e
 Gates are asked by the core and not by the loop. A replaced loop therefore cannot skip approval.
 
 `.slab` and `slab.toml` can be written by no extension at all, since one that could would be held to nothing.
+
+## Other sessions
+
+Slabs that run at the same time share a folder of the person's, `~/.local/state/slab` on Linux. Each session that is open keeps a file there that says so, and has a folder for what is sent to it. Files are the same on every host, need no port, and what is sent to a session that just ended is there when it is opened again.
+
+A thread of `slab.peer` looks into that folder and journals what came as `mail`. The rest is the `sessions` extension: the tools an agent has for it, what the others are told, and turning `mail` into something the model is told. It gives the model's side no more rights than any message, and the session that receives one asks for approval as always.
 
 ## Threads
 
