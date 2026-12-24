@@ -8,11 +8,17 @@
 
 use slab.journal
 use slab.role
+use std.math
 use std.text
 
 # what each provider told last, { said, items }, and the models of each, { models, why, has_failed }
 var told: rec = {}
 var models: rec = {}
+
+# the limits each provider told, and what was used of each, { days, providers }, as the extension
+# that counts it tells it in a few words
+var limits: rec = {}
+var used: any = { days: 0, providers: {} }
 
 # the model that is asked, as the model entry has it
 var model: any = { name: "" }
@@ -82,6 +88,28 @@ fun why_describe(name: str) str do
     ret text.split(models[name].why, ". ")[1]
 end
 
+# list what is known of what was used, and of the limits
+# ---
+# name: the provider
+# ret:  the items
+fun usage_items(name: str) []any do
+    var items: []any = []
+    if used.providers[name] != nil do
+        items.push({ kind: "fact", id: "{name}/used", label: "used", value: "{used.providers[name]} in {used.days} days" })
+    end
+    for one in (limits[name] or []) as []any do
+        var said: []str = []
+        if one.used != nil do
+            said.push("{math.round(one.used * 100) as int}% used")
+        end
+        if one.left != nil do
+            said.push(one.left)
+        end
+        items.push({ kind: "fact", id: "{name}/limit/{one.name}", label: one.name, value: text.join(said, ", ") })
+    end
+    ret items
+end
+
 # list what there is to know of the models of a provider, and which one to ask
 # ---
 # name: the provider
@@ -149,6 +177,9 @@ fun provider_item(one: any) any do
         for known in model_items(name) do
             items.push(known)
         end
+    end
+    for more in usage_items(name) do
+        items.push(more)
     end
     item.items = items
     ret item
@@ -236,7 +267,7 @@ fun page_take(sent: any) any do
             role.send("provider.{one.name}.page", {})
         end
     end
-    for wanted in ["context.model", "model.look"] do
+    for wanted in ["context.model", "model.look", "usage.look"] do
         if role.list(wanted).len > 0 do
             role.send(wanted, {})
         end
@@ -252,6 +283,14 @@ journal.on("provider", fun(entry: any) do
 end)
 journal.on("models", fun(entry: any) do
     models[entry.data.provider] = entry.data
+    page_tell()
+end)
+journal.on("limits", fun(entry: any) do
+    limits[entry.data.provider] = entry.data.limits
+    page_tell()
+end)
+journal.on("usage.total", fun(entry: any) do
+    used = entry.data
     page_tell()
 end)
 journal.on("model", fun(entry: any) do

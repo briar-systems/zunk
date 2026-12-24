@@ -1,0 +1,87 @@
+# what was used over all sessions and projects, which every slab of the person adds to
+#
+# there is a value of slab.store for each day, day-N by the days of unix time, { hours }. hours has
+# by the hours of unix time what each model took in it, by provider/model. so little is written for
+# an answer, however long it is remembered.
+
+use count
+use slab.session
+use slab.store
+use std.time
+
+# the days before today that were read, which nobody changes any more
+var past: rec = {}
+
+# add an answer
+# ---
+# name: provider/model
+# one:  its count
+fun ledger_add(name: str, one: any) do
+    var hour: int = (time.now() // 3600) as int
+    var day: int = hour // 24
+    var held: int = store.hold("day-{day}")
+    var failure: err = try do
+        var kept: any = store.read("day-{day}")
+
+        # the first answer of a day makes room for it
+        if kept == nil do
+            kept = { hours: {} }
+            for old in ((session.setting("keep") as int) + 1)..((session.setting("keep") as int) + 30) do
+                store.write("day-{day - old}", nil)
+            end
+        end
+        var models: rec = kept.hours["{hour}"] or {}
+        var sum: any = models[name] or count.count_make()
+        count.count_add(sum, one)
+        models[name] = sum
+        kept.hours["{hour}"] = models
+        store.write("day-{day}", kept)
+    end
+    store.release(held)
+    if failure != nil do
+        fail failure
+    end
+end
+
+# read a day
+# ---
+# day: the day
+# ret: what each model took in its hours, by the hour
+fun day_read(day: int) rec do
+    var name: str = "day-{day}"
+    if past[name] != nil do
+        ret past[name]
+    end
+    var hours: rec = (store.read(name) or { hours: {} }).hours
+
+    # another slab can still be writing the last answer of a day that just ended
+    if day < (time.now() // 86400) as int - 1 do
+        past[name] = hours
+    end
+    ret hours
+end
+
+# add up what was used
+# ---
+# hours: how many hours back
+# ret:   { sum, models }, models being the counts by provider/model
+fun ledger_sum(hours: int) any do
+    var now: int = (time.now() // 3600) as int
+    var first: int = now - hours + 1
+    var sum: any = count.count_make()
+    var models: rec = {}
+    for day in (first // 24)..(now // 24) do
+        var taken: rec = day_read(day)
+        for hour in (day * 24)..(day * 24 + 23) do
+            if hour < first or taken["{hour}"] == nil do
+                cnt
+            end
+            for name, one in taken["{hour}"] as rec do
+                models[name] = models[name] or count.count_make()
+                count.count_add(models[name], one)
+                count.count_add(sum, one)
+            end
+        end
+    end
+    ret { sum: sum, models: models }
+end

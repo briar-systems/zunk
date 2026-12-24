@@ -3,10 +3,13 @@
 use slab.browser
 use slab.file
 use slab.http
+use slab.json
+use slab.provider
 use slab.role
 use slab.secret
 use slab.session
 use std.text
+use std.time
 
 # answer as a provider, saying what was given back of what it wanted kept
 # ---
@@ -20,10 +23,14 @@ fun provider_answer(asked: any) any do
             backs.push(kept.of)
         end
     end
-    ret { text: "{asked.model} got back [{text.join(backs, " ")}]", calls: [], model: asked.model, kept: { of: asked.model } }
+    var answer: any = { text: "{asked.model} got back [{text.join(backs, " ")}]", calls: [], model: asked.model, kept: { of: asked.model } }
+    if session.setting("usage") != "" do
+        answer.usage = json.parse(session.setting("usage"))
+    end
+    ret answer
 end
 
-role.provide("provider.one", provider_answer, { note: "a note" })
+role.provide("provider.one", provider_answer, { note: "a note", billing: session.setting("billing") })
 role.provide("provider.one.models", fun(_: any) any do
     if session.setting("trouble") != "" do
         fail session.setting("trouble")
@@ -37,6 +44,20 @@ end)
 role.provide("provider.two", provider_answer)
 role.provide("provider.two.models", fun(_: any) any do
     ret { models: [{ name: "b/large" }, { name: "b" }] }
+end)
+
+# read the limits out of the headers of an answer, and what tokens cost
+role.provide("limits", fun(headers: any) any do
+    var said: []str = []
+    for one in provider.limit_read(headers) do
+        var left: any = nil
+        if one.until != nil do
+            left = one.until - time.now()
+        end
+        said.push("{one.name} {one.used:.2} {left}")
+    end
+    said.push("{provider.cost_find({ input: 3000000, output: 100000, cached: 2000000 }, { input: 1, output: 10, cached: 0.1 }):.2}")
+    ret text.join(said, ", ")
 end)
 
 # whatever is written is read again, and only by its name

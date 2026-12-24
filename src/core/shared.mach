@@ -1,0 +1,221 @@
+# values in the folder every slab of a person shares, each in a folder of its kind
+#
+#     FOLDER/NAME.json   the value
+#     FOLDER/NAME.lock   locked by whoever changes it. the host lets go of it when they are gone
+#
+# a value is replaced as a whole, so a reader needs no lock. only the person can read the files.
+
+use slab.core.core.Core;
+use slab.util.clock.clock_now;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.sync.atomic;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+
+# the folder of secrets
+pub val SHARED_SECRETS: str = "secret";
+# the folder with what extensions remember, a folder for each
+pub val SHARED_STORES: str = "store";
+
+# how long a wait for a lock sleeps before it looks again, in nanoseconds
+val SHARED_POLL_NS: i64 = 20000000;
+
+# a value that is held
+# ---
+# file: the locked file
+pub rec SharedLock {
+    file: usize;
+}
+
+# whether a text can be the name of a value. only such a name is ever turned into a path here
+# ---
+# name: the text
+# ret:  whether it is
+pub fun shared_is_name(name: str) bool {
+    var i: usize = 0;
+    for (name[i] != 0) {
+        val c: u8 = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0))) { ret false; }
+        i = i + 1;
+    }
+    ret i > 0 && i <= 64;
+}
+
+# find a folder of values
+# ---
+# core:   the core, whose shared folder is not nil
+# folder: the folder's name in there
+# ret:    the path, released with text_drop
+pub fun shared_dir(core: *Core, folder: str) str {
+    ret path_resolve(core.shared, folder);
+}
+
+# make the path of one of a value's files
+# ---
+# core:   the core
+# folder: its folder
+# name:   its name
+# suffix: what the file's name ends with
+# ret:    the path, released with text_drop
+fun shared_path(core: *Core, folder: str, name: str, suffix: str) str {
+    val dir:  str   = shared_dir(core, folder);
+    var said: Bytes = vector_make[u8]();
+    fin {
+        text_drop(dir);
+        vector_drop[u8](?said);
+    }
+    bytes_append_str(?said, name);
+    bytes_append_str(?said, suffix);
+    ret path_resolve(dir, bytes_str(?said));
+}
+
+# read a value
+# ---
+# core:   the core
+# folder: its folder
+# name:   its name
+# out:    receives it as json text, appended
+# ret:    whether there is one
+pub fun shared_read(core: *Core, folder: str, name: str, out: *Bytes) bool {
+    val path: str = shared_path(core, folder, name, ".json");
+    fin { text_drop(path); }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, path);
+    if (sel got.err) { ret false; }
+    bytes_append(out, got.ok.data, got.ok.len);
+    vector_drop[u8](?got.ok);
+    ret true;
+}
+
+# write a value
+# ---
+# core:   the core
+# folder: its folder
+# name:   its name
+# json:   what it is, or nil to remove it
+# ret:    whether that is so now
+pub fun shared_write(core: *Core, folder: str, name: str, json: *Bytes) bool {
+    val path: str = shared_path(core, folder, name, ".json");
+    fin { text_drop(path); }
+    if (json == nil) {
+        val gone: err[io_error.Error] = fs.remove_file(path);
+        if (sel gone.err) { ret gone.err.kind == io_error.NOT_FOUND; }
+        ret true;
+    }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, path, json.data, json.len, 0o600, 0o700);
+    ret sel wrote.ok;
+}
+
+# hold a value, waiting for whoever does
+# ---
+# core:   the core
+# folder: its folder
+# name:   its name
+# stop:   a flag another thread sets to nonzero to end the wait
+# after:  how long to go on waiting once it is set, in milliseconds
+# why:    receives why it is not held, appended, nothing when it was stopped
+# ret:    the lock, released with shared_release, or nil
+pub fun shared_hold(core: *Core, folder: str, name: str, stop: *i64, after: i64, why: *Bytes) *SharedLock {
+    val dir:  str = shared_dir(core, folder);
+    val path: str = shared_path(core, folder, name, ".lock");
+    fin {
+        text_drop(dir);
+        text_drop(path);
+    }
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, dir, 0o700);
+    var file: usize           = 0;
+    if (sel made.err || os.open(os.working_dir(), path, os.O_CREAT | os.O_WRONLY, 0o600, ?file) < 0) {
+        bytes_append_str(why, "there is no place to keep anything");
+        ret nil;
+    }
+
+    var until: i64 = 0;
+    for {
+        val got: i64 = os.lock_fd(file, os.LOCK_EX | os.LOCK_NB);
+        if (got >= 0) { brk; }
+        if (os.error_kind(got) != io_error.WOULD_BLOCK) {
+            bytes_append_str(why, "this host cannot keep others from changing it");
+            os.close(file);
+            ret nil;
+        }
+        if (atomic.load(stop) != 0) {
+            if (until == 0) { until = clock_now() + after; }
+            if (clock_now() >= until) {
+                os.close(file);
+                ret nil;
+            }
+        }
+        os.sleep(SHARED_POLL_NS);
+    }
+    val lock: *SharedLock = object_make[SharedLock]();
+    lock.file = file;
+    ret lock;
+}
+
+# let go of a value
+# ---
+# thing: the SharedLock
+pub fun shared_release(thing: ptr) {
+    val lock: *SharedLock = thing;
+    os.close(lock.file);
+    object_drop[SharedLock](lock);
+}
+
+test shared_is_name__leads_nowhere_else {
+    if (!shared_is_name("chatgpt") || !shared_is_name("a-1"))                  { ret 1; }
+    if (shared_is_name("") || shared_is_name("../a") || shared_is_name("a.b")) { ret 2; }
+}
+
+test shared_hold__is_for_one_at_a_time {
+    if (!memory_test_init()) { ret 1; }
+    val kept: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-shared");
+    if (sel kept.err) { ret 2; }
+    var place: fs.TempFile = kept.ok;
+    fs.temp_close_and_remove(?place);
+
+    var core: Core        = Core{shared: place.path};
+    var why:  Bytes       = vector_make[u8]();
+    var stop: i64         = 1;
+    val one:  *SharedLock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
+    if (one == nil)                                          { ret 3; }
+    if (shared_hold(?core, "k", "a", ?stop, 1, ?why) != nil) { ret 4; }
+    val other: *SharedLock = shared_hold(?core, "k", "b", ?stop, 1, ?why);
+    if (other == nil) { ret 5; }
+    shared_release(one);
+    val again: *SharedLock = shared_hold(?core, "k", "a", ?stop, 1, ?why);
+    if (again == nil) { ret 6; }
+    shared_release(again);
+    shared_release(other);
+
+    # what is written is there for the next one, until it is removed
+    var said: Bytes = vector_make[u8]();
+    var read: Bytes = vector_make[u8]();
+    bytes_append_str(?said, "{\"a\":1}");
+    if (!shared_write(?core, "k", "a", ?said) || !shared_read(?core, "k", "a", ?read)) { ret 7; }
+    if (!str_equals(bytes_str(?read), "{\"a\":1}"))                                    { ret 8; }
+    if (!shared_write(?core, "k", "a", nil) || shared_read(?core, "k", "a", ?read))    { ret 9; }
+    if (!shared_write(?core, "k", "a", nil))                                           { ret 10; }
+    fs.remove_all(memory_allocator, core.shared);
+}

@@ -1,0 +1,218 @@
+# counting what answers took, and writing it for a person
+#
+# a count is { answers, input, output, cached, cost, unknown }: input and output in tokens, cached
+# the part of the input the api still knew, cost in dollars, and unknown how many answers cost
+# something nobody could say.
+
+use slab.role
+use slab.session
+use std.math
+use std.text
+use std.time
+
+# the parts of a count
+var PARTS: []str = ["answers", "input", "output", "cached", "cost", "unknown"]
+
+# make a count of nothing
+# ---
+# ret: the count
+fun count_make() any do
+    var made: rec = {}
+    for part in PARTS do
+        made[part] = 0
+    end
+    ret made
+end
+
+# add a count to another
+# ---
+# to:  receives it
+# one: the count
+fun count_add(to: any, one: any) do
+    for part in PARTS do
+        to[part] = (to[part] or 0) + (one[part] or 0)
+    end
+end
+
+# say who pays for the answers of a provider
+# ---
+# name: the provider
+# ret:  use, plan, free, or "" when nobody knows
+fun billing_find(name: str) str do
+    for provided in role.list("provider." + name) do
+        if provided.name == "provider." + name do
+            ret (provided.about or {}).billing or ""
+        end
+    end
+    ret ""
+end
+
+# whether a name fits a pattern, where * is any text
+# ---
+# pattern: the pattern
+# name:    the name
+# ret:     whether it does
+fun pattern_fits(pattern: str, name: str) bool do
+    var parts: []str = text.split(pattern, "*")
+    if parts.len == 1 do
+        ret pattern == name
+    end
+    if not text.starts(name, parts[1]) do
+        ret false
+    end
+    var rest: str = name[(parts[1].len + 1)..]
+    for i in 2..(parts.len - 1) do
+        var at: int = text.find(rest, parts[i])
+        if at == 0 and parts[i] != "" do
+            ret false
+        end
+        rest = rest[(at + parts[i].len)..]
+    end
+    ret text.ends(rest, parts[parts.len])
+end
+
+# work out the cost of an answer from the prices the person set
+# ---
+# model: the model
+# usage: { input, output, cached }
+# ret:   the dollars, or nil when no price fits
+fun price_find(model: str, usage: any) num do
+    var price: any = nil
+    var length: int = -1
+    for pattern, one in session.setting("prices") as rec do
+        if pattern_fits(pattern, model) and (pattern as str).len > length do
+            price = one
+            length = (pattern as str).len
+        end
+    end
+    if price == nil do
+        ret nil
+    end
+    var cached: num = usage.cached or 0
+    var known: num = price.cached or 0
+    if known == 0 do
+        known = price.input or 0
+    end
+    ret (((usage.input or 0) - cached) * (price.input or 0) + cached * known + (usage.output or 0) * (price.output or 0)) / 1000000
+end
+
+# count an answer
+# ---
+# said: { provider, model, usage }, as a message or a usage entry has them
+# ret:  the count
+fun answer_count(said: any) any do
+    var usage: any = said.usage
+    var one: any = count_make()
+    one.answers = 1
+    one.input = usage.input or 0
+    one.output = usage.output or 0
+    one.cached = usage.cached or 0
+    var cost: num = usage.cost
+    var billing: str = billing_find(said.provider or "")
+    if cost == nil and billing != "plan" and billing != "free" do
+        cost = price_find(said.model or "", usage)
+    end
+    if cost != nil do
+        one.cost = cost
+    end
+    or billing == "use" do
+        one.unknown = 1
+    end
+    ret one
+end
+
+# write how many tokens there are
+# ---
+# count: how many
+# ret:   as 940, 34.1k, 272k or 1.2M
+fun tokens_write(count: num) str do
+    if count < 1000 do
+        ret "{count as int}"
+    end
+    if count < 1000000 do
+        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+    end
+    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+end
+
+# write an amount of money
+# ---
+# cost: the dollars
+# ret:  as $0.0042, $0.42 or $42.10
+fun cost_write(cost: num) str do
+    if cost > 0 and cost < 0.01 do
+        ret "${cost:.4}"
+    end
+    ret "${cost:.2}"
+end
+
+# write what a count cost
+# ---
+# one: the count
+# ret: the cost, with what is not known of it, or "" when there is nothing to pay
+fun count_cost_write(one: any) str do
+    if one.unknown > 0 and one.cost == 0 do
+        ret "cost unknown"
+    end
+    if one.unknown > 0 do
+        ret "{cost_write(one.cost)} and more"
+    end
+    if one.cost == 0 do
+        ret ""
+    end
+    ret cost_write(one.cost)
+end
+
+# write a count in one line
+# ---
+# one: the count
+# ret: the tokens and the cost
+fun count_write(one: any) str do
+    var said: str = "{tokens_write(one.input + one.output)} tokens"
+    var cost: str = count_cost_write(one)
+    if cost != "" do
+        said = said + " · " + cost
+    end
+    ret said
+end
+
+# write how many answers there are
+# ---
+# many: how many
+# ret:  as 1 answer or 4 answers
+fun answers_write(many: num) str do
+    if many == 1 do
+        ret "1 answer"
+    end
+    ret "{many as int} answers"
+end
+
+# write what the tokens of a count are
+# ---
+# one: the count
+# ret: how many went in and out, and how much of it was still known
+fun count_parts_write(one: any) str do
+    var said: str = "{tokens_write(one.input)} in"
+    if one.cached > 0 and one.input > 0 do
+        said = said + ", {math.round(one.cached * 100 / one.input) as int}% of it from the cache"
+    end
+    ret said + ", {tokens_write(one.output)} out"
+end
+
+# write how long it is until a time
+# ---
+# until: the time, in unix seconds
+# ret:   as 40s, 12m, 3h 20m or 5d 2h
+fun until_write(until: num) str do
+    var left: int = math.max(until - time.now(), 0) as int
+    if left < 60 do
+        ret "{left}s"
+    end
+    if left < 3600 do
+        ret "{left // 60}m"
+    end
+    if left < 86400 do
+        ret text.replace("{left // 3600}h {left % 3600 // 60}m", " 0m", "")
+    end
+    ret text.replace("{left // 86400}d {left % 86400 // 3600}h", " 0h", "")
+end
