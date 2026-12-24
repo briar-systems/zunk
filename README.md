@@ -2,7 +2,7 @@
 
 A small agent harness made of replaceable extensions.
 
-slab carries thirteen extensions: the agent loop, the context builder, a model client, file and shell tools, commands in the background, agents for parts of the work, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
+slab carries fifteen extensions: the agent loop, the context builder, the choice of a model, two ways to reach one, file and shell tools, commands in the background, agents for parts of the work, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
 
 The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
 
@@ -49,14 +49,20 @@ The model can also give tasks to agents of its own, several at once. Each has it
 
 The model finds files by name and searches them with tools of slab's own, which work the same on every system and need no shell. They pass over what the project's `.gitignore` files name, and a list of your own. That and how much they give back are settings of `files`.
 
-slab asks an OpenAI style api on `localhost:11434` until told otherwise, which is where ollama listens. Any other is a setting, in the panel or by hand:
+## Models
+
+With a ChatGPT plan, write `/chatgpt` and choose "Continue with ChatGPT". Your browser opens, you allow slab to use the plan, and its models are there. This is the sign-in [OpenAI offers](https://developers.openai.com/siwc/token-sharing-open-source) to apps that run on your own computer: slab gets tokens of its own, never sees your password, and what you use counts toward your plan. The page has the account, how long the model thinks, a link to what was used, and signing out. When the browser is on another computer, paste the address it ended on there. The tokens are in a file only you can read, in `~/.local/state/slab/secret` on Linux, and never in the journal.
+
+Without that, slab asks an OpenAI style api on `localhost:11434`, which is where ollama listens. Any other is a setting, in the panel or by hand:
 
 ```toml
 # slab.toml
 [setting.openai]
-url   = "https://openrouter.ai/api/v1"
-key   = "OPENROUTER_API_KEY"   # the environment variable that holds the key
-model = "qwen/qwen3-coder"
+url = "https://openrouter.ai/api/v1"
+key = "OPENROUTER_API_KEY"     # the environment variable that holds the key
+
+[setting.models]
+model = "openai/qwen/qwen3-coder"
 
 [setting.check]
 command = "make test"          # a turn that changed something has to pass this
@@ -65,6 +71,8 @@ command = "make test"          # a turn that changed something has to pass this
 theme = "dark"                 # or light
 dark  = { accent = "#d98a4e" } # any of the theme's colors
 ```
+
+`/model` lists the models of everything you can use, as `chatgpt/` or `openai/` and the name. Until you choose one it is the first of ChatGPT when you are signed in, and else the first the api lists. slab never goes on to another service by itself because one is down or a limit is reached.
 
 There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.
 

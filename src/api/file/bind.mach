@@ -10,12 +10,13 @@ use slab.api.call.call_is_granted;
 use slab.api.call.effect_add_text;
 use slab.api.call.effect_begin;
 use slab.api.call.effect_record;
+use slab.api.file.reach.reach_allow_read;
+use slab.api.file.reach.reach_is_secret;
 use slab.api.file.search.search_find;
 use slab.api.file.search.search_lines;
 use slab.core.core.ExtensionHost;
 use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
-use slab.core.grant.GRANT_READ;
 use slab.core.grant.GRANT_WRITE;
 use slab.core.journal.blob.blob_hash;
 use slab.core.journal.blob.blob_store;
@@ -81,6 +82,10 @@ fun file_api_allow_change(call: *vm.Call, p: str) bool {
     }
 
     # slab's own files are refused before any grant is looked at
+    if (reach_is_secret(host.core, p)) {
+        vm.fail(call, "secrets are kept here, and no extension may change them as files");
+        ret false;
+    }
     var i: usize = 0;
     for (i < 2) {
         val own: str  = path_resolve(host.core.workspace, FILE_PROTECTED_NAMES[i]);
@@ -120,7 +125,7 @@ fun file_api_refuse(call: *vm.Call, p: str, why: str) vm.Value {
 fun file_api_read(call: *vm.Call) vm.Value {
     val p: str = file_api_path(call, 0);
     fin { text_drop(p); }
-    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+    if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
     if (sel got.err) { ret file_api_refuse(call, p, " cannot be read"); }
@@ -238,7 +243,7 @@ fun file_api_remove(call: *vm.Call) vm.Value {
 fun file_api_list(call: *vm.Call) vm.Value {
     val p: str = file_api_path(call, 0);
     fin { text_drop(p); }
-    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+    if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
     var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, p);
     if (sel got.err) { ret file_api_refuse(call, p, " is not a folder that can be read"); }
@@ -272,7 +277,7 @@ fun file_api_list(call: *vm.Call) vm.Value {
 fun file_api_hash(call: *vm.Call) vm.Value {
     val p: str = file_api_path(call, 0);
     fin { text_drop(p); }
-    if (!call_is_granted(call, GRANT_READ, p)) { ret vm.NIL; }
+    if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
     if (sel got.err) { ret vm.NIL; }

@@ -1,0 +1,180 @@
+# signing in: the browser asks the person, and leads back to an address of this computer
+#
+# login_begin opens it, and login_take is handed what came back. only an answer with the state of
+# this attempt counts, and its code is worth nothing without the verifier, which never leaves slab
+# before OpenAI is asked for the tokens.
+
+use account
+use slab.browser
+use slab.crypto
+use slab.http
+use slab.json
+use std.list
+use std.text
+use std.time
+
+# what is asked for: who the person is, and the use of their plan while they are away
+var SCOPE: str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+
+# how long an attempt waits for the browser
+var WAIT_SECONDS: num = 900
+
+# the attempt that waits for the browser, nil when none does. { id, url, state, nonce, verifier,
+# back, one }: id is where the browser is awaited, back the address of it, and one the account that
+# signs in again, nil for a new one
+var attempt: any = nil
+
+# why the last attempt came to nothing, or ""
+var problem: str = ""
+
+# give up the attempt, if there is one
+fun login_cancel() do
+    if attempt != nil do
+        browser.close(attempt.id)
+    end
+    attempt = nil
+end
+
+# open the page of the attempt in the browser
+fun login_open() do
+    problem = ""
+    var why: str = browser.open(attempt.url)
+    if why != nil do
+        problem = why + ". open the address below yourself"
+    end
+end
+
+# sign an account in
+# ---
+# one:        the account, or nil for one that never did
+# is_consent: ask for the use of the plan again, which was not allowed before
+fun login_begin(one: any, is_consent: bool) do
+    login_cancel()
+    var place: rec = browser.listen("/auth/callback", WAIT_SECONDS)
+    var verifier: str = crypto.random(48)
+    var fields: rec = {
+        response_type: "code",
+        redirect_uri: place.url,
+        scope: SCOPE,
+        resource: account.RESOURCE,
+        state: crypto.random(),
+        nonce: crypto.random(),
+        code_challenge_method: "S256",
+        code_challenge: crypto.sha256(verifier),
+        ext_agent_host_id: account.host_find()
+    }
+    if one == nil do
+        fields.client_id = "dynamic_agent_client"
+        fields.agent_name_hint = "slab"
+    end
+    or do
+        fields.client_id = one.client
+        fields.id_token_hint = one.identity
+        fields.login_hint = one.email
+    end
+    if is_consent do
+        fields.prompt = "consent"
+    end
+    attempt = {
+        id: place.id, url: account.AUTH + "/api/accounts/authorize?" + http.form(fields),
+        state: fields.state, nonce: fields.nonce, verifier: verifier, back: place.url, one: one
+    }
+    login_open()
+end
+
+# read who signed in, and check that OpenAI says so, to this slab and in this attempt
+# ---
+# token:  the token that says it
+# client: the client it has to be for
+# nonce:  the nonce of the attempt
+# ret:    its claims
+fun identity_read(token: str, client: str, nonce: str) any do
+    var got: rec = http.send(http.request{ url: account.AUTH + "/.well-known/jwks.json", seconds: 60 })
+    if got.status != 200 do
+        fail "the keys of OpenAI cannot be read now ({got.status})"
+    end
+    var claims: any = crypto.token_read(token, json.parse(got.body))
+    var is_for: bool = claims.aud == client
+    if not (claims.aud is str) do
+        is_for = list.find(claims.aud, client) != 0
+    end
+    if claims.iss != account.AUTH or not is_for or claims.nonce != nonce or (claims.sub or "") == "" or (claims.exp or 0) < time.now() - 60 do
+        fail "what came back does not belong to this sign-in"
+    end
+    ret claims
+end
+
+# finish the attempt with what the browser brought
+# ---
+# values: the values of its address
+fun login_finish(values: any) do
+    if values.error == "access_denied" do
+        fail "slab was not allowed to use your account"
+    end
+    if values.error != nil or (values.code or "") == "" do
+        fail "OpenAI answered {values.error_description or values.error or "without a code"}"
+    end
+
+    # a new account gets its client now, and one that is known keeps it
+    var client: str = values.client_id or ""
+    if attempt.one != nil do
+        if client != "" and client != attempt.one.client do
+            fail "the browser signed in with another account. to use that one, add it"
+        end
+        client = attempt.one.client
+    end
+    if client == "" do
+        fail "OpenAI gave this sign-in no name. try it again"
+    end
+
+    var got: any = account.token_request("token", {
+        grant_type: "authorization_code", client_id: client, code: values.code,
+        code_verifier: attempt.verifier, redirect_uri: attempt.back, resource: account.RESOURCE
+    })
+    if not got.ok do
+        fail "OpenAI gave no tokens: {got.code}"
+    end
+    var claims: any = identity_read(got.answer.id_token or "", client, attempt.nonce)
+    if attempt.one != nil and attempt.one.subject != claims.sub do
+        fail "the browser signed in with another account. to use that one, add it"
+    end
+
+    var one: any = { client: client, subject: claims.sub, email: claims.email or "", identity: got.answer.id_token, plan: false }
+    account.token_take(one, got.answer)
+    account.account_add(one)
+end
+
+# take what came back, from the browser or from an address the person pasted
+# ---
+# values: the values of the address, or nil when there are none
+# ret:    whether somebody is signed in now
+fun login_take(values: any) bool do
+    if attempt == nil or values == nil do
+        ret false
+    end
+
+    # anything on this computer can send something here, so what is not an answer to this attempt
+    # does not end it
+    if values.state != attempt.state do
+        problem = "that was not the answer to this sign-in"
+        ret false
+    end
+    problem = ""
+    var failure: err = try do
+        login_finish(values)
+    end
+    login_cancel()
+    if failure != nil do
+        problem = failure.message
+    end
+    ret failure == nil
+end
+
+# read an address the person pasted, as the last page of a browser on another computer has
+# ---
+# said: the address
+# ret:  its values
+fun address_read(said: str) any do
+    var at: int = text.find(said, "?")
+    ret http.form_read(text.split(text.trim(said)[(at + 1)..], "#")[1])
+end

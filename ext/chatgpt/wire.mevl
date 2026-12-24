@@ -1,0 +1,194 @@
+# what is sent to the responses api, and what comes back
+#
+# nothing is stored there, so everything the model has to know is sent each time. what it answered
+# is sent back the way it came, among it what it thought, which only OpenAI can read.
+
+use slab.http
+use slab.journal
+use slab.json
+use std.text
+
+# tools have to be in a group, which has a name
+var GROUP: str = "slab"
+
+# make the answer of the model ready to be sent back later, without what the api only says
+# ---
+# item: a piece of it, as the api sent it
+# ret:  the piece, or nil when it cannot be sent back
+fun item_keep(item: any) any do
+    if item.type == "reasoning" do
+        if item.encrypted_content == nil do
+            ret nil
+        end
+        ret { type: "reasoning", summary: item.summary or [], encrypted_content: item.encrypted_content }
+    end
+    if item.type == "function_call" do
+        ret { type: "function_call", call_id: item.call_id, name: item.name, namespace: item.namespace, arguments: item.arguments }
+    end
+    if item.type != "message" do
+        ret nil
+    end
+    var pieces: []any = []
+    for piece in item.content as []any do
+        if piece.type == "output_text" do
+            pieces.push({ type: "output_text", text: piece.text })
+        end
+        or piece.type == "refusal" do
+            pieces.push({ type: "refusal", refusal: piece.refusal })
+        end
+    end
+    var kept: any = { type: "message", role: "assistant", content: pieces }
+    if item.phase != nil do
+        kept.phase = item.phase
+    end
+    ret kept
+end
+
+# add a message to what is sent
+# ---
+# items:   receives its pieces
+# message: the message as context builds it
+fun message_add(items: []any, message: any) do
+    if message.role == "tool" do
+        items.push({ type: "function_call_output", call_id: message.call, output: message.text })
+        ret
+    end
+    if message.role != "assistant" do
+        items.push({ type: "message", role: "user", content: [{ type: "input_text", text: message.text }] })
+        ret
+    end
+    if message.kept != nil do
+        for item in message.kept as []any do
+            items.push(item)
+        end
+        ret
+    end
+
+    # another model said this
+    if message.text != "" do
+        items.push({ type: "message", role: "assistant", content: [{ type: "output_text", text: message.text }] })
+    end
+    for call in message.calls as []any do
+        items.push({ type: "function_call", call_id: call.id, name: call.name, namespace: GROUP, arguments: call.raw or json.write(call.input) })
+    end
+end
+
+# build the body of a request
+# ---
+# asked:  { model, system, messages, tools }
+# effort: how long to think, or "" for what is usual
+# cache:  what tells this conversation from others, so the api finds what it still knows of it
+# ret:    the body
+fun request_build(asked: any, effort: str, cache: str) str do
+    var items: []any = []
+    for message in asked.messages as []any do
+        message_add(items, message)
+    end
+    var body: any = {
+        model: asked.model, instructions: asked.system, input: items,
+        store: false, stream: true, include: ["reasoning.encrypted_content"], prompt_cache_key: cache
+    }
+    if effort != "" do
+        body.reasoning = { effort: effort }
+    end
+
+    var tools: []any = []
+    for tool in asked.tools as []any do
+        tools.push({ type: "function", name: tool.name, description: tool.about, strict: false, parameters: tool.input })
+    end
+    if tools.len > 0 do
+        body.tools = [{ type: "namespace", name: GROUP, description: "what you can do in the project", tools: tools }]
+        body.tool_choice = "auto"
+        body.parallel_tool_calls = true
+    end
+    ret json.write(body)
+end
+
+# read an error, in whichever form it comes
+# ---
+# said: the parsed error
+# ret:  { code, message }
+fun error_read(said: any) any do
+    var one: any = said
+    if said.error is rec do
+        one = said.error
+    end
+    or said.error is str do
+        ret { code: said.error, message: said.error_description or said.error }
+    end
+    var message: any = one.message or one.detail
+    if message != nil and not (message is str) do
+        message = json.write(message)
+    end
+    ret { code: one.code or one.type or "", message: message or "" }
+end
+
+# read an answer from its events, telling its text as it arrives
+# ---
+# stream: the stream
+# ret:    { text, calls, usage, model, kept }, or { failed: { code, message }, is_told } when the
+#         api gave up, is_told being whether some of its text was told
+fun answer_read(stream: rec) any do
+    var said: []str = []
+    var calls: []any = []
+    var kept: []any = []
+    var is_told: bool = false
+
+    for do
+        var event: rec = http.next(stream)
+        if event == nil do
+            ret { failed: { code: "", message: "the answer was cut short" }, is_told: is_told }
+        end
+        if event.data == "" or event.data == "[DONE]" do
+            cnt
+        end
+        var one: any = json.parse(event.data)
+
+        if one.type == "response.output_text.delta" do
+            is_told = true
+            journal.tell("message.part", { text: one.delta })
+        end
+        or one.type == "response.output_item.added" and one.item.type == "message" and is_told do
+            journal.tell("message.part", { text: "\n\n" })
+        end
+        or one.type == "response.output_item.done" do
+            var item: any = one.item
+            var back: any = item_keep(item)
+            if back != nil do
+                kept.push(back)
+            end
+            if item.type == "message" do
+                var pieces: []str = []
+                for piece in item.content as []any do
+                    pieces.push(piece.text or piece.refusal or "")
+                end
+                said.push(text.join(pieces))
+            end
+            or item.type == "function_call" do
+                var call: any = { id: item.call_id, name: item.name }
+                var failure: err = try do
+                    call.input = json.parse(item.arguments) as rec
+                end
+                if failure != nil do
+                    call.raw = item.arguments
+                end
+                calls.push(call)
+            end
+        end
+        or one.type == "response.failed" or one.type == "error" do
+            ret { failed: error_read(one.response or one), is_told: is_told }
+        end
+        or one.type == "response.incomplete" do
+            var why: str = one.response.incomplete_details.reason or "it does not say why"
+            ret { failed: { code: "", message: "the answer was cut short: {why}" }, is_told: is_told }
+        end
+        or one.type == "response.completed" do
+            var answer: any = { text: text.join(said, "\n\n"), calls: calls, kept: kept, model: one.response.model }
+            if one.response.usage != nil do
+                answer.usage = { input: one.response.usage.input_tokens, output: one.response.usage.output_tokens }
+            end
+            http.close(stream)
+            ret answer
+        end
+    end
+end

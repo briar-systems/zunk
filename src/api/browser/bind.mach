@@ -1,0 +1,120 @@
+# native functions of slab.browser, which browser.mevl documents
+
+use mevl.vm;
+use slab.api.browser.listen.Listener;
+use slab.api.browser.listen.listener_close;
+use slab.api.browser.listen.listener_find;
+use slab.api.browser.listen.listener_open;
+use slab.api.browser.listen.listener_take_answer;
+use slab.api.browser.open.browser_open;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_is_granted;
+use slab.api.call.effect_add_text;
+use slab.api.call.effect_begin;
+use slab.api.call.effect_record;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_text;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_BROWSER;
+use slab.core.grant.url_copy_host;
+use slab.core.grant.url_copy_shown;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# the module's declarations
+#[embed("browser.mevl")]
+pub val BROWSER_API_DECLARATIONS: [_]u8;
+
+# slab.browser.open
+# ---
+# call: the native call
+# ret:  nil, or why it could not be opened
+fun browser_api_open(call: *vm.Call) vm.Value {
+    val url:  str = call_copy_text(call, 0);
+    val host: str = url_copy_host(url);
+    fin {
+        text_drop(url);
+        text_drop(host);
+    }
+    if (call.failed)                                 { ret vm.NIL; }
+    if (host[0] == 0)                                { ret vm.fail(call, "only http and https can be opened"); }
+    if (!call_is_granted(call, GRANT_BROWSER, host)) { ret vm.NIL; }
+
+    # tokens travel in the query, so it is not journaled
+    val shown: str = url_copy_shown(url);
+    fin { text_drop(shown); }
+    var data: Bytes = effect_begin();
+    effect_add_text(?data, "method", "OPEN");
+    effect_add_text(?data, "url", shown);
+    if (effect_record(call, "effect.send", ?data) == 0) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    if (browser_open(url, ?why)) { ret vm.NIL; }
+    ret value_from_text(call.vm, why.data, why.len);
+}
+
+# slab.browser.listen
+# ---
+# call: the native call
+# ret:  { id, url }
+fun browser_api_listen(call: *vm.Call) vm.Value {
+    val host:    *ExtensionHost = vm.host(call);
+    val path:    str            = call_copy_text(call, 0);
+    val seconds: f64            = vm.arg_num(call, 1);
+    fin { text_drop(path); }
+    if (call.failed || !call_is_granted(call, GRANT_BROWSER, nil)) { ret vm.NIL; }
+    if (path[0] != '/')                                            { ret vm.fail(call, "the path of an address starts with /"); }
+
+    val listener: *Listener = listener_open(host, path, (seconds * 1000.0)::i64);
+    if (listener == nil) { ret vm.fail(call, "this host gave no port to listen at"); }
+    var url: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?url); }
+    bytes_append_str(?url, "http://127.0.0.1:");
+    bytes_append_int(?url, listener.port);
+    bytes_append_str(?url, path);
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "id", vm.int(call.vm, listener.id));
+    vm.put(call.vm, gave, "url", value_from_text(call.vm, url.data, url.len));
+    ret gave;
+}
+
+# slab.browser.take
+# ---
+# call: the native call
+# ret:  the values of the answer, or nil
+fun browser_api_take(call: *vm.Call) vm.Value {
+    val listener: *Listener = listener_find(vm.host(call), vm.arg_int(call, 0));
+    if (listener == nil) { ret vm.NIL; }
+    val said: str = listener_take_answer(listener);
+    if (said == nil) { ret vm.NIL; }
+    fin { text_drop(said); }
+    ret value_read(call.vm, said, str_len(said));
+}
+
+# slab.browser.close
+# ---
+# call: the native call
+# ret:  nil
+fun browser_api_close(call: *vm.Call) vm.Value {
+    val listener: *Listener = listener_find(vm.host(call), vm.arg_int(call, 0));
+    if (listener != nil) { listener_close(listener); }
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun browser_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.browser.open", browser_api_open);
+    vm.native(program, "slab.browser.listen", browser_api_listen);
+    vm.native(program, "slab.browser.take", browser_api_take);
+    vm.native(program, "slab.browser.close", browser_api_close);
+}

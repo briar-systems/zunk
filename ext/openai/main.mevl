@@ -1,11 +1,8 @@
-# a model behind an OpenAI style chat completions api
+# models behind an OpenAI style chat completions api, as the service openai
 #
-# model { system, messages, tools } returns { text, calls, usage, model }, where a call is
-# { id, name, input }. an input that is not valid json is nil, and its text is kept in raw.
+# service.openai { model, system, messages, tools } returns { text, calls, usage, model }, where a
+# call is { id, name, input }. an input that is not valid json is nil, and its text is kept in raw.
 # the text is told as message.part entries while it arrives.
-#
-# model.name returns the name of the model that would be asked, and model.list those there are.
-# choice.openai.model tells which models the api has, for whoever lets a person choose one.
 
 use slab.http
 use slab.journal
@@ -14,9 +11,9 @@ use slab.role
 use slab.session
 use std.text
 
-# the first model the api lists, or "" until it was looked up, and the api that listed it
-var model_first: str = ""
-var model_first_url: str = ""
+# the models the api lists, and the api that did, "" until it was asked
+var models: []str = []
+var models_of: str = ""
 
 # build the headers of a request
 # ---
@@ -77,7 +74,8 @@ end
 # ret:    the stream of an answer the api accepted
 fun request_send(method: str, path: str, body: str) rec do
     var pause: num = 1
-    for attempt in 1..(session.setting("tries") as int) do
+    var left: int = session.setting("tries") as int
+    for do
         var stream: rec = http.open(http.request{
             method: method,
             url: session.setting("url") + path,
@@ -93,13 +91,13 @@ fun request_send(method: str, path: str, body: str) rec do
         # only a busy or broken server is worth another try
         var why: str = error_describe(status, stream_read_all(stream))
         http.close(stream)
-        if (status != 429 and status < 500) or attempt == session.setting("tries") do
+        if (status != 429 and status < 500) or left == 0 do
             fail why
         end
+        left = left - 1
         session.sleep(pause)
         pause = pause * 3
     end
-    fail "the setting tries must be at least 1"
 end
 
 # list the models of the api
@@ -112,44 +110,6 @@ fun model_list() []str do
         ids.push(model.id)
     end
     ret ids
-end
-
-# find the model to ask
-# ---
-# ret: the one the settings name, or else the first one the api lists
-fun model_find() str do
-    var name: str = session.setting("model")
-    if name != "" do
-        ret name
-    end
-
-    var url: str = session.setting("url")
-    if model_first == "" or model_first_url != url do
-        var ids: []str = model_list()
-        if ids.len == 0 do
-            fail "the api at {url} lists no models"
-        end
-        model_first = ids[1]
-        model_first_url = url
-    end
-    ret model_first
-end
-
-# tell which values the setting model can have
-# ---
-# _:   not used
-# ret: nil
-fun model_offer(_: any) any do
-    var choices: []str = []
-    var failure: err = try do
-        choices = model_list()
-    end
-    var why: str = nil
-    if failure != nil do
-        why = failure.message
-    end
-    journal.tell("choice", { setting: "openai.model", choices: choices, why: why })
-    ret nil
 end
 
 # turn a message into the api's form
@@ -174,16 +134,15 @@ end
 
 # build the body of a chat request
 # ---
-# name:  the model to ask
-# shown: what context built
+# asked: { model, system, messages, tools }
 # ret:   the body
-fun request_build(name: str, shown: any) rec do
-    var messages: []any = [{ role: "system", content: shown.system }]
-    for message in shown.messages as []any do
+fun request_build(asked: any) rec do
+    var messages: []any = [{ role: "system", content: asked.system }]
+    for message in asked.messages as []any do
         messages.push(message_convert(message))
     end
     var body: rec = {
-        model: name,
+        model: asked.model,
         messages: messages,
         stream: true,
         stream_options: { include_usage: true }
@@ -191,7 +150,7 @@ fun request_build(name: str, shown: any) rec do
 
     # some apis refuse an empty list of tools
     var tools: []any = []
-    for tool in shown.tools as []any do
+    for tool in asked.tools as []any do
         tools.push({ type: "function", function: { name: tool.name, description: tool.about, parameters: tool.input } })
     end
     if tools.len > 0 do
@@ -288,32 +247,26 @@ fun answer_read(stream: rec, asked: str) any do
     ret { text: text.join(parts), calls: calls, usage: usage, model: name }
 end
 
-# the model role
+# the service.openai role
 # ---
-# shown: what context built
+# asked: { model, system, messages, tools }
 # ret:   { text, calls, usage, model }
-fun model_answer(shown: any) any do
-    var name: str = model_find()
-    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(name, shown))), name)
+fun service_answer(asked: any) any do
+    ret answer_read(request_send("POST", "/chat/completions", json.write(request_build(asked))), asked.model)
 end
 
-# the model.name role
+# the service.openai.list role
 # ---
-# _:   not used
-# ret: the name of the model that is asked now
-fun name_answer(_: any) any do
-    ret model_find()
+# asked: { fresh }
+# ret:   { names }
+fun list_answer(asked: any) any do
+    var url: str = session.setting("url")
+    if asked.fresh == true or models_of != url do
+        models = model_list()
+        models_of = url
+    end
+    ret { names: models }
 end
 
-# the model.list role
-# ---
-# _:   not used
-# ret: the names of the models there are
-fun list_answer(_: any) any do
-    ret model_list()
-end
-
-role.provide("model", model_answer)
-role.provide("model.name", name_answer)
-role.provide("model.list", list_answer)
-role.provide("choice.openai.model", model_offer)
+role.provide("service.openai", service_answer)
+role.provide("service.openai.list", list_answer)

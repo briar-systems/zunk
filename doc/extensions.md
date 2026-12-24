@@ -121,6 +121,8 @@ Grants are everything the extension may do outside slab:
 | `setting` | names of extensions whose settings it may see and change, and with them their grants |
 | `extension` | names of extensions it may see, switch, approve and remove, `*` being needed to add one |
 | `session` | folders of projects whose sessions it may see, write to and hear |
+| `secret` | names of secrets it may keep, read and change |
+| `browser` | `host:port` of pages it may open in the person's browser. any lets it take what a page sends back |
 | `agent` | names of extensions whose settings can be different for the agents it starts, `*` for any |
 
 `*` is anything, `$name` is the value of a setting, or each item when that is a list, `~` is the home folder, and a scope that starts with `!` is taken out again: `write = [".", "!.git"]`.
@@ -138,7 +140,10 @@ Grants are everything the extension may do outside slab:
 | `slab.extension` | the extensions there are, to show, add and change |
 | `slab.file` | files, with every change journaled, finding them by name and searching in them |
 | `slab.process` | programs and shell commands, waited for or in the background |
-| `slab.http` | requests, streams and server sent events |
+| `slab.http` | requests, streams, server sent events and forms |
+| `slab.browser` | opening a page in the person's browser, and taking the answer it sends back |
+| `slab.secret` | what a person trusts slab with, as the tokens of a sign-in, in files only they can read |
+| `slab.crypto` | random values, digests and signed tokens |
 | `slab.terminal` | the screen, the keyboard, the mouse, the clipboard, and any color or background |
 | `slab.json` | json text |
 
@@ -150,8 +155,10 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 |---|---|---|
 | `loop` | `{ text, hold }`, the text empty when all there is to say is in `say` entries. with `hold` the turn waits for what runs in the background | `{ turn, ended, text, why }`, ended being `done`, `stopped` or `failed` |
 | `context` | nothing | `{ system, messages, tools }` |
-| `model` | what `context` returns | `{ text, calls, usage, model }`, each call `{ id, name, input }` |
-| `model.name` | nothing | the name of the model that would be asked now |
+| `model` | what `context` returns | `{ text, calls, usage, model, kept }`, each call `{ id, name, input }`. `usage` is `{ input, output, window }` in tokens, `window` being how many the model can take, if that is known |
+| `model.about` | nothing | `{ name, note, service }` of the model that would be asked now, `note` being a few words to show beside it |
+| `service.*` | `{ model, system, messages, tools }` | what `model` does. `kept` is anything it wants back later: it is in the `kept` of the same message when the same model is asked again |
+| `service.*.list` | `{ fresh }`, whether to look again | `{ names, why }`, its models, or why it has none. it fails when it cannot tell. a service can say `{ note }` about its role |
 | `context.model` | nothing | nothing. which model is asked is a `model` entry |
 | `model.list` | nothing | the names of all there are |
 | `tool.*` | the model's input | text for the model |
@@ -162,7 +169,7 @@ Each is documented in its `.mevl` file under `src/api`. mevl's own `std.text`, `
 | `panel.*` | `{}`, or `{ id, value }` for what a person did | nothing. the page is a `panel` entry |
 | `choice.*` | nothing | nothing. the values are a `choice` entry |
 
-A tool that fails, fails with the text the model should see. A message is `{ role, text, calls, call, name }`, role being `user`, `assistant` or `tool`.
+A tool that fails, fails with the text the model should see. A message is `{ role, text, calls, call, name, kept }`, role being `user`, `assistant` or `tool`.
 
 A `user` message has `by` when an extension wrote it, as `check` does, and `from` when it is from another session.
 
@@ -191,7 +198,9 @@ These are the kinds the carried extensions append or tell. Append your own with 
 | `agent.entry` | `{ agent, entry }`: what came into the journal of an agent, told by slab and not stored |
 | `agent.end` | `{ agent, result }`: the turn of an agent ended, `result` being what its `loop` returned, told by slab and not stored |
 | `name` | `{ text }`, what a person calls the session. the last one counts, and an empty one takes the name back |
-| `model` | `{ name, why }`, the model that is asked, or why that is not known, told and not stored |
+| `service` | `{ name }`, the models of this service may be others now, as when somebody signed in, told and not stored |
+| `browser.answer` | `{ id }`, a page sent an answer to an address of `slab.browser`, told by slab and not stored |
+| `model` | `{ name, note, why }`, the model that is asked, or why that is not known, told and not stored |
 | `check` | `{ command, ok, code, output }` |
 | `undo` | `{ turn, files, kept }`: this turn and every one after it were taken back, with so many files put back, or with the files kept |
 | `note` | `{ text }`, for the person |

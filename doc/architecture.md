@@ -45,15 +45,16 @@ An extension provides a role by name, and others call the name.
 | `loop` | takes one turn | `loop` |
 | `context` | builds what the model is shown | `context` |
 | `context.model` | tells which model is asked | `context` |
-| `model` | answers it | `openai` |
-| `model.name`, `model.list` | which model is asked, and which there are | `openai` |
+| `model` | answers it | `models` |
+| `model.about`, `model.list` | which model is asked, and which there are | `models` |
+| `service.*` | answers for the models of one api | `chatgpt`, `openai` |
 | `tool.*` | a tool the model can call | `files`, `shell`, `jobs`, `agents`, `sessions` |
 | `gate.*` | may refuse a tool call | `approve` |
 | `check.*` | may refuse the end of a turn | `check` |
 | `ask` | puts a question to the person | `terminal` |
 | `command.*` | a command, as `slab undo` and `/undo` | `undo` |
-| `panel.*` | a page of the panel at the side of the terminal | `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
-| `choice.*` | tells which values a setting can have | `openai`, `context`, `approve` |
+| `panel.*` | a page of the panel at the side of the terminal | `chatgpt`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
+| `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `approve` |
 
 An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
 
@@ -86,6 +87,18 @@ Every function that reaches outside slab checks a grant, then writes a journal e
 Gates are asked by the core and not by the loop. A replaced loop therefore cannot skip approval.
 
 `.slab` and `slab.toml` can be written by no extension at all, since one that could would be held to nothing.
+
+## Secrets
+
+What a person signs in with is theirs and not a project's, so it is in neither the settings nor the journal. `slab.secret` keeps it in files only they can read, in the folder their slabs share, for extensions with a `secret` grant for its name. No extension can reach these files as files, whatever its grants say, except by running a program, which can do anything the person can.
+
+A token that is renewed is often good for one use, while several slabs and agents share it. Whoever renews it holds the secret meanwhile, with a lock the host takes back should slab die, and reads it again first, since another may have been faster.
+
+## Models
+
+The loop calls `model` and knows nothing else. `models` answers it: it finds which model the person chose, and hands the request to the `service.*` role of whoever has that model. Without a choice it takes the first there is, and it does not pass over a service that fails, since the next one may cost something.
+
+Some apis want parts of an answer back with the next request, such as what a model thought, which only they can read. A service returns them as `kept`, the loop stores them with the message, and `models` gives them back to the same service for the same model. To any other model the message is its text and its calls.
 
 ## Other sessions
 

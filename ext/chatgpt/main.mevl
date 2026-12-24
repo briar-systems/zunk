@@ -1,0 +1,285 @@
+# the models of a person's ChatGPT plan, the way OpenAI offers it to apps that run on their computer
+#
+# the person signs in with their browser, and slab gets tokens of its own. they are kept as a
+# secret, which account.mevl reads, and never get into the journal.
+
+use account
+use login
+use page
+use slab.browser
+use slab.crypto
+use slab.http
+use slab.journal
+use slab.json
+use slab.role
+use slab.session
+use std.text
+use wire
+
+# what the api calls a limit that is reached, and what to say then
+var LIMITS: []str = ["subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded"]
+
+# what some errors mean, by their code
+var ERRORS: rec = {
+    subscription_sharing_user_not_eligible: "this account cannot use its ChatGPT plan here",
+    subscription_sharing_usage_unavailable: "OpenAI cannot tell how much of your plan is left right now. try again later",
+    subscription_sharing_user_unavailable: "OpenAI cannot find your account right now. try again later",
+    subscription_sharing_invalid_user: "OpenAI does not accept this sign-in. sign out and in again, /chatgpt opens the page for it",
+    chatpass_v2_scope_not_authorized: "slab may not use your ChatGPT plan. allow it on the page /chatgpt opens",
+    chatpass_v2_invalid_authorization_context: "slab may not use your ChatGPT plan. allow it on the page /chatgpt opens"
+}
+
+# the models of an account, and whose they are, "" while they were not looked up
+var models: []any = []
+var models_of: str = ""
+
+# tells this conversation from others, and says nothing about it
+var cache: str = crypto.random(16)
+
+# say what an error means to the person
+# ---
+# status: the status of the answer
+# failed: { code, message }
+# ret:    a sentence
+fun error_describe(status: int, failed: any) str do
+    for code in LIMITS do
+        if failed.code == code do
+            ret "a usage limit of your ChatGPT plan is reached. see {page.USAGE}, or ask another model with /model"
+        end
+    end
+    if ERRORS[failed.code] != nil do
+        ret ERRORS[failed.code]
+    end
+    var why: str = failed.message
+    if why == "" do
+        why = failed.code
+    end
+    if status == 200 do
+        ret "ChatGPT gave no answer: {why}"
+    end
+    ret "ChatGPT answered {status}: {why}"
+end
+
+# whether another try can help
+# ---
+# status: the status of the answer
+# failed: { code, message }
+# ret:    whether it can
+fun error_passes(status: int, failed: any) bool do
+    for code in LIMITS do
+        if failed.code == code do
+            ret false
+        end
+    end
+    ret status == 429 or status >= 500 or failed.code == "server_error" or failed.code == "server_is_overloaded" or failed.code == "rate_limit_exceeded"
+end
+
+# read a stream to its end
+# ---
+# stream: the stream
+# ret:    everything it had left
+fun stream_read_all(stream: rec) str do
+    var pieces: []str = []
+    var piece: str = http.read(stream)
+    for piece != nil do
+        pieces.push(piece)
+        piece = http.read(stream)
+    end
+    http.close(stream)
+    ret text.join(pieces)
+end
+
+# send a request, again with growing pauses while the service is busy, and once more with another
+# token when the first one is not accepted
+# ---
+# method: the method
+# path:   the path of the api
+# body:   the body
+# read:   reads the stream of an accepted answer. what it returns has failed when the api gave up
+# ret:    what read returned
+fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
+    var refused: str = ""
+    var pause: num = 1
+    var left: int = session.setting("tries") as int
+    for do
+        var one: any = account.account_open(refused)
+        var headers: rec = { authorization: "Bearer " + one.access }
+        headers["content-type"] = "application/json"
+        var stream: rec = http.open(http.request{
+            method: method, url: account.RESOURCE + path, headers: headers, body: body, seconds: session.setting("quiet")
+        })
+        var status: int = stream.status as int
+        var got: any = {}
+        if status == 200 do
+            got = read(stream)
+            if got.failed == nil do
+                ret got
+            end
+        end
+        or do
+            var said: str = stream_read_all(stream)
+            got.failed = { code: "", message: said[1..300] }
+            try do
+                got.failed = wire.error_read(json.parse(said))
+            end
+        end
+
+        if status == 401 and refused == "" do
+            refused = one.access
+            cnt
+        end
+        if got.is_told or left == 0 or not error_passes(status, got.failed) do
+            fail error_describe(status, got.failed)
+        end
+        left = left - 1
+        session.sleep(pause)
+        pause = pause * 3
+    end
+end
+
+# find the models of the account that is used
+# ---
+# fresh: ask again, though they are known
+# ret:   the models as the api describes them
+fun model_list(fresh: bool) []any do
+    var one: any = account.account_active()
+    var why: str = account.account_problem(one)
+    if why != "" do
+        fail why
+    end
+    if not fresh and models_of == one.client do
+        ret models
+    end
+
+    var listed: any = request_send("GET", "/models", "", fun(stream: rec) any do
+        ret json.parse(stream_read_all(stream))
+    end)
+    var shown: []any = []
+    for model in listed.models as []any do
+        if model.visibility == "list" do
+            shown.push(model)
+        end
+    end
+    models = shown
+    models_of = account.account_active().client
+    ret models
+end
+
+# list how long a model can think
+# ---
+# model: the model as the api describes it
+# ret:   what it calls each
+fun effort_list(model: any) []str do
+    var efforts: []str = []
+    for level in (model.supported_reasoning_levels or []) as []any do
+        efforts.push(level.effort)
+    end
+    ret efforts
+end
+
+# the service.chatgpt role
+# ---
+# asked: { model, system, messages, tools }
+# ret:   { text, calls, usage, model, kept }
+fun service_answer(asked: any) any do
+    var about: any = {}
+    for model in model_list(false) do
+        if model.slug == asked.model do
+            about = model
+        end
+    end
+
+    # what a model cannot do would be refused, and another model may be able to
+    var effort: str = ""
+    for level in effort_list(about) do
+        if level == session.setting("effort") do
+            effort = level
+        end
+    end
+    var answer: any = request_send("POST", "/responses", wire.request_build(asked, effort, cache), wire.answer_read)
+    if answer.usage != nil do
+        answer.usage.window = about.context_window
+    end
+    answer.model = asked.model
+    ret answer
+end
+
+# the service.chatgpt.list role
+# ---
+# asked: { fresh }
+# ret:   { names, why }
+fun list_answer(asked: any) any do
+    var why: str = account.account_problem(account.account_active())
+    if why != "" do
+        ret { names: [], why: why }
+    end
+    var names: []str = []
+    for model in model_list(asked.fresh == true) do
+        names.push(model.slug)
+    end
+    ret { names: names }
+end
+
+# tell how long the models can think
+# ---
+# _:   not used
+# ret: nil
+fun effort_offer(_: any) any do
+    var told: any = { setting: "chatgpt.effort", choices: [] }
+    var known: rec = {}
+    var failure: err = try do
+        for model in model_list(false) do
+            for level in effort_list(model) do
+                if known[level] == nil do
+                    known[level] = true
+                    (told.choices as []any).push(level)
+                end
+            end
+        end
+    end
+    if failure != nil do
+        told.why = failure.message
+    end
+    journal.tell("choice", told)
+    ret nil
+end
+
+# tell everybody that the models may be others now, and show the page
+# ---
+# is_new: whether somebody just signed in
+fun account_changed(is_new: bool) do
+    var one: any = account.account_active()
+    if is_new and one.plan do
+        journal.append("note", { text: "You're using your ChatGPT plan. /model chooses the model, and /chatgpt has the rest" })
+    end
+    journal.tell("service", { name: "chatgpt" })
+end
+
+role.provide("service.chatgpt", service_answer, { note: "ChatGPT plan" })
+role.provide("service.chatgpt.list", list_answer)
+role.provide("choice.chatgpt.effort", effort_offer)
+role.provide("panel.chatgpt", fun(sent: any) any do
+    if sent.id != nil do
+        if page.page_act(sent.id, sent.value) do
+            account_changed(sent.id == "paste")
+        end
+    end
+    page.page_tell()
+    ret nil
+end, { title: "ChatGPT", about: "sign in, and use the models of your plan" })
+
+journal.on("browser.answer", fun(entry: any) do
+    if login.attempt == nil or entry.data.id != login.attempt.id do
+        ret
+    end
+    for login.attempt != nil do
+        var values: any = browser.take(login.attempt.id)
+        if values == nil do
+            brk
+        end
+        if login.login_take(values) do
+            account_changed(true)
+        end
+    end
+    page.page_tell()
+end)

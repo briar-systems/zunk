@@ -1,0 +1,335 @@
+# taking the answer a page sends back to this computer
+#
+# a page answers by leading the browser to an address here, with the answer in its query. a thread
+# takes such requests on the loopback address, which nobody can reach from outside.
+
+use slab.core.core.ExtensionHost;
+use slab.core.core.core_tell;
+use slab.core.ext.instance.Instance;
+use slab.util.clock.clock_now;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_int;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
+use slab.util.url.url_read_form;
+use std.collections.vector.Vector;
+use io_error: std.io.error;
+use std.net.ip;
+use socket_api: std.net.socket;
+use std.net.tcp;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# how long the thread sleeps before it looks for a request again, in nanoseconds
+val LISTEN_POLL_NS: i64 = 30000000;
+# how long a request may take to arrive. browsers open connections they send nothing over
+val LISTEN_READ_MS: u64 = 1500;
+# the longest request that is read
+val LISTEN_REQUEST_MAX: usize = 32 << 10;
+# how many answers are kept for the extension to take
+val LISTEN_ANSWER_MAX: usize = 16;
+
+# what the browser shows then
+#[embed("page.html")]
+val LISTEN_PAGE: [_]u8;
+
+# an address that takes answers
+# ---
+# id:      its number, which no other has while slab runs
+# host:    the extension that opened it
+# path:    the path a request has to have
+# port:    the port
+# until:   when its time is up, on the clock of clock_now
+# socket:  what the requests come to
+# worker:  the thread that takes them
+# stop:    nonzero once it should end
+# lock:    guards answers
+# answers: the query of each answer as json text, oldest first
+pub rec Listener {
+    id:      i64;
+    host:    *ExtensionHost;
+    path:    str;
+    port:    i64;
+    until:   i64;
+    socket:  tcp.Listener;
+    worker:  thread.Thread;
+    stop:    i64;
+    lock:    mutex.Mutex;
+    answers: Vector[str];
+}
+
+# guards listener_all and listener_count
+var listener_lock: mutex.Mutex;
+# every address that was not closed
+var listener_all: Vector[*Listener];
+# how many there ever were
+var listener_count: i64 = 0;
+
+# take answers at a free port of the loopback address
+# ---
+# host: the extension
+# path: the path a request has to have
+# ms:   for how many milliseconds
+# ret:  the listener, or nil when the host gives no port or thread for it
+pub fun listener_open(host: *ExtensionHost, path: str, ms: i64) *Listener {
+    var options: tcp.ListenOptions = tcp.listen_options(16);
+    options.bind.flags = socket_api.async_flags();
+    var opened: res[tcp.Listener, io_error.Error] = tcp.listen_with(ip.endpoint(127, 0, 0, 1, 0), options);
+    if (sel opened.err) { ret nil; }
+    val place: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?opened.ok);
+    if (sel place.err) {
+        tcp.listener_close(?opened.ok);
+        ret nil;
+    }
+
+    val listener: *Listener = object_make[Listener]();
+    listener.host    = host;
+    listener.path    = text_copy(path);
+    listener.port    = place.ok.port::i64;
+    listener.until   = clock_now() + ms;
+    listener.socket  = opened.ok;
+    listener.lock    = mutex.make();
+    listener.answers = vector_make[str]();
+
+    mutex.lock(?listener_lock);
+    fin { mutex.unlock(?listener_lock); }
+    listener_count = listener_count + 1;
+    listener.id    = listener_count;
+    val began: thread.Operation = thread.spawn_with(listener_run, listener::*u8, ?listener.worker);
+    if (sel began.err) {
+        listener_drop(listener);
+        ret nil;
+    }
+    if (listener_all.data == nil) { listener_all = vector_make[*Listener](); }
+    vector_push[*Listener](?listener_all, listener);
+    ret listener;
+}
+
+# release a listener whose thread does not run
+# ---
+# listener: the listener
+fun listener_drop(listener: *Listener) {
+    tcp.listener_close(?listener.socket);
+    var i: usize = 0;
+    for (i < listener.answers.len) {
+        text_drop(listener.answers.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?listener.answers);
+    text_drop(listener.path);
+    object_drop[Listener](listener);
+}
+
+# the thread of a listener
+# ---
+# arg: the listener
+fun listener_run(arg: *u8) {
+    val listener: *Listener = arg::*Listener;
+    for (atomic.load(?listener.stop) == 0 && clock_now() < listener.until) {
+        var came: res[tcp.Stream, io_error.Error] = tcp.accept(?listener.socket);
+        if (sel came.err) {
+            os.sleep(LISTEN_POLL_NS);
+            cnt;
+        }
+        listener_take(listener, ?came.ok);
+        tcp.stream_close(?came.ok);
+    }
+}
+
+# read a request up to the end of its head
+# ---
+# stream: the connection
+# out:    receives it, appended
+fun listener_read(stream: *tcp.Stream, out: *Bytes) {
+    tcp.stream_set_read_timeout(stream, LISTEN_READ_MS);
+    var piece: [2048]u8;
+    for (out.len < LISTEN_REQUEST_MAX) {
+        val got: res[usize, io_error.Error] = tcp.stream_read(stream, ?piece[0], 2048);
+        if (sel got.err) { ret; }
+        if (got.ok == 0) { ret; }
+        bytes_append(out, ?piece[0], got.ok);
+        val n: usize = out.len;
+        if (n >= 4 && out.data[n - 4] == '\r' && out.data[n - 3] == '\n' && out.data[n - 2] == '\r' && out.data[n - 1] == '\n') { ret; }
+    }
+}
+
+# find the query of a request for a path
+# ---
+# request: the request
+# path:    the path
+# query:   receives the query, which may be empty
+# ret:     whether the request is for this path
+fun listener_find_query(request: *Bytes, path: str, query: *View) bool {
+    val start: str   = "GET ";
+    val n:     usize = str_len(path);
+    if (request.len < n + 5) { ret false; }
+    var i: usize = 0;
+    for (i < 4) {
+        if (request.data[i] != start[i]) { ret false; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < n) {
+        if (request.data[i + 4] != path[i]) { ret false; }
+        i = i + 1;
+    }
+
+    # the path ends here, or it is another one
+    var at: usize = n + 4;
+    if (request.data[at] != '?' && request.data[at] != ' ') { ret false; }
+    if (request.data[at] == '?')                            { at = at + 1; }
+    var end: usize = at;
+    for (end < request.len && request.data[end] != ' ' && request.data[end] != '\r') { end = end + 1; }
+    @query = View{data: ?request.data[at], len: end - at};
+    ret true;
+}
+
+# answer a request
+# ---
+# stream: the connection
+# status: the status line's end
+# body:   the page
+# n:      how long it is
+fun listener_answer(stream: *tcp.Stream, status: str, body: *u8, n: usize) {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    bytes_append_str(?out, "HTTP/1.1 ");
+    bytes_append_str(?out, status);
+    bytes_append_str(?out, "\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nconnection: close\r\ncontent-length: ");
+    bytes_append_int(?out, n::i64);
+    bytes_append_str(?out, "\r\n\r\n");
+    bytes_append(?out, body, n);
+
+    var i: usize = 0;
+    for (i < out.len) {
+        val put: res[usize, io_error.Error] = tcp.stream_write(stream, ?out.data[i], out.len - i);
+        if (sel put.err) { ret; }
+        i = i + put.ok;
+    }
+    tcp.stream_shutdown(stream, 1);
+}
+
+# take a request, and keep it when it is an answer
+# ---
+# listener: the listener
+# stream:   the connection
+fun listener_take(listener: *Listener, stream: *tcp.Stream) {
+    var request: Bytes = vector_make[u8]();
+    var query:   View;
+    fin { vector_drop[u8](?request); }
+    listener_read(stream, ?request);
+    if (request.len == 0) { ret; }
+    if (!listener_find_query(?request, listener.path, ?query)) {
+        listener_answer(stream, "404 Not Found", "nothing is here", 15);
+        ret;
+    }
+
+    var json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?json); }
+    url_read_form(query, ?json);
+    mutex.lock(?listener.lock);
+    val is_kept: bool = listener.answers.len < LISTEN_ANSWER_MAX;
+    if (is_kept) { vector_push[str](?listener.answers, text_copy(bytes_str(?json))); }
+    mutex.unlock(?listener.lock);
+    listener_answer(stream, "200 OK", ?LISTEN_PAGE[0], $length_of(LISTEN_PAGE));
+    if (is_kept) { listener_tell(listener); }
+}
+
+# tell the extensions that there is an answer, and nothing of what is in it
+# ---
+# listener: the listener
+fun listener_tell(listener: *Listener) {
+    var data: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+    json_write_open(?data, '{');
+    json_write_key(?data, "id");
+    json_write_int(?data, listener.id);
+    json_write_close(?data, '}');
+    core_tell(listener.host.core, listener.host.instance.about.name, "browser.answer", bytes_str(?data));
+}
+
+# find a listener of an extension
+# ---
+# host: the extension
+# id:   its number
+# ret:  the listener, or nil
+pub fun listener_find(host: *ExtensionHost, id: i64) *Listener {
+    mutex.lock(?listener_lock);
+    fin { mutex.unlock(?listener_lock); }
+    var i: usize = 0;
+    for (i < listener_all.len) {
+        val listener: *Listener = listener_all.data[i];
+        if (listener.id == id && listener.host.instance == host.instance) { ret listener; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
+# take the oldest answer
+# ---
+# listener: the listener
+# ret:      its query as json text, released with text_drop, or nil when there is none
+pub fun listener_take_answer(listener: *Listener) str {
+    mutex.lock(?listener.lock);
+    fin { mutex.unlock(?listener.lock); }
+    if (listener.answers.len == 0) { ret nil; }
+    val oldest: str = listener.answers.data[0];
+    vector_remove[str](?listener.answers, 0, 1);
+    ret oldest;
+}
+
+# take no more answers, and release the listener
+# ---
+# listener: the listener
+pub fun listener_close(listener: *Listener) {
+    mutex.lock(?listener_lock);
+    var i: usize = 0;
+    for (i < listener_all.len && listener_all.data[i] != listener) { i = i + 1; }
+    if (i < listener_all.len) { vector_remove[*Listener](?listener_all, i, 1); }
+    mutex.unlock(?listener_lock);
+
+    atomic.store(?listener.stop, 1);
+    val joined: thread.Operation = thread.join(?listener.worker);
+    listener_drop(listener);
+}
+
+# close every listener of an extension that is gone, for Module.drop
+# ---
+# instance: the extension
+pub fun listener_close_all(instance: *Instance) {
+    for {
+        var found: *Listener = nil;
+        mutex.lock(?listener_lock);
+        var i: usize = 0;
+        for (i < listener_all.len) {
+            if (listener_all.data[i].host.instance == instance) { found = listener_all.data[i]; }
+            i = i + 1;
+        }
+        mutex.unlock(?listener_lock);
+        if (found == nil) { ret; }
+        listener_close(found);
+    }
+}

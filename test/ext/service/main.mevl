@@ -1,0 +1,73 @@
+# two services with models of their own, a secret, and a browser's answer, for the tests
+
+use slab.browser
+use slab.file
+use slab.http
+use slab.role
+use slab.secret
+use slab.session
+use std.text
+
+# answer as a service, saying what was given back of what it wanted kept
+# ---
+# asked: { model, messages }
+# ret:   { text, calls, model, kept }
+fun service_answer(asked: any) any do
+    var backs: []str = []
+    for message in asked.messages as []any do
+        if message.role == "assistant" do
+            var kept: any = message.kept or { of: "nothing" }
+            backs.push(kept.of)
+        end
+    end
+    ret { text: "{asked.model} got back [{text.join(backs, " ")}]", calls: [], model: asked.model, kept: { of: asked.model } }
+end
+
+role.provide("service.one", service_answer, { note: "a note" })
+role.provide("service.one.list", fun(_: any) any do
+    if session.setting("trouble") != "" do
+        fail session.setting("trouble")
+    end
+    ret { names: session.setting("names"), why: "nobody signed in" }
+end)
+role.provide("service.two", service_answer)
+role.provide("service.two.list", fun(_: any) any do
+    ret { names: ["b/large", "b"] }
+end)
+
+# whatever is written is read again, and only by its name
+role.provide("secret", fun(path: any) any do
+    secret.release(secret.hold("a"))
+    secret.write("a", { token: "hush" })
+    var said: str = secret.read("a").token
+    for one in [path, "nowhere"] do
+        var failure: err = try do
+            if one == "nowhere" do
+                secret.read("b")
+            end
+            or do
+                file.read(one)
+            end
+        end
+        if failure != nil do
+            said = said + "\n" + failure.message
+        end
+    end
+    ret said
+end)
+
+# play the browser, which is led to the address with an answer
+role.provide("browser", fun(_: any) any do
+    var place: rec = browser.listen("/back", 30)
+    var other: rec = http.send(http.request{ url: text.replace(place.url, "/back", "/backwards") })
+    var none: any = browser.take(place.id)
+    var got: rec = http.send(http.request{ url: "{place.url}?{http.form({ code: "a+b &c", state: "s" })}" })
+    var values: any = browser.take(place.id)
+    var is_empty: bool = none == nil and browser.take(place.id) == nil
+    browser.close(place.id)
+    var is_gone: bool = false
+    try do
+        is_gone = browser.take(place.id) == nil
+    end
+    ret "{other.status} {got.status} {values.code} {values.state} {is_empty} {is_gone}"
+end)
