@@ -47,7 +47,7 @@ var helpers: []helper = []
 # whether the page was opened, so it is told again when something changes
 var is_shown: bool = false
 
-# whether the side view wants to know too
+# whether the sidebar wants to know too
 var is_beside: bool = false
 
 # find an agent
@@ -82,7 +82,7 @@ end
 # ret: how it ended, or for how long it works
 fun state_describe(one: helper) str do
     if one.ended == "" do
-        ret "working for {talk.duration_write(time.now() - one.started)}"
+        ret "running for {talk.duration_write(time.now() - one.started)}"
     end
     if one.took == 0 do
         ret one.ended
@@ -95,18 +95,18 @@ end
 # name: the kind
 # ret:  the settings for slab.agent. fails when there is no such kind
 fun kind_settings(name: str) any do
-    var kinds: any = session.setting("kinds")
+    var kinds: any = session.setting("types")
     if kinds[name] == nil do
         var names: []str = []
         for known, _ in kinds do
             names.push(known)
         end
-        fail "there is no kind of agent {name}. there are: {text.join(names, ", ")}"
+        fail "unknown agent type {name}. available types: {text.join(names, ", ")}"
     end
     var kind: any = kinds[name]
     var given: any = {}
-    given["context.add"] = text.trim(session.setting("preamble") + "\n\n" + (kind.instructions or ""))
-    given["context.only"] = kind.tools or []
+    given["context.append_system_prompt"] = text.trim(session.setting("instructions") + "\n\n" + (kind.instructions or ""))
+    given["context.enabled_tools"] = kind.tools or []
 
     # whoever answers for the model has its name in a setting
     if (kind.model or "") != "" do
@@ -124,8 +124,8 @@ end
 # one:  the agent, whose id is 0 while it has had none
 # said: what it is told
 fun helper_run(one: helper, said: str) do
-    if helper_count_working() >= session.setting("most") do
-        fail "{helper_count_working()} agents work already, which is the most there can be. wait until you are told that one is done"
+    if helper_count_working() >= session.setting("max_agents") do
+        fail "the limit of {helper_count_working()} running agents is reached. wait until one of them finishes"
     end
     var settings: any = kind_settings(one.as_kind)
     var now: num = time.now()
@@ -163,13 +163,13 @@ end
 # ret:  what came of it
 fun helper_tell(one: helper, said: str) str do
     if one.ended == "" and agent.append(one.id, "say", { text: said }) do
-        ret "agent {one.id} is told with the next thing its model is asked"
+        ret "agent {one.id} will receive the message with its next step"
     end
     if one.ended == "" do
-        fail "agent {one.id} is about to end. write to it once you are told that it has"
+        fail "agent {one.id} is about to finish. send the message again once it has"
     end
     helper_run(one, said)
-    ret "agent {one.id} works again"
+    ret "agent {one.id} resumed"
 end
 
 # note the end of an agent's turn, and tell the model unless it was the one to stop it
@@ -192,13 +192,13 @@ fun helper_end(one: helper, result: any, entries: []any) do
         # the ways it can end that the model would not understand by itself
         var state: str = state_describe(one)
         if one.stopped == "person" do
-            state = "the user stopped it. what it said last"
+            state = "stopped by the user. its last message"
         end
         if said == "" do
-            said = "it said nothing"
+            said = "(no output)"
         end
         journal.append("say", {
-            text: "agent {one.id}, \"{one.title}\": {state}\n\n{talk.text_cut(said, session.setting("limit"))}",
+            text: "agent {one.id}, \"{one.title}\": {state}\n\n{talk.text_cut(said, session.setting("output_limit"))}",
             by: "agents", work: one.work, quiet: one.stopped != ""
         })
     end
@@ -265,18 +265,18 @@ fun helper_describe_all() str do
         lines.push("{one.id}  {state_describe(one)}  {one.title}")
     end
     if lines.len == 0 do
-        ret "no agent was started"
+        ret "no agents"
     end
     ret text.join(lines, "\n")
 end
 
 # tool.agent
 # ---
-# input: { task, title, kind }
+# input: { task, title, type }
 # ret:   what the model is told
 fun task_give(input: any) any do
     if text.trim(input.task or "") == "" do
-        fail "there is no task"
+        fail "task is empty"
     end
     var title: str = text.trim(input.title or "")
     if title == "" do
@@ -285,9 +285,9 @@ fun task_give(input: any) any do
     if title.len > TITLE_COLUMNS do
         title = title[..TITLE_COLUMNS] + "…"
     end
-    var one: helper = helper{ title: title, as_kind: input.kind or "work" }
+    var one: helper = helper{ title: title, as_kind: input.type or "general" }
     helper_run(one, input.task)
-    ret "agent {one.id} works on it"
+    ret "agent {one.id} started"
 end
 
 # tool.agents
@@ -300,17 +300,28 @@ fun helper_look(input: any) any do
     end
     var one: helper = helper_find(input.id)
     if one == nil do
-        fail "there is no agent {input.id}. there are:\n{helper_describe_all()}"
+        fail "unknown agent {input.id}. existing agents:\n{helper_describe_all()}"
     end
     if input.stop == true and one.ended == "" do
         one.stopped = "model"
         agent.stop(one.id)
-        ret "agent {one.id} is told to stop. what it changed so far stays"
+        ret "agent {one.id} is stopping. changes it already made are kept"
     end
     if text.trim(input.text or "") != "" do
         ret helper_tell(one, input.text)
     end
-    ret "{state_describe(one)}, asked its model {one.steps} times\n\n{talk.text_cut(one.doing, session.setting("limit"))}"
+    ret "{state_describe(one)}, {steps_describe(one)}\n\n{talk.text_cut(one.doing, session.setting("output_limit"))}"
+end
+
+# say how many steps an agent took
+# ---
+# one: the agent
+# ret: as 3 steps
+fun steps_describe(one: helper) str do
+    if one.steps == 1 do
+        ret "1 step"
+    end
+    ret "{one.steps} steps"
 end
 
 # list what the page shows of an agent
@@ -320,24 +331,24 @@ end
 fun helper_item(one: helper) any do
     var state: str = state_describe(one)
     if one.ended == "" do
-        state = "{state}, {one.steps} steps"
+        state = "{state}, {steps_describe(one)}"
     end
     var items: []any = [
-        { kind: "fact", id: "state.{one.id}", label: "state", value: state },
-        { kind: "fact", id: "kind.{one.id}", label: "kind", value: one.as_kind },
-        { kind: "view", id: "talk.{one.id}", label: "conversation", sum: "read", value: talk.talk_write(agent.read(one.id)), is_loaded: false },
-        { kind: "text", id: "say.{one.id}", label: "write to it", value: "", sum: "", is_loose: true, about: "it reads this at its next step, or starts again with it when it has ended" }
+        { kind: "fact", id: "state.{one.id}", label: "State", value: state },
+        { kind: "fact", id: "kind.{one.id}", label: "Type", value: one.as_kind },
+        { kind: "view", id: "talk.{one.id}", label: "Conversation", sum: "View", value: talk.talk_write(agent.read(one.id)), is_loaded: false },
+        { kind: "text", id: "say.{one.id}", label: "Send message", value: "", sum: "", is_loose: true, about: "The agent receives it with its next step. A finished agent resumes." }
     ]
     if one.ended == "" do
-        items.push({ kind: "action", id: "stop.{one.id}", label: "stop", about: "what it changed so far stays" })
+        items.push({ kind: "action", id: "stop.{one.id}", label: "Stop", about: "Changes it already made are kept" })
     end
     ret { kind: "menu", id: "agent.{one.id}", label: one.title, value: state_describe(one), about: text.split(one.doing, "\n")[1], items: items }
 end
 
-# how many that have ended the side view still shows
+# how many that have ended the sidebar still shows
 var SIDE_ENDED: int = 3
 
-# tell what is in the side view, if it was ever asked for: what each that works does, and which
+# tell what is in the sidebar, if it was ever asked for: what each that works does, and which
 # ended last
 fun side_tell() do
     if not is_beside do
@@ -393,10 +404,10 @@ fun page_tell() do
             end
         end
         if listed.len > 0 and is_working do
-            items.push({ kind: "title", label: "working", about: "each on a task of its own" })
+            items.push({ kind: "title", label: "Running", about: "" })
         end
         or listed.len > 0 do
-            items.push({ kind: "title", label: "ended", about: "" })
+            items.push({ kind: "title", label: "Finished", about: "" })
         end
         for item in listed do
             items.push(item)
@@ -404,8 +415,8 @@ fun page_tell() do
     end
     if items.len == 0 do
         items = [
-            { kind: "title", label: "agents", about: "what the model has others do" },
-            { kind: "fact", id: "none", label: "", value: "no agent was started. ask for some when there is a lot to find out or several things to do" }
+            { kind: "title", label: "Agents", about: "Subagents started by the model" },
+            { kind: "fact", id: "none", label: "", value: "No agents yet. The model starts them for broad research or parallel work." }
         ]
     end
     journal.tell("page", { name: "agents", items: items })
@@ -462,38 +473,38 @@ end
 # ret: a sentence for the model
 fun kind_describe_all() str do
     var said: []str = []
-    for name, kind in session.setting("kinds") do
-        said.push("{name}, which {kind.about}")
+    for name, kind in session.setting("types") do
+        said.push("{name}: {kind.about}")
     end
     ret "one of: " + text.join(said, ". ")
 end
 
-if agent.depth() < session.setting("depth") do
+if agent.depth() < session.setting("max_depth") do
     role.provide("tool.agent", task_give, {
-        about: "Give a task to an agent of your own. It works beside you with a conversation of its own, so what it reads does not fill yours, and several can work at once. It knows nothing of this conversation: say what to do, where to look, what you know already and what you want back. Use it for a wide search, or for parts of the work that do not depend on each other, and do small things yourself. You are told what it says when it is done, so do not wait for it: go on with something else, or end your turn. Two agents must not change the same files.",
+        about: "Start a subagent to work on a task. It runs in the background with its own context window, and several can run in parallel. It cannot see this conversation, so describe the task, where to look, what you already know and what it should report back. Use it for broad searches or independent parts of the work, and do small tasks yourself. Its final message is delivered to you when it finishes, so do not poll: continue with other work or end your turn. Never let two agents edit the same files.",
         input: {
             type: "object",
             properties: {
-                task: { type: "string", description: "all it needs to know" },
-                title: { type: "string", description: "the task in a few words, for the user" },
-                kind: { type: "string", description: kind_describe_all() }
+                task: { type: "string", description: "The full task description" },
+                title: { type: "string", description: "A short title for the task, shown to the user" },
+                type: { type: "string", description: kind_describe_all() }
             },
             required: ["task", "title"]
         }
     })
     role.provide("tool.agents", helper_look, {
-        about: "Look at the agents you gave tasks to. Without an id it lists them. With one it gives what the agent does now, or what it said last. With text it tells the agent something, which begins another turn when it is done, and with stop it ends its turn. You are told when one is done, so do not ask again and again.",
+        about: "List, inspect, message or stop subagents. Without an id, lists all agents. With an id, returns its status and latest message. With text, sends it a message, which resumes a finished agent. With stop, stops it. You are notified when an agent finishes, so do not poll.",
         input: {
             type: "object",
             properties: {
-                id: { type: "integer", description: "the agent's number" },
-                text: { type: "string", description: "something to tell it" },
-                stop: { type: "boolean", description: "end its turn" }
+                id: { type: "integer", description: "Agent ID" },
+                text: { type: "string", description: "Message to send" },
+                stop: { type: "boolean", description: "Stop the agent" }
             }
         }
     })
-    role.provide("side.agents", side_ask, { title: "agents", page: "agents" })
-    role.provide("page.agents", page_take, { title: "agents", about: "what the model has others do" })
+    role.provide("side.agents", side_ask, { title: "Agents", page: "agents" })
+    role.provide("page.agents", page_take, { title: "Agents", about: "Show running and finished agents" })
 end
 journal.on("agent.entry", entry_take)
 journal.on("agent.end", turn_take_end)
@@ -504,8 +515,8 @@ end
 # those that worked when slab was closed can go on, but nobody could be told then
 for one in helpers do
     if one.ended == "" do
-        one.ended = "ended when slab closed"
-        journal.append("say", { text: "agent {one.id}, \"{one.title}\", was not done when slab was closed. tell it to go on if that is still wanted", by: "agents", work: one.work, quiet: true })
+        one.ended = "interrupted when slab closed"
+        journal.append("say", { text: "agent {one.id}, \"{one.title}\", was interrupted when slab closed. send it a message to resume it if the task is still needed", by: "agents", work: one.work, quiet: true })
         journal.append("work.end", { work: one.work, kind: "agent", title: one.title, ended: one.ended, ok: false, output: "" })
     end
 end

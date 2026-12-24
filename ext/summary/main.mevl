@@ -36,11 +36,11 @@ fun room_find(shown: any) num do
     ret shown.limit or 0
 end
 
-# whether summing up would make enough room to be worth it. the prompt and the tools stay, however
+# whether compacting would make enough room to be worth it. the prompt and the tools stay, however
 # little room they leave
 # ---
 # shown: what context built
-# to:    the last entry to sum up
+# to:    the last entry to compact
 # ret:   whether it would
 fun gain_is_fair(shown: any, to: int) bool do
     var size: int = 0
@@ -52,14 +52,14 @@ fun gain_is_fair(shown: any, to: int) bool do
     ret size * GAIN_LEAST >= room_find(shown)
 end
 
-# find the last message to sum up
+# find the last message to compact
 # ---
 # shown:  what context built
-# is_all: go to the last one when there is nothing to sum up otherwise
+# is_all: go to the last one when there is nothing to compact otherwise
 # ret:    the id of its entry, or 0 when there is none
 fun last_find(shown: any, is_all: bool) int do
     var messages: []any = shown.messages
-    var room: num = room_find(shown) * session.setting("newest") / 100
+    var room: num = room_find(shown) * session.setting("keep_recent") / 100
     var first: int = messages.len + 1
     for first > 1 do
         # results are nothing without their call, so they stay or go with it
@@ -88,7 +88,7 @@ fun last_find(shown: any, is_all: bool) int do
     ret 0
 end
 
-# have the model sum up what it is told
+# have the model compact what it is told
 # ---
 # shown: what context built
 # words: what the person wants of it, or ""
@@ -98,7 +98,7 @@ fun summary_ask(shown: any, words: str) str do
     for message in shown.messages as []any do
         messages.push(message)
     end
-    var prompt: str = text.trim(text.replace(session.setting("prompt"), "\{words}", words))
+    var prompt: str = text.trim(text.replace(session.setting("prompt"), "\{instructions}", words))
     messages.push({ role: "user", text: prompt })
     var asked: any = { system: shown.system, messages: messages, tools: shown.tools }
     if session.setting("model") != "" do
@@ -117,14 +117,14 @@ fun summary_ask(shown: any, words: str) str do
             ret text.trim(answer.text)
         end
     end
-    fail "the model did not say anything"
+    fail "the model returned an empty summary"
 end
 
-# sum up the conversation
+# compact the conversation
 # ---
 # words:  what the person wants of it, or ""
-# is_all: sum up all of it when it is short
-# ret:    whether there was something to sum up
+# is_all: compact all of it when it is short
+# ret:    whether there was something to compact
 fun summary_make(words: str, is_all: bool) bool do
     var shown: any = role.call("context")
     var to: int = last_find(shown, is_all)
@@ -136,14 +136,14 @@ fun summary_make(words: str, is_all: bool) bool do
     # an undo in the meantime can have taken away what this tells of
     for entry in journal.read(to + 1) do
         if entry.kind == "undo" and entry.data.turn <= to do
-            fail "something was undone in the meantime, so the conversation was not summed up"
+            fail "the conversation changed while it was being compacted"
         end
     end
 
     # a model may leave out just what mattered to the person, so their words are not left to it
-    var words_said: str = words_kept.words_write(to, room_find(shown) * session.setting("own_words") / 100)
+    var words_said: str = words_kept.words_write(to, room_find(shown) * session.setting("keep_user_messages") / 100)
     if words_said != "" do
-        said = "What the user wrote, word by word:\n\n{words_said}What happened:\n\n{said}"
+        said = "User messages, verbatim:\n\n{words_said}Summary:\n\n{said}"
     end
     journal.append("compact", { to: to, text: said, tokens: shown.tokens })
     ret true
@@ -151,10 +151,10 @@ end
 
 # the compact role
 # ---
-# asked: { words, is_all }
-# ret:   whether there was something to sum up
+# asked: { instructions, is_all }
+# ret:   whether there was something to compact
 fun compact_take(asked: any) any do
-    ret summary_make(asked.words or "", asked.is_all == true)
+    ret summary_make(asked.instructions or "", asked.is_all == true)
 end
 
 role.provide("compact", compact_take)

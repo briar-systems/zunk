@@ -17,7 +17,7 @@ fun file_read(input: any) any do
         lines.pop()
     end
 
-    var most: int = math.min(input.count or session.setting("lines"), session.setting("lines")) as int
+    var most: int = math.min(input.count or session.setting("max_lines"), session.setting("max_lines")) as int
     var from: int = math.max(input.from or 1, 1) as int
     var to: int = math.min(from + most - 1, lines.len) as int
     var shown: str = text.join(lines[from..to], "\n")
@@ -53,8 +53,8 @@ end
 fun search_options(name: any, most: str) rec do
     ret {
         name: name,
-        skip: session.setting("skip"),
-        git: session.setting("ignored"),
+        skip: session.setting("exclude"),
+        git: session.setting("use_gitignore"),
         most: session.setting(most)
     }
 end
@@ -64,13 +64,13 @@ end
 # input: { name, path }
 # ret:   the paths of the files, one on each line
 fun file_find(input: any) any do
-    var got: rec = file.find(input.path or ".", search_options(input.name, "files"))
+    var got: rec = file.find(input.path or ".", search_options(input.name, "max_files"))
     if got.files.len == 0 do
-        ret "[no file]"
+        ret "[no files found]"
     end
     var said: str = text.join(got.files, "\n")
     if got.more do
-        said = said + "\n[there are more than these {got.files.len}. ask for less]"
+        said = said + "\n[results truncated at {got.files.len} files. narrow the search]"
     end
     ret said
 end
@@ -80,10 +80,10 @@ end
 # input: { pattern, path, name, any_case }
 # ret:   the lines that match, each file's under its path
 fun file_search(input: any) any do
-    var options: rec = search_options(input.name, "matches")
+    var options: rec = search_options(input.name, "max_matches")
     options.any_case = input.any_case
-    options.width = session.setting("width")
-    options.size = session.setting("size") * 1000
+    options.width = session.setting("max_line_length")
+    options.size = session.setting("max_file_size") * 1000
     var got: rec = file.search(input.path or ".", input.pattern, options)
 
     var said: []str = []
@@ -101,13 +101,13 @@ fun file_search(input: any) any do
     end
 
     if got.lines.len == 0 do
-        said.push("[no line matches]")
+        said.push("[no matches]")
     end
     if got.more do
-        said.push("[there are more than these {got.lines.len} lines. ask for less]")
+        said.push("[results truncated at {got.lines.len} lines. narrow the search]")
     end
     if got.passed > 0 do
-        said.push("[{got.passed} files were too big to be searched]")
+        said.push("[{got.passed} large files skipped]")
     end
     ret text.join(said, "\n")
 end
@@ -129,17 +129,17 @@ fun file_edit(input: any) any do
     var old: str = input.old
     var new: str = input.new
     if old == nil or old == "" do
-        fail "old must be the text to replace"
+        fail "old must not be empty"
     end
 
     # a text that is there twice does not say which one is meant
     var before: str = file.read(input.path)
     var at: int = text.find(before, old)
     if at == 0 do
-        fail "old is not in {input.path}. it must match exactly, spaces and all"
+        fail "old was not found in {input.path}. it must match exactly, including whitespace"
     end
     if text.find(before, old, at + 1) != 0 do
-        fail "old is in {input.path} more than once. take in more of the lines around it"
+        fail "old occurs more than once in {input.path}. include more surrounding lines"
     end
 
     file.write(input.path, before[..(at - 1)] + new + before[(at + old.len)..])
@@ -156,51 +156,51 @@ fun input_schema(fields: rec, required: []any) any do
 end
 
 # the schema of a path
-var PATH_SCHEMA: rec = { type: "string", description: "a path from the project folder" }
+var PATH_SCHEMA: rec = { type: "string", description: "Path relative to the project folder" }
 
 # the schema of the files to look at
-var NAME_SCHEMA: rec = { type: "string", description: "which files, as *.ts for a name in any folder, or src/**/*.\{ts,tsx} for a path from the folder that is looked in. every file when left out" }
+var NAME_SCHEMA: rec = { type: "string", description: "Glob pattern. *.ts matches a name in any folder, src/**/*.\{ts,tsx} matches a path relative to the searched folder. Defaults to all files" }
 
 role.provide("tool.read", file_read, {
     about: "Read a text file.",
     input: input_schema({
         path: PATH_SCHEMA,
-        from: { type: "integer", description: "the first line to read, from 1" },
-        count: { type: "integer", description: "how many lines" }
+        from: { type: "integer", description: "First line to read, starting at 1" },
+        count: { type: "integer", description: "Number of lines to read" }
     }, ["path"])
 })
 role.provide("tool.list", folder_list, {
-    about: "List what a folder holds. Folders end in /.",
+    about: "List the contents of a folder. Folders end in /.",
     input: input_schema({ path: PATH_SCHEMA }, [])
 })
 role.provide("tool.find", file_find, {
-    about: "Find files by name, in a folder and all folders in it. Gives their paths.",
+    about: "Find files by name, recursively. Returns their paths.",
     input: input_schema({
         name: NAME_SCHEMA,
-        path: { type: "string", description: "the folder to look in, the project folder when left out" }
+        path: { type: "string", description: "Folder to search. Defaults to the project folder" }
     }, [])
 })
 role.provide("tool.search", file_search, {
-    about: "Search the text of files for a regular expression, line by line. Gives each line that matches with its number, under the path of its file.",
+    about: "Search file contents with a regular expression, line by line. Returns matching lines with line numbers, grouped by file.",
     input: input_schema({
-        pattern: { type: "string", description: "a regular expression without lookaround or backreferences, as fun \\w+_open\\(" },
-        path: { type: "string", description: "a folder or a single file, the project folder when left out" },
+        pattern: { type: "string", description: "Regular expression, without lookaround or backreferences, such as fun \\w+_open\\(" },
+        path: { type: "string", description: "File or folder to search. Defaults to the project folder" },
         name: NAME_SCHEMA,
-        any_case: { type: "boolean", description: "whether letters match in either case" }
+        any_case: { type: "boolean", description: "Case-insensitive search" }
     }, ["pattern"])
 })
 role.provide("tool.write", file_write, {
-    about: "Write a whole file, new or in place of what it held. To change part of a file use edit.",
+    about: "Create a file or overwrite an existing one. To change part of a file, use edit.",
     input: input_schema({
         path: PATH_SCHEMA,
-        text: { type: "string", description: "all of its text" }
+        text: { type: "string", description: "Full content of the file" }
     }, ["path", "text"])
 })
 role.provide("tool.edit", file_edit, {
-    about: "Replace one piece of text in a file. old must match the file exactly and be in it once.",
+    about: "Replace text in a file. old must match exactly and occur only once.",
     input: input_schema({
         path: PATH_SCHEMA,
-        old: { type: "string", description: "the text to replace" },
-        new: { type: "string", description: "what replaces it" }
+        old: { type: "string", description: "Text to replace" },
+        new: { type: "string", description: "Replacement text" }
     }, ["path", "old", "new"])
 })

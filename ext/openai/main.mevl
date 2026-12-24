@@ -29,7 +29,7 @@ fun model_list(of: provider.provider, api: any) any do
 
     # a server that is not running is no trouble unless somebody wants to use it
     if failure != nil and api.is_local and text.find(failure.message, "answered") == 0 do
-        ret { models: [], why: "not running. nothing answers at {url_find(api)}" }
+        ret { models: [], why: "Not running at {url_find(api)}" }
     end
     if failure != nil do
         fail failure
@@ -38,7 +38,7 @@ fun model_list(of: provider.provider, api: any) any do
     for one in (listed.data or []) as []any do
         models.push({ name: one.id, window: one.context_length or one.context_window or one.max_context_length, price: price_read(one.pricing) })
     end
-    ret { models: models, why: "it lists no models" }
+    ret { models: models, why: "no models available" }
 end
 
 # read the price of a model, which few apis tell
@@ -82,7 +82,7 @@ fun openrouter_limits(of: provider.provider, api: any) []any do
     var said: any = account_ask(of, url_find(api) + "/key").data
     var found: []any = []
     if said.limit != nil and said.limit > 0 and said.limit_remaining != nil do
-        var one: any = { name: "key", used: math.clamp(1 - said.limit_remaining / said.limit, 0, 1), left: "${said.limit_remaining:.2} left" }
+        var one: any = { name: "key limit", used: math.clamp(1 - said.limit_remaining / said.limit, 0, 1), left: "${said.limit_remaining:.2} left" }
         var day: num = math.floor(time.now() / 86400)
         if said.limit_reset == "daily" do
             one.until = (day + 1) * 86400
@@ -171,7 +171,7 @@ end
 # ret: its address, without a / at the end
 fun url_find(api: any) str do
     var url: str = api.url
-    var own: any = (session.setting("apis") as rec)[api.setting or api.name]
+    var own: any = (session.setting("providers") as rec)[api.setting or api.name]
     if own != nil and (own.url or "") != "" do
         url = text.trim(own.url)
     end
@@ -192,8 +192,8 @@ fun model_ask(of: provider.provider, api: any, asked: any) any do
     headers["content-type"] = "application/json"
     var answer: any = provider.send(of, provider.request{
         method: "POST", url: url_find(api) + "/chat/completions", headers: headers,
-        body: wire.request_build(asked, session.setting("extra") as rec),
-        quiet: session.setting("quiet"), tries: session.setting("tries") as int
+        body: wire.request_build(asked, session.setting("extra_body") as rec),
+        quiet: session.setting("timeout"), tries: session.setting("retries") as int
     }, wire.answer_read)
     answer.model = asked.model
     ret answer
@@ -204,12 +204,12 @@ end
 # api: the api
 fun api_add(api: any) do
     var of: provider.provider = provider.provider{
-        name: api.name, title: api.title, about: api.about or api.url, secret: "api-" + api.name, more: "openai.apis",
+        name: api.name, title: api.title, about: api.about or api.url, secret: "api-" + api.name, more: "openai.providers",
         is_open: api.is_local == true or api.is_own == true, variable: api.key or ""
     }
     if not api.is_local do
         of.ways.push(login.way{
-            kind: "key", label: "paste a key", about: "slab keeps it in a file only you can read",
+            kind: "key", label: "Enter API key", about: "Stored in a file only you can read",
             page: api.page or "", variable: api.variable or ""
         })
     end
@@ -243,7 +243,7 @@ end
 # ret: the apis
 fun own_list() []any do
     var own: []any = []
-    for name, one in session.setting("apis") as rec do
+    for name, one in session.setting("providers") as rec do
         # roles and secrets have the name in theirs
         var plain: str = text.lower(name)
         for letter in [".", "/", " ", "_"] do
@@ -283,7 +283,7 @@ end
 
 # what an extension provides is settled as it loads, so another api needs that done again
 journal.on("setting", fun(entry: any) do
-    if entry.data.extension != "openai" or entry.data.name != "apis" or own_write() == taken do
+    if entry.data.extension != "openai" or entry.data.name != "providers" or own_write() == taken do
         ret
     end
     try do

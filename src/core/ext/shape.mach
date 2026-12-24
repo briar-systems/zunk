@@ -174,8 +174,8 @@ pub fun shape_write(out: *Bytes, t: *value.Table, name: str, why: *Bytes) bool {
     var kind: str      = shape_guess_kind(t);
     val said: opt[str] = lookup.get_str(t, "kind");
     if (sel said.some)                                               { kind = said.some; }
-    if (kind == nil)                                                 { ret shape_refuse(why, name, " needs a kind, as nothing else tells it"); }
-    if (!shape_name_exists(?SHAPE_KINDS[0], SHAPE_KIND_COUNT, kind)) { ret shape_refuse(why, name, " has a kind slab does not know"); }
+    if (kind == nil)                                                 { ret shape_refuse(why, name, " requires a kind"); }
+    if (!shape_name_exists(?SHAPE_KINDS[0], SHAPE_KIND_COUNT, kind)) { ret shape_refuse(why, name, " has an unknown kind"); }
 
     json_write_open(out, '{');
     json_write_key(out, "kind");
@@ -192,18 +192,17 @@ pub fun shape_write(out: *Bytes, t: *value.Table, name: str, why: *Bytes) bool {
         # what no shape can say is most likely mistyped
         if (!shape_name_exists(?SHAPE_PARTS[0], SHAPE_PART_COUNT, k.some)) {
             bytes_append_str(why, name);
-            bytes_append_str(why, " says ");
-            ret shape_refuse(why, k.some, ", which is nothing a setting can say");
+            ret shape_refuse(why, " has an invalid key: ", k.some);
         }
         if (str_equals(k.some, "kind")) { cnt; }
 
         json_write_key(out, k.some);
         if (str_equals(k.some, "item")) {
-            if (v.tag != value.TYPE_TABLE)                   { ret shape_refuse(why, name, " has an item that is no table"); }
+            if (v.tag != value.TYPE_TABLE)                   { ret shape_refuse(why, name, " has an item that is not a table"); }
             if (!shape_write(out, ?v.data.table, name, why)) { ret false; }
         }
         or (str_equals(k.some, "fields")) {
-            if (v.tag != value.TYPE_TABLE)                    { ret shape_refuse(why, name, " has fields that are no table"); }
+            if (v.tag != value.TYPE_TABLE)                    { ret shape_refuse(why, name, " has fields that are not a table"); }
             if (!shape_write_fields(out, ?v.data.table, why)) { ret false; }
         }
         or { shape_write_toml(out, v); }
@@ -230,7 +229,7 @@ fun shape_write_fields(out: *Bytes, t: *value.Table, why: *Bytes) bool {
         val v: *value.Value = one.some;
 
         json_write_key(out, k.some);
-        if (v.tag != value.TYPE_TABLE)                     { ret shape_refuse(why, k.some, " is a field without a shape"); }
+        if (v.tag != value.TYPE_TABLE)                     { ret shape_refuse(why, k.some, " is a field without a definition"); }
         if (!shape_write(out, ?v.data.table, k.some, why)) { ret false; }
     }
     json_write_close(out, '}');
@@ -309,13 +308,13 @@ pub fun shape_accepts(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes) 
         if (json_value_is_bool(v)) { ret true; }
         ret shape_refuse(why, name, " must be true or false");
     }
-    if (!json_value_is_string(v))   { ret shape_refuse(why, name, " must be a text"); }
+    if (!json_value_is_string(v))   { ret shape_refuse(why, name, " must be a string"); }
     if (!str_equals(kind, "color")) { ret true; }
 
     val color: str = json_value_copy_text(v);
     fin { text_drop(color); }
     if (shape_is_color(color)) { ret true; }
-    ret shape_refuse(why, name, " must be a color, as #ff00ff");
+    ret shape_refuse(why, name, " must be a color, such as #ff00ff");
 }
 
 # whether a text is a color: # and six hex digits, a name, or nothing for none
@@ -452,7 +451,7 @@ fun shape_accepts_table(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes
         # a known name has its own shape, and any other that of an item
         var one: *JsonValue = json_value_get(fields, bytes_str(?key));
         if (one == nil)                                                       { one = item; }
-        if (one == nil)                                                       { ret shape_refuse(why, bytes_str(?whole), " is not a name this can have"); }
+        if (one == nil)                                                       { ret shape_refuse(why, bytes_str(?whole), " is not a valid name"); }
         if (!shape_accepts(one, json_value_at(v, i), bytes_str(?whole), why)) { ret false; }
         i = i + 1;
     }
@@ -469,9 +468,9 @@ fun shape_accepts_table(shape: *JsonValue, v: *JsonValue, name: str, why: *Bytes
 pub fun shape_accepts_text(shape: str, text: str, name: str, why: *Bytes) bool {
     var of:    JsonDoc;
     var given: JsonDoc;
-    if (!json_doc_parse(shape, str_len(shape), ?of)) { ret shape_refuse(why, name, " has no shape"); }
+    if (!json_doc_parse(shape, str_len(shape), ?of)) { ret shape_refuse(why, name, " has no definition"); }
     fin { json_doc_drop(?of); }
-    if (!json_doc_parse(text, str_len(text), ?given)) { ret shape_refuse(why, name, " must be json"); }
+    if (!json_doc_parse(text, str_len(text), ?given)) { ret shape_refuse(why, name, " must be valid JSON"); }
     fin { json_doc_drop(?given); }
     ret shape_accepts(json_doc_root(?of), json_doc_root(?given), name, why);
 }

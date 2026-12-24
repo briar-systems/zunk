@@ -17,12 +17,12 @@ use std.time
 # output: the output
 # ret:    the output, with a note where it was cut
 fun output_clip(output: str) str do
-    var most: int = session.setting("limit") as int
+    var most: int = session.setting("output_limit") as int
     if output.len <= most do
         ret output
     end
     var half: int = most // 2
-    ret output[..half] + "\n[{output.len - half * 2} characters left out]\n" + output[(output.len - half + 1)..]
+    ret output[..half] + "\n[{output.len - half * 2} characters truncated]\n" + output[(output.len - half + 1)..]
 end
 
 # the ids of the work.start entries of what goes on in the background
@@ -55,13 +55,13 @@ end
 # ret:     what the model is told
 fun job_start(command: str) str do
     if not job_can() do
-        fail "nothing can run in the background, since the jobs extension is off"
+        fail "background jobs are not available, the jobs extension is disabled"
     end
-    if works.len >= session.setting("jobs") do
-        fail "{works.len} commands run in the background already, which is the most there can be. stop one first"
+    if works.len >= session.setting("max_jobs") do
+        fail "the limit of {works.len} background jobs is reached. stop one first"
     end
     var work: int = job_keep(process.start(command), command, time.now())
-    ret "runs in the background as job {work}"
+    ret "running in the background as job {work}"
 end
 
 # tool.shell
@@ -72,7 +72,7 @@ fun command_run(input: any) any do
     if input.background == true do
         ret job_start(input.command)
     end
-    var seconds: num = math.min(input.seconds or session.setting("seconds"), session.setting("most"))
+    var seconds: num = math.min(input.seconds or session.setting("timeout"), session.setting("max_timeout"))
     var started: num = time.now()
     var job: int = process.start(input.command, seconds)
     var until: str = ""
@@ -85,14 +85,14 @@ fun command_run(input: any) any do
 
     if result.ended == "running" do
         var work: int = job_keep(job, input.command, started)
-        ret "the user sent it to the background, where it goes on as job {work}. so far it wrote:\n" + output
+        ret "moved to the background by the user as job {work}. output so far:\n" + output
     end
     if result.ended == "flooded" do
-        fail "ended, since it wrote more than 64 MB\n" + output
+        fail "stopped, output exceeded 64 MB\n" + output
     end
 
     if result.ended == "time" do
-        fail "ended after {seconds} seconds\n" + output
+        fail "timed out after {seconds} seconds\n" + output
     end
     if result.code != 0 do
         fail "exit {result.code}\n" + output
@@ -110,13 +110,13 @@ if process.host() == "windows" do
 end
 
 role.provide("tool.shell", command_run, {
-    about: "Run a {shell_name} command in the project folder on {process.host()} and give its output.",
+    about: "Run a {shell_name} command in the project folder on {process.host()} and return its output.",
     input: {
         type: "object",
         properties: {
-            command: { type: "string", description: "the command" },
-            seconds: { type: "integer", description: "how long it may run" },
-            background: { type: "boolean", description: "do not wait for it, and let it run as long as it wants. for a server, or for something slow while you do other work. you are told when it ends, so do not wait for it: go on with something else, or end your turn. the job tool shows what it wrote and stops it" }
+            command: { type: "string", description: "Command to run" },
+            seconds: { type: "integer", description: "Timeout in seconds" },
+            background: { type: "boolean", description: "Run in the background without a timeout, for servers or slow commands. You are notified when it finishes, so do not poll: continue with other work or end your turn. Use the job tool to read its output or stop it" }
         },
         required: ["command"]
     }

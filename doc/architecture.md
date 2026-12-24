@@ -1,139 +1,139 @@
 # Architecture
 
-## The parts
+## Layout
 
 ```
-src/core/      what no extension can replace
-  journal/     the session's events, and file contents by hash
-  ext/         an extension's files, manifest, settings, approval and vm
-  role/        mailboxes and the calls between extensions
-  grant.mach   what an extension may do outside slab
-  core.mach    opens a session, loads extensions, delivers entries
-  shared.mach  values in the folder all slabs of a person share
-src/api/       the modules extensions import, one folder each
-src/project/   the workspace, and putting it all together
-  config/      slab.toml: reading it, and changing it for a person
-  ext/         the carried extensions, and finding, adding and switching any
-src/cli/       the commands
-src/util/      memory, json, paths, clocks, running programs
-src/test/      whole sessions with a scripted model
-ext/           the extensions slab carries
-example/       extensions to start from
+src/core/      the core, which extensions cannot replace
+  journal/     session events, and file contents by hash
+  ext/         extension files, manifests, settings, approval and VMs
+  role/        mailboxes and calls between extensions
+  grant.mach   permissions
+  core.mach    opens sessions, loads extensions, delivers entries
+  shared.mach  data shared by all slab processes of a user
+src/api/       modules available to extensions, one folder each
+src/project/   workspace and assembly
+  config/      reads and updates slab.toml
+  ext/         built-in extensions, and finding, installing and enabling others
+src/cli/       command line
+src/util/      memory, JSON, paths, clocks, processes
+src/test/      end-to-end sessions with a scripted model
+ext/           built-in extensions
+example/       example extensions
 ```
 
-Each layer only uses the ones above it in this list, and `util`: `cli` uses `project`, `project` and `api` use `core`, and `core` knows nothing of models, prompts, tools or screens.
+Dependencies only point upward in this list, plus `util`: `cli` uses `project`, `project` and `api` use `core`, and `core` knows nothing about models, prompts, tools or interfaces.
 
-## The journal
+## Journal
 
-A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as one line of json each. It is the only state that matters. What the model is shown, what the screen draws, what undo restores and what `slab -c` continues from are all derived from it.
+A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as JSON Lines. It is the single source of truth: the context sent to the model, the interface, undo and `slab -c` are all derived from it.
 
-A summary of a long conversation is an entry like any other. It says which entries it stands for, and `context` tells it in their place, so taking it back is one more entry and an undo that reaches behind it brings back what it covered.
+Entries are written to disk before they are delivered. If slab crashes during a write, the incomplete last line is discarded and the session continues from the previous entry.
 
-A session belongs to one slab at a time, which holds a lock under `.slab/lock` while it has it open. Another one is told that it is open and does not write to it.
+File changes are journaled before they are applied, with the hash of the content before and after. The contents are stored in `.slab/blob`. This makes every turn a transaction: undo has everything it needs, even if slab was killed in the middle of a write.
 
-An entry is on disk before anyone hears of it. After a crash, a last line that was cut short is dropped and the session goes on from the entry before.
+A compaction summary is an ordinary entry that says which entries it replaces, and `context` applies it. Removing it takes one more entry, and undoing a turn it covers restores the original messages.
 
-Changes to files are journaled before they are made, with the hash of what the file held before and after. The contents are stored under `.slab/blob`. That is what makes a turn a transaction: undo has everything it needs even when slab died halfway through a write.
+Only one slab process can have a session open at a time, enforced with a lock in `.slab/lock`.
 
 ## Extensions
 
-Each extension has its own vm, its own thread and a mailbox. It handles one message at a time. Values pass between extensions as json text, so there is no shared memory, and anything that can be passed can also be stored and replayed.
+Each extension has its own VM, thread and mailbox, and processes one message at a time. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
 
-What an extension opened while it handled a message, such as a connection, is closed when the message is done.
+Resources opened while handling a message, such as connections, are closed when it completes.
 
 ## Roles
 
-An extension provides a role by name, and others call the name.
+Extensions provide roles by name, and other extensions call them.
 
-| Role | Does | Provided by |
+| Role | Purpose | Provided by |
 |---|---|---|
-| `loop` | takes one turn | `loop` |
-| `context` | builds what the model is shown | `context` |
-| `step.*` | sees to what the model is about to be told | `compact` |
-| `compact` | sums up the conversation | `summary` |
-| `context.model` | tells which model is asked | `context` |
-| `usage.look` | tells what each provider took | `usage` |
-| `model` | answers it | `models` |
-| `model.about`, `model.list` | which model is asked, and which there are | `models` |
-| `model.look`, `model.choose` | tells the models of every provider, and chooses one | `models` |
-| `provider.*` | answers for the models of one api | `chatgpt`, and `openai` for many |
-| `tool.*` | a tool the model can call | `files`, `shell`, `jobs`, `agents`, `sessions` |
-| `gate.*` | may refuse a tool call | `approve` |
-| `check.*` | may refuse the end of a turn | `check` |
-| `ask` | puts a question to the person | `terminal` |
-| `command.*` | a command, as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
-| `page.*` | a page over the whole terminal | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, and `terminal` has two of its own |
-| `side.*` | a part of the side view, with what goes on now | `context`, `usage`, `agents`, `jobs`, `check`, `undo` |
-| `choice.*` | tells which values a setting can have | `models`, `chatgpt`, `context`, `summary`, `approve` |
+| `loop` | Runs a turn | `loop` |
+| `context` | Builds the context for the model | `context` |
+| `context.model` | Reports the current model | `context` |
+| `step.*` | Runs before each model request | `compact` |
+| `compact` | Compacts the conversation | `summary` |
+| `model` | Returns a model response | `models` |
+| `model.about`, `model.list` | Current model and available models | `models` |
+| `model.look`, `model.choose` | Reports the models of all providers, and switches models | `models` |
+| `provider.*` | Handles requests for one API | `chatgpt`, and `openai` for several |
+| `usage.look` | Reports usage per provider | `usage` |
+| `tool.*` | A tool available to the model | `files`, `shell`, `jobs`, `agents`, `sessions` |
+| `gate.*` | Can deny a tool call | `approve` |
+| `check.*` | Can prevent a turn from ending | `check` |
+| `ask` | Prompts the user | `terminal` |
+| `command.*` | A command, such as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
+| `page.*` | A full-screen page | `provider`, `usage`, `compact`, `context`, `jobs`, `agents`, `undo`, `extensions`, and two in `terminal` |
+| `side.*` | A sidebar section | `context`, `usage`, `agents`, `jobs`, `check`, `undo` |
+| `choice.*` | Possible values of a setting | `models`, `chatgpt`, `context`, `summary`, `approve`, `terminal` |
 
-An extension you add takes a role from a carried one. Two that you add cannot share a role until `[role]` in slab.toml names one. The provider that lost a role stays below the new one, which reaches it by calling its own role.
+An installed extension overrides built-in providers of the same role. If two installed extensions provide the same role, `[role]` in slab.toml has to select one. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
 
-`role.list` names everyone who provides a role, and which of them slab.toml chose.
+`role.list` returns all providers of a role and the one selected in slab.toml.
 
-A call that would make extensions wait for each other in a circle is refused.
+Calls that would create a deadlock between extensions are rejected.
 
 ## Settings
 
-The core has the settings, so whatever shows them stays replaceable. A manifest declares each one with a default, what it is for and the values it can have. Your slab.toml overrides the default, the project's overrides yours, and the command line overrides both.
+The core manages settings, so any interface for them can be replaced. A manifest declares each setting with a default, a description and its valid values. The user's slab.toml overrides the default, the project's overrides the user's, and the command line overrides both.
 
-A change goes through the core: it is checked against the manifest, kept, applied, and written to the journal. A grant that takes its scope from a setting is worked out again, so an api at another address can be reached without a restart. Whoever changes settings needs a `setting` grant, since that can widen what others may do. Of the carried extensions only the terminal has it.
+Every change goes through the core: it is validated against the manifest, saved, applied and journaled. Permissions derived from a setting are recomputed, so changing an API URL does not require a restart. Changing settings requires the `setting` permission, since it can widen the permissions of other extensions. Of the built-in extensions, `terminal` can change all settings and `models` its own.
 
-`src/project` keeps a change in the slab.toml that sets it now, or in yours. It changes only that value in the text, reads the result back, and leaves the file alone if anything is not as it should be.
+`src/project` saves a change to the slab.toml that currently defines the setting, or to the user's. It edits only that value, verifies the result, and leaves the file untouched if verification fails.
 
-## Changing what runs
+## Changing extensions
 
-Which extensions there are is in slab.toml, and which files a person approved is beside it, by hash. `slab.extension` lists, adds, switches, approves and removes them, for whoever has an `extension` grant, which of the carried ones is only `extensions`. The core passes this on to the store that `src/project` gives it, so it still knows nothing of files.
+slab.toml defines which extensions are used. Approved file hashes are stored next to it. `slab.extension` lists, installs, enables, approves and removes them, and requires the `extension` permission, which only the built-in `extensions` has. The core delegates this to a store provided by `src/project`, so it has no knowledge of files itself.
 
-Extensions are not swapped while they run. The core is closed once no turn runs, and a new one is opened on the same session, whose journal has everything that matters. What is not in there, such as a half written message, an extension keeps with `session.keep` when it hears a `reopen` entry, and gets back with `session.kept`. `session.open` goes to another session of the project the same way, or to a new one.
+Extensions are not hot-swapped. Once no turn is running, the core is closed and a new one is opened for the same session, which restores its state from the journal. An extension can save other state, such as an unsent message, with `session.keep` when it receives a `reopen` entry, and get it back with `session.kept`. `session.open` switches sessions the same way.
 
-An extension is found by looking at it first: its files are read, or cloned into a folder of slab's own, and shown with their hash. Only that hash can be added. slab deletes no extension's files. A copy it made and replaces or forgets stays there as `name.old`, or `name.old2` and so on.
+Installing starts with a review: files are read, or cloned to a staging folder, and shown with their hash. Only that hash can then be installed. slab never deletes extension files. A copy that is replaced or removed is kept as `name.old`, `name.old2` and so on.
 
-One that should run and cannot may have been there to refuse something. On the terminal slab starts without it, so it can be put right there, but the core refuses every tool call until then. `slab run` does not start.
+An enabled extension that fails to load may have been there to deny something. In the terminal, slab starts without it so the problem can be fixed, but the core blocks all tool calls until then. `slab run` does not start.
 
-## Grants
+## Permissions
 
-Every function that reaches outside slab checks a grant, then writes a journal entry, then acts. The grants come from the manifest, so they are known before the extension's code runs. Paths are compared after their links are followed.
+Every function that reaches outside slab checks a permission, writes a journal entry and then acts. Permissions come from the manifest, so they are known before any code runs. Paths are checked after resolving symlinks.
 
-Gates are asked by the core and not by the loop. A replaced loop therefore cannot skip approval.
+The core calls the gates, not the loop, so a replaced loop cannot bypass approval.
 
-`.slab` and `slab.toml` can be written by no extension at all, since one that could would be held to nothing.
+No extension can write to `.slab` or `slab.toml`, since that would allow it to change its own permissions.
 
 ## Secrets
 
-What a person signs in with is theirs and not a project's, so it is in neither the settings nor the journal. `slab.secret` keeps it in files only they can read, in the folder their slabs share, for extensions with a `secret` grant for its name. No extension can reach these files as files, whatever its grants say, except by running a program, which can do anything the person can.
+Credentials belong to the user and not to a project, so they are stored in neither settings nor the journal. `slab.secret` stores them in files only the user can read, for extensions with a `secret` permission for that name. No extension can access these files through the file API, whatever its permissions. Only running a program could, since it has the user's full access.
 
-A token that is renewed is often good for one use, while several slabs and agents share it. Whoever renews it holds the secret meanwhile, with a lock the host takes back should slab die, and reads it again first, since another may have been faster.
+Refresh tokens can often be used only once, while several processes and subagents share them. A refresh therefore holds a lock, which the operating system releases if slab dies, and re-reads the token first in case another process already refreshed it.
 
-## Usage
+## Usage tracking
 
-An answer says what it took, and the loop journals that with it, so a session's sum is derived from its journal like everything else. What an agent used is appended there too, as a `usage` entry, because an agent has a journal of its own. The sums over all sessions are the one thing kept elsewhere, in the `slab.store` of `usage`: a value for each day with what every model took in each hour, so its size goes by the number of models and not of answers. An agent adds its own answers there, and the session it works for only those of itself, so nothing counts twice.
+Each response reports its usage, which the loop journals with the message, so session totals are derived from the journal. Subagents have their own journals, so their usage is also appended to the parent's as `usage` entries. Totals across sessions are kept in the `slab.store` of `usage`, as one record per day with hourly totals per model, so its size depends on the number of models and not of requests. A subagent records its own usage there and the parent session only its own, so nothing is counted twice.
 
-Nobody in the chain guesses. A provider leaves out what its api does not say, `slab.provider` fills in what the list of models says, and `usage` what the person set.
+Nothing is estimated. Providers omit what the API does not report, `slab.provider` fills in what the model list provides, and `usage` applies prices set by the user.
 
 ## Models
 
-The loop calls `model` and knows nothing else. `models` answers it: it finds which model the person chose, and hands the request to the `provider.*` role of whoever has that model. Without a choice it takes the first there is, and it does not pass over a provider that fails, since the next one may cost something.
+The loop calls `model` without knowing about providers. `models` resolves the selected model and forwards the request to the matching `provider.*` role. If no model is selected, it uses the first one available. It does not fall back to another provider on failure, since that could incur costs.
 
-Some apis want parts of an answer back with the next request, such as what a model thought, which only they can read. A provider returns them as `kept`, the loop stores them with the message, and `models` gives them back to the same provider for the same model. To any other model the message is its text and its calls.
+Some APIs require parts of a response to be sent back, such as encrypted reasoning. A provider returns these as `kept`, the loop stores them with the message, and `models` passes them back to the same provider for the same model. Other models only receive text and tool calls.
 
-What providers have in common is in three modules, all in mevl. `slab.account` keeps who signed in and renews their tokens, `slab.login` has the ways to sign in, and `slab.provider` makes the roles of a provider out of what only it knows. None is needed: a provider is whoever has the roles.
+Shared provider functionality is in three mevl modules: `slab.account` stores accounts and refreshes tokens, `slab.login` implements the sign-in methods, and `slab.provider` builds the roles of a provider. All of them are optional, since anything that provides the roles is a provider.
 
-The page of the providers is an extension of its own and not a part of `models`, which waits for as long as a model answers. It knows no provider by name and waits for none. It shows what each has told last.
+The providers page is a separate extension, because `models` is blocked while a model responds. It has no knowledge of specific providers and shows the latest status each one sent.
 
-## Other sessions
+## Messages between sessions
 
-Slabs that run at the same time share a folder of the person's, `~/.local/state/slab` on Linux. Each session that is open keeps a file there that says so, and has a folder for what is sent to it. Files are the same on every host, need no port, and what is sent to a session that just ended is there when it is opened again.
+Running slab processes share a folder, `~/.local/state/slab` on Linux. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
 
-A thread of `slab.peer` looks into that folder and journals what came as `mail`. The rest is the `sessions` extension: the tools an agent has for it, what the others are told, and turning `mail` into something the model is told. It gives the model's side no more rights than any message, and the session that receives one asks for approval as always.
+A `slab.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
 
-## Agents
+## Subagents
 
-An agent is a second core in the same process, with a journal of its own under `.slab/agent` and the same extensions as the session it works for, except for the terminal and whatever needs other sessions. It is opened for a turn and closed after it, and goes on from its journal the next time. The core knows its owner, which is what keeps it to the same rules: its tools ask the gates of the session a person sits at, however deep it is, and each of its effects is journaled there too, so undo finds them.
+A subagent is a second core in the same process, with its own journal in `.slab/agent` and the same extensions as its parent, except for the terminal and anything that requires other sessions. It is opened for a turn, closed afterwards, and resumes from its journal. The core knows its owner, which keeps the same rules in place: its tool calls go through the gates of the user's session at any nesting depth, and its effects are journaled there too, so undo covers them.
 
-`slab.agent` runs them. Which kinds there are, what they are told and how their answer comes back is the `agents` extension. It tells the model with the same `say` and `work.end` entries as a command in the background, so the loop and the terminal need to know nothing of agents.
+`slab.agent` runs them. The agent types, their instructions and how results are returned are part of the `agents` extension. It uses the same `say` and `work.end` entries as background jobs, so the loop and the terminal need no knowledge of subagents.
 
 ## Threads
 
-The main thread owns the terminal. Extensions run on their own threads and only leave frames for it to draw. A model that hangs, a tool that loops and a screen that draws slowly do not hold each other up.
+The main thread owns the terminal. Extensions run on their own threads and only submit frames to it, so a stalled model, a tool stuck in a loop and slow rendering do not block each other.
 
-Stopping has two steps. The first makes whatever an extension waits for fail with `stopped`, so it can clean up. The second interrupts its program.
+Stopping has two stages. The first makes whatever the extension is waiting for fail with `stopped`, so it can clean up. The second interrupts its program.

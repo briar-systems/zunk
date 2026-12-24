@@ -29,7 +29,7 @@ use talk.transcript
 use talk.work
 
 # what the settings say: the most lines of the draft that are shown, how wide the screen has to
-# be for the side view, and whether there is a bar with the keys
+# be for the sidebar, and whether there is a bar with the keys
 var draft_lines: int = 0
 var side_from: int = 0
 var bar_is_shown: bool = true
@@ -139,14 +139,14 @@ end
 fun screen_quit() do
     var farewell: str = ""
     if transcript.blocks.len > 1 do
-        farewell = "slab -c goes on with this conversation"
+        farewell = "Resume this session with: slab -c"
         var answer: str = text.trim(transcript.answer_find_last())
         if answer != "" do
             farewell = answer + "\n\n" + farewell
         end
     end
     if queue.queue_describe() != "" do
-        farewell = farewell + "\nnot sent: " + queue.queue_describe()
+        farewell = farewell + "\nUnsent message: " + queue.queue_describe()
     end
     session.quit(farewell)
 end
@@ -162,7 +162,7 @@ fun turn_send(message: str) do
     turn_started = time.now()
 end
 
-# tell the turn to stop, or whoever sums up the conversation without one
+# tell the turn to stop, or whoever compacts the conversation without one
 fun turn_stop() do
     if not turn_is_running and transcript.is_compacting do
         role.stop("compact")
@@ -197,8 +197,8 @@ end
 # said: the name, or "" to ask for it
 fun name_change(said: str) do
     var item: any = {
-        kind: "text", id: "name", label: "session name", value: session_name, is_loose: true,
-        about: "what this session is called. empty, it is the start of its first message",
+        kind: "text", id: "name", label: "Session name", value: session_name, is_loose: true,
+        about: "Leave empty to use the start of the first message.",
         apply: fun(wanted: any) do
             journal.append("name", { text: text.trim(text.replace(wanted, "\n", " ")) })
         end
@@ -234,7 +234,7 @@ end
 fun model_change(said: str) do
     var item: any = model_setting()
     if item == nil do
-        transcript.block_add("warn", "the extension that answers for the model has no setting for it")
+        transcript.block_add("warn", "The active model provider has no model setting")
         ret
     end
     if said == "" do
@@ -260,7 +260,7 @@ fun command_run(line: str) bool do
     var name: str = text.split(line, " ")[1]
     var found: []any = command.command_find(name)
     if found.len == 0 do
-        transcript.block_add("warn", "there is no command /{name}. /help lists them")
+        transcript.block_add("warn", "Unknown command /{name}. See /help for a list")
         ret false
     end
     if found.len > 1 do
@@ -268,7 +268,7 @@ fun command_run(line: str) bool do
         for one in found do
             names.push("/" + one.name)
         end
-        transcript.block_add("warn", "which one: " + text.join(names, ", ") + "?")
+        transcript.block_add("warn", "Ambiguous command: " + text.join(names, ", ") + "?")
         ret false
     end
 
@@ -291,12 +291,12 @@ fun command_run(line: str) bool do
         ret true
     end
     if turn_is_running do
-        transcript.block_add("warn", "/{full} has to wait for the turn to end. {key.key_show(key.keys.stop)} stops it")
+        transcript.block_add("warn", "/{full} is not available while a turn is running. Press {key.key_show(key.keys.stop)} to stop it")
         ret false
     end
     if found[1].is_leaving and work.works.len > 0 and leave_asked != line do
         leave_asked = line
-        notice = "enter again ends what still runs"
+        notice = "Press enter again to stop {work.work_describe()} and continue"
         editor.draft.set("/" + line)
         ret false
     end
@@ -326,7 +326,7 @@ fun draft_send() do
     end
     editor.draft_take()
     queue.queue_add(message)
-    if session.setting("queue") == "into" do
+    if session.setting("queue_mode") == "steer" do
         queue.queue_say()
     end
 end
@@ -448,14 +448,14 @@ fun draft_give(message: str) do
     editor.draft.set(message)
 end
 
-# switch the side view on or off, and say so when there is nothing to see of it
+# switch the sidebar on or off, and say so when there is nothing to see of it
 fun side_toggle() do
     side.side_switch(not side.is_on)
     if side.is_on and screen_width < side_from do
-        notice = "the side view needs a window of {side_from} columns"
+        notice = "The sidebar needs a window at least {side_from} columns wide"
     end
     or side.is_on and not side.side_has_any() do
-        notice = "the side view is on, and there is nothing in it yet"
+        notice = "The sidebar is empty"
     end
 end
 
@@ -464,7 +464,7 @@ end
 # event: the key event
 # ret:   whether it was one
 fun key_take_global(event: any) bool do
-    if key.key_does(event, "leave") and (pages.is_open or editor.draft.said == "") do
+    if key.key_does(event, "quit") and (pages.is_open or editor.draft.said == "") do
         key_take_quit()
         ret true
     end
@@ -486,7 +486,7 @@ fun key_take_global(event: any) bool do
     or key.key_does(event, "help") do
         pages.page_open("help")
     end
-    or key.key_does(event, "side") do
+    or key.key_does(event, "sidebar") do
         side_toggle()
     end
     or key.key_does(event, "stop") and (turn_is_running or transcript.is_compacting) do
@@ -497,7 +497,7 @@ fun key_take_global(event: any) bool do
     end
     or key.key_does(event, "rewind") and rewind_can() do
         rewind_is_asked = not is_asked
-        notice = "{key.key_show(key.keys.rewind)} again to go back to an earlier message"
+        notice = "Press {key.key_show(key.keys.rewind)} again to rewind"
         if is_asked do
             notice = ""
             pages.page_open("rewind")
@@ -506,10 +506,10 @@ fun key_take_global(event: any) bool do
     or key.key_name(event) == "escape" do
         page_leave()
     end
-    or key.key_does(event, "back") do
+    or key.key_does(event, "page_up") do
         screen_scroll(-(screen_height // 2))
     end
-    or key.key_does(event, "forward") do
+    or key.key_does(event, "page_down") do
         screen_scroll(screen_height // 2)
     end
     or do
@@ -532,7 +532,7 @@ fun key_take(event: any) do
 
     # what is on top goes first, so esc closes it before it stops a turn. ctrl+c and ctrl+d
     # work everywhere
-    var is_way_out: bool = key.key_does(event, "cancel") or key.key_does(event, "leave")
+    var is_way_out: bool = key.key_does(event, "cancel") or key.key_does(event, "quit")
     if layer.layers.len > 0 and not is_way_out do
         modal.modal_key_take(event)
         ret
@@ -697,7 +697,7 @@ fun mouse_release() do
             transcript.block_toggle_at(row)
         end
     end
-    if was_held and session.setting("autocopy") and selection_read() != "" do
+    if was_held and session.setting("copy_on_select") and selection_read() != "" do
         selection_copy()
     end
 end
@@ -830,9 +830,9 @@ fun selection_copy() do
     var said: str = selection_read()
     terminal.copy(said)
     var lines: int = text.split(said, "\n").len
-    notice = "copied {lines} lines"
+    notice = "Copied {lines} lines"
     if lines == 1 do
-        notice = "copied {terminal.width(said)} characters"
+        notice = "Copied {terminal.width(said)} characters"
     end
 end
 
@@ -877,7 +877,7 @@ fun view_height() int do
     ret screen_height
 end
 
-# say where the side view starts
+# say where the sidebar starts
 # ---
 # ret: its first column, from 0
 fun view_side_from() int do
@@ -942,7 +942,7 @@ fun screen_restore() do
         pages.page_restore(kept.page)
     end
     if kept.from != nil and role.list("command.open").len > 0 do
-        transcript.block_add("note", "the last conversation is kept. /open {kept.from} goes back to it")
+        transcript.block_add("note", "Started a new session. Resume the previous one with /open {kept.from}")
     end
     kept = nil
 end
@@ -959,7 +959,7 @@ fun event_take(event: any) do
         # nothing can be called before the first event
         if not is_begun do
             is_begun = true
-            side.side_switch(session.setting("side"))
+            side.side_switch(session.setting("sidebar"))
             screen_restore()
             model_ask()
         end
@@ -980,9 +980,9 @@ end
 
 # take the screen's own settings again
 fun screen_load() do
-    draft_lines = session.setting("draft")
-    side_from = session.setting("side_from")
-    bar_is_shown = session.setting("bar")
+    draft_lines = session.setting("input_max_lines")
+    side_from = session.setting("sidebar_min_window")
+    bar_is_shown = session.setting("show_shortcuts")
     look.look_load()
     key.key_load()
 
@@ -1101,7 +1101,7 @@ fun entry_take(entry: any) do
     end
 end
 
-# tell which parts the side view can have
+# tell which parts the sidebar can have
 # ---
 # name: the setting that asks
 fun part_offer(name: str) do
@@ -1176,10 +1176,10 @@ fun turn_describe() str do
         ret "running " + tool
     end
     if transcript.is_compacting do
-        ret "summing up"
+        ret "compacting"
     end
     if transcript.streaming != nil do
-        ret "writing"
+        ret "responding"
     end
     ret "thinking"
 end
@@ -1191,15 +1191,15 @@ fun state_describe() []any do
     if quit_is_asked and (turn_is_running or work.works.len > 0) do
         var ends: []str = []
         if turn_is_running do
-            ends.push("the turn")
+            ends.push("the current turn")
         end
         if work.works.len > 0 do
             ends.push(work.work_describe())
         end
-        ret [look.chip("leave?", look.color.warn), look.dim("  {key.key_show(key.keys.leave)} again ends {text.join(ends, " and ")}")]
+        ret [look.chip("quit?", look.color.warn), look.dim("  Press {key.key_show(key.keys.quit)} again to quit and stop {text.join(ends, " and ")}")]
     end
     if question.asked != nil do
-        ret [look.chip("your turn", look.color.warn)]
+        ret [look.chip("waiting for you", look.color.warn)]
     end
     if turn_is_running do
         ret [look.chip(turn_describe(), look.color.accent), look.dim("  {side.duration_write(time.now() - turn_started)}")]
@@ -1280,17 +1280,17 @@ fun able_find() any do
     if pages.is_open do
         ret pages.page.able_find()
     end
-    var able: any = { send: "send next", background: work.is_held, stop: turn_is_running or transcript.is_compacting }
+    var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.is_compacting }
     if not turn_is_running do
         able.send = "send"
     end
 
     # with nothing written it is about what waits
     or editor.draft.said == "" and queue.queue_can_say() do
-        able.send = "send it now"
+        able.send = "send now"
     end
     or editor.draft.said == "" and queue.queue_is_said() and not turn_is_pressed do
-        able.send = "stop the turn and send it"
+        able.send = "stop and send"
     end
     or editor.draft.said == "" do
         able.send = false
@@ -1304,7 +1304,7 @@ end
 # ret:     the part, "" when there is nothing to show
 fun name_show(columns: int) any do
     var start: str = text.split(text.trim(transcript.message_find(0)), "\n")[1]
-    if list.find(session.setting("corners"), "name") == 0 or session_name + start == "" do
+    if list.find(session.setting("input_info"), "name") == 0 or session_name + start == "" do
         ret ""
     end
     var shown: any = look.dim(plain.line_cut(start, math.min(columns, NAME_START_COLUMNS) as int))
@@ -1322,7 +1322,7 @@ end
 # columns: how wide it may be
 # ret:     the part, "" when there is nothing to show
 fun model_show(columns: int) any do
-    if list.find(session.setting("corners"), "model") == 0 or model_name + model_problem == "" do
+    if list.find(session.setting("input_info"), "model") == 0 or model_name + model_problem == "" do
         ret ""
     end
     var said: str = model_name
@@ -1331,7 +1331,7 @@ fun model_show(columns: int) any do
     end
     var shown: any = look.dim(plain.line_cut(said, columns))
     if model_problem != "" do
-        shown = look.part("no model", look.color.warn)
+        shown = look.part("No model", look.color.warn)
     end
     shown.act = fun(_: int) do
         model_change("")
@@ -1354,7 +1354,7 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     if model_tokens != nil and not view_has_side() do
         var used: str = "  {model_tokens / 1000:.1}k tokens"
         if model_window != nil and model_window > 0 do
-            used = "{used}, {math.round(model_tokens * 100 / model_window) as int}% of the context"
+            used = "{used}, {math.round(model_tokens * 100 / model_window) as int}% of context window"
         end
         right.push(look.dim(used))
     end
@@ -1365,10 +1365,10 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
         right = [look.part(draft_cut, look.color.accent)]
     end
     or scroll_back > 0 and scroll_unseen > 0 do
-        right = [look.part("{scroll_unseen} new rows below", look.color.accent)]
+        right = [look.part("{scroll_unseen} new lines below", look.color.accent)]
     end
     or scroll_back > 0 do
-        right = [look.dim("scrolled back")]
+        right = [look.dim("Scrolled up")]
     end
     look.band_lay(rows, [look.row_split(look.row_join(state_describe(), work_show()), right, look.band_room(columns))], columns, look.color.panel)
     status_row = rows[rows.len]
@@ -1406,7 +1406,7 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
         view_draft = view_draft + 1
     end
     if last - above < lines.len do
-        place.cut = "lines {above + 1}-{last} of {lines.len}"
+        place.cut = "Lines {above + 1}-{last} of {lines.len}"
     end
 
     var inner: []any = []
@@ -1414,7 +1414,7 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
         inner.push(editor.draft.row_show(laid, i))
     end
     if editor.draft.said == "" do
-        var hint: str = "say what to do"
+        var hint: str = "Ask anything"
         inner = [[look.dim(plain.line_cut(hint, room))]]
     end
     var first: int = rows.len + 1
@@ -1559,7 +1559,7 @@ fun main_lay(columns: int) any do
     # a question that does not fit could hide what it is about, so it is not shown in part
     var room: int = view_height() - under.len - 1
     if room < 0 do
-        ret { rows: ["slab has a question that needs", "a larger window. esc stops"], x: -1, y: -1 }
+        ret { rows: ["slab needs your input. Enlarge", "the window, or esc to stop"], x: -1, y: -1 }
     end
     view_rows = room
 
@@ -1575,7 +1575,7 @@ fun main_lay(columns: int) any do
     ret { rows: rows, x: place.x, y: (place.y as int) + room }
 end
 
-# whether the side view is shown. a narrow window has no room for it
+# whether the sidebar is shown. a narrow window has no room for it
 # ---
 # ret: whether it is
 fun view_has_side() bool do
@@ -1585,7 +1585,7 @@ end
 # draw the whole screen
 fun screen_draw() do
     if screen_width < 20 or screen_height < 8 do
-        terminal.draw(["slab needs", "more room"], -1, -1, { fg: look.color.text, bg: look.color.page })
+        terminal.draw(["Window", "too small"], -1, -1, { fg: look.color.text, bg: look.color.page })
         ret
     end
 
@@ -1608,9 +1608,9 @@ fun screen_draw() do
     end
 
     # the two side by side, row by row
-    var wide: int = math.min(session.setting("side_columns"), screen_width // 2) as int
+    var wide: int = math.min(session.setting("sidebar_width"), screen_width // 2) as int
     view_columns = screen_width - wide
-    var is_left: bool = session.setting("side_at") == "left"
+    var is_left: bool = session.setting("sidebar_position") == "left"
     if is_left do
         view_from = wide
     end
@@ -1634,7 +1634,7 @@ fun screen_draw() do
 end
 
 role.provide("ask", screen_ask)
-for name in ["side_first", "side_hidden"] do
+for name in ["sidebar_order", "sidebar_hidden"] do
     role.provide("choice.terminal." + name, fun(_: any) any do
         part_offer(name)
         ret nil

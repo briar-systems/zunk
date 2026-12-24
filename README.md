@@ -1,14 +1,14 @@
 # slab
 
-A small agent harness made of replaceable extensions.
+A small, fully extensible agent harness.
 
-slab carries fifteen extensions: the agent loop, the context builder, the choice of a model, two ways to reach one, file and shell tools, commands in the background, agents for parts of the work, approval, a project check, undo, messages between sessions, the terminal and the page where extensions are managed. Every one of them can be left out or replaced with your own, the loop and the screen included. What cannot be replaced is a small core that does five things: it keeps the journal, enforces grants, routes calls between extensions, loads them, and has their settings.
+Everything in slab is an extension: the agent loop, the context builder, model providers, tools, approval, undo, and the terminal interface itself. Any of them can be disabled or replaced. The core is deliberately small and does five things: it keeps the session journal, enforces permissions, routes calls between extensions, loads extensions, and manages their settings.
 
-The core is written in [Mach](https://github.com/briar-systems/mach). Extensions are written in [mevl](https://github.com/briar-systems/mevl). It is one binary of about 2 MB for Linux, macOS and Windows.
+The core is written in [Mach](https://github.com/briar-systems/mach) and extensions are written in [mevl](https://github.com/briar-systems/mevl). slab is a single binary of under 3 MB for Linux, macOS and Windows.
 
 ## Build
 
-slab needs mach 8.
+Requires Mach 8.
 
 ```sh
 mach dep pull .
@@ -16,94 +16,135 @@ mach build . --profile release
 mach test .
 ```
 
-The `slab` command is left in `out/<target>/release/bin/`.
-
-## Use
-
-```sh
-slab                      # talk, on the terminal
-slab -c                   # go on with the newest session
-slab run "fix the tests"  # one turn, the answer on stdout
-slab undo                 # take back the last turn and the files it changed
-slab log                  # the session's journal
-slab list                 # the extensions here and what each may do
-```
-
-On the terminal, f2 opens the settings over the whole screen, with every one and what it is for. Tab goes on to the other pages, f1 has the keys and commands, and esc leads back. The bar at the bottom names the keys that work where you are. Left and right change a value in place, and enter opens it with an editor for what it is: a list to pick from, a color picker, a box for a long text. A change is checked, applies at once and is kept in your `slab.toml`, or in the project's when that is the one that sets it. Everything can be clicked and scrolled too, where the terminal reports the mouse.
-
-Beside the conversation is a view of what goes on: the model and how much of what it can take is used, what every agent does, the commands in the background, the last check, and the files changed in the session. F3 hides it, and a click on something leads to its page. The settings of `terminal` say on which side it is, how wide, and what is in it in which order, and any extension can add to it. A narrow window goes without.
-
-The message box shows the session's name at its top right and the model at its bottom right. A click on one changes it, and so do `/rename` and `/model`, with the new name after them if you like. Until a session has a name the start of its first message is there.
-
-`/clear` begins a new conversation in the same window. The one before is kept, and the new one says how to get back to it with `/open`.
-
-To go back further than `/undo` does, press esc twice or write `/rewind`. It lists your messages. Going back to one takes it and all that came after out of the conversation, puts back the files changed since or leaves them, and hands you the message to change. A message sent while a turn runs waits for it to end. Enter once more sends it into the turn, where the model reads it with the next thing it is asked, and enter after that stops the turn to send it right away. Up or a click takes it back. The setting `queue` has every message go into the turn.
-
-Agents in different sessions can write to each other, in any project on this machine. Name the sessions with `/rename` and tell one to ask the other. The message is read at the next step of a turn that runs, and begins one when none does. Sending asks for approval like any tool. After ten turns in a row that other sessions began, what they send waits until you say something. The settings of `sessions` change that number, and which projects can be reached.
-
-Text is selected with the mouse, in the conversation as well as where you write. Two clicks take a word and three a line. In a box, shift with the arrows selects too, and ctrl+a takes all of it. Ctrl+c, ctrl+x and ctrl+v copy, cut and paste. A copy is the text as it was said, without the margins and line breaks of the screen. It goes to the terminal's clipboard, over ssh too, and to `wl-copy`, `xclip` or `xsel` where one is installed. Ctrl+v needs one of those on Linux to paste what another program copied, and the terminal's own paste key works without. Hold shift to have the terminal select by itself.
-
-The context page shows what the model is told: the system prompt and the tools as they are sent, which instruction files were looked for and which are used, and every tool. The prompt is one template, nothing is added to it unseen, and each part can be changed or put back. A model can have a prompt, a limit and tools of its own, by its name or a part of it as `qwen*`. Instructions of your own go into `~/.config/slab/AGENTS.md`, and those of a project into its `AGENTS.md` or `CLAUDE.md`.
-
-The extensions page lists everything slab is made of, and what each part may do, answers to, can be set to and has in its files. Add one there from a folder or the address of a git repository, with `#folder` at its end for one that is not at the top. You see what it asks for and what the compiler says against it, and can read its files, before it runs. Files that are replaced or removed are kept beside it. One can be turned off, removed, copied out to be changed, or chosen over another for a role. The conversation goes on after each change. An extension that cannot run does not keep slab from starting on the terminal, but no tool runs until it is put right or turned off.
-
-The model can run a command in the background, such as a server or a long build, and ctrl+b sends the one that runs now there. The turn goes on or ends without it, and the model is told once the command has ended. The status says how many run, and a click on that, or `/jobs`, shows what each wrote and stops it. They end when slab does, which asks before it leaves. `slab run` waits up to ten minutes for them, which is the setting `hold` of `loop`.
-
-The model can also give tasks to agents of its own, several at once. Each has its own conversation, so what it reads does not fill the first one, and only its last message comes back. `/agents` shows what each does, lets you read along, write to it and stop it. An agent asks for the same approvals, and the question says which one asks. What it changes is taken back with the turn that began it. The setting `kinds` of `agents` says which kinds there are, each with its instructions, its model and its tools. "work" can do everything, and "look" only reads. An agent has no agents of its own unless `depth` allows it. `slab run` waits until all of them are done.
-
-The model finds files by name and searches them with tools of slab's own, which work the same on every system and need no shell. They pass over what the project's `.gitignore` files name, and a list of your own. That and how much they give back are settings of `files`.
-
-## Models
-
-`/provider` opens the page with every place models can come from, what is ready, and what each of the others needs:
-
-- **ChatGPT**, with a plan you have. Choose "Continue with ChatGPT", your browser opens, you allow slab to use the plan, and its models are there. This is the sign-in [OpenAI offers](https://developers.openai.com/siwc/token-sharing-open-source) to apps that run on your own computer: slab gets tokens of its own, never sees your password, and what you use counts toward your plan. When the browser is on another computer, paste the address it ended on there.
-- **Ollama** and **LM Studio**, on your own computer. They are ready as soon as they run.
-- **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with a key. Paste it, or use the one in an environment variable. These bill you for what you use.
-- **Any other api in the OpenAI style**, under "add your own", or by hand as below. An extension can add any other kind, see [doc/extensions.md](doc/extensions.md#a-provider).
-
-Keys and tokens are in files only you can read, in `~/.local/state/slab/secret` on Linux, and never in the journal. Any number of providers can be used at once, each with several accounts.
-
-```toml
-# slab.toml
-[setting.openai.apis.box]      # a provider of your own, named box
-url = "http://192.168.0.9:8080/v1"
-key = "BOX_KEY"                # the environment variable that holds the key, if it wants one
-
-[setting.models]
-model = "box/qwen3-coder"
-
-[setting.check]
-command = "make test"          # a turn that changed something has to pass this
-
-[setting.terminal]
-theme = "dark"                 # or light
-dark  = { accent = "#d98a4e" } # any of the theme's colors
-```
-
-`/model` lists the models of every provider that is ready, as `chatgpt/` or `ollama/` and the name. Until you choose one it is the first of the first provider that has any, ChatGPT before the others. slab never goes on to another provider by itself because one is down, a sign-in has ended or a limit is reached.
-
-## Long conversations
-
-A model can only take so much. Before that is reached, slab has the model sum up the earlier part and tells it the summary in its place, also in the middle of a turn. What you wrote yourself is kept word by word beside it. You still see everything, nothing leaves the journal, and undo works across it. `/compact` does it when you want, with words on what matters if you like, and `/summary` shows what the model is told, where you can change it or take it back. When it happens, how much stays as it is, the model and the prompt are settings there.
+The binary is written to `out/<target>/release/bin/`.
 
 ## Usage
 
-`/usage` shows what was used: tokens, how many of them came from a cache, and what it cost, for the last turn, the conversation with its agents, and every session and project on your computer. The side view has the sum, the rate while a turn runs, and each limit you come close to. Limits and prices are what the providers tell. Where one does not, slab says that it is unknown, and a price can be set by the name of a model:
+```sh
+slab                      # start an interactive session
+slab -c                   # continue the most recent session
+slab run "fix the tests"  # run a single prompt and print the response
+slab undo                 # undo the last turn and its file changes
+slab log                  # show the session journal
+slab list                 # list extensions and their permissions
+```
+
+### Interface
+
+| Key | Action |
+|---|---|
+| `f1` | Help, with all commands and shortcuts |
+| `f2` | Settings |
+| `f3` | Toggle the sidebar |
+| `tab` | Open the last page, or go to the next one |
+| `esc` | Stop the turn, or close a page. Twice while idle opens `/rewind` |
+| `ctrl+b` | Move the running command to the background |
+| `ctrl+o` | Expand or collapse long output |
+
+The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
+
+Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `xclip` or `xsel` if installed. On Linux, `ctrl+v` needs one of these to paste text from other applications.
+
+### Commands
+
+| Command | Action |
+|---|---|
+| `/model` | Switch models |
+| `/provider` | Manage providers, sign-in and API keys |
+| `/context` | Show and edit what is sent to the model |
+| `/compact` | Compact the conversation |
+| `/summary` | View and edit the compaction summary |
+| `/usage` | Show token usage, cost and limits |
+| `/undo`, `/rewind` | Undo the last turn, or go back to any earlier message |
+| `/clear`, `/open` | Start a new session, or resume an earlier one |
+| `/rename` | Rename the session |
+| `/agents`, `/jobs` | Show subagents and background jobs |
+| `/extensions` | Install and manage extensions |
+
+### Messages during a turn
+
+Messages sent while a turn is running are queued until it ends. Press enter again to send the queued message with the model's next step, and once more to stop the turn and send it immediately. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
+
+### Undo and rewind
+
+`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. Changes made by shell commands cannot be reverted.
+
+### Background jobs
+
+The model can run commands in the background, such as a dev server or a long build, and `ctrl+b` moves the current command there. The model is notified when a job finishes. Jobs are stopped when slab exits. `slab run` waits up to ten minutes for them, which can be changed with `loop.background_timeout`.
+
+### Subagents
+
+The model can delegate tasks to subagents. Each has its own context window and returns only its final message. Two types are built in: `general` can do everything the main agent can, and `explore` is read-only. More can be defined in the `agents.types` setting, each with its own instructions, model and tools. Subagents ask for approval like the main agent, and undo covers their changes. By default they cannot start subagents of their own, see `agents.max_depth`.
+
+### Messages between sessions
+
+Agents in different sessions can message each other, across projects on the same machine. Name your sessions with `/rename` and ask one agent to contact the other. Sending requires approval, and after ten turns in a row started by other sessions, further messages wait for you. See the settings of `sessions`.
+
+## Models
+
+`/provider` lists all providers and their status:
+
+- **ChatGPT**, with your existing plan. slab uses the [sign-in OpenAI provides](https://developers.openai.com/siwc/token-sharing-open-source) for locally running apps. It receives its own tokens and never sees your password, and usage counts toward your plan.
+- **Ollama** and **LM Studio**, detected automatically when running.
+- **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with an API key. Enter the key, or use one from an environment variable. These are billed by usage.
+- **Any other OpenAI-compatible API**, added under "Custom" or in `slab.toml`. Extensions can add support for other APIs, see [doc/extensions.md](doc/extensions.md#providers).
+
+Credentials are stored in files only you can read, in `~/.local/state/slab/secret` on Linux, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
+
+`/model` lists the models of all connected providers. slab never switches providers on its own when one is unavailable or has reached a limit.
+
+## Context
+
+`/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
+
+Personal instructions go into `~/.config/slab/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
+
+### Compaction
+
+slab compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
+
+`/compact` compacts manually and accepts instructions, such as `/compact keep the API details`. `/summary` lets you view, edit or undo the summary, and has the compaction settings.
+
+## Usage and cost
+
+`/usage` shows tokens, cache hits and cost for the last turn, the session and all sessions, along with the current rate and provider limits. Limits you are close to also appear in the sidebar. Prices and limits come from the providers. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]
-budget = 50                                        # dollars in 30 days. shown and warned about, it stops nothing
-prices = { "qwen*" = { input = 0.3, output = 1.2 } } # for a million tokens
+budget = 50                                          # dollars per 30 days, only a warning
+prices = { "qwen*" = { input = 0.3, output = 1.2 } } # per million tokens
 ```
 
-OpenAI does not tell apps how much of a ChatGPT plan is left, only when nothing is. The rest is on [its usage page](https://chatgpt.com/settings/usage).
+OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. See its [usage page](https://chatgpt.com/settings/usage).
 
-There is one `slab.toml` in your config folder and one in the project, which overrides it. A project's file may have arrived with a repository, so slab does not start with it until you have read it and said yes with `slab approve`. Any change to the file asks again, other than one you make in the panel.
+## Configuration
 
-## Change it
+Settings are read from `~/.config/slab/slab.toml` and from `slab.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 
-An extension is a folder with an `extension.toml` and a `main.mevl`. This one takes over the loop, and undoes every turn that fails:
+```toml
+[setting.models]
+model = "box/qwen3-coder"
+
+[setting.openai.providers.box]  # a custom provider named "box"
+url = "http://192.168.0.9:8080/v1"
+key = "BOX_KEY"                 # environment variable with the API key, optional
+
+[setting.check]
+command = "make test"           # must pass after a turn that changed files
+
+[setting.terminal]
+theme = "dark"                  # or "light"
+dark  = { accent = "#d98a4e" }
+```
+
+A project's `slab.toml` may come from someone else's repository, so slab does not start with it until you have reviewed it with `slab approve`. Any later change has to be approved again, except those made on the settings page.
+
+## Extensions
+
+`/extensions` lists all extensions with their permissions, roles, settings and files. Install one from a folder or a git repository, adding `#folder` for an extension in a subfolder. You can review its permissions and files before it runs. Built-in extensions can be ejected to edit them.
+
+An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop and undoes every failed turn:
 
 ```
 use slab.role
@@ -125,19 +166,19 @@ role.provide("loop", turn_take)
 atomic = "./example/atomic"
 ```
 
-To change one slab carries, copy it out on the extensions page, or to a folder of your choice, and edit it:
+To customize a built-in extension, eject it on the extensions page or from the command line:
 
 ```sh
 slab eject loop my/loop
 ```
 
-[doc/extensions.md](doc/extensions.md) is the guide to writing them, and [doc/architecture.md](doc/architecture.md) explains how slab is put together.
+See [doc/extensions.md](doc/extensions.md) for the extension guide and [doc/architecture.md](doc/architecture.md) for how slab works internally.
 
-## What it guards and what it does not
+## Security
 
-An extension can only do what its manifest asks for, and `slab approve` shows that before it runs. The files tool cannot write outside the project, into `.git`, or into slab's own files, whatever the model says.
+Extensions can only do what their manifest requests, and you approve that before they run. The file tools cannot write outside the project, to `.git`, or to slab's own files, regardless of what the model attempts.
 
-A shell command is different. Once you allow one, it runs as you and can do anything you can. slab records that it ran, and undo cannot take back what it did.
+Shell commands are different. Once approved, a command runs with your full user permissions. slab records that it ran, but cannot undo its effects.
 
 ## License
 
