@@ -1,0 +1,85 @@
+# what the models cost, which the api does not tell
+#
+# from https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25. a model that is not
+# here has no price, rather than one that may be wrong. a person can set prices in the usage settings.
+
+use std.text
+
+# writing to the prompt cache for 5 minutes costs this many times the input
+var CACHE_WRITE: num = 1.25
+
+# a price: dollars for a million tokens of input, output and what is read from the prompt cache.
+# above is the price of prompts of more than from tokens, where that is another one
+var PRICES: rec = {}
+PRICES["claude-fable-5-2"] = { input: 8, output: 40, cached: 0.2 }
+PRICES["claude-mythos-5-2"] = { input: 8, output: 40, cached: 0.2 }
+PRICES["claude-fable-5-1"] = { input: 10, output: 50, cached: 0.25 }
+PRICES["claude-mythos-5-1"] = { input: 10, output: 50, cached: 0.25 }
+PRICES["claude-fable-5"] = { input: 10, output: 50, cached: 1 }
+PRICES["claude-mythos-5"] = { input: 10, output: 50, cached: 1 }
+PRICES["claude-opus-5-6"] = { input: 4, output: 20, cached: 0.2 }
+PRICES["claude-opus-5-5"] = { input: 4, output: 20, cached: 0.2 }
+PRICES["claude-opus-5"] = { input: 5, output: 25, cached: 0.5 }
+PRICES["claude-opus-4-8"] = { input: 5, output: 25, cached: 0.5 }
+PRICES["claude-opus-4-7"] = { input: 5, output: 25, cached: 0.5 }
+PRICES["claude-opus-4-6"] = { input: 5, output: 25, cached: 0.5 }
+PRICES["claude-opus-4-5"] = { input: 5, output: 25, cached: 0.5 }
+PRICES["claude-sonnet-5-6"] = { input: 2, output: 10, cached: 0.1 }
+PRICES["claude-sonnet-5-5"] = { input: 2, output: 10, cached: 0.1 }
+PRICES["claude-sonnet-5"] = { input: 2, output: 10, cached: 0.2 }
+PRICES["claude-sonnet-4-6"] = { input: 3, output: 15, cached: 0.3 }
+PRICES["claude-haiku-5-5"] = { input: 0.1, output: 0.5, cached: 0.01, from: 100000, above: { input: 0.5, output: 2.5, cached: 0.05 } }
+PRICES["claude-haiku-4-5"] = { input: 1, output: 5, cached: 0.1 }
+
+# find the price of a model
+# ---
+# model: its id, which can end with a date
+# ret:   the price, or nil when it is not known
+fun price_find(model: str) any do
+    if PRICES[model] != nil do
+        ret PRICES[model]
+    end
+    if model.len > 9 and text.starts(model[(model.len - 8)..], "-20") do
+        ret PRICES[model[1..(model.len - 9)]]
+    end
+    ret nil
+end
+
+# work out what one attempt at an answer cost
+# ---
+# model: the model that made it
+# took:  its tokens as the api tells them
+# ret:   dollars, or nil when the price is not known
+fun attempt_cost(model: str, took: any) num do
+    var price: any = price_find(model)
+    if price == nil do
+        ret nil
+    end
+    var fresh: num = took.input_tokens or 0
+    var written: num = took.cache_creation_input_tokens or 0
+    var cached: num = took.cache_read_input_tokens or 0
+    if price.above != nil and fresh + written + cached > price.from do
+        price = price.above
+    end
+    ret ((fresh + written * CACHE_WRITE) * price.input + cached * price.cached + (took.output_tokens or 0) * price.output) / 1000000
+end
+
+# work out what an answer cost, with every attempt when a model declined and another one took over
+# ---
+# model: the model that answered
+# took:  the usage of the answer as the api tells it
+# ret:   dollars, or nil when a price is not known
+fun answer_cost(model: str, took: any) num do
+    if not (took.iterations is []any) or took.iterations.len == 0 do
+        ret attempt_cost(model, took)
+    end
+    var total: num = 0
+    for one in took.iterations as []any do
+        var cost: num = attempt_cost(one.model or model, one)
+        if cost == nil do
+            ret nil
+        end
+        total = total + cost
+    end
+    ret total
+end

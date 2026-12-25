@@ -1,0 +1,103 @@
+# what is sent to the Messages API, and what is made of its answers
+
+fun test_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+# play the events of an answer
+fun test_play(events: []any) any do
+    var got: any = wire.answer_begin()
+    for one in events do
+        wire.event_take(got, one)
+    end
+    ret wire.answer_end(got)
+end
+
+var start: any = { type: "message_start", message: { model: "claude-opus-5-6", usage: { input_tokens: 10, cache_creation_input_tokens: 100, cache_read_input_tokens: 1000, output_tokens: 1 } } }
+var close: any = { type: "content_block_stop" }
+var done: any = { type: "message_stop" }
+
+fun test_open(block: any) any do
+    ret { type: "content_block_start", content_block: block }
+end
+
+fun test_piece(type: str, name: str, said: str) any do
+    var delta: rec = { type: type }
+    delta[name] = said
+    ret { type: "content_block_delta", delta: delta }
+end
+
+fun test_end(reason: str, details: any = nil) any do
+    ret { type: "message_delta", delta: { stop_reason: reason, stop_details: details }, usage: { output_tokens: 50 } }
+end
+
+# thoughts, a note among them, and two calls of which one is not valid json
+var answer: any = test_play([
+    start,
+    test_open({ type: "thinking", thinking: "", signature: "" }), test_piece("thinking_delta", "thinking", ""), test_piece("signature_delta", "signature", "S1"), close,
+    test_open({ type: "thinking", thinking: "", signature: "" }), test_piece("thinking_delta", "thinking", "Looking."), test_piece("signature_delta", "signature", "S2"), close,
+    test_open({ type: "tool_use", id: "t1", name: "read", input: {} }), test_piece("input_json_delta", "partial_json", "\{\"path\":"), test_piece("input_json_delta", "partial_json", "\"a\"}"), close,
+    test_open({ type: "tool_use", id: "t2", name: "read", input: {} }), test_piece("input_json_delta", "partial_json", "\{\"pa"), close,
+    test_end("tool_use"), done
+])
+test_expect(answer.failed == nil and answer.text == "Looking.", "the text is {answer.text}")
+test_expect(answer.calls.len == 2 and answer.calls[1].input.path == "a" and answer.calls[2].input == nil and answer.calls[2].raw == "\{\"pa", "calls")
+test_expect(answer.usage.input == 1110 and answer.usage.cached == 1000 and answer.usage.output == 50, "usage")
+test_expect(answer.usage.cost > 0.00173 and answer.usage.cost < 0.00175, "cost {answer.usage.cost}")
+
+# all of it goes back as it came, with every result in one message, and what the person says after them
+var body: any = json.parse(wire.request_build({ model: "claude-opus-5-6", system: "Be brief.", tools: [{ name: "read", about: "Reads", input: { type: "object" } }], messages: [
+    { role: "user", text: "look" },
+    { role: "assistant", text: answer.text, calls: answer.calls, kept: answer.kept },
+    { role: "tool", call: "t1", name: "read", ok: true, text: "one" },
+    { role: "tool", call: "t2", name: "read", ok: false, text: "" },
+    { role: "user", text: "and?" }
+] }, { effort: "high", max_tokens: 100, can_think: true, falls_back: true }))
+var sent: any = body.messages
+test_expect(sent.len == 3 and sent[2].content.len == 4 and sent[2].content[1].signature == "S1" and sent[2].content[4].input.INVALID_JSON == "\{\"pa", "the answer went back changed")
+test_expect(sent[3].content.len == 3 and sent[3].content[1].tool_use_id == "t1" and sent[3].content[1].is_error == nil, "results")
+test_expect(sent[3].content[2].is_error == true and sent[3].content[2].content.len == 0 and sent[3].content[3].text == "and?", "a failed result")
+test_expect(sent[1].content[1].cache_control != nil and sent[3].content[3].cache_control != nil and sent[3].content[2].cache_control == nil, "cache marks")
+test_expect(body.thinking.type == "adaptive" and body.output_config.effort == "high" and body.fallbacks == "default", "options")
+
+# a model that cannot be told how much to think is told nothing of it, and an empty answer is left out
+body = json.parse(wire.request_build({ model: "claude-haiku-4-5", system: "", tools: [], messages: [
+    { role: "user", text: "a" }, { role: "assistant", text: "", calls: [] }, { role: "user", text: "b" }
+] }, { effort: "", max_tokens: 100, can_think: false, falls_back: false }))
+test_expect(body.thinking == nil and body.output_config == nil and body.fallbacks == nil and body.system == nil and body.tools == nil, "fields that were not asked for")
+test_expect(body.messages.len == 1 and body.messages[1].content.len == 2, "an empty answer")
+
+# another model takes over. what the first one thought and called is gone, and its text goes on
+answer = test_play([
+    start,
+    test_open({ type: "thinking", thinking: "", signature: "" }), test_piece("signature_delta", "signature", "S1"), close,
+    test_open({ type: "text", text: "" }), test_piece("text_delta", "text", "It be"), close,
+    test_open({ type: "fallback", from: { model: "claude-opus-5-6" }, to: { model: "claude-opus-4-8" }, trigger: { type: "refusal", category: "cyber" } }), close,
+    test_open({ type: "text", text: "" }), test_piece("text_delta", "text", "gins."), close,
+    test_end("end_turn"), done
+])
+test_expect(answer.text == "It begins." and answer.model == "claude-opus-4-8" and answer.kept.len == 3 and answer.kept[2].type == "fallback", "taking over")
+test_expect(text.find(answer.note, "declined this request (cyber)") != 0, "the note is {answer.note}")
+
+# what does not end well is no answer, and only some of it is worth another try
+answer = test_play([start, test_open({ type: "tool_use", id: "t1", name: "read", input: {} }), close, test_end("max_tokens"), done])
+test_expect(answer.failed != nil and not answer.failed.passes and not answer.is_told, "an answer that is too long")
+answer = test_play([start, test_end("refusal", { category: "bio", explanation: "No." }), done])
+test_expect(answer.failed.message == "the request was declined (bio). No." and not answer.failed.passes, "a refusal")
+answer = test_play([start, { type: "error", error: { type: "overloaded_error", message: "Overloaded" } }])
+test_expect(answer.failed.passes and answer.failed.message == "Overloaded", "an error within the stream")
+test_expect(test_play([start]).failed.message == "the response was cut off", "a stream that ends early")
+
+# prices are only for models that are known, and by the size of the prompt where that counts
+test_expect(prices.price_find("claude-haiku-4-5-20251001").input == 1 and prices.price_find("claude-opus-9") == nil, "prices")
+test_expect(prices.attempt_cost("claude-haiku-5-5", { input_tokens: 200000 }) == 0.1, "a long prompt")
+
+# limits are whole again at a time
+var headers: rec = {}
+headers["anthropic-ratelimit-input-tokens-limit"] = "2000"
+headers["anthropic-ratelimit-input-tokens-remaining"] = "500"
+headers["anthropic-ratelimit-input-tokens-reset"] = "2026-10-21T07:28:00Z"
+var limits: []any = wire.limit_read(headers)
+test_expect(limits.len == 1 and limits[1].used == 0.75 and limits[1].until == 1792567680, "limits")

@@ -1,0 +1,204 @@
+# the models of the Claude API, which is paid by what is used
+#
+# a person needs an API key. Anthropic lets no other app use a Claude plan, so there is no sign-in.
+
+use prices
+use slab.journal
+use slab.json
+use slab.login
+use slab.provider
+use slab.role
+use slab.session
+use std.text
+use wire
+
+# the version of the api this is written for
+var VERSION: str = "2026-10-21"
+
+# what is asked for that is not in every version yet: another model that takes over when one declines,
+# going on without thoughts that are good no longer, and the notes some models write between tools
+var BETAS: str = "server-side-fallback-2026-07-01,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18"
+
+# the model that is used when a person chose none. any other is as good as the api lists it
+var FIRST: str = "claude-opus-5-6"
+
+# how long an answer can be when the api does not say what a model can do
+var ANSWER_TOKENS: num = 32000
+
+# how much a model can be told to think, from least to most
+var EFFORTS: []str = ["low", "medium", "high", "xhigh", "max"]
+
+# the provider
+var claude: provider.provider = provider.provider{
+    name: "claude",
+    title: "Claude",
+    about: "Pay per use, separate from a Claude plan",
+    secret: "claude",
+    billing: "use",
+    usage: "https://platform.claude.com/spending/api-usage",
+    final: ["enforced_spend_limit_reached"],
+    read: wire.limit_read,
+    ways: [login.way{
+        kind: "key", label: "Enter API key", about: "Stored in a file only you can read",
+        page: "https://platform.claude.com/settings/keys", variable: "ANTHROPIC_API_KEY"
+    }]
+}
+
+# send a request to the api
+# ---
+# method: the method
+# path:   the path of the api
+# body:   the body
+# quiet:  the most seconds nothing may come
+# tries:  how often it is sent again while the api is busy
+# read:   reads the stream of an accepted answer
+# ret:    what read returned
+fun request_send(method: str, path: str, body: str, quiet: num, tries: int, read: fun(rec) any) any do
+    var url: str = text.trim(session.setting("base_url"))
+    if text.ends(url, "/") do
+        url = url[1..(url.len - 1)]
+    end
+    var headers: rec = {}
+    headers["content-type"] = "application/json"
+    headers["anthropic-version"] = VERSION
+    headers["anthropic-beta"] = BETAS
+    ret provider.send(claude, provider.request{
+        method: method, url: url + path, headers: headers, body: body,
+        quiet: quiet, tries: tries, header: "x-api-key", prefix: ""
+    }, read)
+end
+
+# whether the api says that a model can do something
+# ---
+# one: what it says of that, { supported }, or nil
+# ret: whether it can
+fun is_supported(one: any) bool do
+    ret one is rec and one.supported == true
+end
+
+# read what a model can do
+# ---
+# one: the model as the api describes it
+# ret: the model as provider.models has it, with efforts, max_tokens and can_think
+fun model_read(one: any) any do
+    var able: any = one.capabilities or {}
+    var model: any = { name: one.id, window: one.max_input_tokens, max_tokens: one.max_tokens, price: prices.price_find(one.id), efforts: [] }
+    if able.image_input != nil and able.pdf_input != nil do
+        model.inputs = []
+        if is_supported(able.image_input) do
+            model.inputs.push("image")
+        end
+        if is_supported(able.pdf_input) do
+            model.inputs.push("pdf")
+        end
+    end
+    for level in EFFORTS do
+        if is_supported((able.effort or {})[level]) do
+            model.efforts.push(level)
+        end
+    end
+    model.can_think = is_supported(((able.thinking or {}).types or {}).adaptive)
+    ret model
+end
+
+# ask for the models of the account that is used
+# ---
+# ret: { models, why }, with the one to begin with first and the others from new to old
+fun model_list() any do
+    var first: []any = []
+    var others: []any = []
+    var after: str = ""
+    for do
+        var page: any = request_send("GET", "/v1/models?limit=1000" + after, "", 20, 0, fun(stream: rec) any do
+            ret json.parse(provider.stream_read(stream))
+        end)
+        for one in page.data as []any do
+            if one.id == FIRST do
+                first.push(model_read(one))
+            end
+            or do
+                others.push(model_read(one))
+            end
+        end
+        if page.has_more != true or page.last_id == nil do
+            brk
+        end
+        after = "&after_id={page.last_id}"
+    end
+    for one in others do
+        first.push(one)
+    end
+    ret { models: first, why: "no models available for this account" }
+end
+
+# ask a model
+# ---
+# asked: { model, system, messages, tools }
+# ret:   { text, calls, usage, model, kept }
+fun model_ask(asked: any) any do
+    var model: any = provider.model_find(claude, asked.model)
+
+    # what a model cannot do would be refused, and another model may be able to
+    var effort: str = ""
+    for level in model.efforts or [] do
+        if level == session.setting("effort") do
+            effort = level
+        end
+    end
+    var most: num = model.max_tokens or ANSWER_TOKENS
+    if session.setting("max_tokens") > 0 and session.setting("max_tokens") < most do
+        most = session.setting("max_tokens")
+    end
+
+    var body: str = wire.request_build(asked, {
+        effort: effort, max_tokens: most, can_think: model.can_think == true, falls_back: session.setting("fallback") == true
+    })
+    var answer: any = request_send("POST", "/v1/messages", body, session.setting("timeout"), session.setting("retries") as int, wire.answer_read)
+    if answer.note != nil do
+        journal.append("note", { text: answer.note })
+    end
+    ret answer
+end
+
+# list what only this provider has on its page
+# ---
+# one: the account that is used, or nil
+# ret: the items
+fun page_items(one: any) []any do
+    if one == nil do
+        ret []
+    end
+    ret [{ kind: "setting", setting: "claude.effort" }, { kind: "setting", setting: "claude.fallback" }]
+end
+
+# tell how much the models can be told to think
+# ---
+# _:   not used
+# ret: nil
+fun effort_offer(_: any) any do
+    var told: any = { setting: "claude.effort", choices: [] }
+    var failure: err = try do
+        for level in EFFORTS do
+            var is_there: bool = false
+            for model in provider.models(claude).models as []any do
+                for own in model.efforts as []any do
+                    is_there = is_there or own == level
+                end
+            end
+            if is_there do
+                (told.choices as []any).push(level)
+            end
+        end
+    end
+    if failure != nil do
+        told.why = failure.message
+    end
+    journal.tell("choice", told)
+    ret nil
+end
+
+claude.models = model_list
+claude.answer = model_ask
+claude.items = page_items
+provider.add(claude)
+role.provide("choice.claude.effort", effort_offer)

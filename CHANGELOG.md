@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 21 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
+- 22 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
@@ -21,6 +21,7 @@
 - Suggestions below the input box are selected with up and down. `@` suggests files of the project: a selected image or document is attached, and of any other file the path is inserted. `terminal.suggestion_lines` and `terminal.suggest_exclude` configure them.
 - Undo and redo with ctrl+z and ctrl+y in every text field, which also bring back what ctrl+c cleared, and alt+a and alt+e for the start and the end of a line.
 - `/sessions` lists the sessions of the project by name or first message, the last used first, to open, rename, delete and search them. `/open` without an ID leads there.
+- Claude models with an API key, through the Messages API: reasoning that carries over between requests, prompt caching, images and PDFs, effort, cost and limits.
 - When the files of an approved extension change, the extensions page shows a diff of each and can put the approved ones back.
 - `ctrl+b` right as a command starts is no longer missed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
