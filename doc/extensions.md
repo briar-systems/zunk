@@ -126,6 +126,7 @@ If the possible values are only known at runtime, such as the models of an API, 
 | `setting` | Extensions whose settings it can read and change, which includes permissions derived from them |
 | `extension` | Extensions it can list, enable, approve and remove. Installing requires `*` |
 | `session` | Project folders whose sessions it can exchange messages with |
+| `history` | `this project`, to read, rename and delete its sessions |
 | `secret` | Names of secrets it can store, read and change |
 | `browser` | `host:port` of pages it can open in the user's browser. Any scope also allows receiving callbacks |
 | `agent` | Extensions whose settings it can override for agents it starts, or `*` |
@@ -140,6 +141,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.journal` | Read, append and listen to journal entries |
 | `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
 | `slab.peer` | List and message other open sessions on this machine |
+| `slab.history` | List, read, change and delete the sessions of this project |
 | `slab.agent` | Start, message, read and stop subagents |
 | `slab.setting` | Read and change the settings of all extensions |
 | `slab.extension` | List, install and manage extensions |
@@ -188,7 +190,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
-| `view.*` | `{}` when first shown, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
+| `view.*` | `{}` when first shown and when opened by its command, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
@@ -245,6 +247,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
 | `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
 | `view` | `{ name, sum, items }`. Contents of a view. Transient |
+| `view.show` | `{ name }`. Asks the interface to open a view. Transient |
 | `details` | `{ view, id, title, items, actions, mention, is_tail }`. Details of an item. Transient |
 | `choice` | `{ setting, choices, why }`. Possible values of a setting, or why they are unknown. Transient |
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
@@ -323,7 +326,7 @@ The metadata passed to `provide` can have:
 | `tags` | List of `{ text, fg }` shown with the label, for example branch names |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
-| `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
+| `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
 | `mention` | Text that refers to the item, which the user can insert into their message |
 | `kind` | `title` for a heading between items |
 

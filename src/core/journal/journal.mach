@@ -28,6 +28,8 @@ use slab.util.json.json_write_value;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.object_drop;
 use slab.util.memory.object_make;
 use slab.util.memory.text_copy;
@@ -48,6 +50,8 @@ use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
 
 # one event
 # ---
@@ -276,6 +280,80 @@ pub fun journal_kind_matches(kind: str, asked: str) bool {
     ret i == 0 || kind[i] == 0 || kind[i] == '.';
 }
 
+# whether anybody may append entries of a kind. effect, refused and fault entries are the core's
+# record of what happened, and setting entries that of what was changed, so no extension writes one
+# ---
+# kind: the kind
+# ret:  whether they may
+pub fun journal_kind_is_open(kind: str) bool {
+    ret kind[0] != 0 && !journal_kind_matches(kind, "effect") && !journal_kind_matches(kind, "refused") && !journal_kind_matches(kind, "fault") && !journal_kind_matches(kind, "setting");
+}
+
+# read the kind of an entry from its line, without reading the rest of it
+# ---
+# line: the line as journal_entry_write makes it
+# ret:  the kind, empty when it is no such line
+fun journal_line_kind(line: View) View {
+    # it comes after the name of who appended the entry, which has no quotes
+    val key: str   = "\"kind\":\"";
+    val n:   usize = str_len(key);
+    var at:  usize = 0;
+    for (at + n < line.len) {
+        var same: usize = 0;
+        for (same < n && line.data[at + same] == key[same]) { same = same + 1; }
+        at = at + 1;
+        if (same < n) { cnt; }
+
+        val from: usize = at - 1 + n;
+        var to:   usize = from;
+        for (to < line.len && line.data[to] != '"') { to = to + 1; }
+        ret View{data: ?line.data[from], len: to - from};
+    }
+    ret View{data: line.data, len: 0};
+}
+
+# find the line of an entry in a session's file
+# ---
+# file:    what is in the file. a last line that was cut short is passed over
+# kind:    the kind to find, or one above it
+# is_last: whether to find the last one, and not the first
+# out:     receives the line without its newline, a part of file
+# ret:     whether there is one
+pub fun journal_find_line(file: View, kind: str, is_last: bool, out: *View) bool {
+    var from: usize = 0;
+    var to:   usize = file.len;
+    if (is_last) {
+        for (to > 0 && file.data[to - 1] != '\n') { to = to - 1; }
+    }
+    for (from < to) {
+        # the first line from here on, or the last one up to here
+        var line: View;
+        if (is_last) {
+            var start: usize = to - 1;
+            for (start > 0 && file.data[start - 1] != '\n') { start = start - 1; }
+            line = View{data: ?file.data[start], len: to - 1 - start};
+            to   = start;
+        }
+        or {
+            var end: usize = from;
+            for (end < to && file.data[end] != '\n') { end = end + 1; }
+            if (end == to) { ret false; }
+            line = View{data: ?file.data[from], len: end - from};
+            from = end + 1;
+        }
+
+        val got:   View = journal_line_kind(line);
+        val name:  str  = text_copy_n(got.data, got.len);
+        val is_it: bool = got.len != 0 && journal_kind_matches(name, kind);
+        text_drop(name);
+        if (is_it) {
+            @out = line;
+            ret true;
+        }
+    }
+    ret false;
+}
+
 # wait for an entry
 # ---
 # journal: the journal
@@ -311,4 +389,19 @@ test journal_kind_matches__takes_whole_words {
     if (journal_kind_matches("toolbox", "tool"))             { ret 3; }
     if (!journal_kind_matches("anything", ""))               { ret 4; }
     if (journal_kind_matches("tool", "tool.result"))         { ret 5; }
+}
+
+test journal_find_line__finds_the_first_and_the_last {
+    if (!memory_test_init()) { ret 1; }
+    val said: str  = "{\"id\":1,\"at\":1,\"by\":\"a\",\"kind\":\"name\",\"data\":1}\n{\"id\":2,\"at\":1,\"by\":\"a\",\"kind\":\"message.part\",\"data\":{\"kind\":\"name\"}}\n{\"id\":3,\"at\":1,\"by\":\"a\",\"kind\":\"name\",\"data\":3}\n{\"id\":4,\"at\":1,\"by\":\"a\",\"kind\":\"name\",\"da";
+    val file: View = View{data: said, len: str_len(said)};
+    var line: View;
+    if (!journal_find_line(file, "name", false, ?line) || line.data[6] != '1') { ret 2; }
+    if (!journal_find_line(file, "name", true, ?line) || line.data[6] != '3')  { ret 3; }
+    if (line.data[line.len - 1] != '}')                                        { ret 4; }
+
+    # a kind below it counts, what is in the payload does not
+    if (!journal_find_line(file, "message", true, ?line) || line.data[6] != '2') { ret 5; }
+    if (journal_find_line(file, "part", false, ?line))                           { ret 6; }
+    if (journal_find_line(View{data: said, len: 0}, "name", true, ?line))        { ret 7; }
 }

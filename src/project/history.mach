@@ -1,0 +1,265 @@
+# the sessions of a project: which there are, what is in one, and changing one that is not open
+#
+# whoever writes to a session has its lock, so one that is open in some slab is only looked at. an
+# id a caller gives is checked before it becomes a path.
+
+use slab.core.core.Core;
+use slab.core.journal.journal.Journal;
+use slab.core.journal.journal.journal_append;
+use slab.core.journal.journal.journal_close;
+use slab.core.journal.journal.journal_find_line;
+use slab.core.journal.journal.journal_open;
+use slab.project.workspace.SESSION_FILE_SUFFIX;
+use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_claim_session;
+use slab.project.workspace.workspace_drop;
+use slab.project.workspace.workspace_find;
+use slab.project.workspace.workspace_has_session;
+use slab.project.workspace.workspace_session_path;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_close;
+use slab.util.json.json_write_int;
+use slab.util.json.json_write_key;
+use slab.util.json.json_write_open;
+use slab.util.json.json_write_string;
+use slab.util.lock.Lock;
+use slab.util.lock.LockTry;
+use slab.util.lock.lock_release;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_ends_with;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+use std.types.view.View;
+
+# what a person is told when no session can be claimed
+pub val HISTORY_UNLOCKED: str = "file locking is not available, so sessions cannot be opened safely";
+
+# claim a session, so that nobody else writes to it
+# ---
+# workspace: the workspace, prepared
+# id:        the session's id
+# why:       receives why it is not claimed, appended
+# ret:       the claim, or nil
+pub fun history_claim(workspace: *Workspace, id: str, why: *Bytes) *Lock {
+    val got: LockTry = workspace_claim_session(workspace, id);
+    if (sel got.taken) { ret got.taken; }
+    if (sel got.failed) {
+        bytes_append_str(why, HISTORY_UNLOCKED);
+        ret nil;
+    }
+    bytes_append_str(why, "session ");
+    bytes_append_str(why, id);
+    bytes_append_str(why, " is already open in another slab process");
+    ret nil;
+}
+
+# whether there is a session of an id a caller gave
+# ---
+# workspace: the workspace
+# id:        the id, which is never a path to another folder
+# why:       receives why not, appended
+# ret:       whether there is
+fun history_has(workspace: *Workspace, id: str, why: *Bytes) bool {
+    var is_id: bool  = id[0] != 0;
+    var i:     usize = 0;
+    for (id[i] != 0) {
+        val c: u8 = id[i];
+        if (c != '-' && (c < '0' || c > '9')) { is_id = false; }
+        i = i + 1;
+    }
+    if (is_id && workspace_has_session(workspace, id)) { ret true; }
+    bytes_append_str(why, "unknown session ");
+    bytes_append_str(why, id);
+    ret false;
+}
+
+# check that a session can be opened, for Store.session_check
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# why:     receives why it cannot be, appended
+# ret:     whether it can
+pub fun history_check(context: ptr, core: *Core, id: str, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!history_has(?workspace, id, why)) { ret false; }
+    val claim: *Lock = history_claim(?workspace, id, why);
+    lock_release(claim);
+    ret claim != nil;
+}
+
+# whether a slab has a session open
+# ---
+# workspace: the workspace
+# core:      a core on the project, which has its own open
+# id:        the session's id
+# ret:       whether one has
+fun history_is_open(workspace: *Workspace, core: *Core, id: str) bool {
+    if (str_equals(id, core.session)) { ret true; }
+    val got: LockTry = workspace_claim_session(workspace, id);
+    if (sel got.taken) { lock_release(got.taken); }
+    ret sel got.busy;
+}
+
+# write every session there is, for Store.session_list
+# ---
+# context: not used
+# core:    a core on the project
+# out:     receives a json array, each { id, used, is_open }, appended
+# why:     receives the reason on failure, appended
+# ret:     whether they could be listed
+pub fun history_list(context: ptr, core: *Core, out: *Bytes, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, workspace.sessions);
+    if (sel got.err) {
+        bytes_append_str(why, "could not list the sessions");
+        ret false;
+    }
+    fin { fs.listed_dnit(?got.ok); }
+
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+        if (!sel item.name)                                 { cnt; }
+        if (!str_ends_with(item.name, SESSION_FILE_SUFFIX)) { cnt; }
+
+        # one can be deleted meanwhile
+        val file: str                              = path_resolve(workspace.sessions, item.name);
+        val told: res[fs.Metadata, io_error.Error] = fs.metadata(file);
+        text_drop(file);
+        if (sel told.err) { cnt; }
+
+        val id: str = text_copy_n(item.name, str_len(item.name) - str_len(SESSION_FILE_SUFFIX));
+        json_write_open(out, '{');
+        json_write_key(out, "id");
+        json_write_string(out, id);
+        json_write_key(out, "used");
+        json_write_int(out, told.ok.modified.sec);
+        json_write_key(out, "is_open");
+        json_write_bool(out, history_is_open(?workspace, core, id));
+        json_write_close(out, '}');
+        text_drop(id);
+    }
+    json_write_close(out, ']');
+    ret true;
+}
+
+# find an entry in a session, for Store.session_find
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# kind:    the entry's kind, or one above it
+# is_last: whether to find the last one, and not the first
+# out:     receives it as json text, appended, or nothing when there is none
+# why:     receives the reason on failure, appended
+# ret:     whether the session could be read
+pub fun history_find(context: ptr, core: *Core, id: str, kind: str, is_last: bool, out: *Bytes, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!history_has(?workspace, id, why)) { ret false; }
+
+    val file: str                         = workspace_session_path(?workspace, id);
+    var got:  res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    text_drop(file);
+    if (sel got.err) {
+        bytes_append_str(why, "could not read the session");
+        ret false;
+    }
+    fin { vector_drop[u8](?got.ok); }
+
+    var line: View;
+    if (journal_find_line(View{data: got.ok.data, len: got.ok.len}, kind, is_last, ?line)) { bytes_append(out, line.data, line.len); }
+    ret true;
+}
+
+# append an entry to a session that is not open, for Store.session_append
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# by:      the extension that adds it
+# kind:    its kind
+# data:    its payload as json text
+# why:     receives the reason on failure, appended
+# ret:     whether it was
+pub fun history_append(context: ptr, core: *Core, id: str, by: str, kind: str, data: str, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!history_has(?workspace, id, why)) { ret false; }
+    val claim: *Lock = history_claim(?workspace, id, why);
+    if (claim == nil) { ret false; }
+    fin { lock_release(claim); }
+
+    val file: str = workspace_session_path(?workspace, id);
+    fin { text_drop(file); }
+    var journal: Journal;
+    fin { journal_close(?journal); }
+    if (journal_open(?journal, file, workspace.blobs) && journal_append(?journal, by, kind, data) != 0) { ret true; }
+    bytes_append_str(why, "could not write to the session");
+    ret false;
+}
+
+# delete a session that is not open and those of its agents, for Store.session_remove. its lock stays,
+# as the file of a lock always does
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# why:     receives the reason on failure, appended
+# ret:     whether it is gone
+pub fun history_remove(context: ptr, core: *Core, id: str, why: *Bytes) bool {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!history_has(?workspace, id, why)) { ret false; }
+    val claim: *Lock = history_claim(?workspace, id, why);
+    if (claim == nil) { ret false; }
+    fin { lock_release(claim); }
+
+    val file: str = workspace_session_path(?workspace, id);
+    fin { text_drop(file); }
+    val gone: err[io_error.Error] = fs.remove_file(file);
+    if (sel gone.err) {
+        bytes_append_str(why, "could not delete the session");
+        ret false;
+    }
+
+    # without its session nobody can get to that of an agent, so one that stays does no harm
+    var got: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, workspace.agents);
+    if (sel got.err) { ret true; }
+    fin { fs.listed_dnit(?got.ok); }
+    val n: usize = str_len(id);
+    var i: usize = 0;
+    for (i < got.ok.len) {
+        val item: *fs.Listed = ?got.ok.data[i];
+        i = i + 1;
+        if (!sel item.name)                                         { cnt; }
+        if (!str_starts_with(item.name, id) || item.name[n] != '-') { cnt; }
+        val agent: str                 = path_resolve(workspace.agents, item.name);
+        val also:  err[io_error.Error] = fs.remove_file(agent);
+        text_drop(agent);
+    }
+    ret true;
+}
