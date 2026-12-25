@@ -1,0 +1,249 @@
+# what is suggested while a message is written: commands after a /, files of the project after an @
+#
+# suggest_update looks at the draft and is asked before a key is taken and when the screen is
+# drawn. what is marked, and that the list was closed, holds until the draft changes.
+
+use draw.look
+use draw.plain
+use input.attach
+use input.command
+use slab.attachment
+use slab.file
+use slab.session
+use slab.utf8
+use std.math
+use std.text
+use talk.editor
+
+# how many files of the project are looked through
+var FILES_MOST: int = 20000
+
+# how many files are suggested in all
+var FOUND_MOST: int = 100
+
+# one that is suggested
+# ---
+# name:  the command, or the path of the file
+# about: what the command does
+def suggestion as {
+    name:  str
+    about: str
+}
+
+# what is suggested, which one is marked and which is the first that is shown
+var all: []suggestion = []
+var marked: int = 1
+var top: int = 1
+
+# whether they are commands or files, "" for none
+var kind: str = ""
+
+# how many bytes of the draft come before the word that is completed
+var word_from: int = 0
+
+# the draft and its cursor when they were looked for, and whether the list was closed since
+var seen_said: str = ""
+var seen_cursor: int = -1
+
+# the files of the project, each { path, low, name }, low and name in small letters, and the place of
+# the @ they were read for, -1 when there is none
+var files: []any = []
+var files_from: int = -1
+
+# read the files of the project
+fun files_load() do
+    files = []
+    var got: any = nil
+    var _: err = try do
+        got = file.find(".", { skip: session.setting("suggest_exclude"), git: true, most: FILES_MOST })
+    end
+    if got == nil do
+        ret
+    end
+    for path in got.files do
+        var low: str = text.lower(path)
+        var parts: []str = text.split(low, "/")
+        files.push({ path: path, low: low, name: parts[parts.len] })
+    end
+end
+
+# say how well a file fits what was written
+# ---
+# one:  the file
+# want: what was written, in small letters
+# ret:  a rank, the lowest for the best, or 0 when it does not fit
+fun file_rank(one: any, want: str) int do
+    if text.starts(one.name, want) do
+        ret 1
+    end
+    if text.starts(one.low, want) do
+        ret 2
+    end
+    if text.find(one.name, want) != 0 do
+        ret 3
+    end
+    if text.find(one.low, want) != 0 do
+        ret 4
+    end
+    ret 0
+end
+
+# find the files that fit, the best first and in the order of their paths
+# ---
+# want: what was written after the @
+# ret:  them
+fun files_find(want: str) []suggestion do
+    var ranks: []any = [[], [], [], []]
+    want = text.lower(want)
+    for one in files do
+        var rank: int = file_rank(one, want)
+        if rank != 0 and ranks[rank].len < FOUND_MOST do
+            ranks[rank].push(one.path)
+        end
+    end
+    var found: []suggestion = []
+    for rank in ranks do
+        for path in rank as []any do
+            if found.len < FOUND_MOST do
+                found.push(suggestion{ name: path, about: "" })
+            end
+        end
+    end
+    ret found
+end
+
+# suggest what fits the draft as it is now
+fun suggest_update() do
+    var draft: any = editor.draft
+    if draft.said == seen_said and draft.cursor == seen_cursor do
+        ret
+    end
+    seen_said = draft.said
+    seen_cursor = draft.cursor
+    all = []
+    kind = ""
+    marked = 1
+    top = 1
+
+    # a message from before was written already
+    if editor.history_is_shown() do
+        ret
+    end
+
+    if text.starts(draft.said, "/") and text.find(draft.said, " ") == 0 and text.find(draft.said, "\n") == 0 do
+        for one in command.command_find(draft.said[2..]) do
+            all.push(suggestion{ name: one.name, about: one.about })
+        end
+        kind = "command"
+        word_from = 0
+    end
+    or do
+        var from: int = draft.cursor
+        for from > 0 and text.find(" \n\t", draft.said[from]) == 0 do
+            from = from - 1
+        end
+        if from == draft.cursor or draft.said[from + 1] != "@" do
+            files_from = -1
+            ret
+        end
+
+        # another @ may come long after the last, so there can be other files
+        if files_from != from do
+            files_load()
+            files_from = from
+        end
+        all = files_find(draft.said[(from + 2)..draft.cursor])
+        kind = "file"
+        word_from = from
+    end
+    if all.len == 0 do
+        kind = ""
+    end
+end
+
+# close the list until the draft changes
+fun suggest_close() do
+    all = []
+    kind = ""
+end
+
+# mark another one, past the last the first again
+# ---
+# step: -1 for the one above, 1 for the one below
+fun suggest_move(step: int) do
+    marked = marked + step
+    if marked < 1 do
+        marked = all.len
+    end
+    or marked > all.len do
+        marked = 1
+    end
+end
+
+# complete the draft with the one that is marked. a file the model takes as it is, such as an image,
+# is attached, and of any other its path is written
+fun suggest_take() do
+    var one: suggestion = all[marked]
+    if kind == "command" do
+        editor.draft.set("/{one.name} ")
+        ret
+    end
+
+    editor.draft.anchor = word_from
+    var found: any = attachment.look(one.name)
+    if found != nil and not text.starts(editor.draft.said, "/") and attachment.kind(found) != "" and attachment.kind(found) != "text" do
+        editor.draft.insert("")
+        attach.files_add([attachment.add(one.name)])
+        ret
+    end
+    if text.find(one.name, " ") != 0 do
+        editor.draft.insert("\"{one.name}\" ")
+        ret
+    end
+    editor.draft.insert(one.name + " ")
+end
+
+# how many are shown at once
+# ---
+# ret: how many
+fun suggest_count() int do
+    ret math.min(all.len, session.setting("suggestion_lines")) as int
+end
+
+# lay out one that is suggested
+# ---
+# one:       the suggestion
+# columns:   how wide its row is
+# is_marked: whether it is the marked one
+# ret:       the row
+fun suggestion_lay(one: suggestion, columns: int, is_marked: bool) []any do
+    var fg: str = ""
+    if is_marked do
+        fg = look.color.accent
+    end
+    if kind == "command" do
+        ret [look.part("/{one.name:<14}", fg), look.dim(" " + plain.line_cut(one.about, columns - 16))]
+    end
+    var shown: str = plain.line_cut(one.name, columns)
+    var parts: []str = text.split(shown, "/")
+    var name: str = parts[parts.len]
+    ret [look.dim(shown[..(shown.len - name.len)]), look.part(name, fg)]
+end
+
+# lay out what is suggested
+# ---
+# rows:    receives the rows
+# columns: how wide the screen is
+fun suggest_lay(rows: []any, columns: int) do
+    # the marked one stays in sight
+    var count: int = suggest_count()
+    top = math.clamp(top, marked - count + 1, marked) as int
+    for i in top..(top + count - 1) do
+        var row: []any = look.row_join([look.quiet(look.margin)], suggestion_lay(all[i], look.band_room(columns), i == marked))
+        var shade: str = look.color.panel
+        if i == marked do
+            shade = look.color.marked
+        end
+        rows.push(look.row_shade(row, columns, shade))
+    end
+end
