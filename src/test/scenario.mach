@@ -55,6 +55,10 @@ use slab.core.role.role.RoleChoice;
 use slab.core.role.role.role_call;
 use slab.core.role.role.role_send;
 use slab.project.config.config.ConfigSources;
+#[testing]
+use slab.project.ext.approved.approved_find;
+#[testing]
+use slab.project.ext.approved.approved_keep;
 use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_open;
@@ -1217,6 +1221,50 @@ test extension__is_added_switched_and_removed {
     if (!scenario_state_is(?s, "undo", "later"))                                   { ret 23; }
     if (!core_change_extension(?s.core, ExtensionChange.remove{"undo"}, ?s.why))   { ret 24; }
     if (scenario_file_is(?s, "person/ext/undo.old/main.mevl", nil))                { ret 25; }
+}
+
+test extension__that_changed_is_compared_and_restored {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    val folder:   str = path_resolve(s.root, "mine");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+        text_drop(folder);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    s.core.store = scenario_make_store(?s, ?run);
+    if (!manage_copy_files("undo", folder, ?s.why) || !scenario_look(?s, "mine")) { ret 2; }
+
+    # files that were never approved are not kept, as nothing would tell who wrote them
+    var files: Bundle;
+    var was:   Bundle;
+    if (!bundle_open(folder, ?files, ?s.why)) { ret 3; }
+    fin { bundle_drop(?files); }
+    if (!approved_keep(?files) || approved_find(folder, ?was)) { ret 4; }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(?files, ?hash);
+    if (!core_change_extension(?s.core, ExtensionChange.add{bytes_str(?hash)}, ?s.why)) { ret 5; }
+    if (!approved_find(folder, ?was))                                                   { ret 6; }
+    bundle_drop(?was);
+
+    # a file is changed, one is gone and one is new, beside something that is no part of it
+    if (!scenario_write(?s, "mine/main.mevl", "# changed\n") || !scenario_write(?s, "mine/more.mevl", "") || !scenario_write(?s, "mine/notes.txt", "mine")) { ret 7; }
+    val gone: str                 = path_resolve(folder, "history.mevl");
+    val done: err[io_error.Error] = fs.remove_file(gone);
+    text_drop(gone);
+    if (sel done.err || !scenario_state_is(?s, "undo", "new"))                                                         { ret 8; }
+    if (!core_change_extension(?s.core, ExtensionChange.restore{"undo"}, ?s.why))                                      { ret 9; }
+    if (!scenario_state_is(?s, "undo", "later"))                                                                       { ret 10; }
+    if (!scenario_file_is(?s, "mine/more.mevl", nil) || !scenario_file_is(?s, "mine/notes.txt", "mine"))               { ret 11; }
+    if (!scenario_file_is(?s, "mine.old/main.mevl", "# changed\n") || !scenario_file_is(?s, "mine.old/more.mevl", "")) { ret 12; }
+
+    # a built-in one has nothing to go back to
+    if (core_change_extension(?s.core, ExtensionChange.restore{"loop"}, ?s.why)) { ret 13; }
 }
 
 test extension__is_forgotten_with_its_settings {

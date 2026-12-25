@@ -11,6 +11,7 @@ use slab.core.ext.approval.approval_add;
 use slab.core.ext.bundle.Bundle;
 use slab.core.ext.bundle.BundleFile;
 use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_find;
 use slab.core.ext.bundle.bundle_hash;
 use slab.core.ext.bundle.bundle_open;
 use slab.core.ext.setting.SETTING_FROM_PERSON;
@@ -25,6 +26,7 @@ use slab.project.config.config.ConfigSources;
 use slab.project.config.config.ExtensionConfig;
 use slab.project.config.config.config_drop;
 use slab.project.config.config.config_find_extension;
+use slab.project.ext.approved.approved_find;
 use slab.project.ext.builtin.builtin_exists;
 use slab.project.ext.builtin.builtin_open;
 use slab.project.ext.describe.extension_open_files;
@@ -50,6 +52,7 @@ use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
@@ -87,6 +90,7 @@ pub fun manage_change(sources: *ConfigSources, fetch: *Fetch, change: ExtensionC
     if (sel change.approve) { ret manage_approve(sources, change.approve, why); }
     if (sel change.remove)  { ret manage_remove(sources, change.remove, why); }
     if (sel change.copy)    { ret manage_copy(sources, change.copy, why); }
+    if (sel change.restore) { ret manage_restore(sources, change.restore, why); }
     if (sel change.choose) {
         val choice: RoleChoice = change.choose;
         ret manage_choose(sources, choice, why);
@@ -160,16 +164,12 @@ fun manage_place(sources: *ConfigSources, name: str, dir: str, from: str, why: *
 # how many former copies of an extension are kept beside it
 val MANAGE_FORMER_MAX: i64 = 1000;
 
-# make room for an extension's folder. one that is there is kept as name.old, or name.old2 and so
-# on when that is taken, since somebody may have changed it
+# find where to keep what was in an extension's folder, since somebody may have changed it
 # ---
 # dir: the folder, absolute
-# why: receives the reason on failure, appended
-# ret: whether nothing is there now
-fun manage_make_room(dir: str, why: *Bytes) bool {
-    val had: res[bool, io_error.Error] = fs.exists(dir);
-    if (sel had.ok && !had.ok) { ret true; }
-
+# ret: name.old beside it, or name.old2 and so on when that is taken, released with text_drop, or nil
+#      when nothing is free
+fun manage_find_former(dir: str) str {
     var name: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?name); }
     var i: i64 = 1;
@@ -181,11 +181,26 @@ fun manage_make_room(dir: str, why: *Bytes) bool {
         i = i + 1;
 
         val taken: res[bool, io_error.Error] = fs.exists(bytes_str(?name));
-        if (sel taken.err) { brk; }
-        if (taken.ok)      { cnt; }
-        val moved: err[io_error.Error] = fs.rename(dir, bytes_str(?name));
+        if (sel taken.err) { ret nil; }
+        if (!taken.ok)     { ret text_copy(bytes_str(?name)); }
+    }
+    ret nil;
+}
+
+# make room for an extension's folder. one that is there is moved to where manage_find_former says
+# ---
+# dir: the folder, absolute
+# why: receives the reason on failure, appended
+# ret: whether nothing is there now
+fun manage_make_room(dir: str, why: *Bytes) bool {
+    val had: res[bool, io_error.Error] = fs.exists(dir);
+    if (sel had.ok && !had.ok) { ret true; }
+
+    val former: str = manage_find_former(dir);
+    fin { text_drop(former); }
+    if (former != nil) {
+        val moved: err[io_error.Error] = fs.rename(dir, former);
         if (!sel moved.err) { ret true; }
-        brk;
     }
     bytes_append_str(why, dir);
     bytes_append_str(why, " already exists and could not be moved");
@@ -375,6 +390,33 @@ fun manage_choose(sources: *ConfigSources, choice: RoleChoice, why: *Bytes) bool
     ret change_write(sources, origin, MANAGE_ROLES, choice.role, bytes_str(?said), why);
 }
 
+# write the files of an extension into a folder
+# ---
+# files: the files
+# dir:   the folder, absolute, created when it is not there
+# why:   receives the reason on failure, appended
+# ret:   whether they are there
+fun manage_write_files(files: *Bundle, dir: str, why: *Bytes) bool {
+    var i: usize = 0;
+    for (i < files.files.len) {
+        val file: *BundleFile = ?files.files.data[i];
+        val at:   str         = path_resolve(dir, file.path);
+        val up:   str         = path_resolve(at, "..");
+        i = i + 1;
+
+        val made:  err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o755);
+        val wrote: err[fs.FsError] = fs.write_bytes(at, file.text, file.len, 0o644);
+        text_drop(at);
+        text_drop(up);
+        if (sel wrote.err) {
+            bytes_append_str(why, dir);
+            bytes_append_str(why, " is not writable");
+            ret false;
+        }
+    }
+    ret true;
+}
+
 # copy the files of a built-in extension into a folder
 # ---
 # name: the extension
@@ -396,24 +438,7 @@ pub fun manage_copy_files(name: str, dir: str, why: *Bytes) bool {
 
     var files: Bundle = builtin_open(name);
     fin { bundle_drop(?files); }
-    var i: usize = 0;
-    for (i < files.files.len) {
-        val file: *BundleFile = ?files.files.data[i];
-        val at:   str         = path_resolve(dir, file.path);
-        val up:   str         = path_resolve(at, "..");
-        i = i + 1;
-
-        val made:  err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o755);
-        val wrote: err[fs.FsError] = fs.write_bytes(at, file.text, file.len, 0o644);
-        text_drop(at);
-        text_drop(up);
-        if (sel wrote.err) {
-            bytes_append_str(why, dir);
-            bytes_append_str(why, " is not writable");
-            ret false;
-        }
-    }
-    ret true;
+    ret manage_write_files(?files, dir, why);
 }
 
 # copy a built-in extension out, and run the copy from now on
@@ -448,4 +473,60 @@ fun manage_copy(sources: *ConfigSources, name: str, why: *Bytes) bool {
         ret false;
     }
     ret manage_place(sources, name, dir, nil, why);
+}
+
+# put the files of an extension back as they were approved. the ones that are there now are copied
+# first, and what is in the folder besides them stays
+# ---
+# sources: where the config is from
+# name:    the extension
+# why:     receives the reason on failure, appended
+# ret:     whether its files are the approved ones now
+fun manage_restore(sources: *ConfigSources, name: str, why: *Bytes) bool {
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!extension_read_config(sources, true, ?config, why)) { ret false; }
+    val dir: str = config_find_extension(?config, name).dir;
+
+    var files: Bundle;
+    if (dir == nil || !approved_find(dir, ?files)) {
+        bytes_append_str(why, "the approved files of ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, " are not known");
+        ret false;
+    }
+    fin { bundle_drop(?files); }
+
+    # they can be missing altogether, and then there is nothing to copy
+    var now:      Bundle;
+    var absent:   Bytes = vector_make[u8]();
+    val is_there: bool  = bundle_open(dir, ?now, ?absent);
+    vector_drop[u8](?absent);
+    if (is_there) {
+        fin { bundle_drop(?now); }
+        val former: str = manage_find_former(dir);
+        fin { text_drop(former); }
+        if (former == nil) {
+            bytes_append_str(why, "no folder is free for a backup of ");
+            bytes_append_str(why, dir);
+            ret false;
+        }
+        if (!manage_write_files(?now, former, why)) { ret false; }
+
+        var i: usize = 0;
+        for (i < now.files.len) {
+            val path: str = now.files.data[i].path;
+            i = i + 1;
+            if (bundle_find(?files, path) != nil) { cnt; }
+            val at:   str                 = path_resolve(dir, path);
+            val gone: err[io_error.Error] = fs.remove_file(at);
+            text_drop(at);
+            if (sel gone.err) {
+                bytes_append_str(why, path);
+                bytes_append_str(why, " could not be removed");
+                ret false;
+            }
+        }
+    }
+    ret manage_write_files(?files, dir, why);
 }

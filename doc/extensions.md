@@ -156,6 +156,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `slab.crypto` | Random values, hashes and signed tokens |
 | `slab.view` | A list in the sidebar with details and actions |
+| `slab.diff` | Compare two texts line by line |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
 | `slab.service` | A page with accounts for any service, used by `slab.provider` |
 | `slab.login` | Sign-in with a browser, device code or API key |
@@ -375,7 +376,7 @@ Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 |---|---|
 | `title` | Section heading |
 | `fact` | Read-only `value` |
-| `view` | Long read-only text in `value`, opened in a dialog. Set `is_loaded: false` to load it on demand |
+| `view` | Long read-only text in `value`, opened in a dialog. `format: "diff"` colors it as a diff. Set `is_loaded: false` to load it on demand |
 | `action` | Button. Set `confirm` to ask for confirmation |
 | `menu` | Submenu with more `items`, and a `value` as its summary |
 | `setting` | A setting of any extension. `setting` is its name, such as `"bell.volume"`. `at` is the path to a nested value, such as `["night", "volume"]`, with `base` as its default |
