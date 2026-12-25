@@ -17,6 +17,7 @@
 - Emoji made of several code points, flags and letters with marks are one character to the cursor, to a cut and to a line break.
 - Approval prompts spell out characters a terminal would hide and warn about them.
 - The choices of an approval prompt are dim until a keypress counts.
+- Approval of commands by how they start, such as `git status`, for a session or permanently in the settings, a page that lists and removes what is allowed, and a reason for the model when a call is denied. What was allowed for a session is kept when it is resumed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
 - Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.

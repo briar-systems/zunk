@@ -1,0 +1,61 @@
+
+# what counts as a command like one that was allowed, and what was allowed being there again
+
+fun test_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+fun test_prefix(said: str, want: str) do
+    var got: str = command.prefix_find(command.words_read(said, "sh"))
+    test_expect(got == want, "{said} gave \"{got}\"")
+end
+
+test_prefix("git status", "git status")
+test_prefix("  git  log --oneline -n 5\n", "git log")
+test_prefix("git -C /tmp push", "")
+test_prefix("git", "")
+test_prefix("ls src", "ls")
+test_prefix("mach test .", "mach test")
+test_prefix("./build.sh --all", "./build.sh")
+test_prefix("gh pr view 12", "gh pr view")
+test_prefix("gh pr", "")
+test_prefix("npm run build", "npm run build")
+test_prefix("npm exec thing", "")
+test_prefix("sudo ls", "")
+test_prefix("/usr/bin/env ls", "")
+test_prefix("rm -rf build", "")
+test_prefix("A=b git status", "")
+test_prefix("grep 'a|b' \"c d\" file", "grep")
+
+# whatever does more than one thing is no command like another
+for said in [
+    "git status; rm a", "git status && rm a", "git status | sh", "git status & rm a", "git status\nrm a", "git status $(rm a)", "git status `rm a`",
+    "git status \"$(rm a)\"", "git status \"`rm a`\"", "git status > a", "git status < a", "git status $A", "git status \"$A\"", "git status 'a", "git status \\\nrm", "(git status)",
+    "git status \"a\\\"; rm a\"", "git status 'a'; rm a", "git status 'a' 'b;' ; rm a", "git status\rrm a", "git status # a"
+] do
+    test_expect(not command.prefix_fits(command.words_read(said, "sh"), "git status"), "{said} went through")
+end
+for said in ["git status", "git status -s 'a; b'", "'git' status \"a && b\"", "git status a*"] do
+    test_expect(command.prefix_fits(command.words_read(said, "sh"), "git status"), "{said} was not taken")
+end
+for said in ["git statusx", "git stat", "git", "git -c a=b status", "echo git status"] do
+    test_expect(not command.prefix_fits(command.words_read(said, "sh"), "git status"), "{said} is another command")
+end
+
+# cmd knows other signs, and no single quotes
+for said in ["git status & del a", "git status 'a & del b'", "git status \"a\" | b", "git status %A%", "git status ^& a", "git status \"%A%\""] do
+    test_expect(not command.prefix_fits(command.words_read(said, "cmd"), "git status"), "{said} went through in cmd")
+end
+test_expect(command.prefix_fits(command.words_read("git status a\\b", "cmd"), "git status"), "a path of windows")
+
+# what was allowed is read from the journal again, and what somebody else says is not
+allowed.allowed_add("tool", "alpha", "")
+allowed.allowed_add("command", "shell", "git log")
+allowed.allowed_add("command", "shell", "git log")
+test_expect(allowed.all.len == 2, "the same twice")
+allowed.allowed_remove(allowed.all[1].id)
+allowed.all = []
+allowed.allowed_load()
+test_expect(allowed.all.len == 1 and allowed.allowed_has("command", "shell", "git log"), "it is there again")

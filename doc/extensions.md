@@ -183,10 +183,10 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
-| `ask` | `{ id, tool, agent, value, choices }` | none. The response is an `answer` entry `{ ask, choice }`. An `ask.end` entry withdraws the question |
+| `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
 | `view.*` | `{}` when first shown, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
@@ -219,6 +219,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `process.end` | `{ job }`. A background program exited. Sent by slab. Transient |
 | `ask`, `answer` | A question and its answer |
 | `ask.end` | `{ ask }`. The question was withdrawn |
+| `approve.allow`, `approve.remove` | `{ kind, tool, value }`, something the user allowed for the session, and `{ allow }`, its removal. Only entries of `approve` count |
 | `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by slab. Transient |
 | `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by slab. Transient |
 | `compact` | `{ to, text, was, tokens }`. The model receives `text` in place of everything up to the entry `to`. `was` is the id of the `compact` entry it replaces. An empty `text` only removes that one. Undoing a turn at or before `to` removes it as well. `tokens` is the approximate token count before compaction |

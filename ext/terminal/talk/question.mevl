@@ -3,11 +3,12 @@
 # nobody may agree to anything by accident. nothing is chosen at first, only the arrows and
 # enter answer, and they do so only while the question has the keyboard. it has that from the
 # start when the draft is empty. somebody who is writing keeps it, and gives it with the key
-# for the next area. the keys count once the question was in sight for a moment with nothing pressed,
+# for the next area. on a choice that can come with a text, what is typed goes there. the keys count once the question was in sight for a moment with nothing pressed,
 # and its choices are dim until then.
 
 use draw.look
 use draw.plain
+use input.box
 use input.key
 use slab.json
 use slab.terminal
@@ -42,6 +43,12 @@ end)
 var marked: int = 0
 var choice_rows: []int = []
 
+# what is written with the marked choice, how high that may get, and where its cursor was drawn last:
+# { x, y } from the question's first row and the screen's first column, or nil
+var reason: box.textbox = box.textbox{ said: "", cursor: 0 }
+var REASON_ROWS: int = 4
+var cursor: any = nil
+
 # how many rows the question takes, and how many of them are above the choices
 var rows_used: int = 0
 var rows_above: int = 0
@@ -61,6 +68,7 @@ fun question_open(q: any, focus: bool) do
     pressed_at = nil
     marked = 0
     top = 1
+    reason.set("")
 end
 
 # drop the question
@@ -148,6 +156,38 @@ fun question_find_choice(row: int) int do
     ret choice_rows[at]
 end
 
+# whether the marked choice can come with a text, and the question has the keyboard for it
+# ---
+# ret: whether it does
+fun question_is_written() bool do
+    ret asked != nil and is_focused and marked > 0 and (asked.choices as []any)[marked].kind == "text"
+end
+
+# take pasted text
+# ---
+# said: the text
+# ret:  whether the question had a use for it
+fun question_take_paste(said: str) bool do
+    if not question_is_written() do
+        ret false
+    end
+    reason.insert(said)
+    ret true
+end
+
+# read what was written with a choice
+# ---
+# id:  the id of the choice
+# ret: the text, or nil when it takes none
+fun question_read(id: str) any do
+    for one in asked.choices as []any do
+        if one.id == id and one.kind == "text" do
+            ret text.trim(reason.said)
+        end
+    end
+    ret nil
+end
+
 # take a click on a choice: the first marks it, and one on the marked choice makes it
 # ---
 # at:  the choice, from 1
@@ -182,6 +222,13 @@ fun question_take_key(event: any) str do
         ret nil
     end
 
+    # a choice that takes a text has the keys that write one
+    if question_is_written() and name != "up" and name != "down" and name != "enter" do
+        if reason.key_take(event) do
+            ret ""
+        end
+    end
+
     # writing takes the keyboard back
     if (name != "up" and name != "down" and name != "enter") or event.alt or event.shift do
         is_focused = false
@@ -208,12 +255,34 @@ fun question_take_key(event: any) str do
     ret ""
 end
 
+# lay out what is written with the marked choice, or what to write
+# ---
+# rows:    receives the rows
+# columns: how wide a row may be
+fun reason_lay(rows: []any, columns: int) do
+    var laid: any = reason.lay(columns - 1)
+    var lines: []any = laid.lines as []any
+    var above: int = math.max((laid.y as int) - REASON_ROWS + 1, 0) as int
+    cursor = { x: look.margin.len + 1 + laid.x, y: rows.len + laid.y - above }
+    if reason.said == "" do
+        var hint: str = (asked.choices as []any)[marked].hint or ""
+        rows.push(look.row_shade([look.dim(" " + plain.line_cut(hint, columns - 2))], columns, look.color.page))
+        choice_rows.push(marked)
+        ret
+    end
+    for i in (above + 1)..(math.min(above + REASON_ROWS, lines.len) as int) do
+        rows.push(look.row_shade(look.row_join([look.quiet(" ")], reason.row_show(laid, i)), columns, look.color.page))
+        choice_rows.push(marked)
+    end
+end
+
 # lay out the choices
 # ---
 # columns: how wide a row may be
 # ret:     the rows, that of the marked choice on a shade of its own
 fun choice_lay(columns: int) []any do
     choice_rows = []
+    cursor = nil
     var rows: []any = []
     var fg: str = ""
     if question_is_waiting() do
@@ -227,6 +296,9 @@ fun choice_lay(columns: int) []any do
             end
             rows.push(row)
             choice_rows.push(i)
+        end
+        if i == marked and question_is_written() do
+            reason_lay(rows, columns)
         end
     end
     ret rows
@@ -353,6 +425,9 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
     rows_above = rows.len
     if is_padded do
         rows_above = rows_above + 1
+    end
+    if cursor != nil do
+        cursor.y = cursor.y + rows_above
     end
     look.band_lay(rows, choices, columns, shade, is_padded)
     rows_used = rows.len
