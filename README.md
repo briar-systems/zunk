@@ -83,7 +83,8 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/summary` | View and edit the compaction summary |
 | `/usage` | Show token usage, cost and limits |
 | `/undo`, `/rewind` | Undo the last turn, or go back to any earlier message |
-| `/clear`, `/open` | Start a new session, or resume an earlier one |
+| `/clear` | Start a new session |
+| `/sessions` | Show the sessions of this project, to open, rename, delete or search them |
 | `/rename` | Rename the session |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |

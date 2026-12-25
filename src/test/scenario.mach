@@ -59,7 +59,29 @@ use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_open;
 use slab.project.ext.manage.manage_copy_files;
+#[testing]
+use slab.project.history.history_append;
+#[testing]
+use slab.project.history.history_check;
+#[testing]
+use slab.project.history.history_find;
+#[testing]
+use slab.project.history.history_list;
+#[testing]
+use slab.project.history.history_remove;
 use slab.project.store.store_make;
+#[testing]
+use slab.project.workspace.Workspace;
+#[testing]
+use slab.project.workspace.workspace_claim_session;
+#[testing]
+use slab.project.workspace.workspace_drop;
+#[testing]
+use slab.project.workspace.workspace_find;
+#[testing]
+use slab.project.workspace.workspace_has_session;
+#[testing]
+use slab.project.workspace.workspace_prepare;
 use slab.util.clock.clock_now;
 use slab.util.json.JsonDoc;
 use slab.util.json.JsonValue;
@@ -71,6 +93,10 @@ use slab.util.json.json_value_copy_text;
 use slab.util.json.json_value_count;
 use slab.util.json.json_value_get;
 use slab.util.json.json_write_string;
+#[testing]
+use slab.util.lock.LockTry;
+#[testing]
+use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_int;
@@ -662,6 +688,43 @@ test sessions__are_left_for_a_new_one {
     if (scenario_call(?s, "command.open", "{\"text\":\"../x\"}") || !scenario_said(?s, "sessions cannot be opened here")) { ret 3; }
     if (s.core.again || s.core.next != nil)                                                                               { ret 4; }
     if (!scenario_call(?s, "command.clear", "{}") || !s.core.again || !str_equals(s.core.next, ""))                       { ret 5; }
+}
+
+test sessions__are_listed_and_changed {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "sessions", nil, nil))                                                                             { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    s.core.store = Store{session_list: history_list, session_find: history_find, session_append: history_append, session_remove: history_remove, session_check: history_check};
+
+    # three sessions, one of which nothing was said in, and one that is open elsewhere
+    var workspace: Workspace = workspace_find(s.core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!workspace_prepare(?workspace))                                                                                                                                                { ret 4; }
+    if (!scenario_write(?s, ".slab/session/20260101-000000.jsonl", "{\"id\":1,\"at\":1,\"by\":\"loop\",\"kind\":\"message\",\"data\":{\"role\":\"user\",\"text\":\"bake bread\"}}\n")) { ret 5; }
+    if (!scenario_write(?s, ".slab/session/20260102-000000.jsonl", "{\"id\":1,\"at\":1,\"by\":\"loop\",\"kind\":\"turn.start\",\"data\":null}\n"))                                     { ret 6; }
+    if (!scenario_write(?s, ".slab/session/20260103-000000.jsonl", "{\"id\":1,\"at\":1,\"by\":\"loop\",\"kind\":\"message\",\"data\":{\"role\":\"user\",\"text\":\"boil eggs\"}}\n"))  { ret 7; }
+    if (!scenario_write(?s, ".slab/agent/20260101-000000-4.jsonl", ""))                                                                                                                { ret 8; }
+    val held: LockTry = workspace_claim_session(?workspace, "20260103-000000");
+    if (!sel held.taken)      { ret 9; }
+    if (!core_start(?s.core)) { ret 10; }
+
+    if (!scenario_call(?s, "view.sessions", "{}") || !scenario_gets_entry(?s, "seen", "bake bread")) { ret 11; }
+    if (!scenario_has_entry(?s, "seen", "boil eggs") || scenario_has_entry(?s, "seen", "20260102"))  { ret 12; }
+
+    # one that is not open is named and deleted, with what its agents left
+    if (!scenario_call(?s, "view.sessions", "{\"id\":\"20260101-000000\",\"act\":\"rename\",\"value\":\"the loaf\"}")) { ret 13; }
+    if (!scenario_gets_entry(?s, "seen", "the loaf"))                                                                  { ret 14; }
+    if (!scenario_call(?s, "view.sessions", "{\"id\":\"20260101-000000\",\"act\":\"delete\"}"))                        { ret 15; }
+    if (workspace_has_session(?workspace, "20260101-000000"))                                                          { ret 16; }
+    if (!scenario_file_is(?s, ".slab/agent/20260101-000000-4.jsonl", nil))                                             { ret 17; }
+
+    # one that is open stays as it is, and an id is no path
+    if (!scenario_call(?s, "view.sessions", "{\"id\":\"20260103-000000\",\"act\":\"delete\"}") || !scenario_has_entry(?s, "note", "already open")) { ret 18; }
+    if (!workspace_has_session(?workspace, "20260103-000000"))                                                                                     { ret 19; }
+    lock_release(held.taken);
+    if (!scenario_call(?s, "view.sessions", "{\"id\":\"../../a\",\"act\":\"delete\"}") || !scenario_has_entry(?s, "note", "unknown session")) { ret 20; }
 }
 
 test sessions__only_reach_the_projects_they_may {

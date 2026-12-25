@@ -1,0 +1,152 @@
+# native functions of slab.history, which history.mevl documents
+
+use mevl.vm;
+use slab.api.call.call_copy_text;
+use slab.api.call.call_fail;
+use slab.api.call.call_is_granted;
+use slab.api.call.call_write_value;
+use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_read;
+use slab.core.grant.GRANT_HISTORY;
+use slab.core.journal.journal.journal_kind_is_open;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.sync.mutex;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.string.str;
+
+# the module's declarations
+#[embed("history.mevl")]
+pub val HISTORY_API_DECLARATIONS: [_]u8;
+
+# what the history grant is for
+val HISTORY_SCOPE: str = "this project";
+
+# whether a call may go on: it has the grant, and there is a store that knows sessions
+# ---
+# call: the native call, which fails when it may not
+# ret:  whether it may
+fun history_api_may(call: *vm.Call) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (!call_is_granted(call, GRANT_HISTORY, HISTORY_SCOPE)) { ret false; }
+    if (host.core.store.session_list != nil)                  { ret true; }
+    vm.fail(call, "sessions cannot be managed here");
+    ret false;
+}
+
+# slab.history.list
+# ---
+# call: the native call
+# ret:  the sessions
+fun history_api_list(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var out:  Bytes          = vector_make[u8]();
+    var why:  Bytes          = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    mutex.lock(?host.core.changing);
+    fin { mutex.unlock(?host.core.changing); }
+    if (!history_api_may(call)) {
+        vector_drop[u8](?why);
+        ret vm.NIL;
+    }
+    if (!host.core.store.session_list(host.core.store.context, host.core, ?out, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.history.find
+# ---
+# call: the native call
+# ret:  the entry, or nil
+fun history_api_find(call: *vm.Call) vm.Value {
+    val host:    *ExtensionHost = vm.host(call);
+    val id:      str            = call_copy_text(call, 0);
+    val kind:    str            = call_copy_text(call, 1);
+    val is_last: bool           = vm.arg_bool(call, 2);
+    var out:     Bytes          = vector_make[u8]();
+    var why:     Bytes          = vector_make[u8]();
+    fin {
+        text_drop(id);
+        text_drop(kind);
+        vector_drop[u8](?out);
+    }
+
+    mutex.lock(?host.core.changing);
+    fin { mutex.unlock(?host.core.changing); }
+    if (call.failed || !history_api_may(call)) {
+        vector_drop[u8](?why);
+        ret vm.NIL;
+    }
+    if (!host.core.store.session_find(host.core.store.context, host.core, id, kind, is_last, ?out, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    if (out.len == 0) { ret vm.NIL; }
+    ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.history.append
+# ---
+# call: the native call
+# ret:  nil
+fun history_api_append(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   str            = call_copy_text(call, 0);
+    val kind: str            = call_copy_text(call, 1);
+    var said: Bytes;
+    var why:  Bytes          = vector_make[u8]();
+    fin {
+        text_drop(id);
+        text_drop(kind);
+        vector_drop[u8](?said);
+    }
+
+    mutex.lock(?host.core.changing);
+    fin { mutex.unlock(?host.core.changing); }
+    if (!call_write_value(call, 2, ?said) || !history_api_may(call)) {
+        vector_drop[u8](?why);
+        ret vm.NIL;
+    }
+    if (!journal_kind_is_open(kind)) {
+        vector_drop[u8](?why);
+        ret vm.fail(call, "this entry kind is reserved for slab");
+    }
+    if (!host.core.store.session_append(host.core.store.context, host.core, id, host.instance.about.name, kind, bytes_str(?said), ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.history.remove
+# ---
+# call: the native call
+# ret:  nil
+fun history_api_remove(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   str            = call_copy_text(call, 0);
+    var why:  Bytes          = vector_make[u8]();
+    fin { text_drop(id); }
+
+    mutex.lock(?host.core.changing);
+    fin { mutex.unlock(?host.core.changing); }
+    if (call.failed || !history_api_may(call)) {
+        vector_drop[u8](?why);
+        ret vm.NIL;
+    }
+    if (!host.core.store.session_remove(host.core.store.context, host.core, id, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun history_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.history.list", history_api_list);
+    vm.native(program, "slab.history.find", history_api_find);
+    vm.native(program, "slab.history.append", history_api_append);
+    vm.native(program, "slab.history.remove", history_api_remove);
+}

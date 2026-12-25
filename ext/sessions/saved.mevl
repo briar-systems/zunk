@@ -1,0 +1,137 @@
+# the view with the sessions of the project, to go back to one, name it or delete it
+
+use slab.attachment
+use slab.history
+use slab.journal
+use slab.session
+use slab.utf8
+use slab.view
+use std.list
+use std.text
+
+# how much of a session's first message stands in for a name
+var TITLE_COLUMNS: int = 100
+
+# what each session is called by its id, { used, name, start }, read again once it was written to
+var seen: rec = {}
+
+# how much goes on in the background, which ends when another session is opened
+var work_count: int = 0
+
+# read what a session is called
+# ---
+# one: the session, as history.list gives it
+# ret: { used, name, start }: the name a person gave it and its first message, "" when there is none
+fun title_read(one: any) any do
+    var held: any = seen[one.id]
+    if held != nil and held.used == one.used and not one.is_open do
+        ret held
+    end
+    held = { used: one.used, name: "", start: "" }
+
+    # it can be deleted meanwhile, by somebody else
+    var _: err = try do
+        var named: any = history.find(one.id, "name", true)
+        if named != nil do
+            held.name = named.data.text
+        end
+        var first: any = history.find(one.id, "message")
+        if first != nil do
+            held.start = utf8.text_cut(attachment.title(first.data), TITLE_COLUMNS)
+        end
+    end
+    seen[one.id] = held
+    ret held
+end
+
+# list what can be done with a session
+# ---
+# one:   the session
+# title: what title_read gave for it
+# ret:   the actions
+fun action_list(one: any, title: any) []any do
+    var rename: any = { kind: "text", id: "rename", label: "Rename", about: "Leave empty to use the start of the first message", value: title.name }
+    if one.id == session.id() do
+        ret [rename]
+    end
+    if one.is_open do
+        ret []
+    end
+    var open: any = { id: "open", label: "Open", about: "The current session is saved" }
+    if work_count > 0 do
+        open.confirm = "Stop running jobs and agents and open it?"
+    end
+    ret [open, rename, { id: "delete", label: "Delete", about: "Files in the project are not changed", confirm: "Delete this session? This cannot be undone." }]
+end
+
+# list the sessions, the one that was used last first
+# ---
+# ret: the items. one in which nothing was said yet is left out
+fun session_list() any do
+    var all: []any = history.list()
+    list.sort(all, fun(a: any, b: any) bool do
+        if a.used == b.used do
+            ret a.id > b.id
+        end
+        ret a.used > b.used
+    end)
+
+    var items: []any = []
+    for one in all do
+        var title: any = title_read(one)
+        if title.name == "" and title.start == "" do
+            cnt
+        end
+        var item: any = { id: one.id, label: title.name, value: view.age(one.used), actions: action_list(one, title) }
+        if title.name == "" do
+            item.label = title.start
+        end
+        if one.id == session.id() do
+            item.value = "current"
+        end
+        or one.is_open do
+            item.value = "open in another window"
+        end
+        items.push(item)
+    end
+    ret { sum: "{items.len}", items: items }
+end
+
+# do an action with a session
+# ---
+# id:   the session's id
+# act:  the action's id
+# said: the name, for rename
+fun session_act(id: str, act: str, said: any) do
+    if act == "open" do
+        session.open(id)
+    end
+    or act == "delete" do
+        history.remove(id)
+    end
+    or act == "rename" do
+        var named: any = { text: text.trim(text.replace("{said}", "\n", " ")) }
+        if id == session.id() do
+            journal.append("name", named)
+        end
+        or do
+            history.append(id, "name", named)
+            seen[id] = nil
+        end
+    end
+end
+
+# the view
+var sessions: view.view = view.view{ name: "sessions", list: session_list, act: session_act }
+
+# note what goes on in the background
+# ---
+# entry: any entry
+fun work_note(entry: any) do
+    if entry.kind == "work.start" do
+        work_count = work_count + 1
+    end
+    or entry.kind == "work.end" do
+        work_count = work_count - 1
+    end
+end
