@@ -3,6 +3,7 @@
 # every change is kept in slab.toml by slab itself, which then opens the session again with the
 # extensions there are. until that is done the page shows what will be.
 
+use slab.diff
 use slab.extension
 use slab.journal
 use slab.role
@@ -121,6 +122,48 @@ fun file_items(name: str, files: []any) []any do
             end
         end
         items.push({ kind: "view", id: "file/{name}/{file.path}", label: file.path, sum: size_describe(file.size), value: said, is_loaded: said != nil })
+    end
+    ret items
+end
+
+# list what changed in the files of an extension since it was approved
+# ---
+# name: the extension
+# ret:  a view of each file, or none when the files that were approved are not known
+fun change_items(name: str) []any do
+    var before: []any = extension.approved(name)
+    if before == nil do
+        ret []
+    end
+    var texts_now: rec = {}
+    var paths: []str = []
+    for file in extension.files(name) do
+        texts_now[file.path] = file.text
+        paths.push(file.path)
+    end
+    var texts_before: rec = {}
+    for file in before do
+        texts_before[file.path] = file.text
+        if texts_now[file.path] == nil do
+            paths.push(file.path)
+        end
+    end
+    list.sort(paths)
+
+    var items: []any = []
+    for path in paths do
+        if texts_before[path] == texts_now[path] do
+            cnt
+        end
+        var found: any = diff.text_compare(texts_before[path], texts_now[path])
+        var sum: str = "+{found.added} -{found.removed}"
+        if texts_before[path] == nil do
+            sum = "New, " + sum
+        end
+        or texts_now[path] == nil do
+            sum = "Deleted, " + sum
+        end
+        items.push({ kind: "view", id: "change/{name}/{path}", label: path, sum: sum, format: "diff", value: diff.diff_write(found) })
     end
     ret items
 end
@@ -261,15 +304,19 @@ end
 
 # list what can be done with an extension
 # ---
-# one:   the extension
-# roles: every role
-# all:   every extension there is
-# ret:   an action for each thing
-fun action_items(one: any, roles: []any, all: []any) []any do
+# one:        the extension
+# roles:      every role
+# all:        every extension there is
+# is_changed: whether what was approved is known and differs
+# ret:        an action for each thing
+fun action_items(one: any, roles: []any, all: []any, is_changed: bool) []any do
     var items: []any = []
     var id: str = "/" + one.name
     if one.state == "new" do
         items.push({ kind: "action", id: "approve" + id, label: "Approve", about: "Allow it to run with the files and permissions below" })
+    end
+    if is_changed do
+        items.push({ kind: "action", id: "restore" + id, label: "Restore", about: "Put back the files that were approved. A backup of the current ones is kept in {one.folder}.old" })
     end
     if one.state == "off" do
         items.push({ kind: "action", id: "on" + id, label: "Enable", about: requires_describe(one, all) })
@@ -302,8 +349,14 @@ end
 fun extension_item(one: any, roles: []any, all: []any) any do
     var state: any = STATES[one.state]
     var items: []any = []
+    var changes: []any = []
     if one.state == "new" do
-        items.push({ kind: "fact", label: "Status", value: "New, or changed since it was approved" })
+        changes = change_items(one.name)
+        var status: str = "New, or changed since it was approved"
+        if changes.len > 0 do
+            status = "Changed since it was approved"
+        end
+        items.push({ kind: "fact", label: "Status", value: status })
         if (one.problem or "") != "" do
             items.push({ kind: "fact", label: "Problem", value: "{one.problem}", fg: "bad" })
         end
@@ -323,8 +376,14 @@ fun extension_item(one: any, roles: []any, all: []any) any do
     if (one.requires or []).len > 0 do
         items.push({ kind: "fact", label: "Requires", value: text.join(one.requires, ", ") })
     end
-    for item in action_items(one, roles, all) do
+    for item in action_items(one, roles, all, changes.len > 0) do
         items.push(item)
+    end
+    if changes.len > 0 do
+        items.push({ kind: "title", label: "Changes", about: "Since it was approved" })
+        for item in changes do
+            items.push(item)
+        end
     end
 
     if one.grants != nil do
@@ -536,6 +595,7 @@ var ACTIONS: any = {
     off:     { act: fun(name: str) do
         extension.switch(name, false)
     end, done: "disabled" },
+    restore: { act: extension.restore, done: "restored" },
     copy:    { act: extension.copy, done: "ejected" },
     remove:  { act: extension.remove, done: "removed" },
     update:  { act: fun(name: str) do

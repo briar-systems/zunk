@@ -226,7 +226,7 @@ See [doc/extensions.md](doc/extensions.md) for the extension guide and [doc/arch
 
 ## Security
 
-Extensions can only do what their manifest requests, and you approve that before they run. The file tools cannot write outside the project, to `.git`, or to slab's own files, regardless of what the model attempts.
+Extensions can only do what their manifest requests, and you approve that before they run. If the files change afterwards, the extensions page shows a diff, and you can approve the new files or restore the old ones. The file tools cannot write outside the project, to `.git`, or to slab's own files, regardless of what the model attempts.
 
 Tools that can change something ask first. An approval can cover a single call, commands that start the same way such as `git status`, or the whole tool, for the rest of the session. It is kept when the session is resumed, and `/approve` lists and removes what is allowed. Commands that chain others, use variables or write to files always ask. To allow commands permanently, add them to `approve.allowed_commands`. When you choose No, you can type a reason for the model.
 

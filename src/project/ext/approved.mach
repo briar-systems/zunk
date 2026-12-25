@@ -1,0 +1,133 @@
+# the files of each extension as they were approved, to compare those that are there now with
+#
+#     FOLDER/approved.files/HASH.json   the files, in a file named by the hash of their folder's path
+#
+# they are kept each time an extension loads, since the same files can have been approved in another
+# folder. only files whose hash is approved count, so changing what is kept gains nobody anything.
+
+use slab.core.ext.approval.approval_exists;
+use slab.core.ext.approval.approval_path;
+use slab.core.ext.bundle.Bundle;
+use slab.core.ext.bundle.bundle_add;
+use slab.core.ext.bundle.bundle_drop;
+use slab.core.ext.bundle.bundle_hash;
+use slab.core.ext.bundle.bundle_make;
+use slab.core.journal.blob.blob_hash;
+use slab.project.ext.describe.extension_write_texts;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_append_text;
+use slab.util.json.json_value_at;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_count;
+use slab.util.json.json_value_get;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+use slab.util.memory.text_copy;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
+use std.collections.vector.Vector;
+use fs: std.filesystem;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+
+# the file the approved files of a folder are kept in
+# ---
+# dir: the extension's folder, absolute
+# ret: the path, released with text_drop, or nil when the host has no config folder
+fun approved_path(dir: str) str {
+    val base: str = approval_path();
+    if (base == nil) { ret nil; }
+    var name: Bytes = vector_make[u8]();
+    fin {
+        text_drop(base);
+        vector_drop[u8](?name);
+    }
+    bytes_append_str(?name, base);
+    bytes_append_str(?name, ".files/");
+    blob_hash(dir, str_len(dir), ?name);
+    bytes_append_str(?name, ".json");
+    ret text_copy(bytes_str(?name));
+}
+
+# find the files of an extension that were approved
+# ---
+# dir: the extension's folder, absolute
+# out: receives them, released with bundle_drop
+# ret: whether they are known
+pub fun approved_find(dir: str, out: *Bundle) bool {
+    val file: str = approved_path(dir);
+    if (file == nil) { ret false; }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    text_drop(file);
+    if (sel got.err) { ret false; }
+    fin { vector_drop[u8](?got.ok); }
+    var doc: JsonDoc;
+    if (!json_doc_parse(got.ok.data, got.ok.len, ?doc)) { ret false; }
+    fin { json_doc_drop(?doc); }
+
+    @out = bundle_make(dir);
+    var i: usize = 0;
+    for (i < json_value_count(json_doc_root(?doc))) {
+        val one:  *JsonValue = json_value_at(json_doc_root(?doc), i);
+        val path: str        = json_value_copy_text(json_value_get(one, "path"));
+        var text: Bytes      = vector_make[u8]();
+        json_value_append_text(json_value_get(one, "text"), ?text);
+        bundle_add(out, path, text.data, text.len);
+        text_drop(path);
+        vector_drop[u8](?text);
+        i = i + 1;
+    }
+
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    bundle_hash(out, ?hash);
+    if (approval_exists(bytes_str(?hash))) { ret true; }
+    bundle_drop(out);
+    ret false;
+}
+
+# keep the files of an extension, which are approved
+# ---
+# files: the files, from a folder. those of a built-in extension are not kept
+# ret:   whether they are, now or since before
+pub fun approved_keep(files: *Bundle) bool {
+    if (files.dir == nil) { ret true; }
+    val file: str = approved_path(files.dir);
+    if (file == nil) { ret false; }
+    var said: Bytes = vector_make[u8]();
+    fin {
+        text_drop(file);
+        vector_drop[u8](?said);
+    }
+    extension_write_texts(files, ?said);
+
+    # most of the time nothing changed since the last start
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.ok) {
+        fin { vector_drop[u8](?got.ok); }
+        var i: usize = 0;
+        for (got.ok.len == said.len && i < said.len && got.ok.data[i] == said.data[i]) { i = i + 1; }
+        if (i == said.len) { ret true; }
+    }
+
+    val up: str = path_resolve(file, "..");
+    fin { text_drop(up); }
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o700);
+    if (sel made.err) { ret false; }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, said.data, said.len, 0o600, 0o700);
+    ret !sel wrote.err;
+}

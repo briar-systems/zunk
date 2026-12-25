@@ -83,7 +83,7 @@ Every change goes through the core: it is validated against the manifest, saved,
 
 ## Changing extensions
 
-slab.toml defines which extensions are used. Approved file hashes are stored next to it. `slab.extension` lists, installs, enables, approves and removes them, and requires the `extension` permission, which only the built-in `extensions` has. The core delegates this to a store provided by `src/project`, so it has no knowledge of files itself.
+slab.toml defines which extensions are used. Approved file hashes are stored next to it, with a copy of the files each extension last loaded with, so a change can be shown as a diff and reverted. `slab.extension` lists, installs, enables, approves and removes them, and requires the `extension` permission, which only the built-in `extensions` has. The core delegates this to a store provided by `src/project`, so it has no knowledge of files itself.
 
 Extensions are not hot-swapped. Once no turn is running, the core is closed and a new one is opened for the same session, which restores its state from the journal. An extension can save other state, such as an unsent message, with `session.keep` when it receives a `reopen` entry, and get it back with `session.kept`. `session.open` switches sessions the same way.
 
