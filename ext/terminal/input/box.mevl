@@ -5,6 +5,7 @@
 use draw.look
 use slab.terminal
 use slab.utf8
+use std.list
 use std.math
 use std.text
 
@@ -19,13 +20,22 @@ var MOVES: any = { left: true, right: true, up: true, down: true, home: true, en
 #          is what lies between the two
 # columns: how wide a row is, as last laid out
 # is_line: it holds one line, so no key or paste breaks it
+# past:    what it was before each change, the last one last, each { said, cursor }
+# next:    what undo took back, the last one last, in the same form
+# grown:   where the cursor was after a character was typed, so that a word is undone as one, or -1
 def textbox as {
     said:    str
     cursor:  int
     anchor:  int = -1
     columns: int = 80
     is_line: bool
+    past:    []any
+    next:    []any
+    grown:   int = -1
 }
+
+# how many changes undo can take back
+var PAST_MOST: int = 200
 
 # what a tab is shown as
 var TAB: str = "    "
@@ -46,10 +56,54 @@ fun character_is_space(c: str) bool do
     ret c == " " or c == "\n" or c == "\t"
 end
 
+# keep what the text is, before it is changed
+fun textbox.past_keep() do
+    this.past.push({ said: this.said, cursor: this.cursor })
+    if this.past.len > PAST_MOST do
+        list.remove(this.past, 1)
+    end
+    this.next = []
+    this.grown = -1
+end
+
+# take the last change back, or make the last one that was taken back again
+# ---
+# is_redo: whether to make it again
+# ret:     whether there was one
+fun textbox.undo(is_redo: bool = false) bool do
+    var from: []any = this.past
+    var to: []any = this.next
+    if is_redo do
+        from = this.next
+        to = this.past
+    end
+    if from.len == 0 do
+        ret false
+    end
+    to.push({ said: this.said, cursor: this.cursor })
+    var kept: any = from.pop()
+    this.said = kept.said
+    this.cursor = kept.cursor as int
+    this.anchor = -1
+    this.grown = -1
+    ret true
+end
+
+# begin with a text, with nothing to undo
+# ---
+# text_: the text
+fun textbox.start(text_: str) do
+    this.set(text_)
+    this.past = []
+end
+
 # replace the text and put the cursor at its end
 # ---
 # text_: the new text
 fun textbox.set(text_: str) do
+    if text_ != this.said do
+        this.past_keep()
+    end
     this.said = text_
     this.cursor = text_.len
     this.anchor = -1
@@ -99,10 +153,27 @@ fun textbox.insert(piece: str) do
     if this.is_line do
         piece = text.replace(text.replace(piece, "\n", " "), "\t", " ")
     end
-    this.selection_remove()
+
+    # what is typed in one go is one change, up to the end of a word
+    var is_typed: bool = utf8.character_size(piece + " ", 1) == piece.len
+    if piece == "" and not this.is_selected() do
+        ret
+    end
+    if not is_typed or this.is_selected() or this.grown != this.cursor or character_is_space(piece) do
+        this.past_keep()
+    end
+    if this.is_selected() do
+        var held: any = this.selection_find()
+        this.said = this.said[..held.from] + this.said[(held.to + 1)..]
+        this.cursor = held.from as int
+    end
     this.anchor = -1
     this.said = this.said[..this.cursor] + piece + this.said[(this.cursor + 1)..]
     this.cursor = this.cursor + piece.len
+    this.next = []
+    if is_typed do
+        this.grown = this.cursor
+    end
 end
 
 # remove a span and leave the cursor in its place
@@ -110,6 +181,10 @@ end
 # from: how many bytes come before the span
 # to:   how many bytes come before its end
 fun textbox.remove(from: int, to: int) do
+    if from == to do
+        ret
+    end
+    this.past_keep()
     this.said = this.said[..from] + this.said[(to + 1)..]
     this.cursor = from
     this.anchor = -1
@@ -226,8 +301,23 @@ fun textbox.key_take_shortcut(name: str, ctrl: bool) bool do
         end
         ret true
     end
+
+    # ctrl+a selects everything, so the ends of a line are found with alt, for keyboards without
+    # home and end
+    if name == "a" and not ctrl do
+        this.cursor = this.line_start(this.cursor)
+        ret true
+    end
+    if name == "e" and not ctrl do
+        this.cursor = this.line_end(this.cursor)
+        ret true
+    end
     if not ctrl do
         ret false
+    end
+    if name == "z" or name == "y" do
+        this.undo(name == "y")
+        ret true
     end
 
     # a terminal that cannot tell ctrl+h from backspace sends it as that

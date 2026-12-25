@@ -10,6 +10,7 @@ use draw.select
 use input.attach
 use input.command
 use input.key
+use input.suggest
 use menu.layer
 use menu.menu
 use menu.modal
@@ -50,9 +51,6 @@ var QUEUED_SHOWN: int = 3
 # how many attachments are shown at once, and how many where there is little room
 var ATTACHED_SHOWN: int = 4
 var ATTACHED_SHOWN_SMALL: int = 1
-
-# how many commands are offered at once
-var COMMANDS_OFFERED: int = 6
 
 # whether the first event has come
 var is_begun: bool = false
@@ -138,16 +136,6 @@ var drag_from: int = 0
 
 # something to say in the status until the next key
 var notice: str = ""
-
-# find the commands to offer below the draft
-# ---
-# ret: the commands the draft could become, none when it is not a command
-fun command_offer() []any do
-    if not text.starts(editor.draft.said, "/") or text.find(editor.draft.said, " ") != 0 do
-        ret []
-    end
-    ret command.command_find(editor.draft.said[2..])
-end
 
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
@@ -564,6 +552,47 @@ fun key_take_global(event: any) bool do
     ret true
 end
 
+# take a key that is about what is suggested for the draft
+# ---
+# event: the key event
+# ret:   whether it is
+fun suggest_take_key(event: any) bool do
+    if pages.is_open or area.focus != "input" or (question.asked != nil and question.is_focused) do
+        ret false
+    end
+    suggest.suggest_update()
+    if suggest.kind == "" do
+        ret false
+    end
+
+    var name: str = key.key_name(event)
+    if name == "up" do
+        suggest.suggest_move(-1)
+    end
+    or name == "down" do
+        suggest.suggest_move(1)
+    end
+    or name == "escape" do
+        suggest.suggest_close()
+    end
+    or key.key_does(event, "focus") do
+        suggest.suggest_take()
+    end
+
+    # a command needs no second key to run
+    or key.key_does(event, "send") do
+        var is_command: bool = suggest.kind == "command"
+        suggest.suggest_take()
+        if is_command do
+            draft_send()
+        end
+    end
+    or do
+        ret false
+    end
+    ret true
+end
+
 # take a key
 # ---
 # event: the key event
@@ -606,6 +635,11 @@ fun key_take(event: any) do
         question_return()
         ret
     end
+    if suggest_take_key(event) do
+        quit_is_asked = false
+        rewind_is_asked = false
+        ret
+    end
     if key_take_global(event) or pages.is_open or area.focus != "input" do
         ret
     end
@@ -619,11 +653,6 @@ fun key_take(event: any) do
         end
     end
 
-    var offered: []any = command_offer()
-    if key.key_does(event, "focus") and offered.len > 0 do
-        editor.draft.set("/" + offered[1].name + " ")
-        ret
-    end
     if key.key_does(event, "newline") or key.key_name(event) == "shift+enter" do
         editor.draft.insert("\n")
         ret
@@ -748,9 +777,9 @@ fun click_take_under(x: int, y: int, clicks: int) do
         ret
     end
 
-    var offered: []any = command_offer()
-    if view_offered >= 0 and y >= view_offered and y - view_offered < offered.len do
-        editor.draft.set("/" + offered[y - view_offered + 1].name + " ")
+    if view_offered >= 0 and y >= view_offered and y - view_offered < suggest.suggest_count() do
+        suggest.marked = suggest.top + y - view_offered
+        suggest.suggest_take()
         ret
     end
     if view_queued >= 0 and y >= view_queued and y - view_queued < math.min(queue.queue_list().len, QUEUED_SHOWN) do
@@ -1184,7 +1213,7 @@ fun screen_restore() do
     if kept == nil do
         ret
     end
-    editor.draft.set(kept.draft)
+    editor.draft.start(kept.draft)
     attach.files_add(kept.attachments or [])
     if kept.area != nil do
         area.area_restore(kept.area)
@@ -1537,8 +1566,8 @@ fun place_describe() str do
     if question.asked != nil do
         ret "waiting"
     end
-    if command_offer().len > 0 do
-        ret "command"
+    if suggest.kind != "" do
+        ret suggest.kind
     end
     if turn_is_running or transcript.is_compacting do
         ret "turn"
@@ -1773,21 +1802,11 @@ fun notice_lay(rows: []any, columns: int) do
         rows.push("")
     end
 
-    # the first command is the one tab takes
-    var offered: []any = []
-    for i, one in command_offer() do
-        if i <= COMMANDS_OFFERED do
-            var fg: str = ""
-            if i == 1 do
-                fg = look.color.accent
-            end
-            offered.push([look.part("/{one.name:<12}", fg), look.dim(" " + plain.line_cut(one.about, look.band_room(columns) - 14))])
-        end
-    end
     view_offered = -1
-    if offered.len > 0 do
+    suggest.suggest_update()
+    if suggest.kind != "" do
         view_offered = rows.len
-        look.band_lay(rows, offered, columns, look.color.panel)
+        suggest.suggest_lay(rows, columns)
     end
 end
 

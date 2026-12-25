@@ -18,6 +18,9 @@
 - Approval prompts spell out characters a terminal would hide and warn about them.
 - The choices of an approval prompt are dim until a keypress counts.
 - Approval of commands by how they start, such as `git status`, for a session or permanently in the settings, a page that lists and removes what is allowed, and a reason for the model when a call is denied. What was allowed for a session is kept when it is resumed.
+- Suggestions below the input box are selected with up and down. `@` suggests files of the project: a selected image or document is attached, and of any other file the path is inserted. `terminal.suggestion_lines` and `terminal.suggest_exclude` configure them.
+- Undo and redo with ctrl+z and ctrl+y in every text field, which also bring back what ctrl+c cleared, and alt+a and alt+e for the start and the end of a line.
+- `ctrl+b` right as a command starts is no longer missed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
 - Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.
