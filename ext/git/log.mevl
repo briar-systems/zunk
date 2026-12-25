@@ -1,5 +1,6 @@
 # the view with the commit log
 
+use forge
 use lanes
 use repo
 use slab.session
@@ -12,6 +13,9 @@ use words
 var commits: []any = nil
 var graph: []any = nil
 
+# the commits a remote has, by their ids
+var pushed: rec = {}
+
 # what was read of commits, by their ids
 var texts: rec = {}
 
@@ -22,7 +26,52 @@ var LANES: []str = ["accent", "good", "warn", "text", "bad", "muted"]
 var REFS: rec = { head: "accent", branch: "good", tag: "warn", remote: "muted" }
 
 # the view
-var shown: view.view = view.view{ name: "log", list: commit_list, details: commit_details }
+var shown: view.view = view.view{ name: "log", list: commit_list, details: commit_details, act: commit_act }
+
+# find out which commits a remote has: those with one of its names, and all before them
+# ---
+# all: the commits, children first
+# ret: them by their ids
+fun pushed_find(all: []any) rec do
+    var found: rec = {}
+    for one in all do
+        var is_there: bool = found[one.oid] == true
+        for ref in one.refs do
+            is_there = is_there or ref.kind == "remote"
+        end
+        if is_there do
+            found[one.oid] = true
+            for parent in one.parents do
+                found[parent] = true
+            end
+        end
+    end
+    ret found
+end
+
+# list what can be done with a commit
+# ---
+# oid: its id
+# ret: the actions
+fun action_list(oid: str) []any do
+    var actions: []any = []
+    if pushed[oid] == true do
+        actions = forge.url_actions(forge.home, forge.url_make(forge.home, "commit", oid))
+    end
+    actions.push({ kind: "copy", id: "copy_hash", label: "Copy hash", about: oid, value: oid })
+    ret actions
+end
+
+# do what a person chose
+# ---
+# _:    not used
+# does: open
+# said: the address to open
+fun commit_act(_: str, does: str, said: any) do
+    if does == "open" do
+        forge.url_open(said)
+    end
+end
 
 # make the item of a commit
 # ---
@@ -50,7 +99,7 @@ fun commit_item(one: any, cells: []any) any do
             tags.push({ text: "[{words.line(ref.name)}] ", fg: REFS[ref.kind] })
         end
     end
-    ret { id: one.oid, label: words.line(one.title), lead: lead, tags: tags, value: words.age_pad(one.at), has_details: true, mention: words.head(one.oid) }
+    ret { id: one.oid, label: words.line(one.title), lead: lead, tags: tags, value: words.age_pad(one.at), has_details: true, actions: action_list(one.oid), mention: words.head(one.oid) }
 end
 
 # list the commits
@@ -61,6 +110,7 @@ fun commit_list() any do
         var failure: err = try do
             commits = repo.log_read(session.setting("log_limit"))
             graph = lanes.layout(commits)
+            pushed = pushed_find(commits)
         end
         if failure != nil do
             commits = nil
@@ -98,5 +148,5 @@ fun commit_details(oid: str) any do
         items.push({ kind: "title", label: "Changes" })
         items.push({ kind: "text", format: "diff", value: utf8.start_keep(one.diff, (session.setting("output_limit") * 10) as int) })
     end
-    ret { title: words.line(one.title), items: items, mention: words.head(oid) }
+    ret { title: words.line(one.title), items: items, actions: action_list(oid), mention: words.head(oid) }
 end

@@ -322,7 +322,7 @@ The metadata passed to `provide` can have:
 | `tags` | List of `{ text, fg }` shown with the label, for example branch names |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
-| `actions` | List of `{ id, label, about, confirm }`. `confirm` asks for confirmation with that text. `kind: "text"` asks for a text, which `act` receives as its third argument |
+| `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
 | `mention` | Text that refers to the item, which the user can insert into their message |
 | `kind` | `title` for a heading between items |
 
@@ -385,11 +385,12 @@ The built-in `git` extension provides the views, the tools and watching. It read
 
 | Role | Input | Result |
 |---|---|---|
-| `forge.example` | `{ remote }` | ID of the repository, or nil. Its metadata is `{ title, page }`, where `page` is the page with its account |
+| `forge.example` | `{ remote }` | ID of the repository, or nil. Its metadata is `{ title, page, commit_url, branch_url }`, where `page` is the page with its account. The URLs are optional and have `$REPO` and `$NAME` in place of the repository and the commit or branch |
 | `forge.example.look` | `{ repo, wants, fresh }`. `wants` lists what is needed: `items`, `runs`, `releases` and `tags` | `{ url, branch, issues, pulls, runs, releases, tags }`, or `{ is_same: true }` if nothing changed since the last call and `fresh` is not set. `branch` is the default branch |
 | `forge.example.item` | `{ repo, number }` | An issue or pull request with all details |
 | `forge.example.run` | `{ repo, run }` | A run with `jobs` |
 | `forge.example.log` | `{ repo, job }` | Log of a job as text |
+| `forge.example.open` | `{ repo, url }` | Optional. Opens a page of the forge in the browser, for which it needs the `browser` permission. Returns nil, or the reason it failed |
 
 `look` is called repeatedly while something is shown or watched, so it should use as few requests as possible. If it fails, `git` shows the error and waits longer each time. Times are Unix timestamps, and lists are sorted by the most recent change.
 
@@ -400,9 +401,9 @@ The built-in `git` extension provides the views, the tools and watching. It read
 | With details | `text`, `is_writer`, `notes`, and for pull requests `is_mergeable`, `has_conflicts`, `added`, `removed`, `files` and `checks` |
 | Note | `kind` (`comment`, `review` or `thread`), `author`, `text`, `at`, `is_writer`, `state` of a review, `place` and `is_resolved` of a comment on a line. Sorted by time |
 | Author | `name`, `is_bot` |
-| Check | `name`, `state`, `job` if it has a log |
+| Check | `name`, `state`, `url`, `job` if it has a log |
 | Run | `id`, `name`, `branch`, `head`, `state`, `url`, `started` |
-| Job | `id`, `name`, `state`, `steps`, each `{ name, state }` |
+| Job | `id`, `name`, `state`, `url`, `steps`, each `{ name, state }` |
 | Release, tag | `tag` |
 
 The `state` of runs, jobs and checks is `queued`, `running`, `passed`, `failed`, `cancelled` or `skipped`.

@@ -22,6 +22,9 @@ var CHECKS_SHOWN: int = 12
 # the ids that are still to be read, each { id, version }
 var wanted: []any = []
 
+# where the logs of jobs are on the forge, by the ids of their details
+var log_urls: rec = {}
+
 # lists what is watched, and does an action with an item, which main.mevl sets
 var watch_list: fun() []watch.watch = nil
 var act: fun(str, str, any) = nil
@@ -37,7 +40,7 @@ var views: []view.view = [issues, pulls]
 # ---
 # id:   the item
 # does: the action
-# said: not used
+# said: what the action has as its value
 fun item_act(id: str, does: str, said: any) do
     act(id, does, said)
 end
@@ -119,13 +122,17 @@ end
 # item: the item
 # ret:  the actions
 fun action_list(item: any) []any do
+    var actions: []any = []
     if watch_find(item) != nil do
-        ret [{ id: "stop", label: "Stop watching", about: "The agent is told of changes" }]
+        actions.push({ id: "stop", label: "Stop watching", about: "The agent is told of changes" })
     end
-    if item.state == "open" do
-        ret [{ id: "watch", label: "Watch", about: "Tell the agent about comments, new commits, CI and when it is closed" }]
+    or item.state == "open" do
+        actions.push({ id: "watch", label: "Watch", about: "Tell the agent about comments, new commits, CI and when it is closed" })
     end
-    ret []
+    for one in forge.url_actions(forge.home, item.url) do
+        actions.push(one)
+    end
+    ret actions
 end
 
 # make the item of an issue or a pull request
@@ -222,6 +229,7 @@ fun check_add(items: []any, checks: []any) do
             if one.job != nil do
                 row.kind = "link"
                 row.id = "log/{one.job as int}"
+                log_urls[row.id] = one.url
             end
             if state != "passed" and state != "skipped" or checks.len <= CHECKS_SHOWN do
                 rows.push(row)
@@ -331,9 +339,10 @@ fun run_details(id: str) any do
         { kind: "title", label: "Jobs" }
     ]
     for job in one.jobs do
+        log_urls["log/{job.id as int}"] = job.url
         items.push({ kind: "link", id: "log/{job.id as int}", label: words.line(job.name), value: words.CI[job.state].said, fg: words.CI[job.state].fg })
     end
-    ret { title: words.line(one.name), items: items, mention: "CI run {one.id as int}" }
+    ret { title: words.line(one.name), items: items, actions: forge.url_actions(forge.home, one.url), mention: "CI run {one.id as int}" }
 end
 
 # tell the log of a job
@@ -345,7 +354,7 @@ fun log_details(id: str) any do
     if got.why != nil do
         fail got.why
     end
-    ret { items: [{ kind: "text", value: got.value or "Loading..." }] }
+    ret { items: [{ kind: "text", value: got.value or "Loading..." }], actions: forge.url_actions(forge.home, log_urls[id]) }
 end
 
 # tell all about something

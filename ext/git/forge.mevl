@@ -14,6 +14,7 @@ use std.time
 # forge: the forge, as in forge.NAME
 # title: what a person calls it
 # page:  the page to sign in on
+# about: the metadata of the forge's role
 # repo:  what the forge calls it
 # known: what is in it, as forge.NAME.look gave it last, or nil
 # at:    when it was asked last, in unix seconds
@@ -22,6 +23,7 @@ def place as {
     forge: str
     title: str
     page:  str
+    about: any
     repo:  str
     known: any
     at:    num
@@ -60,7 +62,7 @@ fun place_get(provided: any, name: str) place do
     var key: str = "{forge} {text.lower(name)}"
     if places[key] == nil do
         var about: any = provided.about or {}
-        places[key] = place{ forge: forge, title: about.title or forge, page: about.page or "", repo: name }
+        places[key] = place{ forge: forge, title: about.title or forge, page: about.page or "", about: about, repo: name }
     end
     ret places[key]
 end
@@ -124,12 +126,56 @@ end
 # ask a forge for something
 # ---
 # on:    the place
-# what:  item, run or log
+# what:  item, run, log or open
 # asked: what else to say
 # ret:   what it gave
 fun ask(on: place, what: str, asked: rec) any do
     asked.repo = on.repo
     ret role.call("forge.{on.forge}.{what}", asked)
+end
+
+# write the address of something on a forge
+# ---
+# on:   the place, or nil
+# what: commit or branch
+# name: its id or its name
+# ret:  the address, or "" when the forge does not say how one is written
+fun url_make(on: place, what: str, name: str) str do
+    if on == nil or on.about[what + "_url"] == nil do
+        ret ""
+    end
+    var safe: str = name
+    for one in [["%", "%25"], ["#", "%23"], ["?", "%3F"], [" ", "%20"]] do
+        safe = text.replace(safe, one[1], one[2])
+    end
+    ret text.replace(text.replace(on.about[what + "_url"], "$REPO", on.repo), "$NAME", safe)
+end
+
+# list what can be done with an address
+# ---
+# on:  the place it is on, or nil
+# url: the address, "" or nil when there is none
+# ret: the actions. open is done with url_open
+fun url_actions(on: place, url: any) []any do
+    var actions: []any = []
+    if on == nil or (url or "") == "" do
+        ret actions
+    end
+    if role.list("forge.{on.forge}.open").len > 0 do
+        actions.push({ id: "open", label: "Open in browser", about: url, value: url })
+    end
+    actions.push({ kind: "copy", id: "copy_url", label: "Copy URL", about: url, value: url })
+    ret actions
+end
+
+# open an address of the project's forge in the browser
+# ---
+# url: the address. fails when it cannot be opened
+fun url_open(url: str) do
+    var why: any = ask(home, "open", { url: url })
+    if why != nil do
+        fail "{why}. the URL is {url}"
+    end
 end
 
 # bring what is known of a place up to date
