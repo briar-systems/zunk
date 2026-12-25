@@ -6,7 +6,7 @@
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
 - 22 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
-- Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, and commands provided by extensions.
+- Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
 - Attachments: images, PDFs, audio, video and text files with a message, by pasting an image, dropping a file, `/attach` or `slab run -a`. slab shows which types the current model accepts.
