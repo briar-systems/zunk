@@ -72,6 +72,7 @@ use slab.util.json.json_value_count;
 use slab.util.json.json_value_get;
 use slab.util.json.json_write_string;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
@@ -109,6 +110,21 @@ val GIST_MANIFEST: [_]u8;
 #[testing]
 #[embed("../../test/ext/gist/main.mevl")]
 val GIST_MAIN: [_]u8;
+
+# a person whose answers were written ahead
+#[embed("../../test/ext/asker/extension.toml")]
+#[testing]
+val ASKER_MANIFEST: [_]u8;
+
+# its program
+#[embed("../../test/ext/asker/main.mevl")]
+#[testing]
+val ASKER_MAIN: [_]u8;
+
+# runs at the end of the approve extension's program
+#[embed("../../test/approve/command.mevl")]
+#[testing]
+val APPROVE_COMMAND_TEST: [_]u8;
 
 # the scripted model, its manifest
 #[testing]
@@ -239,29 +255,25 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
     ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
 }
 
-# add the terminal's extension with a test at the end of its program, which fails to load when
-# the test does. it has a screen it never enters, so nothing is shown
+# add a built-in extension with a test at the end of its program, which fails to load when that does
 # ---
 # scenario: the session
-# test_:    what is appended
+# name:     the extension
+# uses:     lines for the start of the program, for modules only the test uses
+# test_:    the test
 # n:        its length
-# ret:      whether the test passed
+# ret:      whether it was added and the test passed
 #[testing]
-fun scenario_add_terminal(scenario: *Scenario, test_: *u8, n: usize) bool {
-    scenario.core.screen = true;
-    var files: Bundle = builtin_open("terminal");
+fun scenario_add_tested(scenario: *Scenario, name: str, uses: str, test_: *u8, n: usize) bool {
+    var files: Bundle = builtin_open(name);
     fin { bundle_drop(?files); }
     val main: *BundleFile = bundle_find(?files, BUNDLE_MAIN);
 
     var program: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?program); }
-    bytes_append_str(?program, "use input.box\nuse slab.utf8\nuse talk.inline\nuse talk.markdown\n");
+    bytes_append_str(?program, uses);
     bytes_append_str(?program, main.text);
-    var i: usize = 0;
-    for (i < n) {
-        vector_push[u8](?program, test_[i]);
-        i = i + 1;
-    }
+    bytes_append(?program, test_, n);
     text_drop(main.text);
     main.text = text_copy_n(program.data, program.len);
     main.len  = program.len;
@@ -269,6 +281,18 @@ fun scenario_add_terminal(scenario: *Scenario, test_: *u8, n: usize) bool {
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
     ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+}
+
+# add the terminal extension with a test at the end of its program
+# ---
+# scenario: the session
+# test_:    the test
+# n:        its length
+# ret:      whether it was added and the test passed
+#[testing]
+fun scenario_add_terminal(scenario: *Scenario, test_: *u8, n: usize) bool {
+    scenario.core.screen = true;
+    ret scenario_add_tested(scenario, "terminal", "use input.box\nuse slab.utf8\nuse talk.inline\nuse talk.markdown\n", test_, n);
 }
 
 # add a built-in extension
@@ -1623,6 +1647,34 @@ test approve__lets_tools_run_that_only_read {
 
     if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.read\",\"by\":\"loop\",\"value\":{}}") || !scenario_said(?s, "null"))      { ret 4; }
     if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"by\":\"loop\",\"value\":{}}") || !scenario_said(?s, "approval")) { ret 5; }
+}
+
+test approve__tells_a_command_like_another {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_tested(?s, "approve", "", ?APPROVE_COMMAND_TEST[0], $length_of(APPROVE_COMMAND_TEST))) { ret 2; }
+}
+
+test approve__allows_commands_and_says_why_not {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "approve", "allowed_commands", "[\"mach test\"]") || !scenario_add_builtin(?s, "shell", nil, nil))                                                                                   { ret 2; }
+    if (!scenario_add(?s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"command\"},{\"choice\":\"no\",\"text\":\"use b\"},{\"choice\":\"no\"}]")) { ret 3; }
+    if (!core_start(?s.core))                                                                                                                                                                                          { ret 4; }
+
+    # what begins like the first is not asked about, unless there is more to it
+    if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"value\":{\"command\":\"git status\"}}") || !scenario_said(?s, "null"))                 { ret 5; }
+    if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"value\":{\"command\":\"git status -s\"}}") || !scenario_said(?s, "null"))              { ret 6; }
+    if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"value\":{\"command\":\"mach test .\"}}") || !scenario_said(?s, "null"))                { ret 7; }
+    if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"value\":{\"command\":\"git status; ls\"}}") || !scenario_said(?s, "call: use b"))      { ret 8; }
+    if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"value\":{\"command\":\"mach build .\"}}") || !scenario_said(?s, "denied this call\"")) { ret 9; }
+    if (!scenario_has_entry(?s, "approve.allow", "git status"))                                                                                               { ret 10; }
+
+    # and what was allowed can be taken back
+    if (!scenario_call_about(?s, "page.approve", scenario_find_last(?s, "approve.allow"), "\"open\":false")) { ret 11; }
+    if (!scenario_has_entry(?s, "approve.remove", "allow"))                                                  { ret 12; }
 }
 
 test terminal__shows_any_text_safely {

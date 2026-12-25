@@ -225,7 +225,9 @@ See [doc/extensions.md](doc/extensions.md) for the extension guide and [doc/arch
 
 Extensions can only do what their manifest requests, and you approve that before they run. The file tools cannot write outside the project, to `.git`, or to slab's own files, regardless of what the model attempts.
 
-Shell commands are different. Once approved, a command runs with your full user permissions. slab records that it ran, but cannot undo its effects.
+Tools that can change something ask first. An approval can cover a single call, commands that start the same way such as `git status`, or the whole tool, for the rest of the session. It is kept when the session is resumed, and `/approve` lists and removes what is allowed. Commands that chain others, use variables or write to files always ask. To allow commands permanently, add them to `approve.allowed_commands`. When you choose No, you can type a reason for the model.
+
+Shell commands are different from file tools. Once approved, a command runs with your full user permissions. slab records that it ran, but cannot undo its effects.
 
 ## License
 

@@ -1,21 +1,26 @@
 # a gate that asks a person before a tool runs
 #
 # it appends an ask entry { tool, by, agent, value, choices }, calls the ask role with the same and
-# the entry's id, and waits for an answer entry { ask, choice }. choices are { id, text }, so
-# whoever shows them needs to know nothing of what they mean. an ask.end entry { ask } takes a
-# question back.
+# the entry's id, and waits for an answer entry { ask, choice, text }. choices are { id, text, kind,
+# hint }, so whoever shows them needs to know nothing of what they mean. one of the kind text can
+# come with a text, which hint asks for. an ask.end entry { ask } takes a question back.
 
+use allowed
+use command
 use slab.journal
 use slab.json
 use slab.role
 use slab.session
+use slab.utf8
 use std.list
+use std.parse
+use std.text
 
-# tools allowed for the rest of the session
-var allowed_tools: []str = []
+# how much of an exact call the page shows
+var CALL_COLUMNS: int = 60
 
-# exact calls allowed for the rest of the session, as call_key gives them
-var allowed_calls: []str = []
+# whether somebody has seen the page, so that it is worth telling
+var is_shown: bool = false
 
 # tell one exact call from any other
 # ---
@@ -26,14 +31,50 @@ fun call_key(tool: str, value: any) str do
     ret "{tool} {json.write(value)}"
 end
 
-# whether a tool changes nothing, as the extension that has it says
+# get what the extension that has a tool says of it
 # ---
 # tool: the tool's name
-# ret:  whether it does
-fun tool_is_read_only(tool: str) bool do
+# ret:  its metadata, {} when there is none
+fun tool_about(tool: str) any do
     for one in role.list("tool.{tool}") do
         if one.name == "tool.{tool}" do
-            ret (one.about or {}).is_read_only == true
+            ret one.about or {}
+        end
+    end
+    ret {}
+end
+
+# read the words of the shell command a call runs
+# ---
+# tool:  the tool's name
+# value: its input
+# ret:   the words, or nil when the tool runs none, or the command is more than a single one
+fun call_words(tool: str, value: any) []str do
+    var runs: any = tool_about(tool).runs
+    if runs == nil or not (value is rec) or not (value[runs.field] is str) do
+        ret nil
+    end
+    ret command.words_read(value[runs.field], runs.shell or "sh")
+end
+
+# whether the command of a call is allowed by how it begins
+# ---
+# tool:  the tool's name
+# value: its input
+# ret:   whether it is
+fun command_is_allowed(tool: str, value: any) bool do
+    var words: []str = call_words(tool, value)
+    if words == nil do
+        ret false
+    end
+    for prefix in session.setting("allowed_commands") as []any do
+        if command.prefix_fits(words, prefix) do
+            ret true
+        end
+    end
+    for one in allowed.all do
+        if one.kind == "command" and one.tool == tool and command.prefix_fits(words, one.value) do
+            ret true
         end
     end
     ret false
@@ -48,13 +89,13 @@ fun call_is_allowed(tool: str, value: any) bool do
     if session.setting("mode") == "allow" do
         ret true
     end
-    if session.setting("allow_read_only") and tool_is_read_only(tool) do
+    if session.setting("allow_read_only") and tool_about(tool).is_read_only == true do
         ret true
     end
-    if list.find(session.setting("allowed_tools") as []any, tool) != 0 or list.find(allowed_tools, tool) != 0 do
+    if list.find(session.setting("allowed_tools") as []any, tool) != 0 or allowed.allowed_has("tool", tool, "") do
         ret true
     end
-    ret list.find(allowed_calls, call_key(tool, value)) != 0
+    ret allowed.allowed_has("call", tool, call_key(tool, value)) or command_is_allowed(tool, value)
 end
 
 # wait for the answer to a question. any extension can append an answer entry, so only one
@@ -62,17 +103,17 @@ end
 # ---
 # id:  the id of the ask entry
 # by:  the extension that provides the ask role
-# ret: the id of the choice
-fun answer_wait(id: int, by: str) str do
+# ret: the answer, { choice, text }
+fun answer_wait(id: int, by: str) any do
     var after: int = id
     for do
         var answer: any = journal.wait("answer", after)
         after = answer.id as int
         if answer.by == by and answer.data.ask == id do
-            ret answer.data.choice
+            ret answer.data
         end
     end
-    ret "no"
+    ret { choice: "no" }
 end
 
 # the gate role
@@ -91,25 +132,27 @@ fun call_gate(call: any) any do
         ret "{tool} requires approval, which is not possible in a non-interactive run. add it to approve.allowed_tools, or set approve.mode to \"allow\""
     end
 
+    var choices: []any = [{ id: "yes", text: "Yes, once" }, { id: "call", text: "Yes, and allow this exact call for this session" }]
+    var prefix: str = command.prefix_find(call_words(tool, call.value))
+    if prefix != "" do
+        choices.push({ id: "command", text: "Yes, and allow commands starting with \"{prefix}\" for this session" })
+    end
+    choices.push({ id: "tool", text: "Yes, and allow {tool} for this session" })
+    choices.push({ id: "no", text: "No", kind: "text", hint: "Type to tell the model why, or what to do instead" })
     var question: rec = {
         tool: tool,
         by: call.by,
         agent: call.agent,
         value: call.value,
-        choices: [
-            { id: "yes", text: "Yes, once" },
-            { id: "call", text: "Yes, and allow this exact call for this session" },
-            { id: "tool", text: "Yes, and allow {tool} for this session" },
-            { id: "no", text: "No" }
-        ]
+        choices: choices
     }
     question.id = journal.append("ask", question)
 
     # nobody has to answer once whoever asked was stopped
-    var choice: str = "no"
+    var answer: any = { choice: "no" }
     var failure: err = try do
         role.call("ask", question)
-        choice = answer_wait(question.id as int, askers[1].by)
+        answer = answer_wait(question.id as int, askers[1].by)
     end
     if failure != nil do
         journal.append("ask.end", { ask: question.id })
@@ -117,18 +160,70 @@ fun call_gate(call: any) any do
     end
 
     # only a choice that says yes lets it go ahead
-    if choice == "tool" do
-        allowed_tools.push(tool)
-        ret nil
+    if answer.choice == "tool" do
+        allowed.allowed_add("tool", tool, "")
     end
-    if choice == "call" do
-        allowed_calls.push(call_key(tool, call.value))
-        ret nil
+    or answer.choice == "call" do
+        allowed.allowed_add("call", tool, call_key(tool, call.value))
     end
-    if choice == "yes" do
-        ret nil
+    or answer.choice == "command" and prefix != "" do
+        allowed.allowed_add("command", tool, prefix)
     end
-    ret "the user denied this call"
+    or answer.choice != "yes" do
+        if text.trim(answer.text or "") != "" do
+            ret "the user denied this call: {text.trim(answer.text)}"
+        end
+        ret "the user denied this call"
+    end
+    page_tell()
+    ret nil
+end
+
+# say what was allowed
+# ---
+# one: the allowance
+# ret: { label, about }
+fun allowance_describe(one: allowed.allowance) any do
+    if one.kind == "tool" do
+        ret { label: one.tool, about: "Every call of this tool" }
+    end
+    if one.kind == "command" do
+        ret { label: one.value, about: "Commands starting with this" }
+    end
+    ret { label: utf8.text_cut(text.replace(one.value, "\n", " "), CALL_COLUMNS), about: "This exact call" }
+end
+
+# tell what is on the page
+fun page_tell() do
+    if not is_shown do
+        ret
+    end
+    var items: []any = [{ kind: "title", label: "Approval", about: "Which tools can run without asking you" }]
+    for name in ["mode", "allow_read_only", "allowed_tools", "allowed_commands"] do
+        items.push({ kind: "setting", setting: "approve." + name })
+    end
+    items.push({ kind: "title", label: "Allowed for this session", about: "Select one to remove it" })
+    for one in allowed.all do
+        var said: any = allowance_describe(one)
+        items.push({ kind: "action", id: "{one.id}", label: said.label, about: said.about, confirm: "Remove? You will be asked again" })
+    end
+    if allowed.all.len == 0 do
+        items.push({ kind: "fact", id: "none", label: "", value: "None" })
+    end
+    journal.tell("page", { name: "approve", items: items })
+end
+
+# page.approve
+# ---
+# sent: {} when the page opens, or { id } for what a person takes back
+# ret:  nil
+fun page_take(sent: any) any do
+    is_shown = true
+    if sent.id != nil and parse.int("{sent.id}") != nil do
+        allowed.allowed_remove(parse.int("{sent.id}") as int)
+    end
+    page_tell()
+    ret nil
 end
 
 # the choice.approve.allowed_tools role: tell which tools there are
@@ -144,5 +239,7 @@ fun free_offer(_: any) any do
     ret nil
 end
 
+allowed.allowed_load()
 role.provide("gate.approve", call_gate)
+role.provide("page.approve", page_take, { title: "Approval", about: "Manage what runs without approval" })
 role.provide("choice.approve.allowed_tools", free_offer)

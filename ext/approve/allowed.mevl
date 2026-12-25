@@ -1,0 +1,86 @@
+# what a person allowed for the rest of the session
+#
+# each is an approve.allow entry { kind, tool, value } of this extension, kind being tool, call for
+# one exact call, or command for the shell commands that begin with value. an approve.remove
+# entry { allow } takes one back. so what was allowed is there again when the session is resumed,
+# and nobody else can add to it.
+
+use slab.journal
+use std.list
+
+# something that was allowed
+# ---
+# id:    the id of its entry
+# kind:  tool, call or command
+# tool:  the tool
+# value: the exact call, or what the commands begin with
+def allowance as {
+    id:    int
+    kind:  str
+    tool:  str
+    value: str
+}
+
+# everything that is allowed
+var all: []allowance = []
+
+# whether something is allowed
+# ---
+# kind:  tool, call or command
+# tool:  the tool
+# value: as in an allowance, "" for a tool
+# ret:   whether it is
+fun allowed_has(kind: str, tool: str, value: str) bool do
+    for one in all do
+        if one.kind == kind and one.tool == tool and one.value == value do
+            ret true
+        end
+    end
+    ret false
+end
+
+# allow something
+# ---
+# kind:  tool, call or command
+# tool:  the tool
+# value: as in an allowance, "" for a tool
+fun allowed_add(kind: str, tool: str, value: str) do
+    if not allowed_has(kind, tool, value) do
+        var id: int = journal.append("approve.allow", { kind: kind, tool: tool, value: value })
+        all.push(allowance{ id: id, kind: kind, tool: tool, value: value })
+    end
+end
+
+# take something back
+# ---
+# id: the id of its entry
+fun allowed_remove(id: int) do
+    for i, one in all do
+        if one.id == id do
+            journal.append("approve.remove", { allow: id })
+            list.remove(all, i)
+            ret
+        end
+    end
+end
+
+# take in what was allowed before the session was opened again
+fun allowed_load() do
+    for entry in journal.read(1) do
+        if entry.by != "approve" do
+            cnt
+        end
+        if entry.kind == "approve.allow" do
+            all.push(allowance{ id: entry.id as int, kind: entry.data.kind, tool: entry.data.tool, value: entry.data.value })
+        end
+        or entry.kind == "approve.remove" do
+            var kept: []allowance = []
+            for one in all do
+                if one.id != entry.data.allow do
+                    kept.push(one)
+                end
+            end
+            all = kept
+        end
+    end
+end

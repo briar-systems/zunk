@@ -1,0 +1,186 @@
+# what a shell command begins with, so that others like it can be allowed
+#
+# a command only counts when it is a single one. one that chains others, puts in the output of
+# another, reads a variable or writes to a file could do anything, whatever it begins with, so
+# words_read gives nothing for it. telling too many apart only means that a person is asked.
+
+use std.list
+use std.text
+
+# what ends a command, begins another or stands for something else, by the shell that reads it
+var MARKS: rec = { sh: ";&|<>()$`\\\n\r", cmd: "&|<>()%^!\n\r" }
+
+# what still has a meaning between double quotes
+var MARKS_QUOTED: rec = { sh: "$`\\", cmd: "&|<>()%^!\n\r" }
+
+# programs that run what they are given, or whose arguments decide about everything. nothing that
+# begins with one is offered
+var UNBOUND: []str = [
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "powershell", "pwsh", "eval", "exec", "source", ".", "command", "builtin", "!",
+    "env", "xargs", "parallel", "sudo", "doas", "su", "nohup", "time", "timeout", "nice", "setsid", "watch", "find", "ssh", "sed", "awk", "gawk",
+    "python", "python3", "node", "deno", "ruby", "perl", "php", "lua", "npx", "bunx", "uvx", "rm", "dd", "chmod", "chown", "kill",
+    "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn dlx", "yarn exec", "uv run", "docker run", "docker exec", "podman run", "podman exec", "kubectl exec"
+]
+
+# programs that do one thing, so their name says enough
+var SIMPLE: []str = [
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "tree", "stat", "file", "du", "df", "diff", "sort", "uniq", "cut", "tr", "echo", "printf",
+    "pwd", "which", "date", "uname", "ps", "jq", "yq", "mkdir", "touch", "cp", "mv", "pytest", "jest", "vitest", "eslint", "prettier", "tsc", "ruff", "mypy", "black"
+]
+
+# programs that do nothing without a subcommand, so their name alone says too little
+var GROUPS: []str = [
+    "git", "gh", "hg", "svn", "jj", "cargo", "go", "npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "poetry", "docker", "podman", "kubectl", "helm",
+    "systemctl", "apt", "brew", "make", "just", "dotnet", "gradle", "mvn", "terraform", "aws", "gcloud", "az", "zig", "nix", "mach"
+]
+
+# what has another subcommand below its first
+var DEEP: []str = ["gh", "aws", "gcloud", "az", "npm run", "pnpm run", "yarn run", "bun run", "docker compose", "git remote", "git stash", "git worktree", "git submodule"]
+
+# split a command into its words
+# ---
+# said:  the command
+# shell: the shell that reads it, sh or cmd
+# ret:   the words without their quotes, or nil when it is more than a single command
+fun words_read(said: str, shell: str) []str do
+    var words: []str = []
+    var word: str = ""
+    var is_word: bool = false
+    var line: str = text.trim(said)
+    if MARKS[shell] == nil do
+        ret nil
+    end
+
+    var at: int = 1
+    for at <= line.len do
+        var c: str = line[at]
+        if text.find(MARKS[shell], c) != 0 or c == "#" and not is_word do
+            ret nil
+        end
+        if c == " " or c == "\t" do
+            if is_word do
+                words.push(word)
+            end
+            word = ""
+            is_word = false
+        end
+        or c == "\"" or c == "'" and shell == "sh" do
+            var end_: int = text.find(line, c, at + 1)
+            if end_ == 0 do
+                ret nil
+            end
+            var inside: str = line[(at + 1)..(end_ - 1)]
+            for i in 1..inside.len do
+                if c == "\"" and text.find(MARKS_QUOTED[shell], inside[i]) != 0 do
+                    ret nil
+                end
+            end
+            word = word + inside
+            is_word = true
+            at = end_
+        end
+        or do
+            word = word + c
+            is_word = true
+        end
+        at = at + 1
+    end
+    if is_word do
+        words.push(word)
+    end
+
+    # a variable set before the program can change what that does
+    if words.len == 0 or text.find(words[1], "=") != 0 do
+        ret nil
+    end
+    ret words
+end
+
+# whether a word can be a subcommand, and not a file, an option or a text
+# ---
+# word: the word
+# ret:  whether it can
+fun word_is_plain(word: str) bool do
+    if word == "" or text.byte(word, 1) < 97 or text.byte(word, 1) > 122 do
+        ret false
+    end
+    for i in 1..word.len do
+        var code: int = text.byte(word, i)
+        if not (code >= 97 and code <= 122 or code >= 48 and code <= 57 or text.find("-_:", word[i]) != 0) do
+            ret false
+        end
+    end
+    ret true
+end
+
+# name a program without its folder
+# ---
+# word: the program as it was called
+# ret:  its name
+fun program_name(word: str) str do
+    var parts: []str = text.split(text.replace(word, "\\", "/"), "/")
+    var name: str = parts[parts.len]
+    if text.ends(text.lower(name), ".exe") do
+        ret text.lower(name[..(name.len - 4)])
+    end
+    ret name
+end
+
+# find what to allow for a command and those like it: its program and subcommand
+# ---
+# words: its words, or nil
+# ret:   how such commands begin, or "" when that would allow too much
+fun prefix_find(words: []str) str do
+    if words == nil do
+        ret ""
+    end
+    var name: str = program_name(words[1])
+    for i in 1..words[1].len do
+        if text.find(" '\"*?[~", words[1][i]) != 0 do
+            ret ""
+        end
+    end
+    if list.find(UNBOUND, name) != 0 do
+        ret ""
+    end
+    if list.find(SIMPLE, name) != 0 do
+        ret words[1]
+    end
+    if words.len == 1 or not word_is_plain(words[2]) do
+        if list.find(GROUPS, name) != 0 do
+            ret ""
+        end
+        ret words[1]
+    end
+
+    var start: str = "{words[1]} {words[2]}"
+    var known: str = "{name} {words[2]}"
+    if list.find(UNBOUND, known) != 0 do
+        ret ""
+    end
+    if list.find(DEEP, name) != 0 or list.find(DEEP, known) != 0 do
+        if words.len == 2 or not word_is_plain(words[3]) do
+            ret ""
+        end
+        ret "{start} {words[3]}"
+    end
+    ret start
+end
+
+# whether a command begins like those that are allowed
+# ---
+# words:  its words, or nil
+# prefix: how these begin
+# ret:    whether it does, word for word
+fun prefix_fits(words: []str, prefix: str) bool do
+    var wanted: []str = words_read(prefix, "sh")
+    if words == nil or wanted == nil or wanted.len > words.len do
+        ret false
+    end
+    for i, word in wanted do
+        if words[i] != word do
+            ret false
+        end
+    end
+    ret true
+end
