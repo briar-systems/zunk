@@ -1,7 +1,7 @@
 # absolute, clean paths with their links followed
 #
 # a grant is compared with where a path really leads, so a link inside the workspace that
-# points out of it counts as outside.
+# points out of it counts as outside. the same goes for the short name windows has for a folder.
 
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append;
@@ -14,8 +14,10 @@ use slab.util.memory.text_copy;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
-use A:  std.allocator;
-use fs: std.filesystem;
+use A: std.allocator;
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
 use std.process.env;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -26,6 +28,7 @@ use std.types.size.usize;
 use std.types.string.OwnedString;
 use std.types.string.owned_dnit;
 use std.types.string.str;
+use std.types.string.str_contains;
 use std.types.string.str_equals;
 use std.types.string.str_len;
 
@@ -100,6 +103,7 @@ fun path_follow_links_within(said: str, left: usize) str {
         at = at + 1;
         for (said[at] != 0 && !path.is_separator(said[at])) { at = at + 1; }
         bytes_append(?out, ?said[from], at - from);
+        path_lengthen(?out, at - from);
 
         # see whether what was collected so far is a link
         val now: str                  = bytes_str(?out);
@@ -124,6 +128,56 @@ fun path_follow_links_within(said: str, left: usize) str {
         ret end;
     }
     ret text_copy(bytes_str(?out));
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    # replace the short name of a folder at the end of a path, such as RUNNER~1, with the name it
+    # is stored under. a file keeps its short name, since it can have several long ones
+    # ---
+    # p: the path so far, absolute
+    # n: the length of its last part, with the separator before it
+    fun path_lengthen(p: *Bytes, n: usize) {
+        val whole: str = text_copy(bytes_str(p));
+        fin { text_drop(whole); }
+        val last: str = ?whole[p.len - n];
+        if (!str_contains(last, "~")) { ret; }
+        val folder: res[bool, io_error.Error]        = fs.is_dir(whole);
+        val same:   res[fs.Identity, io_error.Error] = fs.identity_link(whole);
+        if (sel folder.err) { ret; }
+        if (!folder.ok)     { ret; }
+        if (sel same.err)   { ret; }
+
+        # only its parent knows the stored name
+        val parent: str = path_resolve(whole, "..");
+        fin { text_drop(parent); }
+        var listed: res[Vector[fs.Listed], fs.FsError] = fs.read_dir(memory_allocator, parent);
+        if (sel listed.err) { ret; }
+        fin { fs.listed_dnit(?listed.ok); }
+
+        var i: usize = 0;
+        for (i < listed.ok.len) {
+            val one: fs.Listed = listed.ok.data[i];
+            i = i + 1;
+            if (!sel one.name) { cnt; }
+            val at:   str                              = path_resolve(parent, one.name);
+            val this: res[fs.Identity, io_error.Error] = fs.identity_link(at);
+            text_drop(at);
+            if (sel this.err)                         { cnt; }
+            if (!fs.identity_equal(this.ok, same.ok)) { cnt; }
+
+            # keep the separator
+            p.len = p.len - n + 1;
+            bytes_append_str(p, one.name);
+            ret;
+        }
+    }
+}
+$or {
+    # replace the short name of a folder at the end of a path. only windows has them
+    # ---
+    # p: the path so far, absolute
+    # n: the length of its last part, with the separator before it
+    fun path_lengthen(p: *Bytes, n: usize) {}
 }
 
 # whether a path is a directory or below it. grants use this comparison
@@ -279,5 +333,13 @@ $if ($mach.build.sys == $mach.sys.windows) {
         if (path_is_plain("C:\\a\\GIT~1"))    { ret 2; }
         if (path_is_plain("C:\\a\\.git.\\b")) { ret 3; }
         if (path_is_plain("C:\\a\\.git::x"))  { ret 4; }
+    }
+
+    test path_follow_links__knows_the_short_name_of_a_folder {
+        if (!memory_test_init()) { ret 1; }
+        val there: res[bool, io_error.Error] = fs.is_dir("C:\\PROGRA~1");
+        if (sel there.err)                                                             { ret 77; }
+        if (!there.ok)                                                                 { ret 77; }
+        if (!str_equals(path_follow_links("C:\\PROGRA~1\\a"), "C:\\Program Files\\a")) { ret 2; }
     }
 }
