@@ -1,4 +1,5 @@
-# a model's markdown as rows: headings, lists, quotes, code, tables and styled words
+# a model's markdown as rows: headings, lists, quotes, code, tables, rules and lines of text,
+# whose words inline.mevl styles
 #
 # models write a small, regular part of markdown, and only that is read here. anything else
 # is shown as it was written, so no text is ever lost.
@@ -8,70 +9,11 @@ use slab.terminal
 use std.math
 use std.parse
 use std.text
+use talk.inline
 
 # the space between a table's columns, and how narrow one may get
 var CELL_GAP: int = 2
 var CELL_WIDTH_MIN: int = 8
-
-# find the end of a styled span
-# ---
-# line: the line
-# mark: what the span starts and ends with
-# from: the position after its start
-# ret:  the position of the closing mark, 0 when there is none or the span would be empty
-fun span_find_end(line: str, mark: str, from: int) int do
-    if from > line.len or line[from] == " " do
-        ret 0
-    end
-    var at: int = text.find(line, mark, from)
-    if at == from do
-        ret 0
-    end
-    ret at
-end
-
-# split a line into parts by its inline marks
-# ---
-# line: the line
-# bold: every part is bold, as in a heading
-# ret:  the parts
-fun line_split(line: str, bold: bool = false) []any do
-    var parts: []any = []
-    var plain: str = ""
-    var at: int = 1
-    for at <= line.len do
-        var mark: str = ""
-        if line[at] == "`" do
-            mark = "`"
-        end
-        or line[at..(at + 1)] == "**" do
-            mark = "**"
-        end
-
-        var end_: int = 0
-        if mark != "" do
-            end_ = span_find_end(line, mark, at + mark.len)
-        end
-        if end_ == 0 do
-            plain = plain + line[at]
-            at = at + 1
-            cnt
-        end
-
-        parts.push(look.part(plain, "", bold))
-        plain = ""
-        var inside: str = line[(at + mark.len)..(end_ - 1)]
-        if mark == "`" do
-            parts.push(look.part(inside, look.color.accent, bold, look.color.inset))
-        end
-        or do
-            parts.push(look.part(inside, "", true))
-        end
-        at = end_ + mark.len
-    end
-    parts.push(look.part(plain, "", bold))
-    ret parts
-end
 
 # how many columns parts take
 # ---
@@ -88,20 +30,20 @@ end
 # split parts into words, whose parts are an array since a word can change its style midway
 # ---
 # parts: the parts
-# ret:   the words, each { gap, parts }, gap being the shade of the space before it
+# ret:   the words, each { gap, parts }, gap being the space before it
 fun word_split(parts: []any) []any do
     var words: []any = []
     var word: []any = []
-    var gap: str = ""
+    var gap: any = look.part(" ")
     for p in parts do
         for i, piece in text.split(p.text, " ") do
             if i > 1 do
                 words.push({ gap: gap, parts: word })
                 word = []
-                gap = p.bg
+                gap = look.part_with(p, "text", " ")
             end
             if piece != "" do
-                word.push(look.part(piece, p.fg, p.bold, p.bg))
+                word.push(look.part_with(p, "text", piece))
             end
         end
     end
@@ -128,7 +70,7 @@ fun part_wrap(rows: []any, parts: []any, columns: int, first: []any, rest: str) 
             used = 0
         end
         if used > 0 do
-            row.push(look.part(" ", "", false, word.gap))
+            row.push(word.gap)
             used = used + 1
         end
 
@@ -140,7 +82,7 @@ fun part_wrap(rows: []any, parts: []any, columns: int, first: []any, rest: str) 
                     row = [look.part_with(look.quiet(rest), "join", "")]
                     used = 0
                 end
-                row.push(look.part(piece, p.fg, p.bold, p.bg))
+                row.push(look.part_with(p, "text", piece))
                 used = used + terminal.width(piece)
             end
         end
@@ -155,13 +97,24 @@ end
 fun cell_split(line: str) []str do
     var inner: str = text.trim(line)
     inner = inner[2..]
-    if text.ends(inner, "|") do
+    if text.ends(inner, "|") and not text.ends(inner, "\\|") do
         inner = inner[..(inner.len - 1)]
     end
+
+    # one that is escaped belongs to the text, where it needs no escape any more
     var cells: []str = []
-    for cell in text.split(inner, "|") do
-        cells.push(text.trim(cell))
+    var cell: str = ""
+    for i, piece in text.split(inner, "|") do
+        if i > 1 and text.ends(cell, "\\") do
+            cell = cell[..(cell.len - 1)] + "|" + piece
+            cnt
+        end
+        if i > 1 do
+            cells.push(text.trim(cell))
+        end
+        cell = piece
     end
+    cells.push(text.trim(cell))
     ret cells
 end
 
@@ -310,7 +263,7 @@ fun table_lay(rows: []any, lines: []str, columns: int) do
         # the first row is the head, and every column is as wide as its widest cell
         var cells: []any = []
         for i, cell in texts do
-            var parts: []any = line_split(cell, table.len == 0)
+            var parts: []any = inline.line_split(cell, look.part("", "", table.len == 0))
             cells.push(parts)
             if i > widths.len do
                 widths.push(0)
@@ -349,6 +302,106 @@ fun item_marker(line: str) str do
     ret ""
 end
 
+# tell whether a line is a heading, which starts with one to six # and a space
+# ---
+# line: the line without its indent
+# ret:  its level, 0 when it is none
+fun heading_level(line: str) int do
+    var space: int = text.find(line, " ")
+    if space > 1 and space <= 7 and line[..(space - 1)] == text.repeat("#", space - 1) do
+        ret space - 1
+    end
+    ret 0
+end
+
+# say how a heading looks, which stands out less the deeper it is
+# ---
+# level: its level, from 1
+# ret:   a part with its style
+fun heading_style(level: int) any do
+    var style: any = look.part("", "", level <= 3)
+    if level == 1 do
+        style.fg = look.color.accent
+    end
+    if level >= 3 do
+        style.italic = true
+    end
+    ret style
+end
+
+# whether a line is a rule: three or more of -, * or _, and nothing else but spaces
+# ---
+# line: the line without its indent
+# ret:  whether it is
+fun rule_is(line: str) bool do
+    var marks: str = text.replace(line, " ", "")
+    ret marks.len >= 3 and text.find("-*_", marks[1]) != 0 and marks == text.repeat(marks[1], marks.len)
+end
+
+# read the line a block of code starts with: three or more ` or ~, and its language
+# ---
+# line: the line
+# ret:  { mark, indent, language }, or nil when it is none
+fun fence_read(line: str) any do
+    var inner: str = text.trim(line)
+    if inner == "" or inner[1] != "`" and inner[1] != "~" do
+        ret nil
+    end
+    var size: int = inline.run_measure(inner, 1)
+    var about: str = text.trim(inner[(size + 1)..])
+    if size < 3 or text.find(about, "`") != 0 do
+        ret nil
+    end
+    ret { mark: inner[..size], indent: text.find(line, inner[1]) - 1, language: text.split(about, " ")[1] }
+end
+
+# whether a line ends a block of code
+# ---
+# line:  the line
+# fence: what the block started with
+# ret:   whether it has at least as many of the same mark, and nothing else
+fun fence_is_end(line: str, fence: any) bool do
+    var inner: str = text.trim(line)
+    ret text.starts(inner, fence.mark) and inner == text.repeat(inner[1], inner.len)
+end
+
+# take from a line of code the indent its block has
+# ---
+# line:  the line
+# count: how many spaces that is
+# ret:   the line without them
+fun indent_drop(line: str, count: int) str do
+    var from: int = 1
+    for from <= count and from <= line.len and line[from] == " " do
+        from = from + 1
+    end
+    ret line[from..]
+end
+
+# add a block of code
+# ---
+# rows:     receives the rows
+# lines:    its lines
+# language: what it is written in, "" when it does not say
+# columns:  how wide the screen is
+fun code_lay(rows: []any, lines: []str, language: str, columns: int) do
+    var room: int = look.well_room(columns)
+    var code: []any = []
+    for line in lines do
+        look.row_join(code, look.text_lay(line, room))
+    end
+
+    # the language is at the right of the first line, or above it where there is no room
+    var said: any = look.quiet(language, look.color.muted)
+    if language != "" and code.len > 0 and look.row_width(code[1]) + 2 + look.row_width([said]) <= room do
+        code[1] = look.row_split(code[1] as []any, [said], room)
+    end
+    or language != "" do
+        look.well_lay(rows, [look.row_split([look.quiet("")], [said], room)], columns, look.color.panel)
+    end
+    look.well_lay(rows, code, columns, look.color.panel)
+end
+
 # add a line that is neither code nor a table
 # ---
 # rows:    receives the rows
@@ -361,14 +414,17 @@ fun line_lay(rows: []any, line: str, columns: int) do
         ret
     end
 
-    # a heading is one to six # and a space
-    var space: int = text.find(inner, " ")
-    if space > 1 and space <= 7 and inner[..(space - 1)] == text.repeat("#", space - 1) do
-        part_wrap(rows, line_split(inner[(space + 1)..], true), columns, [look.quiet(look.margin)], look.margin)
+    var level: int = heading_level(inner)
+    if level > 0 do
+        part_wrap(rows, inline.line_split(text.trim(inner[(level + 1)..]), heading_style(level)), columns, [look.quiet(look.margin)], look.margin)
         ret
     end
-    if text.starts(inner, "> ") do
-        part_wrap(rows, line_split(inner[3..]), columns, [look.quiet(look.margin), look.dim("> ")], look.margin + "  ")
+    if rule_is(inner) do
+        rows.push([look.quiet(look.margin), look.part(text.repeat("─", columns - look.margin.len), look.color.inset)])
+        ret
+    end
+    if inner == ">" or text.starts(inner, "> ") do
+        part_wrap(rows, inline.line_split(inner[3..]), columns, [look.quiet(look.margin), look.dim("> ")], look.margin + "  ")
         ret
     end
 
@@ -379,7 +435,7 @@ fun line_lay(rows: []any, line: str, columns: int) do
     if marker != "" and parse.int(marker[1]) == nil do
         shown = "- "
     end
-    part_wrap(rows, line_split(inner[(marker.len + 1)..]), columns, [look.quiet(look.margin), look.part(indent[(look.margin.len + 1)..] + shown, look.color.accent)], indent + text.repeat(" ", marker.len))
+    part_wrap(rows, inline.line_split(inner[(marker.len + 1)..]), columns, [look.quiet(look.margin), look.part(indent[(look.margin.len + 1)..] + shown, look.color.accent)], indent + text.repeat(" ", marker.len))
 end
 
 # lay out a text
@@ -392,11 +448,21 @@ fun markdown_lay(source: str, columns: int) []any do
     var room: int = columns - look.margin.len
     var rows: []any = []
     var table: []str = []
-    var is_code: bool = false
-    var code: []any = []
+    var fence: any = nil
+    var code: []str = []
     for line in text.split(text.trim(source), "\n") do
-        var inner: str = text.trim(line)
-        if not is_code and text.starts(inner, "|") do
+        if fence != nil do
+            if fence_is_end(line, fence) do
+                code_lay(rows, code, fence.language, columns)
+                fence = nil
+            end
+            or do
+                code.push(indent_drop(line, fence.indent as int))
+            end
+            cnt
+        end
+
+        if text.starts(text.trim(line), "|") do
             table.push(line)
             cnt
         end
@@ -405,23 +471,19 @@ fun markdown_lay(source: str, columns: int) []any do
             table = []
         end
 
-        if text.starts(inner, "```") do
-            look.well_lay(rows, code, columns, look.color.panel)
-            code = []
-            is_code = not is_code
-        end
-        or is_code do
-            for piece in look.text_lay(line, look.well_room(columns)) do
-                code.push(piece)
-            end
-        end
-        or do
+        fence = fence_read(line)
+        code = []
+        if fence == nil do
             line_lay(rows, line, room)
         end
     end
+
+    # what is still being written has no end yet
     if table.len > 0 do
         table_lay(rows, table, room)
     end
-    look.well_lay(rows, code, columns, look.color.panel)
+    if fence != nil do
+        code_lay(rows, code, fence.language, columns)
+    end
     ret rows
 end

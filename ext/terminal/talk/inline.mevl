@@ -1,0 +1,287 @@
+# the inline part of markdown: styled words, code and links within a line
+#
+# a mark counts only where it can open or close a word, so 2 * 3 and snake_case stay as they
+# are. __ is no mark, since names such as __init__ are written with it.
+
+use draw.look
+use std.text
+
+# what styles the text between two of it. set is what the style gets, and is_word whether the
+# mark has to be at the edge of a word
+var MARKS: []any = [
+    { mark: "***", set: ["bold", "italic"], is_word: true },
+    { mark: "**", set: ["bold"], is_word: false },
+    { mark: "~~", set: ["strike"], is_word: false },
+    { mark: "*", set: ["italic"], is_word: true },
+    { mark: "_", set: ["italic"], is_word: true }
+]
+
+# what a backslash takes its meaning from
+var ESCAPED: str = "\\`*_\{\}[]()#+-.!|<>~\"'$%&,/:;=?@^"
+
+# what an address between < and > starts with
+var ADDRESSES: []str = ["https://", "http://", "mailto:"]
+
+# whether a character is part of a word
+# ---
+# line: the line
+# at:   its position, which can be outside of the line
+# ret:  whether it is
+fun word_is_at(line: str, at: int) bool do
+    if at < 1 or at > line.len do
+        ret false
+    end
+    var code: int = text.byte(line, at)
+    ret code >= 128 or code >= 48 and code <= 57 or code >= 65 and code <= 90 or code >= 97 and code <= 122
+end
+
+# measure how often a character is repeated
+# ---
+# line: the line
+# at:   the position of the first one
+# ret:  how many there are in a row
+fun run_measure(line: str, at: int) int do
+    var end_: int = at
+    for end_ < line.len and line[end_ + 1] == line[at] do
+        end_ = end_ + 1
+    end
+    ret end_ - at + 1
+end
+
+# read a piece of code
+# ---
+# line: the line
+# at:   the position of the first backtick
+# ret:  { text, next }, next being the position after it, or nil when nothing closes it
+fun code_read(line: str, at: int) any do
+    var size: int = run_measure(line, at)
+    var from: int = at + size
+    var end_: int = from
+    for end_ <= line.len do
+        if line[end_] != "`" do
+            end_ = end_ + 1
+            cnt
+        end
+        var many: int = run_measure(line, end_)
+        if many == size do
+            var inside: str = line[from..(end_ - 1)]
+
+            # a space at both ends only keeps the backticks apart
+            if inside.len > 2 and inside[1] == " " and inside[inside.len] == " " and text.trim(inside) != "" do
+                inside = inside[2..(inside.len - 1)]
+            end
+            ret { text: inside, next: end_ + size }
+        end
+        end_ = end_ + many
+    end
+    ret nil
+end
+
+# find the bracket that closes another
+# ---
+# line:  the line
+# at:    the position of the one that opens
+# close: the one that closes
+# ret:   its position, 0 when there is none
+fun bracket_find_end(line: str, at: int, close: str) int do
+    var depth: int = 0
+    var i: int = at
+    for i <= line.len do
+        if line[i] == "\\" do
+            i = i + 1
+        end
+        or line[i] == line[at] do
+            depth = depth + 1
+        end
+        or line[i] == close do
+            depth = depth - 1
+            if depth == 0 do
+                ret i
+            end
+        end
+        i = i + 1
+    end
+    ret 0
+end
+
+# read a link, as [label](address) or <address>
+# ---
+# line: the line
+# at:   the position of its first bracket
+# ret:  { label, address, next }, or nil when it is none
+fun link_read(line: str, at: int) any do
+    if line[at] == "<" do
+        var last: int = text.find(line, ">", at)
+        for start in ADDRESSES do
+            if last != 0 and text.starts(line[(at + 1)..], start) and text.find(line[at..last], " ") == 0 do
+                var address: str = line[(at + 1)..(last - 1)]
+                ret { label: address, address: address, next: last + 1 }
+            end
+        end
+        ret nil
+    end
+
+    var middle: int = bracket_find_end(line, at, "]")
+    if middle == 0 or middle == line.len or line[middle + 1] != "(" do
+        ret nil
+    end
+    var end_: int = bracket_find_end(line, middle + 1, ")")
+    if end_ == 0 do
+        ret nil
+    end
+
+    # a title can come after the address
+    var address: str = text.split(text.trim(line[(middle + 2)..(end_ - 1)]), " ")[1]
+    if address == "" do
+        ret nil
+    end
+    ret { label: line[(at + 1)..(middle - 1)], address: address, next: end_ + 1 }
+end
+
+# find the mark that closes a styled text
+# ---
+# line: the line
+# one:  the mark, one of MARKS
+# from: the position after the one that opens
+# ret:  its position, 0 when there is none or nothing would be styled
+fun mark_find_end(line: str, one: any, from: int) int do
+    if from > line.len or line[from] == " " do
+        ret 0
+    end
+    var size: int = (one.mark as str).len
+    var at: int = from
+    for at <= line.len do
+        if line[at] == "\\" do
+            at = at + 2
+            cnt
+        end
+        if line[at] == "`" do
+            var code: any = code_read(line, at)
+            at = at + run_measure(line, at)
+            if code != nil do
+                at = code.next as int
+            end
+            cnt
+        end
+        if line[at] != (one.mark as str)[1] do
+            at = at + 1
+            cnt
+        end
+
+        # three can close one mark and then the one around it
+        var many: int = run_measure(line, at)
+        var is_right: bool = at > from and line[at - 1] != " " and (many == size or many == 3 and size < 3)
+        if is_right and not (one.is_word and word_is_at(line, at + many)) do
+            ret at + many - size
+        end
+        at = at + many
+    end
+    ret 0
+end
+
+# find the mark that opens a styled text at a position
+# ---
+# line: the line
+# at:   the position
+# ret:  { mark, end }, end being the position of the mark that closes it, or nil
+fun mark_find(line: str, at: int) any do
+    var many: int = run_measure(line, at)
+    for one in MARKS do
+        if text.starts(line[at..], one.mark) and (many == (one.mark as str).len or many == 3) do
+            var end_: int = 0
+            if not (one.is_word and word_is_at(line, at - 1)) do
+                end_ = mark_find_end(line, one, at + (one.mark as str).len)
+            end
+            if end_ != 0 do
+                ret { mark: one, end: end_ }
+            end
+        end
+    end
+    ret nil
+end
+
+# split a line into parts by what is styled in it
+# ---
+# line:  the line
+# style: a part with the style of the whole line, nil for that of text
+# ret:   the parts
+fun line_split(line: str, style: any = nil) []any do
+    var base: any = style or look.part("")
+    var parts: []any = []
+    var from: int = 1
+    var at: int = 1
+    for at <= line.len do
+        var first: str = line[at]
+        var found: []any = []
+        var next: int = 0
+
+        if first == "\\" and at < line.len and text.find(ESCAPED, line[at + 1]) != 0 do
+            found = [look.part_with(base, "text", line[at + 1])]
+            next = at + 2
+        end
+        or first == "`" do
+            var code: any = code_read(line, at)
+            if code != nil do
+                var shown: any = look.part_with(look.part_with(base, "text", code.text), "fg", look.color.accent)
+                found = [look.part_with(shown, "bg", look.color.inset)]
+                next = code.next as int
+            end
+        end
+        or first == "[" or first == "<" or first == "!" and at < line.len and line[at + 1] == "[" do
+            # an image is shown as a link to it
+            var bracket: int = at
+            if first == "!" do
+                bracket = at + 1
+            end
+            var link: any = link_read(line, bracket)
+            if link != nil do
+                found = link_split(link, base)
+                next = link.next as int
+            end
+        end
+        or first == "*" or first == "_" or first == "~" do
+            var opened: any = mark_find(line, at)
+            if opened != nil do
+                var inner: any = base
+                for name in opened.mark.set as []any do
+                    inner = look.part_with(inner, name, true)
+                end
+                var size: int = (opened.mark.mark as str).len
+                found = line_split(line[(at + size)..(opened.end - 1)], inner)
+                next = (opened.end + size) as int
+            end
+        end
+
+        # a mark that opens nothing is shown, all of it, so its rest opens nothing either
+        if next == 0 do
+            if first == "`" or first == "*" or first == "_" or first == "~" do
+                at = at + run_measure(line, at) - 1
+            end
+            at = at + 1
+            cnt
+        end
+        parts.push(look.part_with(base, "text", line[from..(at - 1)]))
+        look.row_join(parts, found)
+        at = next
+        from = next
+    end
+    parts.push(look.part_with(base, "text", line[from..]))
+    ret parts
+end
+
+# show a link. where it leads is always shown, since its label can say anything
+# ---
+# link: what link_read gave
+# base: a part with the style around it
+# ret:  the parts
+fun link_split(link: any, base: any) []any do
+    var label: str = link.label
+    if text.trim(label) == "" do
+        label = link.address
+    end
+    var parts: []any = line_split(label, look.part_with(base, "underline", true))
+    if label != link.address do
+        parts.push(look.part_with(look.part_with(base, "text", " ({link.address})"), "fg", look.color.muted))
+    end
+    ret parts
+end
