@@ -55,7 +55,7 @@ Extensions provide roles by name, and other extensions call them.
 | `model` | Returns a model response | `models` |
 | `model.about`, `model.list` | Current model and available models | `models` |
 | `model.look`, `model.choose` | Reports the models of all providers, and switches models | `models` |
-| `provider.*` | Handles requests for one API | `chatgpt`, and `openai` for several |
+| `provider.*` | Handles requests for one API | `chatgpt`, `claude`, and `openai` for several |
 | `usage.look` | Reports usage per provider | `usage` |
 | `tool.*` | A tool available to the model | `files`, `shell`, `jobs`, `agents`, `sessions`, `git` |
 | `gate.*` | Can deny a tool call | `approve` |
@@ -65,7 +65,7 @@ Extensions provide roles by name, and other extensions call them.
 | `view.*` | A list in the sidebar or the conversation area, with details and actions | `context`, `usage`, `agents`, `jobs`, `check`, `undo`, `git` |
 | `page.*` | A full-screen page for configuration | `provider`, `compact`, `context`, `extensions`, `github`, and two in `terminal` |
 | `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
-| `choice.*` | Possible values of a setting | `models`, `chatgpt`, `context`, `summary`, `approve`, `terminal` |
+| `choice.*` | Possible values of a setting | `models`, `chatgpt`, `claude`, `context`, `summary`, `approve`, `terminal` |
 
 An installed extension overrides built-in providers of the same role. If two installed extensions provide the same role, `[role]` in slab.toml has to select one. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
 

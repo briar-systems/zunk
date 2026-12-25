@@ -136,6 +136,7 @@ Agents in different sessions can message each other, across projects on the same
 `/provider` lists all providers and their status:
 
 - **ChatGPT**, with your existing plan. slab uses the [sign-in OpenAI provides](https://developers.openai.com/siwc/token-sharing-open-source) for locally running apps. It receives its own tokens and never sees your password, and usage counts toward your plan.
+- **Claude**, with an API key, billed by usage. Anthropic does not let other apps use a Claude plan. The default model, Claude Opus 5.6, requires an account with [30-day data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention).
 - **Ollama** and **LM Studio**, detected automatically when running.
 - **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with an API key. Enter the key, or use one from an environment variable. These are billed by usage.
 - **Any other OpenAI-compatible API**, added under "Custom" or in `slab.toml`. Extensions can add support for other APIs, see [doc/extensions.md](doc/extensions.md#providers).
@@ -143,6 +144,8 @@ Agents in different sessions can message each other, across projects on the same
 Credentials are stored in files only you can read, in `~/.local/state/slab/secret` on Linux, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
 
 `/model` lists the models of all connected providers. slab never switches providers on its own when one is unavailable or has reached a limit.
+
+When Claude declines a request, the API retries it on the model Anthropic recommends for that, and slab tells you which one answered. Each attempt is billed. Turn it off with `claude.fallback`.
 
 ## Context
 
@@ -158,7 +161,7 @@ slab compacts the conversation automatically before the context window is full, 
 
 ## Usage and cost
 
-`/usage` shows tokens, cache hits and cost for the last turn, the session and all sessions, along with the current rate and provider limits. Limits you are close to also appear in the sidebar. Prices and limits come from the providers. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
+`/usage` shows tokens, cache hits and cost for the last turn, the session and all sessions, along with the current rate and provider limits. Limits you are close to also appear in the sidebar. Prices and limits come from the providers, except for Claude, whose API reports no prices, so slab has a list of them. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]

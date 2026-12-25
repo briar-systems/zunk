@@ -157,6 +157,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.crypto` | Random values, hashes and signed tokens |
 | `slab.view` | A list in the sidebar with details and actions |
 | `slab.diff` | Compare two texts line by line |
+| `slab.date` | Read the ISO 8601 times that APIs return |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
 | `slab.service` | A page with accounts for any service, used by `slab.provider` |
 | `slab.login` | Sign-in with a browser, device code or API key |
@@ -483,7 +484,7 @@ All fields of a response's `usage` are optional. If the API does not report `win
 
 If a server gives a model a smaller context window than it supports, provide `window`, a function that is called once per model after its first response.
 
-Limits in standard `x-ratelimit-*` headers are read from every response. If the API reports them elsewhere, set `limits` to a function that fetches them. It is called occasionally after a response, without blocking it:
+Limits in standard `x-ratelimit-*` headers are read from every response. If the API uses other headers, set `read` to a function that takes the headers and returns the limits, as [ext/claude/wire.mevl](../ext/claude/wire.mevl) does. If it reports them elsewhere, set `limits` to a function that fetches them. It is called occasionally after a response, without blocking it:
 
 ```
 weather.limits = fun() []any do

@@ -50,6 +50,8 @@ var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, u
 #           what the person has, free, or "" when that is not known
 # limits:   asks for the limits the account is held to, as limit_tell wants them. the ones every
 #           answer has in its headers are read without this
+# read:     reads the limits in the headers of an answer, given these, where limit_read does not know
+#           how the api has them
 # usage:    a page where the person sees what they used, or ""
 # more:     the setting a person adds others like it with, as "openai.apis", or ""
 # welcome:  what the person is told once they signed in, or ""
@@ -72,6 +74,7 @@ def provider as {
     window:   fun(str) num
     billing:  str
     limits:   fun() []any
+    read:     fun(rec) []any
     usage:    str
     more:     str
     welcome:  str
@@ -153,6 +156,9 @@ fun failure_find(said: any) any do
     end
     var message: any = one.message or one.detail
     var code: any = one.code or one.type
+    if one.details is rec and one.details.error_code is str do
+        code = one.details.error_code
+    end
     if message == nil and code == nil do
         ret nil
     end
@@ -424,7 +430,12 @@ fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str
 
         var stream: rec = http.open(http.request{ method: asked.method, url: asked.url, headers: headers, body: asked.body, seconds: asked.quiet })
         var status: int = stream.status as int
-        limit_tell(of, limit_read(stream.headers))
+        if of.read != nil do
+            limit_tell(of, of.read(stream.headers))
+        end
+        or do
+            limit_tell(of, limit_read(stream.headers))
+        end
         var got: any = {}
         if status >= 200 and status < 300 do
             got = read(stream)

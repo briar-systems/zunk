@@ -1,0 +1,448 @@
+# what is sent to the Messages API, and what comes back
+#
+# nothing is stored there, so the whole conversation is sent each time. what the model answered is
+# sent back the way it came, among it what it thought, which only Claude can read.
+
+use prices
+use slab.attachment
+use slab.date
+use slab.http
+use slab.journal
+use slab.json
+use slab.provider
+use std.math
+use std.parse
+use std.text
+
+# how a cached part of the prompt is marked. it is kept for 5 minutes after it was last used
+var CACHE: rec = { type: "ephemeral" }
+
+# the errors within a stream that another try can help against
+var PASSING: rec = { overloaded_error: true, api_error: true, rate_limit_error: true, timeout_error: true }
+
+# why an answer that ended early is of no use, by the api's reason
+var ENDED: rec = {
+    max_tokens: "the response reached its maximum length. raise claude.max_tokens or lower claude.effort",
+    model_context_window_exceeded: "the context window is full. /compact makes room",
+    schema_enforcement_failed: "the response did not match the format it has to have"
+}
+
+# turn an attachment into the api's form
+# ---
+# one: the image or pdf
+# ret: the block
+fun attachment_convert(one: any) any do
+    var source: any = { type: "base64", media_type: one.type, data: attachment.encode(one.hash) }
+    if attachment.kind(one) == "image" do
+        ret { type: "image", source: source }
+    end
+    ret { type: "document", source: source, title: one.name }
+end
+
+# turn a text and attachments into the api's form. the question comes after what it is about, and
+# the api takes no text without a word in it
+# ---
+# said:        the text
+# attachments: the images and pdfs, or nil
+# ret:         the blocks
+fun content_convert(said: str, attachments: any) []any do
+    var blocks: []any = []
+    for one in (attachments or []) as []any do
+        blocks.push(attachment_convert(one))
+    end
+    if text.trim(said) != "" do
+        blocks.push({ type: "text", text: said })
+    end
+    ret blocks
+end
+
+# get the input of a call as the record it has to be, though it was not valid json
+# ---
+# call: the call, { input, raw }
+# ret:  the input
+fun input_convert(call: any) any do
+    if call.input != nil do
+        ret call.input
+    end
+    var wrapped: rec = {}
+    wrapped["INVALID_JSON"] = call.raw
+    ret wrapped
+end
+
+# turn a message of the assistant into the api's form
+# ---
+# message: the message as context builds it
+# ret:     its blocks, as they came when this provider kept them
+fun answer_convert(message: any) []any do
+    if message.kept != nil do
+        ret message.kept as []any
+    end
+
+    # another model said this
+    var blocks: []any = content_convert(message.text, nil)
+    for call in message.calls as []any do
+        blocks.push({ type: "tool_use", id: call.id, name: call.name, input: input_convert(call) })
+    end
+    ret blocks
+end
+
+# turn the messages into the api's form. the person and the assistant take turns there, so the
+# results of all tools and what the person says next are one message
+# ---
+# given: the messages as context builds them
+# ret:   the messages for the api
+fun messages_convert(given: []any) []any do
+    var messages: []any = []
+    for message in given do
+        var role: str = "user"
+        var blocks: []any = []
+        if message.role == "tool" do
+            var result: any = { type: "tool_result", tool_use_id: message.call, content: content_convert(message.text, message.attachments) }
+            if message.ok == false do
+                result.is_error = true
+            end
+            blocks.push(result)
+        end
+        or message.role == "assistant" do
+            role = "assistant"
+            blocks = answer_convert(message)
+        end
+        or do
+            blocks = content_convert(message.text, message.attachments)
+        end
+
+        # an answer can be empty, and an empty message is refused
+        if blocks.len == 0 do
+            cnt
+        end
+        if messages.len > 0 and messages[messages.len].role == role do
+            for block in blocks do
+                (messages[messages.len].content as []any).push(block)
+            end
+            cnt
+        end
+        var content: []any = []
+        for block in blocks do
+            content.push(block)
+        end
+        messages.push({ role: role, content: content })
+    end
+    ret messages
+end
+
+# mark how far the conversation is worth keeping in the prompt cache. the api looks only a few
+# blocks back for what it kept, so the end of the last request is marked beside that of this one
+# ---
+# messages: the messages for the api
+fun cache_mark(messages: []any) do
+    var left: int = 2
+    for i in 1..messages.len do
+        var message: any = messages[messages.len + 1 - i]
+        if left > 0 and message.role == "user" do
+            message.content[(message.content as []any).len].cache_control = CACHE
+            left = left - 1
+        end
+    end
+end
+
+# build the body of a request
+# ---
+# asked: { model, system, messages, tools }
+# with:  { effort, max_tokens, can_think, falls_back }: how much to think, or "" for what is usual,
+#        the most tokens an answer can have, whether the model decides by itself how much to think, and
+#        whether another model may take over when it declines
+# ret:   the body
+fun request_build(asked: any, with: any) str do
+    var messages: []any = messages_convert(asked.messages as []any)
+    cache_mark(messages)
+    var body: rec = { model: asked.model, max_tokens: with.max_tokens, stream: true }
+
+    # the tools come before the system prompt in the cache, so this mark is for both
+    if text.trim(asked.system) != "" do
+        body.system = [{ type: "text", text: asked.system, cache_control: CACHE }]
+    end
+    var tools: []any = []
+    for tool in asked.tools as []any do
+        tools.push({ name: tool.name, description: tool.about, input_schema: tool.input, eager_input_streaming: true })
+    end
+    if tools.len > 0 do
+        body.tools = tools
+    end
+    body.messages = messages
+
+    # what the model thought is good only after exactly what came before it. compacting, other tools
+    # or other instructions change that, and then it goes on without it instead of failing. updates
+    # are the notes for the person that some models write among their thoughts
+    if with.can_think do
+        body.thinking = { type: "adaptive", display: "updates", block_binding: { prefix_mismatch_behavior: "drop_block" } }
+    end
+    if with.effort != "" do
+        body.output_config = { effort: with.effort }
+    end
+    if with.falls_back do
+        body.fallbacks = "default"
+    end
+    ret json.write(body)
+end
+
+# tell a piece of the text of an answer as it arrives
+# ---
+# got:   the answer so far
+# piece: the piece
+fun text_tell(got: any, piece: str) do
+    if piece == "" do
+        ret
+    end
+
+    # each block is a paragraph of its own, but a model that takes over goes on where the text ended
+    if got.is_apart and got.parts.len > 0 do
+        piece = "\n\n" + piece
+    end
+    got.is_apart = false
+    (got.parts as []any).push(piece)
+    journal.tell("message.part", { text: piece })
+end
+
+# take in a piece of a block
+# ---
+# got:   the answer so far
+# block: the block
+# delta: the piece
+fun block_append(got: any, block: any, delta: any) do
+    if delta.type == "text_delta" do
+        got.pieces.push(delta.text)
+        text_tell(got, delta.text)
+    end
+    or delta.type == "thinking_delta" do
+        got.pieces.push(delta.thinking)
+        text_tell(got, delta.thinking)
+    end
+    or delta.type == "input_json_delta" do
+        got.pieces.push(delta.partial_json)
+    end
+    or delta.type == "signature_delta" do
+        block.signature = delta.signature
+    end
+end
+
+# finish a block with the pieces that came for it, and take it in
+# ---
+# got:   the answer so far
+# block: the block
+fun block_close(got: any, block: any) do
+    var whole: str = text.join(got.pieces)
+    if block.type == "text" do
+        block.text = block.text + whole
+        if text.trim(block.text) == "" do
+            ret
+        end
+    end
+    or block.type == "thinking" do
+        block.thinking = block.thinking + whole
+    end
+    or block.type == "tool_use" do
+        var call: any = { id: block.id, name: block.name }
+        var failure: err = try do
+            if whole != "" do
+                block.input = json.parse(whole) as rec
+            end
+            call.input = block.input
+        end
+        if failure != nil do
+            call.raw = whole
+            block.input = input_convert(call)
+        end
+        (got.calls as []any).push(call)
+    end
+    (got.blocks as []any).push(block)
+end
+
+# list blocks without those of a type
+# ---
+# blocks: the blocks
+# type:   the type
+# ret:    the others
+fun block_list(blocks: []any, type: str) []any do
+    var others: []any = []
+    for one in blocks do
+        if one.type != type do
+            others.push(one)
+        end
+    end
+    ret others
+end
+
+# go on with another model, after the first one declined. only its text counts from then on
+# ---
+# got:   the answer so far
+# block: the block that says so, { from, to, trigger }
+fun fallback_take(got: any, block: any) do
+    var blocks: []any = block_list(block_list(block_list(got.blocks, "tool_use"), "thinking"), "redacted_thinking")
+    blocks.push(block)
+    got.blocks = blocks
+    got.calls = []
+    got.model = block.to.model
+    got.is_apart = false
+    var why: str = ""
+    if block.trigger != nil and block.trigger.category != nil do
+        why = " ({block.trigger.category})"
+    end
+    got.note = "{block.from.model} declined this request{why}. {block.to.model} answered instead"
+end
+
+# say why there is no answer
+# ---
+# reason:  the reason the api gave for its end
+# details: more about that, or nil
+# ret:     { code, message, passes }
+fun end_describe(reason: str, details: any) any do
+    if reason == "refusal" do
+        var why: str = "the request was declined"
+        if details != nil and details.category != nil do
+            why = "{why} ({details.category})"
+        end
+        if details != nil and (details.explanation or "") != "" do
+            why = "{why}. {details.explanation}"
+        end
+        ret { code: reason, message: why, passes: false }
+    end
+    ret { code: reason, message: ENDED[reason] or "the response was cut off: {reason}", passes: reason == "schema_enforcement_failed" }
+end
+
+# read what an answer took
+# ---
+# model: the model that answered
+# took:  the usage as the api tells it, whose input has none of what the cache was used for
+# ret:   { input, output, cached, thought, cost }
+fun usage_read(model: str, took: any) any do
+    var cached: num = took.cache_read_input_tokens or 0
+    ret {
+        input: (took.input_tokens or 0) + (took.cache_creation_input_tokens or 0) + cached,
+        output: took.output_tokens or 0, cached: cached,
+        thought: (took.output_tokens_details or {}).thinking_tokens, cost: prices.answer_cost(model, took)
+    }
+end
+
+# begin an answer
+# ---
+# ret: what is known of it so far: { parts, blocks, calls, took, block, pieces, is_apart, model, note, reason,
+#      details, failed, is_done }. parts is the text that was told, blocks what the model gets back,
+#      and block the one that arrives, in pieces
+fun answer_begin() any do
+    ret { parts: [], blocks: [], calls: [], took: {}, pieces: [], is_apart: false, is_done: false }
+end
+
+# take in an event of the stream
+# ---
+# got: the answer so far
+# one: the event. there can be new kinds at any time, which are left alone
+fun event_take(got: any, one: any) do
+    if one.type == "error" do
+        got.failed = provider.failure_find(one) or { code: "", message: "no reason given" }
+        got.failed.passes = PASSING[one.error.type] == true
+    end
+    or one.type == "message_start" do
+        got.model = one.message.model
+        got.took = one.message.usage or {}
+    end
+    or one.type == "content_block_start" and one.content_block.type == "fallback" do
+        fallback_take(got, one.content_block)
+    end
+    or one.type == "content_block_start" do
+        got.is_apart = got.is_apart or got.blocks.len > 0 and got.blocks[got.blocks.len].type != "fallback"
+        got.block = one.content_block
+        got.pieces = []
+    end
+    or one.type == "content_block_delta" and got.block != nil do
+        block_append(got, got.block, one.delta)
+    end
+    or one.type == "content_block_stop" and got.block != nil do
+        block_close(got, got.block)
+        got.block = nil
+    end
+    or one.type == "message_delta" do
+        got.reason = one.delta.stop_reason or got.reason
+        got.details = one.delta.stop_details or got.details
+
+        # these count from the start of the answer, and only some of them are told again
+        for name, value in (one.usage or {}) as rec do
+            if value != nil do
+                got.took[name] = value
+            end
+        end
+    end
+    or one.type == "message_stop" do
+        got.is_done = true
+    end
+end
+
+# make what an answer comes to
+# ---
+# got: the answer, with all of its events
+# ret: as answer_read
+fun answer_end(got: any) any do
+    var is_told: bool = got.parts.len > 0
+    if got.failed != nil do
+        ret { failed: got.failed, is_told: is_told }
+    end
+    if not got.is_done do
+        ret { failed: { code: "", message: "the response was cut off" }, is_told: is_told }
+    end
+
+    # the calls of an answer that ended for any other reason may be cut off, so none of it is used
+    if got.reason != "end_turn" and got.reason != "tool_use" and got.reason != "stop_sequence" do
+        ret { failed: end_describe(got.reason or "no reason given", got.details), is_told: is_told }
+    end
+    if got.reason != "tool_use" do
+        got.calls = []
+        got.blocks = block_list(got.blocks, "tool_use")
+    end
+    ret {
+        text: text.join(got.parts), calls: got.calls, usage: usage_read(got.model, got.took),
+        model: got.model, kept: got.blocks, note: got.note
+    }
+end
+
+# read an answer from its events, telling its text as it arrives
+# ---
+# stream: the stream
+# ret:    { text, calls, usage, model, kept, note }, model being the one that answered, and note what the
+#         person has to know of that, or nil. or { failed: { code, message, passes }, is_told } when
+#         there is no answer, is_told being whether some of its text was told
+fun answer_read(stream: rec) any do
+    var got: any = answer_begin()
+    for not got.is_done and got.failed == nil do
+        var event: rec = http.next(stream)
+        if event == nil do
+            brk
+        end
+        if event.data != "" do
+            event_take(got, json.parse(event.data))
+        end
+    end
+    http.close(stream)
+    ret answer_end(got)
+end
+
+# read the limits in the headers of an answer. each is refilled all the time, and is whole again
+# at its reset
+# ---
+# headers: the headers
+# ret:     the limits, as provider.limit_tell wants them
+fun limit_read(headers: rec) []any do
+    var found: []any = []
+    for name in ["requests", "input-tokens", "output-tokens"] do
+        var most: num = parse.num(headers["anthropic-ratelimit-{name}-limit"] or "")
+        var left: num = parse.num(headers["anthropic-ratelimit-{name}-remaining"] or "")
+        if most == nil or left == nil or most <= 0 do
+            cnt
+        end
+        var one: any = { name: text.replace(name, "-", " ") + "/min", used: math.clamp(1 - left / most, 0, 1) }
+        var reset: num = date.read(headers["anthropic-ratelimit-{name}-reset"])
+        if reset > 0 do
+            one.until = reset
+        end
+        found.push(one)
+    end
+    ret found
+end
