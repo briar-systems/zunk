@@ -27,6 +27,7 @@ use slab.core.ext.instance.resource_hold;
 use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.core.grant.GRANT_RUN;
+use slab.core.journal.journal.journal_last_id;
 use slab.core.role.role.ROLE_STOPPED;
 use slab.util.json.json_write_close;
 use slab.util.json.json_write_key;
@@ -112,16 +113,21 @@ fun process_api_begin(call: *vm.Call, is_quiet: bool) *Job {
     }
     or { ok = process_api_read_args(call, given, ?args, ?data); }
 
+    # whoever sees the entry can already append one that is about the command
+    var began: i64 = journal_last_id(?host.core.journal);
     if (!ok)      { vector_drop[u8](?data); }
     or (is_quiet) { ok = seen_record(call, "effect.read", ?data); }
-    or            { ok = effect_record(call, "effect.run", ?data) != 0; }
+    or {
+        began = effect_record(call, "effect.run", ?data);
+        ok    = began != 0;
+    }
     if (!ok) {
         job_drop_args(?args);
         ret nil;
     }
 
     var why: Bytes = vector_make[u8]();
-    val job: *Job  = job_start(host, args, vm.is_str(given), is_quiet, (seconds * 1000.0)::i64, ?why);
+    val job: *Job  = job_start(host, args, vm.is_str(given), is_quiet, (seconds * 1000.0)::i64, began, ?why);
     if (job == nil) {
         call_fail(call, ?why);
         ret nil;

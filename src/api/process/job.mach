@@ -62,7 +62,7 @@ val JOB_POLL_NS: i64 = 4000000;
 # ---
 # id:       its number, which no other has while slab runs
 # host:     the extension that started it
-# began:    the id of the last journal entry before it was started
+# began:    the id of the last journal entry before it, which is the one that says it is started
 # held:     the number of the resource that ends it with its message
 # args:     the program and its arguments ended by nil, or only the command line
 # is_shell: it is a command line for the shell
@@ -122,9 +122,10 @@ pub fun job_drop_args(args: *Vector[str]) {
 # is_shell: it is a command line for the shell
 # is_quiet: what it writes is not told
 # ms:       how many milliseconds it may run, 0 for as long as it wants
+# began:    the id of the last journal entry before it. what is appended after that one is about it
 # why:      receives the reason on failure, appended
 # ret:      the job, or nil when there is no thread or file for it
-pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_quiet: bool, ms: i64, why: *Bytes) *Job {
+pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_quiet: bool, ms: i64, began: i64, why: *Bytes) *Job {
     val file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-run");
     if (sel file.err) {
         job_drop_args(?args);
@@ -134,7 +135,7 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_qu
 
     val job: *Job = object_make[Job]();
     job.host     = host;
-    job.began    = journal_last_id(?host.core.journal);
+    job.began    = began;
     job.args     = args;
     job.is_shell = is_shell;
     job.is_quiet = is_quiet;
@@ -145,8 +146,8 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_qu
     if (ms > 0) { job.until = clock_now() + ms; }
 
     atomic.fetch_add(?host.core.working, 1);
-    val began: thread.Operation = thread.spawn_with(job_run, job::*u8, ?job.worker);
-    if (sel began.err) {
+    val spawned: thread.Operation = thread.spawn_with(job_run, job::*u8, ?job.worker);
+    if (sel spawned.err) {
         atomic.fetch_add(?host.core.working, -1);
         job_drop(job);
         bytes_append_str(why, "could not create a thread");
