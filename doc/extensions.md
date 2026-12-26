@@ -228,6 +228,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `ask`, `answer` | A question and its answer |
 | `ask.end` | `{ ask }`. The question was withdrawn |
 | `approve.allow`, `approve.remove` | `{ kind, tool, value }`, something the user allowed for the session, and `{ allow }`, its removal. Only entries of `approve` count |
+| `mcp.allow` | `{ server, command }`. Stdio MCP command allowed for the session. Used internally by `mcp` |
 | `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by slab. Transient |
 | `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by slab. Transient |
 | `agent.worktree` | `{ agent, worktree, branch }`. Worktree path and branch assigned to or cleared from a subagent by `agents` |
@@ -518,6 +519,10 @@ model = "weather/large"
 `slab run check` then sends two requests, one that triggers a tool call and one with its result, and prints what passed, what failed and what the provider does not report.
 
 A provider can add items to its page with `items`, handle them with `act`, and explain with `trouble` why a signed-in account cannot be used. These are documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
+
+## Optional built-in extensions
+
+Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabled until enabled in `slab.toml` under `[ext]` (for example `mcp = true`) or required by another enabled extension. See [doc/mcp.md](mcp.md) for configuring MCP servers and browser automation with Playwright MCP.
 
 ## Replacing built-in extensions
 

@@ -1,0 +1,244 @@
+# newline-delimited JSON-RPC 2.0 stdio transport over slab.process pipe sessions
+
+use protocol
+use slab.process
+use slab.utf8
+use std.math
+use std.text
+use std.time
+
+# maximum stderr characters kept in error diagnostics
+var STDERR_TAIL_MAX: int = 800
+
+# a persistent stdio MCP server connection
+# ---
+# name:         configured server name
+# command:      argv list used to start the process
+# job:          slab.process pipe job id
+# offset:       stdout byte offset consumed so far
+# buffer:       unterminated stdout bytes waiting for a newline
+# stderr:       latest stderr text captured from the process
+# next_id:      next JSON-RPC request identifier
+# server_info:  serverInfo returned by initialize
+# capabilities: capabilities returned by initialize
+def connection as {
+    name:         str
+    command:      []str
+    job:          int
+    offset:       int = 0
+    buffer:       str = ""
+    stderr:       str = ""
+    next_id:      int = 1
+    server_info:  any = nil
+    capabilities: any = nil
+}
+
+# format a bounded stderr suffix for diagnostics
+# ---
+# conn: stdio connection
+# ret:  formatted stderr snippet, or ""
+fun stderr_snippet(conn: connection) str do
+    var err_text: str = text.trim(conn.stderr)
+    if err_text == "" do
+        ret ""
+    end
+    ret "\nstderr:\n" + utf8.end_keep(err_text, STDERR_TAIL_MAX)
+end
+
+# drain new stdout/stderr bytes from the underlying pipe job
+# ---
+# conn: stdio connection
+# ret:  latest process.look record
+fun poll_output(conn: connection) rec do
+    var res: rec = process.look(conn.job, conn.offset)
+    conn.offset = res.offset as int
+    if res.stderr != nil and res.stderr != "" do
+        conn.stderr = res.stderr as str
+    end
+    if res.output != nil and res.output != "" do
+        conn.buffer = conn.buffer + (res.output as str)
+    end
+    ret res
+end
+
+# pop the next complete newline-delimited line from conn.buffer, or nil
+# ---
+# conn: stdio connection
+# ret:  next line without trailing CR/LF, or nil if no newline yet
+fun pop_line(conn: connection) str do
+    var nl: int = text.find(conn.buffer, "\n")
+    if nl == 0 do
+        ret nil
+    end
+    var line: str = ""
+    if nl > 1 do
+        line = conn.buffer[1..(nl - 1)]
+    end
+    if nl < conn.buffer.len do
+        conn.buffer = conn.buffer[(nl + 1)..]
+    end
+    or do
+        conn.buffer = ""
+    end
+    if text.ends(line, "\r") do
+        line = line[..(line.len - 1)]
+    end
+    ret line
+end
+
+# try matching one line against expected_id, returning { matched, value }
+# ---
+# line:        single stdout line
+# expected_id: JSON-RPC request id
+# ret:         { matched: true, value } if matched, else { matched: false }
+fun try_match_line(line: str, expected_id: int) rec do
+    var msg: any = protocol.message_parse(line)
+    if msg == nil or not protocol.response_matches(msg, expected_id) do
+        ret { matched: false }
+    end
+    ret { matched: true, value: protocol.response_unwrap(msg) }
+end
+
+# send a JSON-RPC notification over stdin
+# ---
+# conn:   stdio connection
+# method: notification method name
+# params: optional params record, or nil
+fun notify(conn: connection, method: str, params: any = nil) do
+    var line: str = protocol.notification_encode(method, params) + "\n"
+    process.write(conn.job, line)
+end
+
+# send a JSON-RPC request and wait for its matching response line
+# ---
+# conn:        stdio connection
+# method:      JSON-RPC method name
+# params:      optional params record, or nil
+# timeout_sec: maximum wait in seconds
+# ret:         unwrapped JSON-RPC result
+fun request(conn: connection, method: str, params: any, timeout_sec: num) any do
+    var id: int = conn.next_id
+    conn.next_id = conn.next_id + 1
+
+    var payload: str = protocol.request_encode(id, method, params) + "\n"
+    process.write(conn.job, payload)
+
+    var limit: num = math.max(timeout_sec, 1)
+    var deadline: num = time.clock() + limit
+
+    for do
+        var res: rec = poll_output(conn)
+        for do
+            var line: str = pop_line(conn)
+            if line == nil do
+                brk
+            end
+            var hit: rec = try_match_line(line, id)
+            if hit.matched do
+                ret hit.value
+            end
+        end
+
+        if res.ended != "running" do
+            # check any final line written without a trailing newline before EOF
+            if text.trim(conn.buffer) != "" do
+                var tail: str = conn.buffer
+                conn.buffer = ""
+                var hit: rec = try_match_line(tail, id)
+                if hit.matched do
+                    ret hit.value
+                end
+            end
+            fail "MCP stdio server \"{conn.name}\" exited ({res.ended}, code {res.code}) before answering {method}{stderr_snippet(conn)}"
+        end
+
+        var remaining: num = deadline - time.clock()
+        if remaining <= 0 do
+            fail "MCP stdio server \"{conn.name}\" timed out after {limit}s waiting for {method}{stderr_snippet(conn)}"
+        end
+        var wait_ms: int = math.clamp((remaining * 1000) as int, 1, 250) as int
+        process.wait_output(conn.job, wait_ms, 10)
+    end
+    ret nil
+end
+
+# check whether the stdio child process is still running
+# ---
+# conn: stdio connection
+# ret:  true if running
+fun is_alive(conn: connection) bool do
+    if conn == nil or conn.job <= 0 do
+        ret false
+    end
+    var ok: bool = false
+    try do
+        var res: rec = poll_output(conn)
+        ok = res.ended == "running"
+    end
+    ret ok
+end
+
+# return the captured stderr tail for a stdio connection
+# ---
+# conn: stdio connection
+# ret:  trimmed stderr text
+fun stderr_tail(conn: connection) str do
+    if conn == nil do
+        ret ""
+    end
+    try do
+        poll_output(conn)
+    end
+    ret utf8.end_keep(text.trim(conn.stderr), STDERR_TAIL_MAX)
+end
+
+# close stdin cleanly and stop the stdio process if still alive
+# ---
+# conn: stdio connection
+fun close(conn: connection) do
+    if conn == nil or conn.job <= 0 do
+        ret
+    end
+    try do
+        process.close_input(conn.job)
+    end
+    try do
+        process.wait_output(conn.job, 150, 0)
+        var res: rec = process.look(conn.job, conn.offset)
+        if res.ended == "running" do
+            process.stop(conn.job)
+            process.wait(conn.job)
+        end
+    end
+    conn.job = 0
+end
+
+# spawn a stdio MCP server process and complete the initialize handshake
+# ---
+# name:        server name
+# command:     argv list starting with executable
+# timeout_sec: handshake timeout in seconds
+# ret:         initialized stdio connection
+fun connect(name: str, command: []str, timeout_sec: num) connection do
+    if command == nil or command.len == 0 do
+        fail "MCP stdio server \"{name}\" has an empty command"
+    end
+
+    var job: int = process.start_pipe(command, 0)
+    process.keep(job)
+    var conn: connection = connection{ name: name, command: command, job: job }
+
+    var failure: err = try do
+        var init_res: any = request(conn, "initialize", protocol.initialize_params(), timeout_sec)
+        if init_res is rec do
+            conn.server_info = init_res.serverInfo
+            conn.capabilities = init_res.capabilities
+        end
+        notify(conn, "notifications/initialized", {})
+    end
+    if failure != nil do
+        close(conn)
+        fail failure
+    end
+    ret conn
+end

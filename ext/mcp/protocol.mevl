@@ -1,0 +1,271 @@
+# MCP JSON-RPC 2.0 protocol helpers, tool filtering, and result formatting
+
+use slab.json
+use std.list
+use std.text
+
+# protocol version advertised in initialize
+var PROTOCOL_VERSION: str = "2025-03-26"
+var CLIENT_NAME: str = "slab"
+var CLIENT_VERSION: str = "0.1.0"
+
+# build a JSON-RPC 2.0 request object
+# ---
+# id:     request identifier
+# method: JSON-RPC method name
+# params: optional params object, or nil
+# ret:    request record ready for json.write
+fun request_make(id: int, method: str, params: any = nil) rec do
+    var msg: rec = { jsonrpc: "2.0", id: id, method: method }
+    if params != nil do
+        msg.params = params
+    end
+    ret msg
+end
+
+# encode a JSON-RPC 2.0 request as JSON text
+# ---
+# id:     request identifier
+# method: JSON-RPC method name
+# params: optional params object, or nil
+# ret:    JSON text
+fun request_encode(id: int, method: str, params: any = nil) str do
+    ret json.write(request_make(id, method, params))
+end
+
+# encode a JSON-RPC 2.0 notification as JSON text
+# ---
+# method: notification method name
+# params: optional params object, or nil
+# ret:    JSON text
+fun notification_encode(method: str, params: any = nil) str do
+    var msg: rec = { jsonrpc: "2.0", method: method }
+    if params != nil do
+        msg.params = params
+    end
+    ret json.write(msg)
+end
+
+# parameters sent in the MCP initialize handshake
+# ---
+# ret: initialize params object
+fun initialize_params() rec do
+    ret {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION }
+    }
+end
+
+# parse a raw JSON-RPC message string, returning nil if blank or non-object JSON
+# ---
+# raw: JSON text
+# ret: parsed record, or nil
+fun message_parse(raw: str) any do
+    var trimmed: str = text.trim(raw)
+    if trimmed == "" do
+        ret nil
+    end
+    var parsed: any = nil
+    var failure: err = try do
+        parsed = json.parse(trimmed)
+    end
+    if failure != nil or not (parsed is rec) do
+        ret nil
+    end
+    ret parsed
+end
+
+# check whether a parsed JSON-RPC message is a response matching expected_id
+# ---
+# msg:         parsed JSON-RPC record
+# expected_id: request id being awaited
+# ret:         whether msg is a response for expected_id
+fun response_matches(msg: any, expected_id: int) bool do
+    if not (msg is rec) or msg.id == nil do
+        ret false
+    end
+    ret msg.id == expected_id
+end
+
+# extract result from a matched JSON-RPC response, failing on JSON-RPC error
+# ---
+# msg: parsed JSON-RPC response record
+# ret: result value (may be nil or a record)
+fun response_unwrap(msg: any) any do
+    if msg.error != nil do
+        var err_obj: any = msg.error
+        if err_obj is rec do
+            var msg_text: str = "{err_obj.message or "unknown MCP error"}"
+            if err_obj.code != nil do
+                fail "MCP error {err_obj.code}: {msg_text}"
+            end
+            fail "MCP error: {msg_text}"
+        end
+        fail "MCP error: {err_obj}"
+    end
+    ret msg.result
+end
+
+# whether a tool name passes allow_tools and deny_tools filters
+# ---
+# name:        tool name
+# allow_tools: whitelist (empty means all allowed)
+# deny_tools:  blacklist
+# ret:         true if allowed
+fun tool_is_allowed(name: str, allow_tools: []any, deny_tools: []any) bool do
+    if allow_tools != nil and allow_tools.len > 0 do
+        if list.find(allow_tools, name) == 0 do
+            ret false
+        end
+    end
+    if deny_tools != nil and list.find(deny_tools, name) != 0 do
+        ret false
+    end
+    ret true
+end
+
+# filter a list of MCP tool descriptors using allow_tools and deny_tools
+# ---
+# tools:       raw tool objects from tools/list
+# allow_tools: whitelist (empty means all allowed)
+# deny_tools:  blacklist
+# ret:         filtered tool objects
+fun tools_filter(tools: []any, allow_tools: []any, deny_tools: []any) []any do
+    var kept: []any = []
+    for item in tools or [] do
+        if item is rec and (item.name is str) and tool_is_allowed(item.name as str, allow_tools, deny_tools) do
+            kept.push(item)
+        end
+    end
+    ret kept
+end
+
+# format one MCP content block into readable text
+# ---
+# item: MCP content item (text, image, audio, resource, resource_link, etc.)
+# ret:  formatted text
+fun content_block_format(item: any) str do
+    if not (item is rec) do
+        ret "{item}"
+    end
+    var kind: str = "{item.type or ""}"
+    if kind == "text" do
+        ret "{item.text or ""}"
+    end
+    if kind == "image" or kind == "audio" do
+        var mime: str = "{item.mimeType or "unknown"}"
+        var data_len: int = "{item.data or ""}".len
+        ret "[{kind}: {mime} ({data_len} base64 chars)]"
+    end
+    if kind == "resource" do
+        var res: any = item.resource or {}
+        var uri: str = "{res.uri or ""}"
+        if res.text != nil do
+            if uri != "" do
+                ret "[resource {uri}]\n{res.text}"
+            end
+            ret "{res.text}"
+        end
+        ret "[resource: {uri} ({res.mimeType or "binary"})]"
+    end
+    if kind == "resource_link" do
+        var label: str = "{item.name or item.uri or ""}"
+        var uri: str = "{item.uri or ""}"
+        ret "[resource_link: {label} ({uri})]"
+    end
+    ret json.write(item)
+end
+
+# format the result of tools/call
+# ---
+# result: MCP CallToolResult record
+# ret:    readable tool output text
+fun tool_result_format(result: any) str do
+    if result == nil do
+        ret ""
+    end
+    if not (result is rec) do
+        ret "{result}"
+    end
+    var parts: []str = []
+    for item in (result.content or []) as []any do
+        parts.push(content_block_format(item))
+    end
+    if parts.len == 0 and result.structuredContent != nil do
+        parts.push(json.write(result.structuredContent))
+    end
+    ret text.join(parts, "\n")
+end
+
+# format the result of resources/read
+# ---
+# result: MCP ReadResourceResult record
+# ret:    readable resource text
+fun resource_result_format(result: any) str do
+    if result == nil do
+        ret ""
+    end
+    if not (result is rec) do
+        ret "{result}"
+    end
+    var parts: []str = []
+    for item in (result.contents or []) as []any do
+        if item is rec do
+            var head: str = "{item.uri or ""}"
+            if item.mimeType != nil and item.mimeType != "" do
+                head = "{head} ({item.mimeType})"
+            end
+            if item.text != nil do
+                if head != "" do
+                    parts.push("[{head}]\n{item.text}")
+                end
+                or do
+                    parts.push("{item.text}")
+                end
+            end
+            or item.blob != nil do
+                parts.push("[{head}: binary blob ({(item.blob as str).len} base64 chars)]")
+            end
+            or do
+                parts.push(json.write(item))
+            end
+        end
+    end
+    ret text.join(parts, "\n\n")
+end
+
+# format the result of prompts/get
+# ---
+# result: MCP GetPromptResult record
+# ret:    readable prompt messages
+fun prompt_result_format(result: any) str do
+    if result == nil do
+        ret ""
+    end
+    if not (result is rec) do
+        ret "{result}"
+    end
+    var lines: []str = []
+    if result.description != nil and result.description != "" do
+        lines.push("{result.description}")
+    end
+    for msg in (result.messages or []) as []any do
+        if msg is rec do
+            var role_name: str = "{msg.role or "user"}"
+            var body: str = ""
+            if msg.content is []any do
+                var chunks: []str = []
+                for c in msg.content as []any do
+                    chunks.push(content_block_format(c))
+                end
+                body = text.join(chunks, "\n")
+            end
+            or do
+                body = content_block_format(msg.content)
+            end
+            lines.push("[{role_name}]\n{body}")
+        end
+    end
+    ret text.join(lines, "\n\n")
+end

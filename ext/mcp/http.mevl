@@ -1,0 +1,283 @@
+# MCP Streamable HTTP transport over slab.http
+
+use protocol
+use slab.http
+use slab.json
+use std.math
+use std.text
+
+# an active Streamable HTTP MCP connection
+# ---
+# name:         configured server name
+# url:          MCP endpoint URL
+# headers:      extra user-configured HTTP headers
+# session_id:   server-assigned Mcp-Session-Id header value
+# next_id:      next JSON-RPC request identifier
+# server_info:  serverInfo returned by initialize
+# capabilities: capabilities returned by initialize
+def connection as {
+    name:         str
+    url:          str
+    headers:      rec = {}
+    session_id:   str = ""
+    next_id:      int = 1
+    server_info:  any = nil
+    capabilities: any = nil
+}
+
+# build HTTP headers for an MCP Streamable HTTP request
+# ---
+# extra:      user-configured headers
+# session_id: active Mcp-Session-Id, or ""
+# ret:        headers record
+fun build_headers(extra: rec, session_id: str) rec do
+    var out: rec = {}
+    for k, v in extra or {} do
+        if v != nil do
+            out["{k}"] = "{v}"
+        end
+    end
+    out["Content-Type"] = "application/json"
+    out["Accept"] = "application/json, text/event-stream"
+    if session_id != "" do
+        out["Mcp-Session-Id"] = session_id
+    end
+    ret out
+end
+
+# extract a matching JSON-RPC response from a JSON body (single object or batch array)
+# ---
+# body:        raw JSON body text
+# expected_id: request identifier
+# ret:         unwrapped JSON-RPC result
+fun extract_response_from_json(body: str, expected_id: int) any do
+    var trimmed: str = text.trim(body)
+    if trimmed == "" do
+        fail "empty JSON response from MCP HTTP server"
+    end
+    var parsed: any = json.parse(trimmed)
+    if parsed is []any do
+        for item in parsed as []any do
+            if protocol.response_matches(item, expected_id) do
+                ret protocol.response_unwrap(item)
+            end
+        end
+        fail "JSON-RPC batch response did not contain id {expected_id}"
+    end
+    if not protocol.response_matches(parsed, expected_id) do
+        fail "JSON-RPC response did not match request id {expected_id}"
+    end
+    ret protocol.response_unwrap(parsed)
+end
+
+# parse a raw SSE body buffer and extract the response matching expected_id (for testing/offline parsing)
+# ---
+# sse_text:    raw text/event-stream payload
+# expected_id: request identifier
+# ret:         unwrapped JSON-RPC result
+fun parse_sse_text(sse_text: str, expected_id: int) any do
+    var data_lines: []str = []
+    var lines: []str = text.split(sse_text, "\n")
+    for raw_line in lines do
+        var line: str = raw_line
+        if text.ends(line, "\r") do
+            line = line[..(line.len - 1)]
+        end
+        if line == "" do
+            if data_lines.len > 0 do
+                var payload: str = text.join(data_lines, "\n")
+                data_lines = []
+                var msg: any = protocol.message_parse(payload)
+                if msg != nil and protocol.response_matches(msg, expected_id) do
+                    ret protocol.response_unwrap(msg)
+                end
+            end
+            cnt
+        end
+        if text.starts(line, "data:") do
+            var chunk: str = line[6..]
+            if text.starts(chunk, " ") do
+                chunk = chunk[2..]
+            end
+            data_lines.push(chunk)
+        end
+    end
+    if data_lines.len > 0 do
+        var payload: str = text.join(data_lines, "\n")
+        var msg: any = protocol.message_parse(payload)
+        if msg != nil and protocol.response_matches(msg, expected_id) do
+            ret protocol.response_unwrap(msg)
+        end
+    end
+    fail "SSE stream ended without a matching response for id {expected_id}"
+end
+
+# read all chunks from an open non-SSE stream
+# ---
+# stream: open slab.http stream
+# ret:    full response body
+fun read_stream_body(stream: rec) str do
+    var parts: []str = []
+    for do
+        var chunk: str = http.read(stream)
+        if chunk == nil do
+            brk
+        end
+        parts.push(chunk)
+    end
+    ret text.join(parts)
+end
+
+# read a matching JSON-RPC response from an SSE stream via slab.http.next
+# ---
+# stream:      open slab.http stream
+# expected_id: request identifier
+# method:      method name for diagnostics
+# ret:         unwrapped JSON-RPC result
+fun read_sse_stream(stream: rec, expected_id: int, method: str) any do
+    for do
+        var ev: rec = http.next(stream)
+        if ev == nil do
+            brk
+        end
+        if ev.data == nil or text.trim(ev.data) == "" do
+            cnt
+        end
+        var msg: any = protocol.message_parse(ev.data)
+        if msg != nil and protocol.response_matches(msg, expected_id) do
+            ret protocol.response_unwrap(msg)
+        end
+    end
+    fail "MCP HTTP SSE stream ended without a response for {method}"
+end
+
+# send a JSON-RPC POST over Streamable HTTP and handle JSON or SSE response
+# ---
+# conn:        HTTP connection
+# payload:     encoded JSON-RPC message
+# expected_id: request id, or nil for notifications
+# method:      method name for diagnostics
+# timeout_sec: timeout in seconds
+# ret:         unwrapped result for requests, nil for notifications
+fun post_rpc(conn: connection, payload: str, expected_id: any, method: str, timeout_sec: num) any do
+    var limit: num = math.max(timeout_sec, 1)
+    var stream: rec = http.open(http.request{
+        method: "POST",
+        url: conn.url,
+        headers: build_headers(conn.headers, conn.session_id),
+        body: payload,
+        seconds: limit
+    })
+
+    var result: any = nil
+    var failure: err = try do
+        var sid: str = stream.headers["mcp-session-id"] or ""
+        if sid != "" do
+            conn.session_id = sid
+        end
+        if stream.status >= 400 do
+            var err_body: str = text.trim(read_stream_body(stream))
+            if stream.status == 404 and conn.session_id != "" do
+                conn.session_id = ""
+            end
+            if err_body != "" do
+                fail "HTTP {stream.status} from MCP server \"{conn.name}\": {err_body}"
+            end
+            fail "HTTP {stream.status} from MCP server \"{conn.name}\""
+        end
+
+        if expected_id == nil do
+            # notifications commonly receive 202 Accepted or 204 No Content with no body
+            if stream.status == 202 or stream.status == 204 do
+                ret nil
+            end
+            read_stream_body(stream)
+            ret nil
+        end
+
+        var ctype: str = text.lower(stream.headers["content-type"] or "")
+        if text.starts(ctype, "text/event-stream") do
+            result = read_sse_stream(stream, expected_id as int, method)
+        end
+        or do
+            var body: str = read_stream_body(stream)
+            result = extract_response_from_json(body, expected_id as int)
+        end
+    end
+    try do
+        http.close(stream)
+    end
+    if failure != nil do
+        fail failure
+    end
+    ret result
+end
+
+# send a JSON-RPC request over Streamable HTTP
+# ---
+# conn:        HTTP connection
+# method:      JSON-RPC method name
+# params:      optional params record, or nil
+# timeout_sec: timeout in seconds
+# ret:         unwrapped JSON-RPC result
+fun request(conn: connection, method: str, params: any, timeout_sec: num) any do
+    var id: int = conn.next_id
+    conn.next_id = conn.next_id + 1
+    var payload: str = protocol.request_encode(id, method, params)
+    ret post_rpc(conn, payload, id, method, timeout_sec)
+end
+
+# send a JSON-RPC notification over Streamable HTTP
+# ---
+# conn:        HTTP connection
+# method:      notification method name
+# params:      optional params record, or nil
+# timeout_sec: timeout in seconds
+fun notify(conn: connection, method: str, params: any = nil, timeout_sec: num = 30) do
+    var payload: str = protocol.notification_encode(method, params)
+    post_rpc(conn, payload, nil, method, timeout_sec)
+end
+
+# terminate an HTTP MCP session best-effort
+# ---
+# conn: HTTP connection
+fun close(conn: connection) do
+    if conn == nil do
+        ret
+    end
+    if conn.session_id != "" do
+        try do
+            http.send(http.request{
+                method: "DELETE",
+                url: conn.url,
+                headers: build_headers(conn.headers, conn.session_id),
+                seconds: 5
+            })
+        end
+        conn.session_id = ""
+    end
+end
+
+# connect to a Streamable HTTP MCP server and complete the initialize handshake
+# ---
+# name:        server name
+# url:         HTTP/HTTPS MCP endpoint URL
+# headers:     custom request headers
+# timeout_sec: handshake timeout in seconds
+# ret:         initialized HTTP connection
+fun connect(name: str, url: str, headers: rec, timeout_sec: num) connection do
+    var trimmed: str = text.trim(url or "")
+    var low: str = text.lower(trimmed)
+    if not text.starts(low, "http://") and not text.starts(low, "https://") do
+        fail "MCP HTTP server \"{name}\" requires an http:// or https:// url"
+    end
+
+    var conn: connection = connection{ name: name, url: trimmed, headers: headers or {} }
+    var init_res: any = request(conn, "initialize", protocol.initialize_params(), timeout_sec)
+    if init_res is rec do
+        conn.server_info = init_res.serverInfo
+        conn.capabilities = init_res.capabilities
+    end
+    notify(conn, "notifications/initialized", {}, timeout_sec)
+    ret conn
+end

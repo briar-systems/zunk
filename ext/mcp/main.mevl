@@ -1,0 +1,903 @@
+# MCP client extension: connects to configured stdio and Streamable HTTP MCP servers
+#
+# exposes mcp_servers, mcp_call, mcp_resource, and mcp_prompt tools to the model, plus /mcp and
+# the MCP sidebar view. stdio server commands require either mcp.approved_commands or interactive
+# user confirmation via the ask role before any child process is started.
+
+use http as mcp_http
+use protocol
+use slab.journal
+use slab.json
+use slab.role
+use slab.session
+use slab.view
+use std.list
+use std.text
+use stdio as mcp_stdio
+
+# maximum pagination pages fetched per discovery list request
+var MAX_LIST_PAGES: int = 50
+
+# live state of one configured MCP server
+# ---
+# name:        server name
+# transport:   "stdio" or "http"
+# config_sig:  serialized config signature to detect setting edits
+# conn:        stdio.connection or http.connection when connected, else nil
+# error:       last connection or discovery error, or ""
+# server_info: serverInfo from initialize
+# tools:       filtered tool definitions
+# resources:   discovered resource descriptors
+# prompts:     discovered prompt descriptors
+def server_state as {
+    name:        str
+    transport:   str
+    config_sig:  str = ""
+    conn:        any = nil
+    error:       str = ""
+    server_info: any = nil
+    tools:       []any = []
+    resources:   []any = []
+    prompts:     []any = []
+}
+
+# live server states keyed by server name
+var states: rec = {}
+
+# stdio commands approved for the current session, keyed by json.write(command)
+var session_approved: rec = {}
+
+# replay any session-level stdio approvals from the journal on startup
+fun approved_load() do
+    for entry in journal.read(1) do
+        if entry.by != "mcp" do
+            cnt
+        end
+        if entry.kind == "mcp.allow" and entry.data is rec and entry.data.command is str do
+            session_approved[entry.data.command as str] = true
+        end
+    end
+end
+
+# resolve the effective transport for a server configuration entry
+# ---
+# cfg: server configuration record
+# ret: "stdio", "http", or ""
+fun resolve_transport(cfg: rec) str do
+    var t: str = text.trim("{cfg.transport or ""}")
+    if t == "stdio" or t == "http" do
+        ret t
+    end
+    if text.trim("{cfg.url or ""}") != "" do
+        ret "http"
+    end
+    if (cfg.command or []).len > 0 do
+        ret "stdio"
+    end
+    ret ""
+end
+
+# normalize command arguments from a server config entry into []str
+# ---
+# cfg: server configuration record
+# ret: argv list
+fun config_command(cfg: rec) []str do
+    var out: []str = []
+    for item in (cfg.command or []) as []any do
+        if item != nil do
+            out.push("{item}")
+        end
+    end
+    ret out
+end
+
+# read configured MCP servers from settings
+# ---
+# ret: record mapping server name to normalized config
+fun configured_servers() rec do
+    var raw: any = session.setting("servers")
+    if not (raw is rec) do
+        ret {}
+    end
+    ret raw as rec
+end
+
+# return sorted server names from a server map
+# ---
+# servers: map of server name -> config
+# ret:     sorted names
+fun sorted_server_names(servers: rec) []str do
+    var names: []str = []
+    for name, _ in servers do
+        names.push("{name}")
+    end
+    list.sort(names)
+    ret names
+end
+
+# check whether a stdio command is already approved by settings or session allowance
+# ---
+# command: argv list
+# ret:     true if approved without prompting
+fun stdio_is_preapproved(command: []str) bool do
+    var cmd_key: str = json.write(command)
+    if session_approved[cmd_key] == true do
+        ret true
+    end
+    var cmd_line: str = text.join(command, " ")
+    for allowed in (session.setting("approved_commands") or []) as []any do
+        var entry: str = text.trim("{allowed or ""}")
+        if entry != "" and (entry == cmd_line or entry == cmd_key) do
+            ret true
+        end
+    end
+    ret false
+end
+
+# wait for the user's answer to a stdio launch confirmation ask entry
+# ---
+# id:  journal entry id of the ask entry
+# by:  extension name providing the ask role
+# ret: answer record { choice, text }
+fun answer_wait(id: int, by: str) any do
+    var after: int = id
+    for do
+        var answer: any = journal.wait("answer", after)
+        after = answer.id as int
+        if answer.by == by and answer.data.ask == id do
+            ret answer.data
+        end
+    end
+    ret { choice: "no" }
+end
+
+# ensure a stdio server command is explicitly approved before spawning any process
+# ---
+# name:    server name
+# command: argv list
+fun stdio_ensure_approved(name: str, command: []str) do
+    if command.len == 0 do
+        fail "MCP stdio server \"{name}\" has an empty command"
+    end
+    if stdio_is_preapproved(command) do
+        ret
+    end
+
+    var cmd_key: str = json.write(command)
+    var cmd_line: str = text.join(command, " ")
+    var askers: []any = role.list("ask")
+    if askers.len == 0 do
+        fail "stdio MCP server \"{name}\" ({cmd_line}) requires approval, which is not possible in a non-interactive run. Add \"{cmd_line}\" to mcp.approved_commands or approve it interactively"
+    end
+
+    var question: rec = {
+        tool: "mcp ({name})",
+        by: "mcp",
+        value: { server: name, transport: "stdio", command: cmd_line },
+        choices: [
+            { id: "yes", text: "Yes, once" },
+            { id: "always", text: "Yes, and allow this MCP command for this session" },
+            { id: "no", text: "No", kind: "text", hint: "Type a reason" }
+        ]
+    }
+    question.id = journal.append("ask", question)
+
+    var answer: any = { choice: "no" }
+    var failure: err = try do
+        role.call("ask", question)
+        answer = answer_wait(question.id as int, askers[1].by)
+    end
+    if failure != nil do
+        journal.append("ask.end", { ask: question.id })
+        fail failure
+    end
+
+    if answer.choice == "always" do
+        session_approved[cmd_key] = true
+        journal.append("mcp.allow", { server: name, command: cmd_key })
+        ret
+    end
+    if answer.choice == "yes" do
+        ret
+    end
+    var reason: str = text.trim(answer.text or "")
+    if reason != "" do
+        fail "user denied starting stdio MCP server \"{name}\": {reason}"
+    end
+    fail "user denied starting stdio MCP server \"{name}\""
+end
+
+# close and clear one server state if connected
+# ---
+# srv: server state
+fun server_close_conn(srv: server_state) do
+    if srv == nil or srv.conn == nil do
+        ret
+    end
+    if srv.transport == "stdio" do
+        mcp_stdio.close(srv.conn as mcp_stdio.connection)
+    end
+    or srv.transport == "http" do
+        mcp_http.close(srv.conn as mcp_http.connection)
+    end
+    srv.conn = nil
+end
+
+# disconnect a named server and reset its cached discovery
+# ---
+# name: server name
+fun server_disconnect(name: str) do
+    var srv: server_state = states[name]
+    if srv == nil do
+        ret
+    end
+    server_close_conn(srv)
+    srv.server_info = nil
+    srv.tools = []
+    srv.resources = []
+    srv.prompts = []
+    srv.error = ""
+end
+
+# send an MCP JSON-RPC request over the active server connection
+# ---
+# srv:     connected server state
+# method:  JSON-RPC method name
+# params:  optional params object
+# timeout: timeout in seconds
+# ret:     unwrapped result
+fun server_rpc(srv: server_state, method: str, params: any, timeout: num) any do
+    if srv.transport == "stdio" do
+        ret mcp_stdio.request(srv.conn as mcp_stdio.connection, method, params, timeout)
+    end
+    ret mcp_http.request(srv.conn as mcp_http.connection, method, params, timeout)
+end
+
+# fetch all pages of an MCP list method (tools/list, resources/list, prompts/list)
+# ---
+# srv:     connected server state
+# method:  JSON-RPC list method
+# key:     result field holding the items array
+# timeout: timeout in seconds
+# ret:     all collected items
+fun list_paginated(srv: server_state, method: str, key: str, timeout: num) []any do
+    var items: []any = []
+    var cursor: str = ""
+    for _ in 1..MAX_LIST_PAGES do
+        var params: rec = {}
+        if cursor != "" do
+            params.cursor = cursor
+        end
+        var res: any = server_rpc(srv, method, params, timeout)
+        if not (res is rec) do
+            brk
+        end
+        for one in (res[key] or []) as []any do
+            items.push(one)
+        end
+        var next: str = "{res.nextCursor or ""}"
+        if next == "" do
+            brk
+        end
+        cursor = next
+    end
+    ret items
+end
+
+# discover tools, resources, and prompts on a connected server
+# ---
+# srv: connected server state
+# cfg: server configuration record
+fun server_discover(srv: server_state, cfg: rec) do
+    var timeout: num = cfg.timeout or 30
+    var caps: any = (srv.conn as any).capabilities or {}
+
+    var raw_tools: []any = []
+    try do
+        raw_tools = list_paginated(srv, "tools/list", "tools", timeout)
+    end
+    srv.tools = protocol.tools_filter(raw_tools, cfg.allow_tools as []any, cfg.deny_tools as []any)
+
+    srv.resources = []
+    if caps.resources != nil or caps == nil do
+        try do
+            srv.resources = list_paginated(srv, "resources/list", "resources", timeout)
+        end
+    end
+    or do
+        # some minimal servers omit capabilities.resources while still supporting resources/list
+        try do
+            srv.resources = list_paginated(srv, "resources/list", "resources", timeout)
+        end
+    end
+
+    srv.prompts = []
+    try do
+        srv.prompts = list_paginated(srv, "prompts/list", "prompts", timeout)
+    end
+end
+
+# check whether a connected server is still usable
+# ---
+# srv: server state
+# ret: true if connected and alive
+fun server_is_connected(srv: server_state) bool do
+    if srv == nil or srv.conn == nil do
+        ret false
+    end
+    if srv.transport == "stdio" do
+        ret mcp_stdio.is_alive(srv.conn as mcp_stdio.connection)
+    end
+    ret true
+end
+
+# ensure a configured server is connected, initialized, and discovered
+# ---
+# name:  server name
+# force: reconnect and re-discover even if already connected
+# ret:   connected server_state
+fun server_ensure(name: str, force: bool = false) server_state do
+    var all: rec = configured_servers()
+    var cfg: any = all[name]
+    if cfg == nil or not (cfg is rec) do
+        fail "unknown MCP server \"{name}\""
+    end
+    var cfg_rec: rec = cfg as rec
+    if cfg_rec.enabled == false do
+        fail "MCP server \"{name}\" is disabled"
+    end
+
+    var transport: str = resolve_transport(cfg_rec)
+    if transport == "" do
+        fail "MCP server \"{name}\" must set transport (stdio or http) with command or url"
+    end
+
+    var sig: str = json.write(cfg_rec)
+    var srv: server_state = states[name]
+    if srv != nil and srv.config_sig != sig do
+        server_disconnect(name)
+        srv = nil
+    end
+
+    if srv != nil and not force and server_is_connected(srv) do
+        ret srv
+    end
+
+    if srv != nil do
+        server_close_conn(srv)
+    end
+    srv = server_state{ name: name, transport: transport, config_sig: sig }
+    states[name] = srv
+
+    var timeout: num = cfg_rec.timeout or 30
+    var failure: err = try do
+        if transport == "stdio" do
+            var command: []str = config_command(cfg_rec)
+            stdio_ensure_approved(name, command)
+            var conn: mcp_stdio.connection = mcp_stdio.connect(name, command, timeout)
+            srv.conn = conn
+            srv.server_info = conn.server_info
+        end
+        or do
+            var conn: mcp_http.connection = mcp_http.connect(name, "{cfg_rec.url or ""}", (cfg_rec.headers or {}) as rec, timeout)
+            srv.conn = conn
+            srv.server_info = conn.server_info
+        end
+        server_discover(srv, cfg_rec)
+        srv.error = ""
+    end
+    if failure != nil do
+        server_close_conn(srv)
+        srv.error = failure.message
+        shown.tell()
+        fail failure
+    end
+    shown.tell()
+    ret srv
+end
+
+# format one server's status, tools, resources, and prompts for tool.mcp_servers
+# ---
+# name: server name
+# cfg:  server configuration record
+# srv:  connected state or nil
+# ret:  formatted multi-line section
+fun server_describe(name: str, cfg: rec, srv: server_state) str do
+    var transport: str = resolve_transport(cfg) or "unconfigured"
+    var lines: []str = []
+    if cfg.enabled == false do
+        lines.push("{name} [{transport}] disabled")
+        ret text.join(lines, "\n")
+    end
+
+    var status: str = "disconnected"
+    if server_is_connected(srv) do
+        status = "connected"
+        if srv.server_info is rec and srv.server_info.name != nil do
+            status = "connected ({srv.server_info.name} {srv.server_info.version or ""})"
+        end
+    end
+    or srv != nil and srv.error != "" do
+        status = "error: {srv.error}"
+    end
+    lines.push("{name} [{transport}] {status}")
+
+    if srv == nil or not server_is_connected(srv) do
+        ret text.join(lines, "\n")
+    end
+
+    if srv.tools.len > 0 do
+        lines.push("  tools ({srv.tools.len}):")
+        for t in srv.tools do
+            var desc: str = ""
+            if t.description != nil and t.description != "" do
+                desc = " - {text.replace("{t.description}", "\n", " ")}"
+            end
+            var schema: str = ""
+            if t.inputSchema != nil do
+                schema = " schema: {json.write(t.inputSchema)}"
+            end
+            lines.push("    * {t.name}{desc}{schema}")
+        end
+    end
+    or do
+        lines.push("  tools: none")
+    end
+
+    if srv.resources.len > 0 do
+        lines.push("  resources ({srv.resources.len}):")
+        for r in srv.resources do
+            var meta: str = ""
+            if r.mimeType != nil and r.mimeType != "" do
+                meta = " ({r.mimeType})"
+            end
+            lines.push("    * {r.uri}{meta} - {r.name or ""}")
+        end
+    end
+
+    if srv.prompts.len > 0 do
+        lines.push("  prompts ({srv.prompts.len}):")
+        for p in srv.prompts do
+            var arg_names: []str = []
+            for a in (p.arguments or []) as []any do
+                if a is rec and a.name != nil do
+                    arg_names.push("{a.name}")
+                end
+            end
+            var sig: str = ""
+            if arg_names.len > 0 do
+                sig = " ({text.join(arg_names, ", ")})"
+            end
+            lines.push("    * {p.name}{sig}")
+        end
+    end
+
+    ret text.join(lines, "\n")
+end
+
+# tool.mcp_servers: list configured/connected MCP servers and their tools, resources, and prompts
+# ---
+# input: { server, refresh }
+# ret:   formatted server inventory
+fun mcp_servers_tool(input: any) any do
+    var all: rec = configured_servers()
+    var names: []str = sorted_server_names(all)
+    if names.len == 0 do
+        ret "No MCP servers configured. Configure servers under [setting.mcp.servers] in slab.toml."
+    end
+
+    var only: str = text.trim("{input.server or ""}")
+    var refresh: bool = input.refresh == true
+    if only != "" do
+        if all[only] == nil do
+            fail "unknown MCP server \"{only}\""
+        end
+        names = [only]
+    end
+
+    var sections: []str = []
+    for name in names do
+        var cfg: rec = all[name] as rec
+        if cfg.enabled != false do
+            try do
+                server_ensure(name, refresh)
+            end
+        end
+        sections.push(server_describe(name, cfg, states[name]))
+    end
+    ret text.join(sections, "\n\n")
+end
+
+# tool.mcp_call: call a tool on a configured MCP server
+# ---
+# input: { server, tool, arguments }
+# ret:   tool output text
+fun mcp_call_tool(input: any) any do
+    var server_name: str = text.trim("{input.server or ""}")
+    var tool_name: str = text.trim("{input.tool or ""}")
+    if server_name == "" do
+        fail "server is required"
+    end
+    if tool_name == "" do
+        fail "tool is required"
+    end
+
+    var all: rec = configured_servers()
+    var cfg: any = all[server_name]
+    if cfg == nil or not (cfg is rec) do
+        fail "unknown MCP server \"{server_name}\""
+    end
+    var cfg_rec: rec = cfg as rec
+    if not protocol.tool_is_allowed(tool_name, cfg_rec.allow_tools as []any, cfg_rec.deny_tools as []any) do
+        fail "tool \"{tool_name}\" is not allowed on MCP server \"{server_name}\""
+    end
+
+    var srv: server_state = server_ensure(server_name, false)
+    var args: rec = {}
+    if input.arguments is rec do
+        args = input.arguments as rec
+    end
+    var timeout: num = cfg_rec.timeout or 30
+    var res: any = server_rpc(srv, "tools/call", { name: tool_name, arguments: args }, timeout)
+    var formatted: str = protocol.tool_result_format(res)
+    if res is rec and res.isError == true do
+        if formatted == "" do
+            fail "MCP tool \"{tool_name}\" returned an error"
+        end
+        fail formatted
+    end
+    ret formatted
+end
+
+# tool.mcp_resource: read a resource URI from a configured MCP server
+# ---
+# input: { server, uri }
+# ret:   resource content text
+fun mcp_resource_tool(input: any) any do
+    var server_name: str = text.trim("{input.server or ""}")
+    var uri: str = text.trim("{input.uri or ""}")
+    if server_name == "" do
+        fail "server is required"
+    end
+    if uri == "" do
+        fail "uri is required"
+    end
+
+    var srv: server_state = server_ensure(server_name, false)
+    var cfg: rec = configured_servers()[server_name] as rec
+    var timeout: num = cfg.timeout or 30
+    var res: any = server_rpc(srv, "resources/read", { uri: uri }, timeout)
+    ret protocol.resource_result_format(res)
+end
+
+# tool.mcp_prompt: fetch a prompt template from a configured MCP server
+# ---
+# input: { server, name, arguments }
+# ret:   formatted prompt text
+fun mcp_prompt_tool(input: any) any do
+    var server_name: str = text.trim("{input.server or ""}")
+    var prompt_name: str = text.trim("{input.name or ""}")
+    if server_name == "" do
+        fail "server is required"
+    end
+    if prompt_name == "" do
+        fail "name is required"
+    end
+
+    var srv: server_state = server_ensure(server_name, false)
+    var cfg: rec = configured_servers()[server_name] as rec
+    var args: rec = {}
+    if input.arguments is rec do
+        for k, v in input.arguments as rec do
+            if v != nil do
+                args["{k}"] = "{v}"
+            end
+        end
+    end
+    var timeout: num = cfg.timeout or 30
+    var res: any = server_rpc(srv, "prompts/get", { name: prompt_name, arguments: args }, timeout)
+    ret protocol.prompt_result_format(res)
+end
+
+# actions offered for a server item in view.mcp
+# ---
+# name:      server name
+# cfg:       server config
+# connected: whether currently connected
+# ret:       actions array
+fun server_actions(name: str, cfg: rec, connected: bool) []any do
+    if cfg.enabled == false do
+        ret []
+    end
+    if connected do
+        ret [
+            { id: "refresh", label: "Refresh", about: "Re-fetch tools, resources, and prompts" },
+            { id: "disconnect", label: "Disconnect", about: "Close the MCP server connection" }
+        ]
+    end
+    ret [{ id: "connect", label: "Connect", about: "Connect to {name} and discover tools" }]
+end
+
+# list configured MCP servers for view.mcp without auto-starting stdio commands
+# ---
+# ret: { sum, items }
+fun mcp_view_list() any do
+    var all: rec = configured_servers()
+    var names: []str = sorted_server_names(all)
+    var items: []any = []
+    var enabled_count: int = 0
+    var connected_count: int = 0
+
+    for name in names do
+        var cfg: rec = all[name] as rec
+        var srv: server_state = states[name]
+        var transport: str = resolve_transport(cfg) or "invalid"
+        var connected: bool = server_is_connected(srv)
+
+        var status: str = "disconnected"
+        var fg: str = "muted"
+        var about: str = transport
+        if cfg.enabled == false do
+            status = "disabled"
+        end
+        or do
+            enabled_count = enabled_count + 1
+            if connected do
+                connected_count = connected_count + 1
+                status = "connected"
+                fg = "good"
+                about = "{transport} - {srv.tools.len} tools, {srv.resources.len} resources, {srv.prompts.len} prompts"
+            end
+            or srv != nil and srv.error != "" do
+                status = "error"
+                fg = "bad"
+                about = srv.error
+            end
+            or transport == "stdio" do
+                about = "stdio: {text.join(config_command(cfg), " ")}"
+            end
+            or transport == "http" do
+                about = "http: {cfg.url or ""}"
+            end
+        end
+
+        items.push({
+            id: name,
+            label: name,
+            value: status,
+            fg: fg,
+            about: about,
+            has_details: true,
+            actions: server_actions(name, cfg, connected)
+        })
+    end
+
+    if names.len == 0 do
+        ret { sum: "", items: items }
+    end
+    ret { sum: "{connected_count}/{enabled_count} connected", items: items }
+end
+
+# details for one server in view.mcp
+# ---
+# id:  server name
+# ret: details record, or nil
+fun mcp_view_details(id: str) any do
+    var all: rec = configured_servers()
+    var cfg: any = all[id]
+    if cfg == nil or not (cfg is rec) do
+        ret nil
+    end
+    var cfg_rec: rec = cfg as rec
+    var srv: server_state = states[id]
+    var transport: str = resolve_transport(cfg_rec) or "invalid"
+    var connected: bool = server_is_connected(srv)
+
+    var items: []any = [
+        { kind: "fact", label: "Transport", value: transport },
+        { kind: "fact", label: "Enabled", value: "{cfg_rec.enabled != false}" }
+    ]
+    if transport == "stdio" do
+        items.push({ kind: "fact", label: "Command", value: text.join(config_command(cfg_rec), " ") })
+    end
+    or transport == "http" do
+        items.push({ kind: "fact", label: "URL", value: "{cfg_rec.url or ""}" })
+    end
+
+    if connected do
+        items.push({ kind: "fact", label: "Status", value: "connected", fg: "good" })
+        if srv.server_info is rec and srv.server_info.name != nil do
+            items.push({ kind: "fact", label: "Server", value: "{srv.server_info.name} {srv.server_info.version or ""}" })
+        end
+        if srv.tools.len > 0 do
+            items.push({ kind: "title", label: "Tools", about: "{srv.tools.len} available" })
+            for t in srv.tools do
+                items.push({ kind: "fact", label: "{t.name}", value: "{t.description or ""}" })
+            end
+        end
+        if srv.resources.len > 0 do
+            items.push({ kind: "title", label: "Resources", about: "{srv.resources.len} available" })
+            for r in srv.resources do
+                items.push({ kind: "fact", label: "{r.name or r.uri}", value: "{r.uri}" })
+            end
+        end
+        if srv.prompts.len > 0 do
+            items.push({ kind: "title", label: "Prompts", about: "{srv.prompts.len} available" })
+            for p in srv.prompts do
+                items.push({ kind: "fact", label: "{p.name}", value: "{p.description or ""}" })
+            end
+        end
+        if srv.transport == "stdio" and srv.conn != nil do
+            var err_tail: str = mcp_stdio.stderr_tail(srv.conn as mcp_stdio.connection)
+            if err_tail != "" do
+                items.push({ kind: "title", label: "Stderr" })
+                items.push({ kind: "text", value: err_tail })
+            end
+        end
+    end
+    or srv != nil and srv.error != "" do
+        items.push({ kind: "fact", label: "Status", value: "error", fg: "bad" })
+        items.push({ kind: "text", value: srv.error })
+    end
+    or do
+        items.push({ kind: "fact", label: "Status", value: "disconnected", fg: "muted" })
+    end
+
+    ret { title: "MCP: {id}", items: items, actions: server_actions(id, cfg_rec, connected) }
+end
+
+# handle actions in view.mcp
+# ---
+# id:  server name
+# act: connect, refresh, or disconnect
+# _:   unused action value
+fun mcp_view_act(id: str, act: str, _: any) do
+    if act == "connect" do
+        server_ensure(id, false)
+    end
+    or act == "refresh" do
+        server_ensure(id, true)
+    end
+    or act == "disconnect" do
+        server_disconnect(id)
+    end
+end
+
+# sidebar view
+var shown: view.view = view.view{ name: "mcp", list: mcp_view_list, details: mcp_view_details, act: mcp_view_act }
+
+# /mcp command handler
+# ---
+# sent: { text }
+# ret:  nil
+fun mcp_command(sent: any) any do
+    var arg: str = text.trim("{sent.text or ""}")
+    if arg == "" do
+        journal.tell("view.show", { name: "mcp" })
+        ret nil
+    end
+
+    var parts: []str = text.split(arg, " ")
+    var sub: str = text.lower(parts[1])
+    var target: str = ""
+    if parts.len >= 2 do
+        target = text.trim(parts[2])
+    end
+
+    var all: rec = configured_servers()
+    var names: []str = sorted_server_names(all)
+    if target != "" do
+        if all[target] == nil do
+            journal.append("note", { text: "Unknown MCP server \"{target}\"" })
+            ret nil
+        end
+        names = [target]
+    end
+
+    if sub == "connect" or sub == "refresh" do
+        for name in names do
+            var cfg: rec = all[name] as rec
+            if cfg.enabled == false do
+                cnt
+            end
+            var failure: err = try do
+                server_ensure(name, sub == "refresh")
+            end
+            if failure != nil do
+                journal.append("note", { text: "MCP {name}: {failure.message}" })
+            end
+        end
+        shown.tell()
+        journal.tell("view.show", { name: "mcp" })
+        ret nil
+    end
+    if sub == "disconnect" do
+        for name in names do
+            server_disconnect(name)
+        end
+        shown.tell()
+        journal.append("note", { text: "Disconnected MCP servers" })
+        ret nil
+    end
+
+    journal.append("note", { text: "Usage: /mcp [connect|refresh|disconnect] [server]" })
+    ret nil
+end
+
+# close connections whose configuration changed or was removed when settings update
+# ---
+# entry: setting journal entry
+fun setting_hear(entry: any) do
+    if entry.data.extension != "mcp" do
+        ret
+    end
+    var all: rec = configured_servers()
+    for name, raw_srv in states do
+        var srv: server_state = raw_srv as server_state
+        var cfg: any = all[name]
+        if cfg == nil or not (cfg is rec) or (cfg as rec).enabled == false or json.write(cfg) != srv.config_sig do
+            server_disconnect(name)
+        end
+    end
+    shown.tell()
+end
+
+approved_load()
+
+role.provide("tool.mcp_servers", mcp_servers_tool, {
+    is_read_only: true,
+    about: "List configured MCP servers and their discovered tools, resources, and prompts.",
+    input: {
+        type: "object",
+        properties: {
+            server: { type: "string", description: "Optional server name to inspect" },
+            refresh: { type: "boolean", description: "Force reconnect and refresh tools, resources, and prompts" }
+        }
+    }
+})
+
+role.provide("tool.mcp_call", mcp_call_tool, {
+    about: "Call a tool exposed by a configured MCP server.",
+    input: {
+        type: "object",
+        properties: {
+            server: { type: "string", description: "MCP server name" },
+            tool: { type: "string", description: "Tool name on the server" },
+            arguments: { type: "object", description: "JSON arguments object for the tool" }
+        },
+        required: ["server", "tool"]
+    }
+})
+
+role.provide("tool.mcp_resource", mcp_resource_tool, {
+    is_read_only: true,
+    about: "Read a resource by URI from a configured MCP server.",
+    input: {
+        type: "object",
+        properties: {
+            server: { type: "string", description: "MCP server name" },
+            uri: { type: "string", description: "Resource URI" }
+        },
+        required: ["server", "uri"]
+    }
+})
+
+role.provide("tool.mcp_prompt", mcp_prompt_tool, {
+    is_read_only: true,
+    about: "Get a prompt template from a configured MCP server.",
+    input: {
+        type: "object",
+        properties: {
+            server: { type: "string", description: "MCP server name" },
+            name: { type: "string", description: "Prompt name" },
+            arguments: { type: "object", description: "Optional prompt arguments" }
+        },
+        required: ["server", "name"]
+    }
+})
+
+role.provide("command.mcp", mcp_command, {
+    about: "Open the MCP view, or manage connections (/mcp connect|refresh|disconnect [server])"
+})
+shown.provide({ title: "MCP", about: "Show configured MCP servers", empty: "No MCP servers configured" })
+journal.on("setting", setting_hear)
