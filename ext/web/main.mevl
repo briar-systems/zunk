@@ -1,8 +1,10 @@
 # web search and readable url fetching tools
 
 use search
+use status
 use slab.html
 use slab.http
+use slab.journal
 use slab.role
 use slab.session
 use slab.utf8
@@ -90,6 +92,12 @@ fun is_local_host(host: str) bool do
         ret true
     end
     if a == 169 and b == 254 do
+        ret true
+    end
+    if a == 100 and b >= 64 and b <= 127 do
+        ret true
+    end
+    if a >= 224 do
         ret true
     end
     ret false
@@ -197,6 +205,7 @@ fun web_search(input: any) any do
     var domain: str = text.trim(input.domain or "")
 
     var results: []rec = search.run(query, limit, domain)
+    status.notify()
     if results.len == 0 do
         ret "[no results found]"
     end
@@ -213,17 +222,108 @@ fun web_search(input: any) any do
     ret text.join(out, "\n\n")
 end
 
+# truncate text strictly within budget, including any truncation notice
+# ---
+# said:   text to fit
+# budget: maximum byte length allowed
+# ret:    text guaranteed to have len <= budget (for budget >= 0)
+fun fit_within(said: str, budget: int) str do
+    if budget <= 0 do
+        ret ""
+    end
+    if said.len <= budget do
+        ret said
+    end
+
+    var cut: int = budget
+    for _ in 1..4 do
+        var omitted: int = said.len - cut
+        if omitted < 1 do
+            omitted = 1
+        end
+        var marker: str = "\n[{omitted} characters truncated]"
+        if marker.len > budget do
+            var prefix_cut: int = utf8.cut_find(said, budget)
+            if prefix_cut <= 0 do
+                ret ""
+            end
+            ret said[..prefix_cut]
+        end
+        var next_cut: int = utf8.cut_find(said, budget - marker.len)
+        if next_cut == cut do
+            ret "{said[..cut]}{marker}"
+        end
+        cut = next_cut
+    end
+
+    var safe: int = utf8.cut_find(said, budget)
+    var marker: str = "\n[{said.len - safe} characters truncated]"
+    for safe > 0 and safe + marker.len > budget do
+        safe = utf8.cut_find(said, safe - 1)
+        marker = "\n[{said.len - safe} characters truncated]"
+    end
+    if safe + marker.len > budget do
+        var raw_cut: int = utf8.cut_find(said, budget)
+        if raw_cut <= 0 do
+            ret ""
+        end
+        ret said[..raw_cut]
+    end
+    ret "{said[..safe]}{marker}"
+end
+
+# build the Links section constrained to a byte budget
+# ---
+# page_links: extracted links list
+# budget:     maximum bytes allowed for the whole section (including leading "\n\nLinks:")
+# ret:        formatted Links section, or "" if it cannot fit cleanly
+fun format_links_within(page_links: []any, budget: int) str do
+    if page_links.len == 0 or budget <= 0 do
+        ret ""
+    end
+    var lines: []str = ["", "Links:"]
+    var used: int = 7
+    if used >= budget do
+        ret ""
+    end
+
+    var count: int = math.min(page_links.len, 50) as int
+    var added: int = 0
+    for i in 1..count do
+        var link: any = page_links[i]
+        var line: str = "- [{link.text}]({link.url})"
+        if used + 1 + line.len > budget do
+            brk
+        end
+        lines.push(line)
+        used = used + 1 + line.len
+        added = added + 1
+    end
+    if added == 0 do
+        ret ""
+    end
+    ret text.join(lines, "\n")
+end
+
 # tool.web_fetch
 # ---
-# input: { url, max_chars, links }
-# ret:   title, final url, bounded readable content, and optional extracted links
+# input: { url, max_chars, links, mode }
+# ret:   title, final url, optional artifact notice, bounded content, and optional extracted links
 fun web_fetch(input: any) any do
     var url: str = text.trim(input.url or "")
     if url == "" do
         fail "url must not be empty"
     end
 
-    var allow_local: bool = session.setting("allow_local") as bool
+    var mode: str = text.trim(input.mode or "article")
+    if mode == "" do
+        mode = "article"
+    end
+    if mode != "article" and mode != "full" and mode != "text" and mode != "raw" do
+        fail "invalid mode \"{mode}\"; expected article, full, text, or raw"
+    end
+
+    var allow_local: bool = session.setting("allow_local") == true
     check_url(url, allow_local)
 
     var setting_chars: int = session.setting("max_chars") as int
@@ -241,28 +341,39 @@ fun web_fetch(input: any) any do
         headers: headers,
         seconds: timeout,
         redirects: 5,
-        max_bytes: 4194304
+        max_bytes: 4194304,
+        public_only: not allow_local
     })
 
     # re-check final url after redirects against ssrf guard
     var final_url: str = got.url or url
     check_url(final_url, allow_local)
 
-    var challenge: str = search.detect_challenge(got.status, got.body, false)
-    if challenge != "" do
-        fail challenge
+    var ctype: str = media_type(got.headers)
+    var html_body: bool = is_html_type(ctype, got.body)
+
+    if html_body do
+        var challenge: str = search.detect_challenge(got.status, got.body, false)
+        if challenge != "" do
+            fail challenge
+        end
     end
     if got.status >= 400 do
         fail "HTTP {got.status} fetching {final_url}"
     end
 
-    var ctype: str = media_type(got.headers)
     var title: str = ""
     var text_body: str = ""
     var page_links: []any = []
 
-    if is_html_type(ctype, got.body) do
-        var extracted: rec = html.extract(got.body, final_url)
+    if mode == "raw" do
+        if not html_body and not is_text_type(ctype) do
+            fail "refused binary content-type {ctype} ({got.body.len} bytes) from {final_url}"
+        end
+        text_body = got.body
+    end
+    or html_body do
+        var extracted: rec = html.extract(got.body, final_url, mode)
         title = extracted.title or ""
         text_body = extracted.text or ""
         page_links = extracted.links or []
@@ -274,26 +385,85 @@ fun web_fetch(input: any) any do
         fail "refused binary content-type {ctype} ({got.body.len} bytes) from {final_url}"
     end
 
-    var bounded: str = utf8.start_keep(text_body, limit_chars)
-    var lines: []str = []
-    if title != "" do
-        lines.push("Title: {title}")
-    end
-    lines.push("URL: {final_url}")
-    lines.push("")
-    lines.push(bounded)
-
-    if input.links == true and page_links.len > 0 do
-        lines.push("")
-        lines.push("Links:")
-        var count: int = math.min(page_links.len, 50) as int
-        for i in 1..count do
-            var link: any = page_links[i]
-            lines.push("- [{link.text}]({link.url})")
+    var artifact_note: str = ""
+    var saved_artifact: bool = false
+    if role.list("artifacts.put").len > 0 do
+        var saved: any = nil
+        var save_err: err = try do
+            var artifact_title: str = title
+            if artifact_title == "" do
+                artifact_title = final_url
+            end
+            saved = role.call("artifacts.put", {
+                text: text_body,
+                kind: "web",
+                title: artifact_title,
+                source: final_url
+            })
+        end
+        if save_err == nil and saved != nil do
+            var aid: any = nil
+            if saved is rec do
+                aid = saved.id
+            end
+            or do
+                aid = saved
+            end
+            if aid != nil do
+                artifact_note = "[saved full document as artifact #{aid} for artifact_search/artifact_read]"
+                saved_artifact = true
+            end
         end
     end
 
-    ret text.join(lines, "\n")
+    search.note_fetch(saved_artifact)
+    status.notify()
+
+    var head_lines: []str = []
+    if title != "" do
+        head_lines.push("Title: {title}")
+    end
+    head_lines.push("URL: {final_url}")
+    if artifact_note != "" do
+        head_lines.push(artifact_note)
+    end
+    var header: str = text.join(head_lines, "\n")
+
+    var want_links: bool = input.links == true and page_links.len > 0
+    var full_links: str = ""
+    if want_links do
+        full_links = format_links_within(page_links, 1048576)
+    end
+
+    var whole: str = "{header}\n\n{text_body}{full_links}"
+    if whole.len <= limit_chars do
+        ret whole
+    end
+
+    # if header alone leaves too little room, budget across the whole output
+    var rem: int = limit_chars - header.len - 2
+    if rem <= 0 do
+        ret fit_within(whole, limit_chars)
+    end
+
+    var links_part: str = ""
+    if want_links do
+        var links_cap: int = rem // 3
+        if full_links.len <= links_cap do
+            links_part = full_links
+        end
+        or rem >= 120 do
+            links_part = format_links_within(page_links, links_cap)
+        end
+    end
+
+    var body_budget: int = rem - links_part.len
+    var bounded_body: str = fit_within(text_body, body_budget)
+    var out: str = "{header}\n\n{bounded_body}{links_part}"
+    if out.len > limit_chars do
+        ret fit_within(whole, limit_chars)
+    end
+    ret out
 end
 
 role.provide("tool.web_search", web_search, {
@@ -317,9 +487,18 @@ role.provide("tool.web_fetch", web_fetch, {
         type: "object",
         properties: {
             url: { type: "string", description: "HTTP or HTTPS URL to fetch" },
-            max_chars: { type: "integer", description: "Maximum characters of text to return" },
-            links: { type: "boolean", description: "Include extracted links from the page" }
+            max_chars: { type: "integer", description: "Maximum characters of output to return" },
+            links: { type: "boolean", description: "Include extracted links from the page" },
+            mode: { type: "string", enum: ["article", "full", "text", "raw"], description: "Extraction mode: article (default), full (full-page markdown), text (plain text), or raw (unprocessed body)" }
         },
         required: ["url"]
     }
 })
+
+# invalidate search cache when web settings change
+journal.on("setting", fun(entry: any) do
+    if (entry.data or {}).extension == "web" do
+        search.clear_cache()
+        status.notify()
+    end
+end)

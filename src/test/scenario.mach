@@ -270,6 +270,7 @@ val WEB_SEARCH_TEST_MAIN: [_]u8 =
 # unit tests appended to ext/web/main.mevl for DuckDuckGo parsing, challenge detection, and SSRF checks
 #[testing]
 val WEB_UNIT_TEST: [_]u8 =
+    \\
     \\fun web_expect(ok: bool, msg: str) do
     \\    if not ok do
     \\        fail msg
@@ -286,8 +287,28 @@ val WEB_UNIT_TEST: [_]u8 =
     \\web_expect(parsed[2].snippet == "Two 'quoted'", "ddg snippet 2")
     \\
     \\web_expect(search.detect_challenge(202, "<div class=\"anomaly-modal\">bots use DuckDuckGo too</div>", true) != "", "ddg challenge")
+    \\web_expect(search.detect_challenge(200, "<a class=\"result__a\">CAPTCHA Systems</a>", true) == "", "ddg 200 captcha ok")
     \\web_expect(search.detect_challenge(403, "<div class=\"cf-turnstile\">Verify you are human</div>", false) != "", "cf challenge")
     \\web_expect(search.detect_challenge(200, "<html><body><p>History of CAPTCHA systems</p></body></html>", false) == "", "false positive")
+    \\
+    \\web_expect(search.parse_retry_after("45", 1000) == 45, "retry-after delta")
+    \\web_expect(search.parse_retry_after("Wed, 21 Oct 2015 07:28:30 GMT", 1445412480) == 30, "retry-after http-date")
+    \\web_expect(search.parse_retry_after("invalid", 1000) == 0, "retry-after invalid")
+    \\
+    \\var err401: rec = search.classify_json_error("Brave", 401, {}, "brave_key", 1000)
+    \\web_expect(err401.kind == "auth", "401 is auth")
+    \\var err403: rec = search.classify_json_error("Tavily", 403, {}, "tavily_key", 1000)
+    \\web_expect(err403.kind == "auth", "403 is auth")
+    \\var h429: rec = {}
+    \\h429["retry-after"] = "120"
+    \\var err429: rec = search.classify_json_error("Brave", 429, h429, "brave_key", 1000)
+    \\web_expect(err429.kind == "cooldown" and err429.cooldown == 120, "429 retry-after")
+    \\var err503: rec = search.classify_json_error("SearXNG", 503, {}, "searxng_url", 1000)
+    \\web_expect(err503.kind == "cooldown", "503 is cooldown")
+    \\
+    \\var brave_json: str = json.write({ web: { results: [{ title: "CAPTCHA Guide", url: "https://example.org/c", description: "About captcha challenges" }] } })
+    \\var brave_res: []rec = search.parse_brave_json(brave_json, 5)
+    \\web_expect(brave_res.len == 1 and brave_res[1].title == "CAPTCHA Guide", "brave captcha json")
     \\
     \\fun expect_blocked(u: str) do
     \\    var e: err = try do
@@ -307,16 +328,57 @@ val WEB_UNIT_TEST: [_]u8 =
     \\expect_blocked("http://172.16.0.1/")
     \\expect_blocked("http://172.31.255.254/")
     \\expect_blocked("http://169.254.169.254/latest/meta-data/")
+    \\expect_blocked("http://100.64.0.1/")
     \\expect_blocked("http://[::1]:8080/")
     \\expect_blocked("http://[fe80::1]/")
     \\expect_blocked("http://[fc00::1]/")
     \\expect_blocked("http://[fd12:3456::1]/")
+    \\expect_blocked("http://[::ffff:127.0.0.1]/")
     \\check_url("https://example.com/docs", false)
     \\check_url("http://172.32.0.1/", false)
     \\check_url("http://127.0.0.1:8080/", true)
 ;
 
-# extension testing slab.http.send redirects, gzip, max_bytes, and redirect grants
+# mock failover search providers + mock artifacts.put extension for scenario tests
+#[testing]
+val WEB_FAILOVER_TEST_MANIFEST: [_]u8 =
+    \\name = "webfailover"
+    \\version = "0.1.0"
+    \\about = "mock failover and artifact providers"
+;
+
+#[testing]
+val WEB_FAILOVER_TEST_MAIN: [_]u8 =
+    \\use slab.role
+    \\var primary_calls: int = 0
+    \\var backup_calls: int = 0
+    \\var fail_primary: bool = true
+    \\var stored_artifacts: []rec = []
+    \\
+    \\role.provide("search.primary", fun(asked: any) any do
+    \\    primary_calls = primary_calls + 1
+    \\    if fail_primary do
+    \\        fail "primary rate limited"
+    \\    end
+    \\    ret [{ title: "Primary Hit", url: "https://primary.example/1", snippet: "from primary" }]
+    \\end)
+    \\
+    \\role.provide("search.backup", fun(asked: any) any do
+    \\    backup_calls = backup_calls + 1
+    \\    ret [{ title: "Backup Hit for {asked.query}", url: "https://backup.example/1", snippet: "from backup" }]
+    \\end)
+    \\
+    \\role.provide("test.web_stats", fun(_: any) any do
+    \\    ret { primary_calls: primary_calls, backup_calls: backup_calls, artifacts: stored_artifacts }
+    \\end)
+    \\
+    \\role.provide("artifacts.put", fun(doc: any) any do
+    \\    stored_artifacts.push(doc)
+    \\    ret { id: 42 }
+    \\end)
+;
+
+# extension testing slab.http.send redirects, gzip, max_bytes, public_only, and redirect grants
 #[testing]
 val HTTP_SEND_TEST_MANIFEST: [_]u8 =
     \\name = "httptest"
@@ -335,6 +397,7 @@ val HTTP_SEND_TEST_MAIN: [_]u8 =
     \\        url: asked.url,
     \\        redirects: asked.redirects or 0,
     \\        max_bytes: asked.max_bytes or 0,
+    \\        public_only: asked.public_only == true,
     \\        seconds: 5
     \\    })
     \\end)
@@ -2636,18 +2699,19 @@ test tasks__subagent_dependencies_mirror_and_survive_reopen {
     if (!scenario_said(?s, "4  [ ]  Sub B (agent ") || !scenario_said(?s, "(waiting on #3)"))       { ret 14; }
 }
 
-# local loopback http server for testing web_fetch and http.send
+# local loopback http server for testing web_fetch, searxng, and http.send
 #[testing]
 rec TestWebServer {
     socket: tcp.Listener;
     port:   i64;
     stop:   i64;
+    hits:   i64;
     worker: thread.Thread;
 }
 
 # write a complete http/1.1 response onto a tcp stream
 #[testing]
-fun web_server_send(stream: *tcp.Stream, status: str, ctype: str, encoding: str, location: str, body: *u8, body_len: usize) {
+fun web_server_send_ex(stream: *tcp.Stream, status: str, ctype: str, encoding: str, location: str, extra: str, body: *u8, body_len: usize) {
     var out: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?out); }
     bytes_append_str(?out, "HTTP/1.1 ");
@@ -2668,6 +2732,9 @@ fun web_server_send(stream: *tcp.Stream, status: str, ctype: str, encoding: str,
         bytes_append_str(?out, location);
         bytes_append_str(?out, "\r\n");
     }
+    if (extra != nil) {
+        bytes_append_str(?out, extra);
+    }
     bytes_append_str(?out, "content-length: ");
     bytes_append_int(?out, body_len::i64);
     bytes_append_str(?out, "\r\n\r\n");
@@ -2680,6 +2747,11 @@ fun web_server_send(stream: *tcp.Stream, status: str, ctype: str, encoding: str,
         i = i + put.ok;
     }
     val shut: err[io_error.Error] = tcp.stream_shutdown(stream, 1);
+}
+
+#[testing]
+fun web_server_send(stream: *tcp.Stream, status: str, ctype: str, encoding: str, location: str, body: *u8, body_len: usize) {
+    web_server_send_ex(stream, status, ctype, encoding, location, nil, body, body_len);
 }
 
 # handle one tcp connection on the local test http server
@@ -2768,6 +2840,44 @@ fun web_server_handle(stream: *tcp.Stream) {
         web_server_send(stream, "200 OK", "text/plain", "gzip", nil, ?gz[0], 40);
         ret;
     }
+    if (str_equals(path, "/article-page")) {
+        val body: str =
+            \\<html><head><title>Mode Test</title></head><body>
+            \\<header><p>Site Banner</p></header>
+            \\<nav><a href="/nav">Nav</a></nav>
+            \\<div role="main">
+            \\<h1>Article Heading</h1>
+            \\<p>Read <a href="/guide">Guide</a> and <code>code()</code> with enough extra words to verify strict character budgeting and truncation behavior.</p>
+            \\</div>
+            \\<aside>Sidebar</aside>
+            \\<footer>Footer</footer>
+            \\</body></html>
+        ;
+        web_server_send(stream, "200 OK", "text/html; charset=utf-8", nil, nil, body, str_len(body));
+        ret;
+    }
+    if (str_starts_with(path, "/search")) {
+        if (str_contains(path, "q=captcha")) {
+            val body: str = "{\"results\":[{\"title\":\"CAPTCHA Systems\",\"url\":\"https://example.org/cap\",\"content\":\"Overview of captcha challenges\"}]}";
+            web_server_send(stream, "200 OK", "application/json", nil, nil, body, str_len(body));
+            ret;
+        }
+        if (str_contains(path, "q=empty")) {
+            val body: str = "{\"results\":[]}";
+            web_server_send(stream, "200 OK", "application/json", nil, nil, body, str_len(body));
+            ret;
+        }
+        if (str_contains(path, "q=auth")) {
+            val body: str = "{\"error\":\"invalid key\"}";
+            web_server_send(stream, "401 Unauthorized", "application/json", nil, nil, body, str_len(body));
+            ret;
+        }
+        if (str_contains(path, "q=ratelimit")) {
+            val body: str = "{\"error\":\"too many requests\"}";
+            web_server_send_ex(stream, "429 Too Many Requests", "application/json", nil, nil, "retry-after: 45\r\n", body, str_len(body));
+            ret;
+        }
+    }
     web_server_send(stream, "404 Not Found", "text/plain", nil, nil, "missing", 7);
 }
 
@@ -2782,6 +2892,7 @@ fun web_server_run(arg: *u8) {
             cnt;
         }
         web_server_handle(?came.ok);
+        atomic.fetch_add(?srv.hits, 1);
         val closed: err[io_error.Error] = tcp.stream_close(?came.ok);
     }
 }
@@ -2801,6 +2912,7 @@ fun web_server_open(srv: *TestWebServer) bool {
     srv.socket = opened.ok;
     srv.port   = place.ok.port::i64;
     srv.stop   = 0;
+    srv.hits   = 0;
     val spawned: thread.Operation = thread.spawn_with(web_server_run, srv::*u8, ?srv.worker);
     if (sel spawned.err) {
         val c: err[io_error.Error] = tcp.listener_close(?srv.socket);
@@ -2855,7 +2967,7 @@ test web__parses_duckduckgo_and_guards_ssrf {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_add_tested(?s, "web", "", ?WEB_UNIT_TEST[0], $length_of(WEB_UNIT_TEST))) { ret 2; }
+    if (!scenario_add_tested(?s, "web", "use slab.json\n", ?WEB_UNIT_TEST[0], $length_of(WEB_UNIT_TEST))) { ret 2; }
 }
 
 test web__fetches_redirects_gzip_extracts_and_clips {
@@ -2867,8 +2979,9 @@ test web__fetches_redirects_gzip_extracts_and_clips {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 3; }
     fin { scenario_close(?s); }
-    if (!scenario_add_builtin(?s, "web", nil, nil)) { ret 4; }
-    if (!core_start(?s.core))                       { ret 5; }
+    if (!scenario_add_builtin(?s, "web", nil, nil))                                                                                  { ret 4; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
 
     val redir_url:     str = web_server_url(?srv, "/redir");
     val page_url:      str = web_server_url(?srv, "/page");
@@ -2982,6 +3095,162 @@ test http__send_redirects_decompresses_and_checks_grants {
     json_write_string(?payload, evil_url);
     bytes_append_str(?payload, ",\"redirects\":3}");
     if (scenario_call(?s, "http.probe", bytes_str(?payload)) || !scenario_said(?s, "blocked.example:80")) { ret 8; }
+
+    # public_only rejects local loopback before connecting
+    val hits_before: i64 = atomic.load(?srv.hits);
+    payload.len = 0;
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, page_url);
+    bytes_append_str(?payload, ",\"public_only\":true}");
+    if (scenario_call(?s, "http.probe", bytes_str(?payload)) || !scenario_said(?s, "blocked request to local or private address")) { ret 9; }
+    if (atomic.load(?srv.hits) != hits_before)                                                                                     { ret 10; }
+}
+
+test web__handles_json_captcha_empty_auth_cooldown_cache_and_status {
+    if (!memory_test_init()) { ret 1; }
+    var srv: TestWebServer;
+    if (!web_server_open(?srv)) { ret 2; }
+    fin { web_server_close(?srv); }
+
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 3; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "web", nil, nil))                                                                                  { ret 4; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
+
+    val base_url: str = web_server_url(?srv, "");
+    fin { text_drop(base_url); }
+    var url_json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?url_json); }
+    json_write_string(?url_json, base_url);
+
+    if (!core_change_setting(?s.core, "web", "allow_local", "true", ?s.why))               { ret 6; }
+    if (!core_change_setting(?s.core, "web", "searxng_url", bytes_str(?url_json), ?s.why)) { ret 7; }
+    if (!core_change_setting(?s.core, "web", "search_engine", "\"searxng\"", ?s.why))      { ret 8; }
+
+    # JSON mentioning "captcha" succeeds
+    if (!scenario_call(?s, "tool.web_search", "{\"query\":\"captcha\"}") || !scenario_said(?s, "CAPTCHA Systems")) { ret 9; }
+
+    # repeat query uses session cache without hitting server again
+    val hits_after_first: i64 = atomic.load(?srv.hits);
+    if (!scenario_call(?s, "tool.web_search", "{\"query\":\"captcha\"}") || !scenario_said(?s, "CAPTCHA Systems")) { ret 10; }
+    if (atomic.load(?srv.hits) != hits_after_first)                                                                { ret 11; }
+
+    # valid empty JSON results return "[no results found]" without error or cooldown
+    if (!scenario_call(?s, "tool.web_search", "{\"query\":\"empty\"}") || !scenario_said(?s, "[no results found]")) { ret 12; }
+
+    # 429 with Retry-After sets cooldown and blocks immediate retry without hitting server
+    if (scenario_call(?s, "tool.web_search", "{\"query\":\"ratelimit\"}") || !scenario_said(?s, "rate limited")) { ret 13; }
+    val hits_at_429: i64 = atomic.load(?srv.hits);
+    if (scenario_call(?s, "tool.web_search", "{\"query\":\"ratelimit2\"}") || !scenario_said(?s, "cooldown")) { ret 14; }
+    if (atomic.load(?srv.hits) != hits_at_429)                                                                { ret 15; }
+
+    # /web command reports provider status, cooldown, cache entries, and counts
+    if (!scenario_call(?s, "command.web", "{}"))                                                { ret 16; }
+    if (!scenario_said(?s, "SearXNG: cooldown") || !scenario_said(?s, "5 searches (1 cached)")) { ret 17; }
+    if (!scenario_said(?s, "2 entries"))                                                        { ret 18; }
+
+    # view.web emits sidebar view payload
+    if (!scenario_call(?s, "view.web", "{}") || !scenario_gets_entry(?s, "seen", "Search cache")) { ret 19; }
+
+    # /web clear resets cooldowns and cache, then 401 records auth_error
+    if (!scenario_call(?s, "command.web", "{\"text\":\"clear\"}"))                                                   { ret 20; }
+    if (scenario_call(?s, "tool.web_search", "{\"query\":\"auth\"}") || !scenario_said(?s, "authentication failed")) { ret 21; }
+    if (!scenario_call(?s, "command.web", "{}") || !scenario_said(?s, "SearXNG: auth error"))                        { ret 22; }
+}
+
+test web__failover_respects_consent_and_cooldowns {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "web", nil, nil))                                                                                                                          { ret 2; }
+    if (!scenario_add(?s, ?WEB_FAILOVER_TEST_MANIFEST[0], $length_of(WEB_FAILOVER_TEST_MANIFEST), ?WEB_FAILOVER_TEST_MAIN[0], $length_of(WEB_FAILOVER_TEST_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                                                                { ret 4; }
+
+    # failover defaults to false: primary failure does not silently invoke backup
+    if (scenario_call(?s, "tool.web_search", "{\"query\":\"q1\"}") || !scenario_said(?s, "primary rate limited"))                            { ret 5; }
+    if (!scenario_call(?s, "test.web_stats", "{}") || !scenario_said(?s, "\"primary_calls\":1") || !scenario_said(?s, "\"backup_calls\":0")) { ret 6; }
+
+    # enabling failover lets auto mode fall back from cooled-down primary to backup without calling primary again
+    if (!core_change_setting(?s.core, "web", "failover", "true", ?s.why))                                                                    { ret 7; }
+    if (!scenario_call(?s, "tool.web_search", "{\"query\":\"q2\"}") || !scenario_said(?s, "Backup Hit for q2"))                              { ret 8; }
+    if (!scenario_call(?s, "test.web_stats", "{}") || !scenario_said(?s, "\"primary_calls\":1") || !scenario_said(?s, "\"backup_calls\":1")) { ret 9; }
+
+    # explicit engine choice never fails over even when failover = true
+    if (!core_change_setting(?s.core, "web", "search_engine", "\"searxng\"", ?s.why))                    { ret 10; }
+    if (scenario_call(?s, "tool.web_search", "{\"query\":\"q3\"}") || !scenario_said(?s, "searxng_url")) { ret 11; }
+    if (!scenario_call(?s, "test.web_stats", "{}") || !scenario_said(?s, "\"backup_calls\":1"))          { ret 12; }
+}
+
+test web__fetch_modes_strict_max_chars_and_artifacts {
+    if (!memory_test_init()) { ret 1; }
+    var srv: TestWebServer;
+    if (!web_server_open(?srv)) { ret 2; }
+    fin { web_server_close(?srv); }
+
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 3; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "web", nil, nil) || !scenario_add_builtin(?s, "artifacts", nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                           { ret 6; }
+    if (!core_change_setting(?s.core, "web", "allow_local", "true", ?s.why))                            { ret 7; }
+
+    val url: str = web_server_url(?srv, "/article-page");
+    fin { text_drop(url); }
+
+    var payload: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?payload); }
+
+    # default article mode prefers role="main" and strips header/nav/aside/footer, saving artifact #42
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, url);
+    bytes_append_str(?payload, "}");
+    if (!scenario_call(?s, "tool.web_fetch", bytes_str(?payload)))                                    { ret 8; }
+    if (!scenario_said(?s, "# Article Heading") || !scenario_said(?s, "[Guide]("))                    { ret 9; }
+    if (scenario_said(?s, "Site Banner") || scenario_said(?s, "Nav") || scenario_said(?s, "Sidebar")) { ret 10; }
+    if (!scenario_said(?s, "[saved full document as artifact #1 for artifact_search/artifact_read]")) { ret 11; }
+
+    # full mode keeps header/nav/aside/footer
+    payload.len = 0;
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, url);
+    bytes_append_str(?payload, ",\"mode\":\"full\"}");
+    if (!scenario_call(?s, "tool.web_fetch", bytes_str(?payload)))         { ret 12; }
+    if (!scenario_said(?s, "Site Banner") || !scenario_said(?s, "Footer")) { ret 13; }
+
+    # text mode strips markdown heading and link formatting
+    payload.len = 0;
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, url);
+    bytes_append_str(?payload, ",\"mode\":\"text\"}");
+    if (!scenario_call(?s, "tool.web_fetch", bytes_str(?payload)))       { ret 14; }
+    if (!scenario_said(?s, "Read Guide and code() with"))                { ret 15; }
+    if (scenario_said(?s, "# Article") || scenario_said(?s, "[Guide](")) { ret 16; }
+
+    # raw mode returns raw html
+    payload.len = 0;
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, url);
+    bytes_append_str(?payload, ",\"mode\":\"raw\"}");
+    if (!scenario_call(?s, "tool.web_fetch", bytes_str(?payload)) || !scenario_said(?s, "<div role=\\\"main\\\">")) { ret 17; }
+
+    # strict max_chars enforcement even with links: true and artifact notice
+    payload.len = 0;
+    bytes_append_str(?payload, "{\"url\":");
+    json_write_string(?payload, url);
+    bytes_append_str(?payload, ",\"max_chars\":180,\"links\":true}");
+    if (!scenario_call(?s, "tool.web_fetch", bytes_str(?payload))) { ret 18; }
+    var doc: JsonDoc;
+    if (!json_doc_parse(s.why.data, s.why.len, ?doc)) { ret 19; }
+    fin { json_doc_drop(?doc); }
+    val fetched: str = json_value_copy_text(json_doc_root(?doc));
+    fin { text_drop(fetched); }
+    if (str_len(fetched) > 180) { ret 20; }
+
+    # verify real ext/artifacts stored the full untruncated content and search finds it
+    if (!scenario_call(?s, "tool.artifact_search", "{\"id\":1,\"pattern\":\"strict character budgeting\"}")) { ret 21; }
+    if (!scenario_said(?s, "strict character budgeting and truncation behavior"))                            { ret 22; }
 }
 
 test pty__short_lived_command_returns_directly {

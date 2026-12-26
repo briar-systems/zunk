@@ -46,7 +46,7 @@
 - File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
-- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search.<name>` providers, DuckDuckGo HTML fallback, Brave/Tavily/SearXNG backends, SSRF guard, and HTML-to-markdown extraction (`slab.html`).
+- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search`/`search.*` providers, `search_order`, opt-in `failover`, per-provider `Retry-After`/backoff cooldowns, session search cache (`cache_seconds`), `/web` command and `view.web` status view, strict `max_chars` budgeting, `article`/`full`/`text`/`raw` extraction modes (`slab.html`), optional `artifacts.put` document caching, and pre-connect/redirect DNS/IP SSRF blocking (`slab.http` `public_only`).
 - Opt-in interactive pseudo-terminal sessions in `shell` (`pty: true`, `rows`, `cols`, `wait_ms`) and `job` (`input`, `keys`, `rows`, `cols`, `interrupt`, `screen`, `wait_ms`) backed by `std.process.pty` and `mach-vt`, supporting incremental output reading and rendered terminal screen snapshots.
 - Bidirectional piped process sessions in `slab.process` (`start_pipe`, `close_input`, extended `write`, `wait_output`, and `look` returning `stderr` and `is_pipe`) with separate OS pipes for stdin, stdout, and stderr.
 - `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
@@ -59,3 +59,4 @@
 - `read` reports `[past end of file: ...]` cleanly instead of a reversed line range when `from` exceeds the file length, and rejects non-positive `count`.
 - Canonicalize JSON record key order (`value_write` and `json.write`) and sort `context` tools alphabetically so prompt prefixes stay byte-for-byte stable across reloads and extension registration orders.
 - Derive `chatgpt` `prompt_cache_key` deterministically from `session.id()` (falling back to random when empty) and add the `prompt_cache_retention` setting (`""`, `"in_memory"`, `"24h"`).
+- `ext/web` no longer runs HTML anti-bot challenge detection on structured JSON API search responses (fixing false positives when queries or results mention "captcha"), and distinguishes 401/403 authentication errors from 429/5xx rate limits and valid empty result sets.

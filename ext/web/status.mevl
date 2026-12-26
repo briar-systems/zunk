@@ -1,0 +1,265 @@
+# /web command and view.web sidebar status view
+#
+# reports search provider readiness, active cooldowns, session cache entries, and search/fetch counts.
+
+use search
+use slab.journal
+use slab.role
+use slab.view
+use std.text
+
+# format a timestamp age or "never"
+fun format_time_ago(ts: num) str do
+    if ts <= 0 do
+        ret "never"
+    end
+    ret view.ago(ts)
+end
+
+# format a single provider status line for text output
+fun format_provider_line(p: rec) str do
+    if p.status == "cooldown" do
+        var msg: str = "- {p.label}: cooldown {p.cooldown_left}s"
+        if p.last_error != "" do
+            msg = "{msg} ({p.last_error})"
+        end
+        ret msg
+    end
+    if p.status == "auth_error" do
+        var msg: str = "- {p.label}: auth error"
+        if p.last_error != "" do
+            msg = "{msg} ({p.last_error})"
+        end
+        ret msg
+    end
+    if p.status == "error" do
+        var msg: str = "- {p.label}: error"
+        if p.last_error != "" do
+            msg = "{msg} ({p.last_error})"
+        end
+        ret msg
+    end
+    if p.status == "unconfigured" do
+        ret "- {p.label}: unconfigured"
+    end
+    ret "- {p.label}: ready"
+end
+
+# format a plain-text status summary for /web
+fun format_report() str do
+    var snap: rec = search.snapshot()
+    var cache_items: []rec = snap.cache as []rec
+    var lines: []str = [
+        "Web search: engine={snap.engine}, failover={snap.failover}, cache={snap.cache_seconds}s ({cache_items.len} entries)",
+        "Counts: {snap.searches} searches ({snap.cache_hits} cached), {snap.fetches} fetches, {snap.artifacts} artifacts",
+        "Providers:"
+    ]
+    for p in snap.providers as []rec do
+        lines.push(format_provider_line(p))
+    end
+    ret text.join(lines, "\n")
+end
+
+# find a provider record by name in a snapshot
+fun find_provider(snap: rec, name: str) rec do
+    for p in snap.providers as []rec do
+        if p.name == name do
+            ret p
+        end
+    end
+    ret nil
+end
+
+# list items for view.web
+# ---
+# ret: { sum, items }
+fun web_list() any do
+    var snap: rec = search.snapshot()
+    var cache_items: []rec = snap.cache as []rec
+    var items: []any = []
+
+    items.push({
+        id: "summary",
+        label: "Session",
+        value: "{snap.searches} searches, {snap.fetches} fetches",
+        about: "engine={snap.engine}, failover={snap.failover}, cache hits={snap.cache_hits}, artifacts={snap.artifacts}",
+        has_details: true,
+        actions: [
+            { id: "clear_cache", label: "Clear cache" },
+            { id: "reset_cooldowns", label: "Reset cooldowns" }
+        ]
+    })
+
+    items.push({
+        id: "cache",
+        label: "Search cache",
+        value: "{cache_items.len} entries",
+        about: "TTL {snap.cache_seconds}s ({snap.cache_hits} hits)",
+        has_details: true,
+        actions: [{ id: "clear_cache", label: "Clear cache" }]
+    })
+
+    for p in snap.providers as []rec do
+        var fg: str = "good"
+        var val_text: str = "ready"
+        if p.status == "cooldown" do
+            fg = "warn"
+            val_text = "cooldown {p.cooldown_left}s"
+        end
+        or p.status == "auth_error" do
+            fg = "bad"
+            val_text = "auth error"
+        end
+        or p.status == "error" do
+            fg = "bad"
+            val_text = "error"
+        end
+        or p.status == "unconfigured" do
+            fg = "muted"
+            val_text = "unconfigured"
+        end
+
+        var item: any = {
+            id: "provider:{p.name}",
+            label: p.label,
+            value: val_text,
+            fg: fg,
+            has_details: true
+        }
+        if p.last_error != "" do
+            item.about = p.last_error
+        end
+        if p.status == "cooldown" or p.status == "auth_error" or p.status == "error" do
+            item.actions = [{ id: "reset_provider", label: "Reset cooldown" }]
+        end
+        items.push(item)
+    end
+
+    ret { sum: "{snap.engine}", items: items }
+end
+
+# details for an item in view.web
+# ---
+# id:  item id
+# ret: details record, or nil
+fun web_details(id: str) any do
+    var snap: rec = search.snapshot()
+    var cache_items: []rec = snap.cache as []rec
+
+    if id == "summary" do
+        var order_str: str = text.join(snap.search_order as []str, ", ")
+        ret {
+            title: "Web session",
+            actions: [
+                { id: "clear_cache", label: "Clear cache" },
+                { id: "reset_cooldowns", label: "Reset cooldowns" }
+            ],
+            items: [
+                { kind: "fact", label: "Search engine", value: snap.engine },
+                { kind: "fact", label: "Search order", value: order_str },
+                { kind: "fact", label: "Failover", value: "{snap.failover}" },
+                { kind: "fact", label: "Cache TTL", value: "{snap.cache_seconds}s" },
+                { kind: "fact", label: "Searches", value: "{snap.searches}" },
+                { kind: "fact", label: "Cache hits", value: "{snap.cache_hits}" },
+                { kind: "fact", label: "Fetches", value: "{snap.fetches}" },
+                { kind: "fact", label: "Saved artifacts", value: "{snap.artifacts}" }
+            ]
+        }
+    end
+
+    if id == "cache" do
+        var items: []any = [
+            { kind: "fact", label: "TTL", value: "{snap.cache_seconds}s" },
+            { kind: "fact", label: "Entries", value: "{cache_items.len}" },
+            { kind: "fact", label: "Cache hits", value: "{snap.cache_hits}" }
+        ]
+        for entry in cache_items do
+            var scope: str = entry.engine
+            if entry.domain != "" do
+                scope = "{scope}, site:{entry.domain}"
+            end
+            items.push({
+                kind: "fact",
+                label: entry.query,
+                value: "{entry.count} results ({scope}, {entry.age}s old)"
+            })
+        end
+        ret {
+            title: "Search cache",
+            actions: [{ id: "clear_cache", label: "Clear cache" }],
+            items: items
+        }
+    end
+
+    if text.starts(id, "provider:") do
+        var name: str = id[10..]
+        var p: rec = find_provider(snap, name)
+        if p == nil do
+            ret nil
+        end
+        var items: []any = [
+            { kind: "fact", label: "Status", value: p.status },
+            { kind: "fact", label: "Configured", value: "{p.configured}" },
+            { kind: "fact", label: "Requests", value: "{p.requests}" },
+            { kind: "fact", label: "Failures", value: "{p.failures}" },
+            { kind: "fact", label: "Last request", value: format_time_ago(p.last_request) },
+            { kind: "fact", label: "Last success", value: format_time_ago(p.last_success) }
+        ]
+        if p.cooldown_left > 0 do
+            items.push({ kind: "fact", label: "Cooldown", value: "{p.cooldown_left}s" })
+        end
+        if p.last_error != "" do
+            items.push({ kind: "fact", label: "Last error", value: p.last_error })
+        end
+        var actions: []any = []
+        if p.status == "cooldown" or p.status == "auth_error" or p.status == "error" do
+            actions.push({ id: "reset_provider", label: "Reset cooldown" })
+        end
+        ret { title: p.label, items: items, actions: actions }
+    end
+
+    ret nil
+end
+
+# handle actions in view.web
+fun web_act(id: str, act: str, _: any) do
+    if act == "clear_cache" do
+        search.clear_cache()
+    end
+    or act == "reset_cooldowns" do
+        search.reset_cooldowns("")
+    end
+    or act == "reset_provider" and text.starts(id, "provider:") do
+        search.reset_cooldowns(id[10..])
+    end
+end
+
+# the sidebar view
+var shown: view.view = view.view{ name: "web", list: web_list, details: web_details, act: web_act }
+
+# /web command handler
+fun web_command(sent: any) any do
+    var arg: str = text.trim(((sent or {}).text) or "")
+    if arg == "clear" do
+        search.clear_cache()
+        search.reset_cooldowns("")
+        shown.tell()
+        var msg: str = "Cleared web search cache and provider cooldowns."
+        journal.append("note", { text: msg })
+        ret msg
+    end
+
+    var report: str = format_report()
+    journal.append("note", { text: report })
+    journal.tell("view.show", { name: "web" })
+    shown.tell()
+    ret report
+end
+
+# notify view.web when search/fetch state changes
+fun notify() do
+    shown.tell()
+end
+
+shown.provide({ title: "Web", about: "Show search provider status and session cache", empty: "No search providers" })
+role.provide("command.web", web_command, { about: "Show search provider status and session cache" })

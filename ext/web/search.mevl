@@ -1,14 +1,41 @@
-# web search backends and challenge detection
+# web search backends, health/cooldown tracking, session cache, and html challenge detection
 #
-# supports custom search.<name> role providers, Brave, Tavily, SearXNG, and DuckDuckGo HTML.
+# supports custom search / search.<name> role providers, Brave, Tavily, SearXNG, and DuckDuckGo HTML.
 
 use slab.html
 use slab.http
 use slab.json
 use slab.role
 use slab.session
+use std.list
 use std.math
+use std.parse
 use std.text
+use std.time
+
+# maximum entries retained in the session search cache
+var CACHE_MAX: int = 64
+
+# built-in provider order when search_order is not overridden
+var DEFAULT_ORDER: []str = ["brave", "tavily", "searxng", "duckduckgo"]
+
+# per-provider runtime state keyed by provider name
+var provider_states: rec = {}
+
+# session search cache entries: { key, query, engine, domain, limit, results, created_at }
+var search_cache: []rec = []
+
+# session search and fetch counters
+var stat_searches: int = 0
+var stat_cache_hits: int = 0
+var stat_fetches: int = 0
+var stat_artifacts: int = 0
+
+# month abbreviations for HTTP-date parsing in Retry-After
+var MONTHS: rec = {
+    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+    jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+}
 
 # build common headers for json api requests
 fun json_headers() rec do
@@ -42,11 +69,78 @@ fun scoped_query(query: str, domain: str) str do
     ret "{query} site:{domain}"
 end
 
-# detect anti-bot or captcha challenges without bypassing them
+# parse a Retry-After header (delta-seconds or IMF-fixdate HTTP-date) into cooldown seconds
+# ---
+# raw:    header value
+# now_ts: current unix timestamp in seconds
+# ret:    seconds to wait (clamped to [0, 3600]), or 0 if absent/unparseable
+fun parse_retry_after(raw: str, now_ts: num) num do
+    var s: str = text.trim(raw)
+    if s == "" do
+        ret 0
+    end
+
+    var secs: any = parse.num(s)
+    if secs != nil do
+        var v: num = secs as num
+        if v <= 0 do
+            ret 0
+        end
+        ret math.min(v, 3600)
+    end
+
+    # parse IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
+    var comma: int = text.find(s, ",")
+    if comma != 0 do
+        s = text.trim(s[(comma + 1)..])
+    end
+    var parts: []str = []
+    for p in text.split(s, " ") do
+        var tp: str = text.trim(p)
+        if tp != "" do
+            parts.push(tp)
+        end
+    end
+    if parts.len < 4 do
+        ret 0
+    end
+    var day: any = parse.int(parts[1])
+    var mon: any = MONTHS[text.lower(parts[2])]
+    var year: any = parse.int(parts[3])
+    if day == nil or mon == nil or year == nil do
+        ret 0
+    end
+    var hms: []str = text.split(parts[4], ":")
+    if hms.len != 3 do
+        ret 0
+    end
+    var hh: any = parse.int(hms[1])
+    var mm: any = parse.int(hms[2])
+    var ss: any = parse.int(hms[3])
+    if hh == nil or mm == nil or ss == nil do
+        ret 0
+    end
+
+    var y: num = year as num
+    var m: num = (mon as num) - 3
+    if m < 0 do
+        y = y - 1
+        m = m + 12
+    end
+    var days: num = y * 365 + y // 4 - y // 100 + y // 400 + (m * 153 + 2) // 5 + (day as num) - 719469
+    var target_ts: num = ((days * 24 + (hh as num)) * 60 + (mm as num)) * 60 + (ss as num)
+    var diff: num = target_ts - now_ts
+    if diff <= 0 do
+        ret 1
+    end
+    ret math.min(diff, 3600)
+end
+
+# detect anti-bot or captcha challenges on html responses without bypassing them
 # ---
 # status:    http status code
-# body:      decoded response body
-# is_search: true when checking a search backend response
+# body:      decoded html response body
+# is_search: true when checking an html search backend response
 # ret:       error message if a challenge was detected, or ""
 fun detect_challenge(status: int, body: str, is_search: bool) str do
     var low: str = text.lower(body)
@@ -74,7 +168,7 @@ fun detect_challenge(status: int, body: str, is_search: bool) str do
             hit = true
         end
     end
-    if not hit and is_search and (status == 202 or text.find(low, "captcha") != 0) do
+    if not hit and is_search and status == 202 do
         hit = true
     end
     if not hit do
@@ -240,27 +334,48 @@ fun parse_duckduckgo(body: str, limit: int) []rec do
     ret results
 end
 
-# search via Brave Search API
-fun search_brave(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
-    var q: str = scoped_query(query, domain)
-    var qs: str = http.form({ q: q, count: "{limit}" })
-    var headers: rec = json_headers()
-    headers["X-Subscription-Token"] = key
-    var got: rec = http.send(http.request{
-        url: "https://api.search.brave.com/res/v1/web/search?{qs}",
-        headers: headers,
-        seconds: timeout,
-        redirects: 3,
-        max_bytes: 2097152
-    })
-    var challenge: str = detect_challenge(got.status, got.body, true)
-    if challenge != "" do
-        fail challenge
+# classify an HTTP failure from a structured JSON search API (never runs HTML challenge detection)
+# ---
+# provider: display name
+# status:   http status code
+# headers:  lowercased response headers
+# key_hint: configuration hint for auth failures
+# now_ts:   current unix timestamp
+# ret:      { kind, message, cooldown }
+fun classify_json_error(provider: str, status: int, headers: rec, key_hint: str, now_ts: num) rec do
+    if status == 401 or status == 403 do
+        ret {
+            kind: "auth",
+            message: "{provider} authentication failed (HTTP {status}); check {key_hint}",
+            cooldown: 0
+        }
     end
-    if got.status >= 400 do
-        fail "Brave search failed with HTTP {got.status}"
+    if status == 429 do
+        var ra: num = parse_retry_after((headers or {})["retry-after"] or "", now_ts)
+        ret {
+            kind: "cooldown",
+            message: "{provider} rate limited (HTTP 429)",
+            cooldown: ra
+        }
     end
-    var data: any = json.parse(got.body)
+    if status >= 500 do
+        var ra: num = parse_retry_after((headers or {})["retry-after"] or "", now_ts)
+        ret {
+            kind: "cooldown",
+            message: "{provider} search failed with HTTP {status}",
+            cooldown: ra
+        }
+    end
+    ret {
+        kind: "error",
+        message: "{provider} search failed with HTTP {status}",
+        cooldown: 0
+    }
+end
+
+# parse a Brave JSON search response body
+fun parse_brave_json(body: str, limit: int) []rec do
+    var data: any = json.parse(body)
     var results: []rec = []
     for item in ((data.web or {}).results or []) as []any do
         if results.len >= limit do
@@ -275,8 +390,61 @@ fun search_brave(query: str, limit: int, domain: str, key: str, timeout: num) []
     ret results
 end
 
-# search via Tavily API
-fun search_tavily(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
+# parse a Tavily or SearXNG JSON search response body
+fun parse_results_json(body: str, limit: int) []rec do
+    var data: any = json.parse(body)
+    var results: []rec = []
+    for item in (data.results or []) as []any do
+        if results.len >= limit do
+            brk
+        end
+        results.push({
+            title: text.trim(item.title or ""),
+            url: text.trim(item.url or ""),
+            snippet: text.trim(item.content or "")
+        })
+    end
+    ret results
+end
+
+# search via Brave Search API and return a structured outcome
+fun call_brave(query: str, limit: int, domain: str, key: str, timeout: num) rec do
+    var q: str = scoped_query(query, domain)
+    var qs: str = http.form({ q: q, count: "{limit}" })
+    var headers: rec = json_headers()
+    headers["X-Subscription-Token"] = key
+
+    var got: rec = nil
+    var req_err: err = try do
+        got = http.send(http.request{
+            url: "https://api.search.brave.com/res/v1/web/search?{qs}",
+            headers: headers,
+            seconds: timeout,
+            redirects: 3,
+            max_bytes: 2097152,
+            public_only: true
+        })
+    end
+    if req_err != nil do
+        ret { ok: false, kind: "transient", message: "Brave search request failed: {req_err.message}", cooldown: 0 }
+    end
+    if got.status >= 400 do
+        var err_info: rec = classify_json_error("Brave", got.status, got.headers, "brave_key", time.now())
+        ret { ok: false, kind: err_info.kind, message: err_info.message, cooldown: err_info.cooldown }
+    end
+
+    var results: []rec = []
+    var parse_err: err = try do
+        results = parse_brave_json(got.body, limit)
+    end
+    if parse_err != nil do
+        ret { ok: false, kind: "transient", message: "Brave search returned invalid JSON: {parse_err.message}", cooldown: 0 }
+    end
+    ret { ok: true, results: results }
+end
+
+# search via Tavily API and return a structured outcome
+fun call_tavily(query: str, limit: int, domain: str, key: str, timeout: num) rec do
     var payload: rec = {
         api_key: key,
         query: query,
@@ -288,99 +456,152 @@ fun search_tavily(query: str, limit: int, domain: str, key: str, timeout: num) [
     end
     var headers: rec = json_headers()
     headers["Content-Type"] = "application/json"
-    var got: rec = http.send(http.request{
-        method: "POST",
-        url: "https://api.tavily.com/search",
-        headers: headers,
-        body: json.write(payload),
-        seconds: timeout,
-        redirects: 3,
-        max_bytes: 2097152
-    })
-    var challenge: str = detect_challenge(got.status, got.body, true)
-    if challenge != "" do
-        fail challenge
-    end
-    if got.status >= 400 do
-        fail "Tavily search failed with HTTP {got.status}"
-    end
-    var data: any = json.parse(got.body)
-    var results: []rec = []
-    for item in (data.results or []) as []any do
-        if results.len >= limit do
-            brk
-        end
-        results.push({
-            title: text.trim(item.title or ""),
-            url: text.trim(item.url or ""),
-            snippet: text.trim(item.content or "")
+
+    var got: rec = nil
+    var req_err: err = try do
+        got = http.send(http.request{
+            method: "POST",
+            url: "https://api.tavily.com/search",
+            headers: headers,
+            body: json.write(payload),
+            seconds: timeout,
+            redirects: 3,
+            max_bytes: 2097152,
+            public_only: true
         })
     end
-    ret results
+    if req_err != nil do
+        ret { ok: false, kind: "transient", message: "Tavily search request failed: {req_err.message}", cooldown: 0 }
+    end
+    if got.status >= 400 do
+        var err_info: rec = classify_json_error("Tavily", got.status, got.headers, "tavily_key", time.now())
+        ret { ok: false, kind: err_info.kind, message: err_info.message, cooldown: err_info.cooldown }
+    end
+
+    var results: []rec = []
+    var parse_err: err = try do
+        results = parse_results_json(got.body, limit)
+    end
+    if parse_err != nil do
+        ret { ok: false, kind: "transient", message: "Tavily search returned invalid JSON: {parse_err.message}", cooldown: 0 }
+    end
+    ret { ok: true, results: results }
 end
 
-# search via a configured SearXNG instance
-fun search_searxng(query: str, limit: int, domain: str, base_url: str, timeout: num) []rec do
+# search via a configured SearXNG instance and return a structured outcome
+fun call_searxng(query: str, limit: int, domain: str, base_url: str, timeout: num) rec do
     var base: str = text.trim(base_url)
     for base.len > 0 and text.ends(base, "/") do
         base = base[..(base.len - 1)]
     end
     var qs: str = http.form({ q: scoped_query(query, domain), format: "json" })
-    var got: rec = http.send(http.request{
-        url: "{base}/search?{qs}",
-        headers: json_headers(),
-        seconds: timeout,
-        redirects: 3,
-        max_bytes: 2097152
-    })
-    var challenge: str = detect_challenge(got.status, got.body, true)
-    if challenge != "" do
-        fail challenge
-    end
-    if got.status >= 400 do
-        fail "SearXNG search failed with HTTP {got.status}"
-    end
-    var data: any = json.parse(got.body)
-    var results: []rec = []
-    for item in (data.results or []) as []any do
-        if results.len >= limit do
-            brk
-        end
-        results.push({
-            title: text.trim(item.title or ""),
-            url: text.trim(item.url or ""),
-            snippet: text.trim(item.content or "")
+    var allow_local: bool = session.setting("allow_local") == true
+
+    var got: rec = nil
+    var req_err: err = try do
+        got = http.send(http.request{
+            url: "{base}/search?{qs}",
+            headers: json_headers(),
+            seconds: timeout,
+            redirects: 3,
+            max_bytes: 2097152,
+            public_only: not allow_local
         })
     end
-    ret results
+    if req_err != nil do
+        ret { ok: false, kind: "transient", message: "SearXNG search request failed: {req_err.message}", cooldown: 0 }
+    end
+    if got.status >= 400 do
+        var err_info: rec = classify_json_error("SearXNG", got.status, got.headers, "searxng_url", time.now())
+        ret { ok: false, kind: err_info.kind, message: err_info.message, cooldown: err_info.cooldown }
+    end
+
+    var results: []rec = []
+    var parse_err: err = try do
+        results = parse_results_json(got.body, limit)
+    end
+    if parse_err != nil do
+        ret { ok: false, kind: "transient", message: "SearXNG search returned invalid JSON: {parse_err.message}", cooldown: 0 }
+    end
+    ret { ok: true, results: results }
 end
 
-# search via DuckDuckGo HTML endpoint
-fun search_duckduckgo(query: str, limit: int, domain: str, timeout: num) []rec do
+# search via DuckDuckGo HTML endpoint and return a structured outcome
+fun call_duckduckgo(query: str, limit: int, domain: str, timeout: num) rec do
     var headers: rec = {}
     headers["Content-Type"] = "application/x-www-form-urlencoded"
     headers["Accept"] = "text/html,application/xhtml+xml"
     headers["Accept-Encoding"] = "gzip, deflate"
-    var got: rec = http.send(http.request{
-        method: "POST",
-        url: "https://html.duckduckgo.com/html/",
-        headers: headers,
-        body: http.form({ q: scoped_query(query, domain) }),
-        seconds: timeout,
-        redirects: 3,
-        max_bytes: 2097152
-    })
+
+    var got: rec = nil
+    var req_err: err = try do
+        got = http.send(http.request{
+            method: "POST",
+            url: "https://html.duckduckgo.com/html/",
+            headers: headers,
+            body: http.form({ q: scoped_query(query, domain) }),
+            seconds: timeout,
+            redirects: 3,
+            max_bytes: 2097152,
+            public_only: true
+        })
+    end
+    if req_err != nil do
+        ret { ok: false, kind: "transient", message: "DuckDuckGo search request failed: {req_err.message}", cooldown: 0 }
+    end
+
     var challenge: str = detect_challenge(got.status, got.body, true)
     if challenge != "" do
-        fail challenge
+        var ra: num = parse_retry_after((got.headers or {})["retry-after"] or "", time.now())
+        ret { ok: false, kind: "challenge", message: challenge, cooldown: ra }
+    end
+    if got.status == 429 or got.status >= 500 do
+        var ra: num = parse_retry_after((got.headers or {})["retry-after"] or "", time.now())
+        ret { ok: false, kind: "cooldown", message: "DuckDuckGo search failed with HTTP {got.status}", cooldown: ra }
     end
     if got.status >= 400 do
-        fail "DuckDuckGo search failed with HTTP {got.status}"
+        ret { ok: false, kind: "error", message: "DuckDuckGo search failed with HTTP {got.status}", cooldown: 0 }
     end
-    ret parse_duckduckgo(got.body, limit)
+    ret { ok: true, results: parse_duckduckgo(got.body, limit) }
 end
 
-# normalize results from a custom search.<name> role provider
+# search via Brave Search API (direct helper)
+fun search_brave(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
+    var out: rec = call_brave(query, limit, domain, key, timeout)
+    if not out.ok do
+        fail out.message
+    end
+    ret out.results
+end
+
+# search via Tavily API (direct helper)
+fun search_tavily(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
+    var out: rec = call_tavily(query, limit, domain, key, timeout)
+    if not out.ok do
+        fail out.message
+    end
+    ret out.results
+end
+
+# search via SearXNG instance (direct helper)
+fun search_searxng(query: str, limit: int, domain: str, base_url: str, timeout: num) []rec do
+    var out: rec = call_searxng(query, limit, domain, base_url, timeout)
+    if not out.ok do
+        fail out.message
+    end
+    ret out.results
+end
+
+# search via DuckDuckGo HTML endpoint (direct helper)
+fun search_duckduckgo(query: str, limit: int, domain: str, timeout: num) []rec do
+    var out: rec = call_duckduckgo(query, limit, domain, timeout)
+    if not out.ok do
+        fail out.message
+    end
+    ret out.results
+end
+
+# normalize results from a custom search role provider
 fun normalize_results(raw: any, limit: int) []rec do
     var results: []rec = []
     if not (raw is []any) do
@@ -401,63 +622,475 @@ fun normalize_results(raw: any, limit: int) []rec do
     ret results
 end
 
-# execute a web search according to search_engine and configured backends
+# get or create the mutable state record for a provider
+fun state_for(name: str) rec do
+    var st: rec = provider_states[name]
+    if st == nil do
+        st = {
+            name: name,
+            status: "ready",
+            last_request: 0,
+            last_success: 0,
+            cooldown_until: 0,
+            consecutive_failures: 0,
+            last_error: "",
+            requests: 0,
+            failures: 0
+        }
+        provider_states[name] = st
+    end
+    ret st
+end
+
+# whether a built-in provider has its required configuration
+fun builtin_configured(name: str) bool do
+    if name == "brave" do
+        ret env_value("brave_key") != ""
+    end
+    if name == "tavily" do
+        ret env_value("tavily_key") != ""
+    end
+    if name == "searxng" do
+        ret text.trim(session.setting("searxng_url") or "") != ""
+    end
+    if name == "duckduckgo" do
+        ret true
+    end
+    ret false
+end
+
+# human-readable label for a provider
+fun provider_label(name: str) str do
+    if name == "brave" do
+        ret "Brave"
+    end
+    if name == "tavily" do
+        ret "Tavily"
+    end
+    if name == "searxng" do
+        ret "SearXNG"
+    end
+    if name == "duckduckgo" do
+        ret "DuckDuckGo"
+    end
+    ret name
+end
+
+# list custom search and search.<name> role names provided by other extensions
+fun custom_roles() []str do
+    var names: []str = []
+    for p in role.list("search") do
+        if p.by != "web" and (p.name == "search" or text.starts(p.name, "search.")) do
+            if list.find(names, p.name) == 0 do
+                names.push(p.name)
+            end
+        end
+    end
+    ret names
+end
+
+# compute the cooldown seconds remaining for a state, updating expired cooldowns
+fun cooldown_remaining(st: rec, now_ts: num) int do
+    if st.cooldown_until <= 0 do
+        ret 0
+    end
+    if now_ts >= st.cooldown_until do
+        st.cooldown_until = 0
+        if st.status == "cooldown" do
+            st.status = "ready"
+        end
+        ret 0
+    end
+    ret math.ceil(st.cooldown_until - now_ts) as int
+end
+
+# record a successful provider call
+fun mark_success(name: str, now_ts: num) do
+    var st: rec = state_for(name)
+    st.status = "ready"
+    st.consecutive_failures = 0
+    st.cooldown_until = 0
+    st.last_error = ""
+    st.last_success = now_ts
+end
+
+# record a failed provider call and apply cooldown when transient/rate-limited/challenged
+# ---
+# ret: cooldown duration applied in seconds (0 for auth errors)
+fun mark_failure(name: str, kind: str, msg: str, explicit_cooldown: num, now_ts: num) int do
+    var st: rec = state_for(name)
+    st.failures = st.failures + 1
+    st.last_error = msg
+
+    if kind == "auth" do
+        st.status = "auth_error"
+        st.cooldown_until = 0
+        ret 0
+    end
+
+    if kind == "error" do
+        st.status = "error"
+        st.cooldown_until = 0
+        ret 0
+    end
+
+    st.consecutive_failures = st.consecutive_failures + 1
+    st.status = "cooldown"
+    var wait_secs: num = explicit_cooldown
+    if wait_secs <= 0 do
+        var base: num = 30
+        if kind == "challenge" do
+            base = 60
+        end
+        or kind == "transient" do
+            base = 15
+        end
+        var exp_step: num = math.min(st.consecutive_failures - 1, 5)
+        wait_secs = math.min(base * math.pow(2, exp_step), 900)
+    end
+    st.cooldown_until = now_ts + wait_secs
+    ret math.ceil(wait_secs) as int
+end
+
+# invoke one built-in or custom provider and return a structured outcome
+fun invoke_provider(name: str, is_custom: bool, query: str, limit: int, domain: str, timeout: num, now_ts: num) rec do
+    var st: rec = state_for(name)
+    st.requests = st.requests + 1
+    st.last_request = now_ts
+
+    if is_custom do
+        var got: any = nil
+        var call_err: err = try do
+            got = role.call(name, { query: query, limit: limit, domain: domain })
+        end
+        if call_err != nil do
+            ret { ok: false, kind: "transient", message: "{name} failed: {call_err.message}", cooldown: 0 }
+        end
+        ret { ok: true, results: normalize_results(got, limit) }
+    end
+
+    if name == "brave" do
+        ret call_brave(query, limit, domain, env_value("brave_key"), timeout)
+    end
+    if name == "tavily" do
+        ret call_tavily(query, limit, domain, env_value("tavily_key"), timeout)
+    end
+    if name == "searxng" do
+        ret call_searxng(query, limit, domain, session.setting("searxng_url") or "", timeout)
+    end
+    ret call_duckduckgo(query, limit, domain, timeout)
+end
+
+# build the normalized session cache key for a search call
+fun cache_key(engine: str, query: str, limit: int, domain: str) str do
+    var q_norm: str = text.lower(text.trim(query))
+    var d_norm: str = text.lower(text.trim(domain))
+    ret "{engine}|{limit}|{d_norm}|{q_norm}"
+end
+
+# look up a fresh cached result set, or nil on miss
+fun cache_lookup(key: str, ttl: num, now_ts: num) any do
+    if ttl <= 0 do
+        ret nil
+    end
+    var kept: []rec = []
+    var hit: any = nil
+    for entry in search_cache do
+        if now_ts - entry.created_at < ttl do
+            kept.push(entry)
+            if hit == nil and entry.key == key do
+                hit = entry.results
+            end
+        end
+    end
+    search_cache = kept
+    ret hit
+end
+
+# store a result set in the session cache, evicting the oldest entry if full
+fun cache_store(key: str, engine: str, query: str, limit: int, domain: str, results: []rec, ttl: num, now_ts: num) do
+    if ttl <= 0 do
+        ret
+    end
+    var kept: []rec = []
+    for entry in search_cache do
+        if entry.key != key do
+            kept.push(entry)
+        end
+    end
+    for kept.len >= CACHE_MAX do
+        list.remove(kept, 1)
+    end
+    kept.push({
+        key: key,
+        engine: engine,
+        query: text.trim(query),
+        domain: text.trim(domain),
+        limit: limit,
+        results: results,
+        created_at: now_ts
+    })
+    search_cache = kept
+end
+
+# clear all cached search results
+fun clear_cache() do
+    search_cache = []
+end
+
+# reset provider cooldowns (pass "" to reset all providers)
+fun reset_cooldowns(name: str) do
+    if name == "" do
+        for k, st in provider_states do
+            st.cooldown_until = 0
+            st.consecutive_failures = 0
+            st.last_error = ""
+            st.status = "ready"
+        end
+        ret
+    end
+    var st: rec = provider_states[name]
+    if st != nil do
+        st.cooldown_until = 0
+        st.consecutive_failures = 0
+        st.last_error = ""
+        st.status = "ready"
+    end
+end
+
+# increment web_fetch counters for /web and view.web
+fun note_fetch(saved_artifact: bool) do
+    stat_fetches = stat_fetches + 1
+    if saved_artifact do
+        stat_artifacts = stat_artifacts + 1
+    end
+end
+
+# effective search_order setting as a list of provider names
+fun configured_order() []str do
+    var raw: any = session.setting("search_order")
+    var out: []str = []
+    if raw is []any do
+        for item in raw as []any do
+            if item is str do
+                var s: str = text.trim(text.lower(item as str))
+                if s != "" and list.find(out, s) == 0 do
+                    out.push(s)
+                end
+            end
+        end
+    end
+    if out.len == 0 do
+        for item in DEFAULT_ORDER do
+            out.push(item)
+        end
+    end
+    ret out
+end
+
+# snapshot provider states, cache entries, and counters for status reporting
+fun snapshot() rec do
+    var now_ts: num = time.now()
+    var engine: str = session.setting("search_engine") or "auto"
+    var failover: bool = session.setting("failover") == true
+    var cache_ttl: num = (session.setting("cache_seconds") or 900) as num
+    var order: []str = configured_order()
+
+    var providers: []rec = []
+    for role_name in custom_roles() do
+        var st: rec = state_for(role_name)
+        var left: int = cooldown_remaining(st, now_ts)
+        var status: str = st.status
+        if left > 0 do
+            status = "cooldown"
+        end
+        providers.push({
+            name: role_name,
+            label: role_name,
+            configured: true,
+            is_custom: true,
+            status: status,
+            cooldown_left: left,
+            last_request: st.last_request,
+            last_success: st.last_success,
+            last_error: st.last_error,
+            requests: st.requests,
+            failures: st.failures
+        })
+    end
+
+    var seen: []str = []
+    var all_builtin: []str = []
+    for p in order do
+        all_builtin.push(p)
+        seen.push(p)
+    end
+    for p in DEFAULT_ORDER do
+        if list.find(seen, p) == 0 do
+            all_builtin.push(p)
+            seen.push(p)
+        end
+    end
+
+    for name in all_builtin do
+        var cfg: bool = builtin_configured(name)
+        var st: rec = state_for(name)
+        var left: int = cooldown_remaining(st, now_ts)
+        var status: str = st.status
+        if not cfg do
+            status = "unconfigured"
+        end
+        or left > 0 do
+            status = "cooldown"
+        end
+        providers.push({
+            name: name,
+            label: provider_label(name),
+            configured: cfg,
+            is_custom: false,
+            status: status,
+            cooldown_left: left,
+            last_request: st.last_request,
+            last_success: st.last_success,
+            last_error: st.last_error,
+            requests: st.requests,
+            failures: st.failures
+        })
+    end
+
+    var cache_items: []rec = []
+    var live_cache: []rec = []
+    for entry in search_cache do
+        var age: num = math.max(now_ts - entry.created_at, 0)
+        if cache_ttl > 0 and age < cache_ttl do
+            live_cache.push(entry)
+            cache_items.push({
+                query: entry.query,
+                engine: entry.engine,
+                domain: entry.domain,
+                limit: entry.limit,
+                count: (entry.results as []rec).len,
+                age: math.floor(age) as int
+            })
+        end
+    end
+    search_cache = live_cache
+
+    ret {
+        engine: engine,
+        failover: failover,
+        cache_seconds: cache_ttl,
+        search_order: order,
+        searches: stat_searches,
+        cache_hits: stat_cache_hits,
+        fetches: stat_fetches,
+        artifacts: stat_artifacts,
+        providers: providers,
+        cache: cache_items
+    }
+end
+
+# execute a web search according to search_engine, search_order, failover, cooldowns, and session cache
 # ---
 # query:  search query string
 # limit:  maximum number of results
 # domain: optional domain restriction
 # ret:    array of { title, url, snippet }
 fun run(query: str, limit: int, domain: str) []rec do
+    var now_ts: num = time.now()
     var engine: str = session.setting("search_engine") or "auto"
     var timeout: num = session.setting("timeout") as num
+    var cache_ttl: num = (session.setting("cache_seconds") or 900) as num
+    var failover: bool = session.setting("failover") == true
 
-    if engine == "auto" do
-        # custom search.<name> role providers take precedence
-        for provider in role.list("search.") do
-            if provider.by != "web" do
-                var got: any = role.call(provider.name, { query: query, limit: limit, domain: domain })
-                ret normalize_results(got, limit)
+    stat_searches = stat_searches + 1
+    var ckey: str = cache_key(engine, query, limit, domain)
+    var cached: any = cache_lookup(ckey, cache_ttl, now_ts)
+    if cached != nil do
+        stat_cache_hits = stat_cache_hits + 1
+        ret cached as []rec
+    end
+
+    # explicit engine choices never silently fail over
+    if engine != "auto" do
+        if not builtin_configured(engine) do
+            if engine == "brave" do
+                fail "Brave Search API key environment variable is not set"
+            end
+            if engine == "tavily" do
+                fail "Tavily Search API key environment variable is not set"
+            end
+            if engine == "searxng" do
+                fail "searxng_url setting is not configured"
             end
         end
 
-        var brave: str = env_value("brave_key")
-        if brave != "" do
-            ret search_brave(query, limit, domain, brave, timeout)
+        var st: rec = state_for(engine)
+        var left: int = cooldown_remaining(st, now_ts)
+        if left > 0 do
+            fail "{provider_label(engine)} is in cooldown for {left}s ({st.last_error})"
         end
-        var tavily: str = env_value("tavily_key")
-        if tavily != "" do
-            ret search_tavily(query, limit, domain, tavily, timeout)
+
+        var out: rec = invoke_provider(engine, false, query, limit, domain, timeout, now_ts)
+        if out.ok do
+            mark_success(engine, now_ts)
+            cache_store(ckey, engine, query, limit, domain, out.results as []rec, cache_ttl, now_ts)
+            ret out.results as []rec
         end
-        var searxng: str = text.trim(session.setting("searxng_url") or "")
-        if searxng != "" do
-            ret search_searxng(query, limit, domain, searxng, timeout)
-        end
-        ret search_duckduckgo(query, limit, domain, timeout)
+
+        mark_failure(engine, out.kind, out.message, out.cooldown, now_ts)
+        fail out.message
     end
 
-    if engine == "brave" do
-        var key: str = env_value("brave_key")
-        if key == "" do
-            fail "Brave Search API key environment variable is not set"
+    # auto mode: custom search roles first, then configured providers in search_order
+    var candidates: []rec = []
+    for role_name in custom_roles() do
+        candidates.push({ name: role_name, is_custom: true })
+    end
+    for name in configured_order() do
+        if builtin_configured(name) do
+            candidates.push({ name: name, is_custom: false })
         end
-        ret search_brave(query, limit, domain, key, timeout)
     end
 
-    if engine == "tavily" do
-        var key: str = env_value("tavily_key")
-        if key == "" do
-            fail "Tavily Search API key environment variable is not set"
+    var errors: []str = []
+    for cand in candidates do
+        var name: str = cand.name
+        var st: rec = state_for(name)
+        var left: int = cooldown_remaining(st, now_ts)
+        if left > 0 do
+            var msg: str = "{provider_label(name)} is in cooldown for {left}s ({st.last_error})"
+            if not failover do
+                fail "{msg}; enable web.failover to fail over to another provider"
+            end
+            errors.push(msg)
+            cnt
         end
-        ret search_tavily(query, limit, domain, key, timeout)
+
+        var out: rec = invoke_provider(name, cand.is_custom == true, query, limit, domain, timeout, now_ts)
+        if out.ok do
+            mark_success(name, now_ts)
+            cache_store(ckey, engine, query, limit, domain, out.results as []rec, cache_ttl, now_ts)
+            ret out.results as []rec
+        end
+
+        var wait_secs: int = mark_failure(name, out.kind, out.message, out.cooldown, now_ts)
+        if out.kind == "auth" do
+            fail out.message
+        end
+        if not failover do
+            fail out.message
+        end
+        if wait_secs > 0 do
+            errors.push("{out.message} (cooldown {wait_secs}s)")
+        end
+        or do
+            errors.push(out.message)
+        end
     end
 
-    if engine == "searxng" do
-        var url: str = text.trim(session.setting("searxng_url") or "")
-        if url == "" do
-            fail "searxng_url setting is not configured"
-        end
-        ret search_searxng(query, limit, domain, url, timeout)
+    if errors.len == 0 do
+        fail "no configured search providers available"
     end
-
-    ret search_duckduckgo(query, limit, domain, timeout)
+    fail "all search providers failed: {text.join(errors, "; ")}"
 end

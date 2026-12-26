@@ -150,8 +150,8 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
 | `slab.turn` | Count turns started by an extension, to limit how many follow each other |
-| `slab.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events and forms |
-| `slab.html` | Decode HTML entities and extract readable markdown text and links. No permission required |
+| `slab.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events, forms, and `public_only` SSRF blocking |
+| `slab.html` | Decode HTML entities and extract readable `article`, `full`, or `text` content and links. No permission required |
 | `slab.browser` | Open a page in the user's browser and receive the callback |
 | `slab.secret` | Store credentials in files only the user can read |
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
@@ -197,8 +197,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
-| `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search` |
-| `artifacts.put` | `{ text, kind, title, source }` | `{ id, hash, chars, lines }` after storing `text` via `journal.store` and recording an `artifact.add` entry |
+| `search`, `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search`. In `auto` mode custom providers run first, then `web.search_order`; failover across providers requires `web.failover = true` |
+| `artifacts.put` | `{ text, kind, title, source }` | `{ id, hash, chars, lines }` after storing `text` via `journal.store` and recording an `artifact.add` entry (also called by `web_fetch` with `kind: "web"`) |
 | `artifacts.get` | `{ id }` | `{ id, hash, kind, title, source, chars, lines, text }` for a stored artifact |
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.

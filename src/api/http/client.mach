@@ -4,26 +4,45 @@
 # extension that sent it. https peers are checked against the host's trust anchors, read once.
 
 use fetch.client;
+use fetch.client.endpoints;
+use fetch.client.names;
 use fetch.client.redirect;
 use now: fetch.clock;
 use fetch.events;
 use http.core.field;
 use http.core.method;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_reserve;
 use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.object_drop;
 use slab.util.memory.object_make;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use A: std.allocator;
+use std.allocator.page;
+use std.chrono.duration;
+use std.chrono.time;
 use std.collections.vector.Vector;
+use std.net.ip;
+use std.net.resolve;
+use resolve_types: std.net.resolve.types;
 use std.sync.atomic;
+use std.sync.cancel;
 use std.sync.mutex;
+use std.sync.thread;
+use std.sync.worker_pool;
 use std.types.bool.bool;
+use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
@@ -43,25 +62,27 @@ pub rec HttpHeader {
 
 # a request, which owns everything in it
 # ---
-# method:     one of HTTP_METHOD_NAMES
-# url:        the url, http or https
-# headers:    the headers, in the order they are sent
-# body:       the body, may be empty
-# whole:      how many milliseconds the whole answer may take, 0 for no limit
-# quiet:      how many milliseconds the peer may be silent
-# decompress: whether gzip, deflate, and zstd content-encodings are decoded automatically
-# max_bytes:  maximum decoded response body bytes, or 0 for default
-# redirects:  redirect policy for following 3xx responses
+# method:      one of HTTP_METHOD_NAMES
+# url:         the url, http or https
+# headers:     the headers, in the order they are sent
+# body:        the body, may be empty
+# whole:       how many milliseconds the whole answer may take, 0 for no limit
+# quiet:       how many milliseconds the peer may be silent
+# decompress:  whether gzip, deflate, and zstd content-encodings are decoded automatically
+# max_bytes:   maximum decoded response body bytes, or 0 for default
+# redirects:   redirect policy for following 3xx responses
+# public_only: refuse local, loopback, link-local, unspecified, private, CGNAT, and multicast/reserved targets
 pub rec HttpRequest {
-    method:     str;
-    url:        str;
-    headers:    Vector[HttpHeader];
-    body:       Bytes;
-    whole:      i64;
-    quiet:      i64;
-    decompress: bool;
-    max_bytes:  usize;
-    redirects:  redirect.Policy;
+    method:      str;
+    url:         str;
+    headers:     Vector[HttpHeader];
+    body:        Bytes;
+    whole:       i64;
+    quiet:       i64;
+    decompress:  bool;
+    max_bytes:   usize;
+    redirects:   redirect.Policy;
+    public_only: bool;
 }
 
 # how much of an answer is buffered
@@ -88,6 +109,230 @@ var trust_anchors: bundle.Loaded;
 var trust_is_loaded: bool;
 # guards the first read of trust_anchors
 var trust_lock: mutex.Mutex;
+
+# shared worker pool for synchronous pre-connect DNS SSRF checks
+var resolve_pool_lock: mutex.Mutex;
+var resolve_pool_live: bool;
+var resolve_pages:     A.Allocator;
+var resolve_queue:     [16]worker_pool.Task;
+var resolve_threads:   [2]thread.Thread;
+var resolve_workers:   [2]worker_pool.Worker;
+var resolve_pool:      worker_pool.Pool;
+
+# ensure the shared DNS worker pool is initialized
+fun resolve_pool_ensure() bool {
+    mutex.lock(?resolve_pool_lock);
+    fin { mutex.unlock(?resolve_pool_lock); }
+    if (resolve_pool_live) { ret true; }
+
+    val made_pages: err[A.Error] = page.make(?resolve_pages);
+    if (sel made_pages.err) { ret false; }
+
+    val pooled: worker_pool.Status = worker_pool.make(
+        ?resolve_pool,
+        (?resolve_queue)::*worker_pool.Task, 16,
+        (?resolve_threads)::*thread.Thread,
+        (?resolve_workers)::*worker_pool.Worker, 2);
+    resolve_pool_live = sel pooled.accepted;
+    ret resolve_pool_live;
+}
+
+# whether an IP address is globally routable and permitted under public_only
+# ---
+# addr: the IPv4 or IPv6 address
+# ret:  true when public, false for loopback, unspecified, RFC1918, link-local, CGNAT, or multicast/reserved
+pub fun http_addr_is_public(addr: ip.Addr) bool {
+    if (addr.is_v6 == 0) {
+        val a: u8 = addr.v4.octets[0];
+        val b: u8 = addr.v4.octets[1];
+        if (a == 0)                          { ret false; }
+        if (a == 10)                         { ret false; }
+        if (a == 100 && b >= 64 && b <= 127) { ret false; }
+        if (a == 127)                        { ret false; }
+        if (a == 169 && b == 254)            { ret false; }
+        if (a == 172 && b >= 16 && b <= 31)  { ret false; }
+        if (a == 192 && b == 168)            { ret false; }
+        if (a >= 224)                        { ret false; }
+        ret true;
+    }
+
+    if (ip.addr_is_unspecified(addr)) { ret false; }
+    if (ip.addr_is_loopback(addr))    { ret false; }
+    if (ip.addr_is_multicast(addr))   { ret false; }
+
+    val b0: u8 = addr.v6.octets[0];
+    val b1: u8 = addr.v6.octets[1];
+    if (b0 == 0xFE && (b1 & 0xC0) == 0x80) { ret false; }
+    if ((b0 & 0xFE) == 0xFC)               { ret false; }
+
+    if (ip.addr_is_v4_mapped(addr)) {
+        val v4: ip.IPv4 = ip.ipv4(addr.v6.octets[12], addr.v6.octets[13], addr.v6.octets[14], addr.v6.octets[15]);
+        ret http_addr_is_public(ip.addr_v4(v4));
+    }
+
+    # reject deprecated IPv4-compatible IPv6 ::a.b.c.d when pointing to non-public IPv4
+    var zero_prefix: bool  = true;
+    var i:           usize = 0;
+    for (i < 12) {
+        if (addr.v6.octets[i] != 0) {
+            zero_prefix = false;
+            brk;
+        }
+        i = i + 1;
+    }
+    if (zero_prefix) {
+        val v4: ip.IPv4 = ip.ipv4(addr.v6.octets[12], addr.v6.octets[13], addr.v6.octets[14], addr.v6.octets[15]);
+        ret http_addr_is_public(ip.addr_v4(v4));
+    }
+
+    ret true;
+}
+
+# whether a host name is localhost or *.localhost (case-insensitive, optional trailing dot)
+fun host_is_localhost(host: str, len: usize) bool {
+    var n: usize = len;
+    for (n > 0 && host[n - 1] == '.') { n = n - 1; }
+    if (n < 9) { ret false; }
+    val suffix: usize = n - 9;
+    var i:      usize = 0;
+    for (i < 9) {
+        if (field.lower(host[suffix + i]) != "localhost"[i]) { ret false; }
+        i = i + 1;
+    }
+    ret n == 9 || host[suffix - 1] == '.';
+}
+
+# append a standard private/local block reason to why
+fun append_blocked_reason(why: *Bytes, host: View) {
+    bytes_append_str(why, "blocked request to local or private address (");
+    bytes_append(why, host.data, host.len);
+    bytes_append_str(why, ")");
+}
+
+# verify a host (numeric IP literal or DNS hostname) resolves exclusively to public IP addresses
+# ---
+# host:       host without port or IPv6 brackets
+# timeout_ms: resolution deadline in milliseconds (clamped to [500, 5000])
+# why:        receives failure reason when blocked or unresolved
+# ret:        true when all resolved addresses are public
+pub fun http_check_public_host(host: View, timeout_ms: i64, why: *Bytes) bool {
+    if (host.data == nil || host.len == 0 || host.len > 253) {
+        bytes_append_str(why, "invalid request");
+        ret false;
+    }
+
+    var buf: [256]u8;
+    var i:   usize = 0;
+    for (i < host.len) {
+        if (host.data[i] == 0) {
+            bytes_append_str(why, "invalid request");
+            ret false;
+        }
+        buf[i] = host.data[i];
+        i      = i + 1;
+    }
+    buf[host.len] = 0;
+
+    val parsed: res[ip.Endpoint, ip.ParseError] = ip.host_parse((?buf[0])::str);
+    if (sel parsed.ok) {
+        if (parsed.ok.scope != 0 || !http_addr_is_public(parsed.ok.addr)) {
+            append_blocked_reason(why, host);
+            ret false;
+        }
+        ret true;
+    }
+
+    if (host_is_localhost((?buf[0])::str, host.len)) {
+        append_blocked_reason(why, host);
+        ret false;
+    }
+
+    if (!resolve_pool_ensure()) {
+        bytes_append_str(why, "could not resolve host");
+        ret false;
+    }
+
+    var resolver: resolve.Resolver;
+    val init_err: err[resolve_types.Error] = resolve.init(
+        ?resolver, ?resolve_pool, ?resolve_pages, 1,
+        resolve_types.ResultLimits{max_endpoints: 32, max_canonical_name_bytes: 256});
+    if (sel init_err.err) {
+        bytes_append_str(why, "could not resolve host");
+        ret false;
+    }
+
+    var wait_ms: i64 = timeout_ms;
+    if (wait_ms <= 0 || wait_ms > 5000) { wait_ms = 5000; }
+    if (wait_ms < 500)                  { wait_ms = 500; }
+
+    val res_now: time.InstantClock = time.instant();
+    if (sel res_now.err) {
+        resolve.close(?resolver);
+        resolve.dnit(?resolver);
+        bytes_append_str(why, "could not resolve host");
+        ret false;
+    }
+
+    var scope:      cancel.Scope;
+    val deadline:   time.Instant     = time.instant_add(res_now.ok, wait_ms * duration.MILLISECOND);
+    val made_scope: cancel.Operation = cancel.make_root(?scope, opt[time.Instant].some{deadline});
+    if (sel made_scope.err) {
+        resolve.close(?resolver);
+        resolve.dnit(?resolver);
+        bytes_append_str(why, "could not resolve host");
+        ret false;
+    }
+
+    var query: resolve_types.Query = resolve_types.Query{
+        host:        (?buf[0])::str,
+        service:     nil,
+        family:      resolve_types.ANY_FAMILY,
+        socket_kind: resolve_types.STREAM_SOCKET,
+        protocol:    0,
+        flags:       0,
+    };
+    val submitted: res[resolve_types.Token, resolve_types.Error] = resolve.submit(?resolver, ?scope, ?query, 0);
+    if (sel submitted.err) {
+        cancel.dnit_wait(?scope);
+        resolve.close(?resolver);
+        resolve.dnit(?resolver);
+        bytes_append_str(why, "host not found");
+        ret false;
+    }
+
+    var completion: resolve_types.Completion;
+    val count:      usize = resolve.wait(?resolver, ?completion, 1);
+    cancel.dnit_wait(?scope);
+    resolve.close(?resolver);
+    resolve.dnit(?resolver);
+
+    if (count == 0) {
+        bytes_append_str(why, "host not found");
+        ret false;
+    }
+    fin { resolve.resolution_dnit(?completion.resolution); }
+
+    if (completion.has_error) {
+        if (completion.error.kind == resolve_types.TIMED_OUT) { bytes_append_str(why, "timed out"); }
+        or                                                    { bytes_append_str(why, "host not found"); }
+        ret false;
+    }
+
+    if (completion.resolution.len == 0 || completion.resolution.endpoints == nil) {
+        bytes_append_str(why, "host not found");
+        ret false;
+    }
+
+    i = 0;
+    for (i < completion.resolution.len) {
+        if (!http_addr_is_public(completion.resolution.endpoints[i].addr)) {
+            append_blocked_reason(why, host);
+            ret false;
+        }
+        i = i + 1;
+    }
+    ret true;
+}
 
 # read the host's trust anchors unless they were read before
 # ---
@@ -138,33 +383,54 @@ pub val HTTP_STEP_FAILED: HttpStep = 3;  # the rest of it will not come
 
 # an open request and its answer
 # ---
-# request:  the request, which the exchange reads from
-# loop:     the connection's event loop
-# exchange: the exchange, which points into the buffers below
-# out:      the encoded request
-# window:   the buffer the answer arrives in
-# fields:   the request's headers as mach-fetch takes them
-# items:    the answer's headers
-# status:   the answer's status
-# answer:   its headers, valid as long as the stream
-# url:      the final url that answered after any redirects
-# piece:    what is left of the last piece, still to be decoded into events
-# decoder:  the event decoder
-# held:     the decoder's buffer, empty until the first event is asked for
+# request:         the request, which the exchange reads from
+# loop:            the connection's event loop
+# exchange:        the exchange, which points into the buffers below
+# out:             the encoded request
+# window:          the buffer the answer arrives in
+# fields:          the request's headers as mach-fetch takes them
+# items:           the answer's headers
+# status:          the answer's status
+# answer:          its headers, valid as long as the stream
+# url:             the final url that answered after any redirects
+# piece:           what is left of the last piece, still to be decoded into events
+# decoder:         the event decoder
+# held:            the decoder's buffer, empty until the first event is asked for
+# blocked_private: true when public_only rejected a resolved address at connect time
 pub rec HttpStream {
-    request:  HttpRequest;
-    loop:     client.Loop;
-    exchange: client.Exchange;
-    out:      Bytes;
-    window:   Bytes;
-    fields:   [HTTP_HEADER_MAX]field.Field;
-    items:    [HTTP_HEADER_MAX]field.Field;
-    status:   i64;
-    answer:   *field.Fields;
-    url:      str;
-    piece:    View;
-    decoder:  events.Decoder;
-    held:     Bytes;
+    request:         HttpRequest;
+    loop:            client.Loop;
+    exchange:        client.Exchange;
+    out:             Bytes;
+    window:          Bytes;
+    fields:          [HTTP_HEADER_MAX]field.Field;
+    items:           [HTTP_HEADER_MAX]field.Field;
+    status:          i64;
+    answer:          *field.Fields;
+    url:             str;
+    piece:           View;
+    decoder:         events.Decoder;
+    held:            Bytes;
+    blocked_private: bool;
+}
+
+# mach-fetch address resolver wrapper rejecting any non-public address under public_only
+fun http_resolve_public(ctx: ptr, host: View, port: u16, output: *endpoints.List) client.Status {
+    val stream:   *HttpStream  = ctx::*HttpStream;
+    val answered: names.Status = names.resolve_host(?stream.loop.names, host, port, output);
+    if (answered == names.PENDING) { ret client.PENDING; }
+    if (answered != names.OK)      { ret client.FAILED; }
+
+    var i: usize = 0;
+    for (i < output.count) {
+        if (!http_addr_is_public(output.items[i].addr)) {
+            stream.blocked_private = true;
+            output.count           = 0;
+            ret client.FAILED;
+        }
+        i = i + 1;
+    }
+    ret client.OK;
 }
 
 # release a request
@@ -214,6 +480,10 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
         ret nil;
     }
 
+    if (own.public_only) {
+        client.set_addresses(client.client(?s.loop), client.Addresses{ctx: s::ptr, resolve: http_resolve_public});
+    }
+
     # the exchange keeps pointers into the stream, so everything lives in it from here
     s.request = own;
     s.out     = vector_make[u8]();
@@ -259,6 +529,7 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
     }
 
     if (at == client.PENDING) { bytes_append_str(why, HTTP_STOPPED); }
+    or (s.blocked_private)    { bytes_append_str(why, "blocked request to local or private address"); }
     or                        { bytes_append_str(why, http_cause_message(client.cause(?s.exchange))); }
     http_stream_close(s);
     ret nil;
@@ -325,4 +596,70 @@ pub fun http_stream_close(stream: *HttpStream) {
     vector_drop[u8](?stream.window);
     vector_drop[u8](?stream.held);
     object_drop[HttpStream](stream);
+}
+
+#[testing]
+fun test_addr(s: str) ip.Addr {
+    val r: res[ip.Addr, ip.ParseError] = ip.addr_parse(s);
+    if (sel r.err) { ret ip.addr_v4(ip.ipv4_any()); }
+    ret r.ok;
+}
+
+test http_addr_is_public__classifies_ipv4_and_ipv6_ranges {
+    if (http_addr_is_public(test_addr("0.0.0.0")))                { ret 1; }
+    if (http_addr_is_public(test_addr("0.10.20.30")))             { ret 2; }
+    if (http_addr_is_public(test_addr("127.0.0.1")))              { ret 3; }
+    if (http_addr_is_public(test_addr("127.5.6.7")))              { ret 4; }
+    if (http_addr_is_public(test_addr("10.0.0.1")))               { ret 5; }
+    if (http_addr_is_public(test_addr("172.16.0.1")))             { ret 6; }
+    if (http_addr_is_public(test_addr("172.31.255.254")))         { ret 7; }
+    if (http_addr_is_public(test_addr("192.168.1.1")))            { ret 8; }
+    if (http_addr_is_public(test_addr("169.254.169.254")))        { ret 9; }
+    if (http_addr_is_public(test_addr("100.64.0.1")))             { ret 10; }
+    if (http_addr_is_public(test_addr("100.127.255.254")))        { ret 11; }
+    if (http_addr_is_public(test_addr("224.0.0.1")))              { ret 12; }
+    if (http_addr_is_public(test_addr("240.0.0.1")))              { ret 13; }
+    if (http_addr_is_public(test_addr("255.255.255.255")))        { ret 14; }
+    if (http_addr_is_public(test_addr("::")))                     { ret 15; }
+    if (http_addr_is_public(test_addr("::1")))                    { ret 16; }
+    if (http_addr_is_public(test_addr("fe80::1")))                { ret 17; }
+    if (http_addr_is_public(test_addr("febf::1")))                { ret 18; }
+    if (http_addr_is_public(test_addr("fc00::1")))                { ret 19; }
+    if (http_addr_is_public(test_addr("fd12:3456::1")))           { ret 20; }
+    if (http_addr_is_public(test_addr("ff02::1")))                { ret 21; }
+    if (http_addr_is_public(test_addr("::ffff:127.0.0.1")))       { ret 22; }
+    if (http_addr_is_public(test_addr("::ffff:10.0.0.1")))        { ret 23; }
+    if (http_addr_is_public(test_addr("::ffff:169.254.169.254"))) { ret 24; }
+    if (http_addr_is_public(test_addr("::ffff:100.64.0.1")))      { ret 25; }
+
+    if (!http_addr_is_public(test_addr("1.1.1.1")))              { ret 26; }
+    if (!http_addr_is_public(test_addr("8.8.8.8")))              { ret 27; }
+    if (!http_addr_is_public(test_addr("100.63.255.255")))       { ret 28; }
+    if (!http_addr_is_public(test_addr("100.128.0.1")))          { ret 29; }
+    if (!http_addr_is_public(test_addr("172.15.255.255")))       { ret 30; }
+    if (!http_addr_is_public(test_addr("172.32.0.1")))           { ret 31; }
+    if (!http_addr_is_public(test_addr("2606:4700:4700::1111"))) { ret 32; }
+    if (!http_addr_is_public(test_addr("::ffff:8.8.8.8")))       { ret 33; }
+}
+
+test http_check_public_host__blocks_literals_and_localhost {
+    if (!memory_test_init()) { ret 1; }
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    val blocked: [11]str = [11]str{
+        "127.0.0.1", "10.0.0.1", "100.64.0.1", "169.254.169.254", "0.0.0.0",
+        "::1", "fe80::1", "fc00::1", "::ffff:127.0.0.1", "localhost", "api.LOCALHOST."
+    };
+    var i: usize = 0;
+    for (i < 11) {
+        why.len = 0;
+        if (http_check_public_host(View{data: blocked[i], len: str_len(blocked[i])}, 1000, ?why)) { ret 2 + i::i32; }
+        i = i + 1;
+    }
+
+    why.len = 0;
+    if (!http_check_public_host(View{data: "8.8.8.8", len: 7}, 1000, ?why))               { ret 20; }
+    if (!http_check_public_host(View{data: "2606:4700:4700::1111", len: 19}, 1000, ?why)) { ret 21; }
+    if (!http_check_public_host(View{data: "::ffff:8.8.8.8", len: 14}, 1000, ?why))       { ret 22; }
 }
