@@ -39,8 +39,20 @@ var ERRORS: rec = {
     chatpass_v2_invalid_authorization_context: "slab is not authorized to use your ChatGPT plan. authorize it with /provider"
 }
 
+# derive a deterministic prompt cache key for this session so reloads and resumed subagents
+# hit the same prefix cache, falling back to random when no session id exists
+# ---
+# ret: the cache key
+fun cache_key() str do
+    var id: str = session.id() or ""
+    if id == "" do
+        ret crypto.random(16)
+    end
+    ret crypto.sha256("slab:chatgpt:cache:" + id)[1..32]
+end
+
 # tells this conversation from others, and says nothing about it
-var cache: str = crypto.random(16)
+var cache: str = cache_key()
 
 # the provider
 var chatgpt: provider.provider = provider.provider{
@@ -135,7 +147,8 @@ fun model_ask(asked: any) any do
             effort = level
         end
     end
-    var answer: any = request_send("POST", "/responses", wire.request_build(asked, effort, cache), wire.answer_read)
+    var retention: str = session.setting("prompt_cache_retention") or ""
+    var answer: any = request_send("POST", "/responses", wire.request_build(asked, effort, cache, retention), wire.answer_read)
     answer.model = asked.model
     ret answer
 end

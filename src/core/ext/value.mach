@@ -32,15 +32,43 @@ use slab.util.json.json_write_string_n;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.sort.sort_by;
+use std.collections.vector.Vector;
 use std.types.size.usize;
 use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
 use std.types.string.str_len;
 use std.types.view.View;
+use std.types.view.view_compare;
 
 # how deep a value may nest, which also catches one that contains itself
 val VALUE_DEPTH_MAX: usize = 64;
+
+# one key-value pair of a record, collected so keys can be sorted before writing
+# ---
+# name: the key as bytes in the vm
+# held: the value stored under it
+rec ValueEntry {
+    name: View;
+    held: vm.Value;
+}
+
+# order record entries lexicographically by key bytes
+# ---
+# a:   the first entry
+# b:   the second entry
+# ret: negative if a < b, 0 if equal, positive if a > b
+fun value_entry_compare(a: *ValueEntry, b: *ValueEntry) i64 {
+    ret view_compare(a.name, b.name);
+}
 
 # write a vm value as json
 # ---
@@ -99,19 +127,28 @@ fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
     }
 
     if (vm.is_record(v)) {
-        json_write_open(out, '{');
+        var entries: Vector[ValueEntry] = vector_make[ValueEntry]();
+        fin { vector_drop[ValueEntry](?entries); }
 
         var place: u64      = 0;
         var key:   vm.Value = vm.NIL;
         var held:  vm.Value = vm.NIL;
         for (vm.next(m, v, ?place, ?key, ?held)) {
             if (!vm.is_str(key)) { ret "record keys must be strings"; }
-            val name: View = vm.as_str(key);
-            json_write_string_n(out, name.data, name.len);
+            vector_push[ValueEntry](?entries, ValueEntry{name: vm.as_str(key), held: held});
+        }
+        sort_by[ValueEntry](entries.data, entries.len, value_entry_compare);
+
+        json_write_open(out, '{');
+        var i: usize = 0;
+        for (i < entries.len) {
+            val entry: *ValueEntry = ?entries.data[i];
+            json_write_string_n(out, entry.name.data, entry.name.len);
             bytes_append_byte(out, ':');
 
-            val why: str = value_write_nested(m, held, out, depth + 1);
+            val why: str = value_write_nested(m, entry.held, out, depth + 1);
             if (why != nil) { ret why; }
+            i = i + 1;
         }
         json_write_close(out, '}');
         ret nil;
@@ -198,4 +235,34 @@ pub fun value_from_text(program: *vm.Vm, data: *u8, n: usize) vm.Value {
 pub fun value_from_str(program: *vm.Vm, s: str) vm.Value {
     if (s == nil) { ret vm.NIL; }
     ret value_from_text(program, s, str_len(s));
+}
+
+test value_write__sorts_record_keys_lexicographically {
+    if (!memory_test_init()) { ret 1; }
+    var m: vm.Vm;
+    vm.init(?m, memory_allocator, vm.Options{});
+    fin { vm.dnit(?m); }
+
+    val r: vm.Value = vm.record(?m);
+    if (vm.is_nil(r)) { ret 2; }
+    val inner: vm.Value = vm.record(?m);
+    if (vm.is_nil(inner)) { ret 3; }
+
+    if (!vm.put(?m, inner, "bb", vm.int(?m, 3))) { ret 4; }
+    if (!vm.put(?m, inner, "b", vm.int(?m, 2)))  { ret 5; }
+    if (!vm.put(?m, inner, "", vm.int(?m, 1)))   { ret 6; }
+
+    if (!vm.put(?m, r, "z", vm.int(?m, 10))) { ret 7; }
+    if (!vm.put(?m, r, "a", inner))          { ret 8; }
+    if (!vm.put(?m, r, "m", vm.int(?m, 20))) { ret 9; }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    val why: str = value_write(?m, r, ?out);
+    if (why != nil)                                                                          { ret 10; }
+    if (!str_equals(bytes_str(?out), "{\"a\":{\"\":1,\"b\":2,\"bb\":3},\"m\":20,\"z\":10}")) { ret 11; }
+
+    out.len = 0;
+    val empty: vm.Value = vm.record(?m);
+    if (value_write(?m, empty, ?out) != nil || !str_equals(bytes_str(?out), "{}")) { ret 12; }
 }

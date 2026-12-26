@@ -56,3 +56,5 @@
 ### Fixed
 
 - `read` reports `[past end of file: ...]` cleanly instead of a reversed line range when `from` exceeds the file length, and rejects non-positive `count`.
+- Canonicalize JSON record key order (`value_write` and `json.write`) and sort `context` tools alphabetically so prompt prefixes stay byte-for-byte stable across reloads and extension registration orders.
+- Derive `chatgpt` `prompt_cache_key` deterministically from `session.id()` (falling back to random when empty) and add the `prompt_cache_retention` setting (`""`, `"in_memory"`, `"24h"`).
