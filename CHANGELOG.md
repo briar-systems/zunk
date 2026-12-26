@@ -36,7 +36,7 @@
 - `/clear` and `/open` to start and resume sessions, `/rename` to name them, and `/model` to switch models. A session can only be open in one process at a time.
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
-- Subagents with configurable types, instructions, models and tools.
+- Subagents with configurable types, instructions, models and tools, plus optional git worktree isolation (`worktree` on `agent` / agent types, `cleanup` on `agents`, and `folder` on `slab.agent.run`).
 - Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`, with `depends_on` task dependencies, cycle validation, and `ready` work filtering.
 - Stored artifacts (`journal.store`, `artifacts.put` / `artifacts.get` roles, `artifacts` / `artifact_read` / `artifact_search` tools, and `/artifacts` sidebar view) with `/undo` rollback and automatic spilling of oversized `shell` and `job` outputs.
 - Messages between agents in different sessions.

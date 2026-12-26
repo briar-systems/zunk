@@ -142,7 +142,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
 | `slab.peer` | List and message other open sessions on this machine |
 | `slab.history` | List, read, change and delete the sessions of this project |
-| `slab.agent` | Start, message, read and stop subagents |
+| `slab.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
 | `slab.setting` | Read and change the settings of all extensions |
 | `slab.extension` | List, install and manage extensions |
 | `slab.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
@@ -230,6 +230,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `approve.allow`, `approve.remove` | `{ kind, tool, value }`, something the user allowed for the session, and `{ allow }`, its removal. Only entries of `approve` count |
 | `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by slab. Transient |
 | `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by slab. Transient |
+| `agent.worktree` | `{ agent, worktree, branch }`. Worktree path and branch assigned to or cleared from a subagent by `agents` |
 | `compact` | `{ to, text, was, tokens }`. The model receives `text` in place of everything up to the entry `to`. `was` is the id of the `compact` entry it replaces. An empty `text` only removes that one. Undoing a turn at or before `to` removes it as well. `tokens` is the approximate token count before compaction |
 | `compact.start`, `compact.end` | Nothing. Compaction started, and finished or failed. Model output in between is not a response. Transient |
 | `name` | `{ text }`. Session name. The last one applies, an empty one removes it |
@@ -261,7 +262,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
 | `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
 | `reopen` | `{ is_other }`. slab is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
-| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.dir` records folder creation and removal (`{ path, before, after }`). `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any |
+| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.dir` records folder creation and removal (`{ path, before, after }`). `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any, and `folder` its workspace-relative subfolder when isolated |
 | `refused`, `fault` | A denied permission, and an extension error. Written by slab |
 
 ## Interface

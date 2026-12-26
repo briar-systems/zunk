@@ -34,6 +34,7 @@ use slab.util.memory.vector_push;
 use slab.util.memory.vector_remove;
 use std.collections.vector.Vector;
 use std.sync.atomic;
+use std.sync.condition;
 use std.sync.mutex;
 use std.sync.thread;
 use std.system.os;
@@ -48,25 +49,33 @@ val AGENT_STOP_NS: i64 = 50000000;
 
 # an agent that takes a turn
 # ---
-# host:    the extension that runs it
-# start:   what it is
-# said:    what it is told
-# core:    its core, while is_open
-# worker:  the thread of the turn
-# stop:    nonzero once it was told to stop
-# is_over: nonzero once its thread has nothing left to do
-# lock:    guards is_open, and the core as it is released
-# is_open: its turn has not ended, so there is a core
+# host:      the extension that runs it
+# start:     what it is
+# said:      what it is told
+# core:      its core, while is_open
+# worker:    the thread of the turn
+# stop:      nonzero once it was told to stop
+# is_over:   nonzero once its thread has nothing left to do
+# lock:      guards is_open, open_done, open_ok, and the core as it is released
+# ready:     signaled once core_open_agent has finished on the worker thread
+# open_done: whether core_open_agent has finished
+# open_ok:   whether core_open_agent succeeded
+# open_why:  receives why core_open_agent failed, valid until open_done
+# is_open:   its turn has not ended, so there is a core
 pub rec Agent {
-    host:    *ExtensionHost;
-    start:   AgentStart;
-    said:    str;
-    core:    Core;
-    worker:  thread.Thread;
-    stop:    i64;
-    is_over: i64;
-    lock:    mutex.Mutex;
-    is_open: bool;
+    host:      *ExtensionHost;
+    start:     AgentStart;
+    said:      str;
+    core:      Core;
+    worker:    thread.Thread;
+    stop:      i64;
+    is_over:   i64;
+    lock:      mutex.Mutex;
+    ready:     condition.Condition;
+    open_done: bool;
+    open_ok:   bool;
+    open_why:  *Bytes;
+    is_open:   bool;
 }
 
 # guards agent_all
@@ -85,36 +94,63 @@ pub fun agent_run(host: *ExtensionHost, start: AgentStart, said: str, why: *Byte
     agent_release_over(host.instance);
 
     val agent: *Agent = object_make[Agent]();
-    agent.host  = host;
-    agent.start = start;
-    agent.said  = text_copy(said);
-    agent.lock  = mutex.make();
-    if (agent_find(host.core, start.id) != nil) {
+    agent.host     = host;
+    agent.start    = start;
+    agent.said     = text_copy(said);
+    agent.lock     = mutex.make();
+    agent.ready    = condition.make();
+    agent.open_why = why;
+
+    mutex.lock(?agent_lock);
+    if (agent_find_locked(host.core, start.id) != nil) {
+        mutex.unlock(?agent_lock);
         bytes_append_str(why, "this agent is already running a turn");
         agent_drop(agent);
         ret false;
     }
-    if (!core_open_agent(host.core, ?agent.start, ?agent.core, why)) {
-        agent_drop(agent);
-        ret false;
-    }
+    if (agent_all.data == nil) { agent_all = vector_make[*Agent](); }
+    vector_push[*Agent](?agent_all, agent);
+    mutex.unlock(?agent_lock);
 
-    agent.is_open = true;
+    # open the agent core on its own worker thread so its VM loads do not overwrite the caller thread's VM TLS
     atomic.fetch_add(?host.core.working, 1);
     val began: thread.Operation = thread.spawn_with(agent_take_turn, agent::*u8, ?agent.worker);
     if (sel began.err) {
         atomic.fetch_add(?host.core.working, -1);
-        core_close(?agent.core);
+        agent_unlist(agent);
         agent_drop(agent);
         bytes_append_str(why, "could not create a thread");
         ret false;
     }
 
-    mutex.lock(?agent_lock);
-    if (agent_all.data == nil) { agent_all = vector_make[*Agent](); }
-    vector_push[*Agent](?agent_all, agent);
-    mutex.unlock(?agent_lock);
+    mutex.lock(?agent.lock);
+    for (!agent.open_done) { condition.wait(?agent.ready, ?agent.lock); }
+    val ok: bool = agent.open_ok;
+    mutex.unlock(?agent.lock);
+    if (!ok) {
+        val joined: thread.Operation = thread.join(?agent.worker);
+        atomic.fetch_add(?host.core.working, -1);
+        agent_unlist(agent);
+        agent_drop(agent);
+        ret false;
+    }
     ret true;
+}
+
+# remove a single agent from agent_all
+# ---
+# agent: the agent to remove
+fun agent_unlist(agent: *Agent) {
+    mutex.lock(?agent_lock);
+    fin { mutex.unlock(?agent_lock); }
+    var i: usize = 0;
+    for (i < agent_all.len) {
+        if (agent_all.data[i] == agent) {
+            vector_remove[*Agent](?agent_all, i, 1);
+            ret;
+        }
+        i = i + 1;
+    }
 }
 
 # release an agent whose thread does not run
@@ -128,19 +164,30 @@ fun agent_drop(agent: *Agent) {
     }
     vector_drop[str](?agent.start.settings);
     text_drop(agent.start.name);
+    text_drop(agent.start.folder);
     text_drop(agent.said);
     object_drop[Agent](agent);
 }
 
-# the thread of an agent: take the turn, release the core and tell of the end
+# the thread of an agent: open its core, take the turn, release the core and tell of the end
 # ---
 # arg: the agent
 fun agent_take_turn(arg: *u8) {
     val agent: *Agent = arg::*Agent;
     val owner: *Core  = agent.host.core;
-    var asked: Bytes  = vector_make[u8]();
-    var gave:  Bytes  = vector_make[u8]();
-    var data:  Bytes  = vector_make[u8]();
+
+    val opened: bool = core_open_agent(owner, ?agent.start, ?agent.core, agent.open_why);
+    mutex.lock(?agent.lock);
+    agent.open_ok   = opened;
+    agent.open_done = true;
+    agent.is_open   = opened;
+    condition.broadcast(?agent.ready);
+    mutex.unlock(?agent.lock);
+    if (!opened) { ret; }
+
+    var asked: Bytes = vector_make[u8]();
+    var gave:  Bytes = vector_make[u8]();
+    var data:  Bytes = vector_make[u8]();
     fin {
         vector_drop[u8](?asked);
         vector_drop[u8](?gave);
@@ -185,6 +232,21 @@ fun agent_take_turn(arg: *u8) {
     atomic.fetch_add(?owner.working, -1);
 }
 
+# find an agent that takes a turn while holding agent_lock
+# ---
+# owner: the core it works for
+# id:    its number
+# ret:   the agent, or nil
+fun agent_find_locked(owner: *Core, id: i64) *Agent {
+    var i: usize = 0;
+    for (i < agent_all.len) {
+        val agent: *Agent = agent_all.data[i];
+        if (agent.host.core == owner && agent.start.id == id && atomic.load(?agent.is_over) == 0) { ret agent; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
 # find an agent that takes a turn
 # ---
 # owner: the core it works for
@@ -193,13 +255,7 @@ fun agent_take_turn(arg: *u8) {
 fun agent_find(owner: *Core, id: i64) *Agent {
     mutex.lock(?agent_lock);
     fin { mutex.unlock(?agent_lock); }
-    var i: usize = 0;
-    for (i < agent_all.len) {
-        val agent: *Agent = agent_all.data[i];
-        if (agent.host.core == owner && agent.start.id == id && atomic.load(?agent.is_over) == 0) { ret agent; }
-        i = i + 1;
-    }
-    ret nil;
+    ret agent_find_locked(owner, id);
 }
 
 # find an agent of the calling extension that takes a turn. it is only released by that one, so it

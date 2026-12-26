@@ -7,6 +7,7 @@
 
 use slab.agent
 use slab.journal
+use slab.process
 use slab.role
 use slab.session
 use slab.utf8
@@ -17,27 +18,31 @@ use talk
 
 # an agent
 # ---
-# id:      its number
-# title:   what its task is, in a few words
-# as_kind: which kind of agent it is, a name in the setting kinds
-# work:    the id of the work.start entry of its last turn
-# started: when that began, in unix seconds
-# took:    how many seconds it took
-# ended:   how it ended, "" while it works
-# steps:   how often its model was asked in that turn
-# doing:   what it does now, or its last message
-# stopped: who had it end, "model", "person" or ""
+# id:       its number
+# title:    what its task is, in a few words
+# as_kind:  which kind of agent it is, a name in the setting kinds
+# work:     the id of the work.start entry of its last turn
+# started:  when that began, in unix seconds
+# took:     how many seconds it took
+# ended:    how it ended, "" while it works
+# steps:    how often its model was asked in that turn
+# doing:    what it does now, or its last message
+# stopped:  who had it end, "model", "person" or ""
+# worktree: relative worktree path when isolated, or ""
+# branch:   git branch name for the worktree, or ""
 def helper as {
-    id:      int
-    title:   str
-    as_kind: str
-    work:    int
-    started: num
-    took:    num
-    ended:   str
-    steps:   int
-    doing:   str
-    stopped: str
+    id:       int
+    title:    str
+    as_kind:  str
+    work:     int
+    started:  num
+    took:     num
+    ended:    str
+    steps:    int
+    doing:    str
+    stopped:  str
+    worktree: str = ""
+    branch:   str = ""
 }
 
 # how much of a task stands in for a title
@@ -115,16 +120,142 @@ fun kind_settings(name: str) any do
     ret given
 end
 
+# run git read-only and return its trimmed output
+# ---
+# args: git arguments
+# ret:  trimmed command output
+fun git_read(args: []str) str do
+    var all: []str = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+    for one in args do
+        all.push(one)
+    end
+    var got: rec = process.read(all)
+    if got.ended != "exit" do
+        fail "git took too long"
+    end
+    if got.code != 0 do
+        fail text.trim(got.output)
+    end
+    ret text.trim(got.output)
+end
+
+# run a mutating git command and fail with its output on error
+# ---
+# args: git arguments
+fun git_run(args: []str) do
+    var all: []str = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.quotepath=false"]
+    for one in args do
+        all.push(one)
+    end
+    var got: rec = process.run(all)
+    if got.ended != "exit" do
+        fail "git took too long"
+    end
+    if got.code != 0 do
+        fail text.trim(got.output)
+    end
+end
+
+# verify that the workspace is inside a git repository with a valid HEAD
+fun worktree_check_repo() do
+    var failure: err = try do
+        git_read(["rev-parse", "--verify", "HEAD"])
+    end
+    if failure != nil do
+        fail "worktree isolation requires a git repository with a valid HEAD: {failure.message}"
+    end
+end
+
+# format the worktree path, branch, and git status --short summary for an agent
+# ---
+# one: the agent
+# ret: summary text, or "" when the agent has no worktree
+fun worktree_status(one: helper) str do
+    if one.worktree == "" do
+        ret ""
+    end
+    var status: str = ""
+    var failure: err = try do
+        status = git_read(["-C", one.worktree, "status", "--short"])
+    end
+    if failure != nil do
+        status = "(status unavailable: {failure.message})"
+    end
+    or status == "" do
+        status = "(clean)"
+    end
+    ret "Worktree: {one.worktree}\nBranch: {one.branch}\nStatus:\n{status}"
+end
+
+# remove a git worktree and its temporary branch
+# ---
+# worktree: worktree path relative to the workspace
+# branch:   branch name
+fun worktree_remove_git(worktree: str, branch: str) do
+    git_run(["worktree", "remove", "--force", worktree])
+    var check: err = try do
+        git_read(["show-ref", "--verify", "--quiet", "refs/heads/{branch}"])
+    end
+    if check == nil do
+        git_run(["branch", "-D", branch])
+    end
+end
+
+# remove the worktree and temporary branch of a finished worktree agent
+# ---
+# one: the agent
+# ret: confirmation text
+fun worktree_cleanup(one: helper) str do
+    if one.ended == "" do
+        fail "agent {one.id} is still running; stop it or wait for it to finish before removing its worktree"
+    end
+    if one.worktree == "" do
+        fail "agent {one.id} has no worktree to remove"
+    end
+    var wt: str = one.worktree
+    var br: str = one.branch
+    worktree_remove_git(wt, br)
+    one.worktree = ""
+    one.branch = ""
+    journal.append("agent.worktree", { agent: one.id, worktree: "", branch: "" })
+    shown.tell()
+    ret "removed worktree {wt} and branch {br} for agent {one.id}"
+end
+
+# return the folder path to pass to slab.agent.run for an agent
+# ---
+# one: the agent
+# ret: absolute worktree path, or "" for the workspace
+fun helper_folder(one: helper) str do
+    if one.worktree == "" do
+        ret ""
+    end
+    ret "{session.folder()}/{one.worktree}"
+end
+
 # have an agent take a turn
 # ---
-# one:     the agent, whose id is 0 while it has had none
-# said:    what it is told
-# task_id: optional task id from tasks to assign to this agent
-fun helper_run(one: helper, said: str, task_id: any = nil) do
+# one:      the agent, whose id is 0 while it has had none
+# said:     what it is told
+# task_id:  optional task id from tasks to assign to this agent
+# worktree: optional boolean overriding the agent type's worktree setting
+fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) do
     if helper_count_working() >= session.setting("max_agents") do
         fail "the limit of {helper_count_working()} running agents is reached. wait until one of them finishes"
     end
     var settings: any = kind_settings(one.as_kind)
+    var use_wt: bool = false
+    if one.id == 0 do
+        var kind: any = session.setting("types")[one.as_kind]
+        use_wt = kind != nil and kind.worktree == true
+        if worktree != nil do
+            use_wt = worktree == true
+        end
+        if use_wt do
+            worktree_check_repo()
+        end
+    end
+
     var now: num = time.now()
     var begun: any = { kind: "agent", title: one.title, as: one.as_kind, started: now, ends: true }
     if one.id != 0 do
@@ -142,7 +273,16 @@ fun helper_run(one: helper, said: str, task_id: any = nil) do
     one.stopped = ""
     one.doing = ""
 
+    var created_wt: bool = false
     var failure: err = try do
+        if use_wt do
+            var rel: str = ".wt/agent-{one.id}"
+            var branch: str = "agent/{one.id}"
+            git_run(["worktree", "add", "-b", branch, rel, "HEAD"])
+            one.worktree = rel
+            one.branch = branch
+            created_wt = true
+        end
         if task_id != nil and role.list("tasks.assign").len > 0 do
             var assigned: any = role.call("tasks.assign", { id: task_id, agent: one.id })
             var info: str = "Assigned task #{assigned.id}: {assigned.title} (state: {assigned.state})"
@@ -152,12 +292,22 @@ fun helper_run(one: helper, said: str, task_id: any = nil) do
             info = "{info}\nUpdate this task with the tasks tool (id: {assigned.id}) as you work and when you finish."
             said = "{info}\n\n{said}"
         end
-        agent.run(one.id, one.title, said, settings)
+        agent.run(one.id, one.title, said, settings, helper_folder(one))
     end
     if failure != nil do
+        if created_wt do
+            try do
+                worktree_remove_git(one.worktree, one.branch)
+            end
+            one.worktree = ""
+            one.branch = ""
+        end
         one.ended = "not started"
         journal.append("work.end", { work: one.work, kind: "agent", title: one.title, ended: one.ended, ok: false, output: failure.message })
         fail failure
+    end
+    if created_wt do
+        journal.append("agent.worktree", { agent: one.id, worktree: one.worktree, branch: one.branch })
     end
     shown.tell()
 end
@@ -194,6 +344,7 @@ fun helper_end(one: helper, result: any, entries: []any) do
         said = text.trim("{result.why}\n\n{said}")
     end
     one.doing = said
+    var wt_info: str = worktree_status(one)
     if one.stopped != "model" do
         # the ways it can end that the model would not understand by itself
         var state: str = state_describe(one)
@@ -203,8 +354,12 @@ fun helper_end(one: helper, result: any, entries: []any) do
         if said == "" do
             said = "(no output)"
         end
+        var told: str = utf8.start_keep(said, session.setting("output_limit"))
+        if wt_info != "" do
+            told = "{told}\n\n{wt_info}"
+        end
         journal.append("say", {
-            text: "agent {one.id}, \"{one.title}\": {state}\n\n{utf8.start_keep(said, session.setting("output_limit"))}",
+            text: "agent {one.id}, \"{one.title}\": {state}\n\n{told}",
             by: "agents", work: one.work, quiet: one.stopped != ""
         })
     end
@@ -239,7 +394,7 @@ fun turn_take_end(entry: any) do
     # something can have been said to it just as its loop was through
     if result.ended == "done" and talk.say_is_waiting(entries) do
         var failure: err = try do
-            agent.run(one.id, one.title, "", kind_settings(one.as_kind))
+            agent.run(one.id, one.title, "", kind_settings(one.as_kind), helper_folder(one))
         end
         if failure == nil do
             ret
@@ -268,7 +423,11 @@ end
 fun helper_describe_all() str do
     var lines: []str = []
     for one in helpers do
-        lines.push("{one.id}  {state_describe(one)}  {one.title}")
+        var line: str = "{one.id}  {state_describe(one)}  {one.title}"
+        if one.worktree != "" do
+            line = "{line} [{one.branch}]"
+        end
+        lines.push(line)
     end
     if lines.len == 0 do
         ret "no agents"
@@ -278,7 +437,7 @@ end
 
 # tool.agent
 # ---
-# input: { task, title, type, task_id }
+# input: { task, title, type, task_id, worktree }
 # ret:   what the model is told
 fun task_give(input: any) any do
     if text.trim(input.task or "") == "" do
@@ -290,13 +449,16 @@ fun task_give(input: any) any do
     end
     title = utf8.text_cut(title, TITLE_COLUMNS)
     var one: helper = helper{ title: title, as_kind: input.type or "general" }
-    helper_run(one, input.task, input.task_id)
+    helper_run(one, input.task, input.task_id, input.worktree)
+    if one.worktree != "" do
+        ret "agent {one.id} started in worktree {one.worktree} (branch {one.branch})"
+    end
     ret "agent {one.id} started"
 end
 
 # tool.agents
 # ---
-# input: { id, text, stop }
+# input: { id, text, stop, cleanup }
 # ret:   what the model is told
 fun helper_look(input: any) any do
     if input.id == nil do
@@ -306,15 +468,31 @@ fun helper_look(input: any) any do
     if one == nil do
         fail "unknown agent {input.id}. existing agents:\n{helper_describe_all()}"
     end
+    if input.stop == true and input.cleanup == true do
+        fail "cannot stop and clean up an agent in the same call"
+    end
     if input.stop == true and one.ended == "" do
         one.stopped = "model"
         agent.stop(one.id)
         ret "agent {one.id} is stopping. changes it already made are kept"
     end
+    if input.cleanup == true do
+        ret worktree_cleanup(one)
+    end
     if text.trim(input.text or "") != "" do
         ret helper_tell(one, input.text)
     end
-    ret "{state_describe(one)}, {steps_describe(one)}\n\n{utf8.start_keep(one.doing, session.setting("output_limit"))}"
+    var body: str = utf8.start_keep(one.doing, session.setting("output_limit"))
+    var wt_info: str = worktree_status(one)
+    if wt_info != "" do
+        if body == "" do
+            body = wt_info
+        end
+        or do
+            body = "{body}\n\n{wt_info}"
+        end
+    end
+    ret "{state_describe(one)}, {steps_describe(one)}\n\n{body}"
 end
 
 # say how many steps an agent took
@@ -339,6 +517,9 @@ fun action_list(one: helper) []any do
     var actions: []any = [{ kind: "text", id: "say", label: "Send message", about: "The agent receives it with its next step. A finished agent resumes." }]
     if one.ended == "" do
         actions.push({ id: "stop", label: "Stop", about: "Changes it already made are kept" })
+    end
+    or one.worktree != "" do
+        actions.push({ id: "remove_worktree", label: "Remove worktree", about: "Remove worktree {one.worktree} and branch {one.branch}", confirm: "Remove worktree {one.worktree} and delete branch {one.branch}?" })
     end
     ret actions
 end
@@ -384,21 +565,25 @@ fun helper_details(id: str) any do
     if one.ended == "" do
         state = { kind: "fact", label: "State", value: "running for", since: one.started }
     end
+    var items: []any = [
+        state,
+        { kind: "fact", label: "Type", value: one.as_kind },
+        { kind: "fact", label: "Steps", value: "{one.steps}" }
+    ]
+    if one.worktree != "" do
+        items.push({ kind: "fact", label: "Worktree", value: "{one.worktree} ({one.branch})" })
+    end
+    items.push({ kind: "text", value: talk.talk_write(agent.read(one.id)) })
     ret {
         title: one.title, actions: action_list(one), is_tail: one.ended == "",
-        items: [
-            state,
-            { kind: "fact", label: "Type", value: one.as_kind },
-            { kind: "fact", label: "Steps", value: "{one.steps}" },
-            { kind: "text", value: talk.talk_write(agent.read(one.id)) }
-        ]
+        items: items
     }
 end
 
 # do what a person chose
 # ---
 # id:   the agent's number
-# act:  stop or say
+# act:  stop, say, or remove_worktree
 # said: what to say to it
 fun helper_act(id: str, act: str, said: any) do
     var one: helper = helper_find(id)
@@ -408,6 +593,9 @@ fun helper_act(id: str, act: str, said: any) do
     end
     or one != nil and act == "say" and said is str and text.trim(said) != "" do
         helper_tell(one, said)
+    end
+    or one != nil and act == "remove_worktree" and one.ended != "" and one.worktree != "" do
+        worktree_cleanup(one)
     end
 end
 
@@ -427,6 +615,13 @@ fun helper_take(entry: any) do
         one.work = entry.id as int
         one.started = entry.data.started
         one.ended = ""
+    end
+    or entry.kind == "agent.worktree" do
+        var one: helper = helper_find(entry.data.agent)
+        if one != nil do
+            one.worktree = entry.data.worktree or ""
+            one.branch = entry.data.branch or ""
+        end
     end
     or entry.kind == "work.end" do
         for one in helpers do
@@ -451,26 +646,28 @@ end
 
 if agent.depth() < session.setting("max_depth") do
     role.provide("tool.agent", task_give, {
-        about: "Start a subagent to work on a task. It runs in the background with its own context window, and several can run in parallel. It cannot see this conversation, so describe the task, where to look, what you already know and what it should report back. Use it for broad searches or independent parts of the work, and do small tasks yourself. Its final message is delivered to you when it finishes, so do not poll: continue with other work or end your turn. Never let two agents edit the same files.",
+        about: "Start a subagent to work on a task. It runs in the background with its own context window, and several can run in parallel. It cannot see this conversation, so describe the task, where to look, what you already know and what it should report back. Use it for broad searches or independent parts of the work, and do small tasks yourself. Its final message is delivered to you when it finishes, so do not poll: continue with other work or end your turn. Never let two agents edit the same files unless each runs in its own git worktree.",
         input: {
             type: "object",
             properties: {
                 task: { type: "string", description: "The full task description" },
                 title: { type: "string", description: "A short title for the task, shown to the user" },
                 type: { type: "string", description: kind_describe_all() },
-                task_id: { type: "integer", description: "Optional task ID from the tasks tool to assign to this agent" }
+                task_id: { type: "integer", description: "Optional task ID from the tasks tool to assign to this agent" },
+                worktree: { type: "boolean", description: "Run the agent in an isolated git worktree on its own branch (defaults to the agent type's worktree setting)" }
             },
             required: ["task", "title"]
         }
     })
     role.provide("tool.agents", helper_look, {
-        about: "List, inspect, message or stop subagents. Without an id, lists all agents. With an id, returns its status and latest message. With text, sends it a message, which resumes a finished agent. With stop, stops it. You are notified when an agent finishes, so do not poll.",
+        about: "List, inspect, message, stop or clean up subagents. Without an id, lists all agents. With an id, returns its status and latest message. With text, sends it a message, which resumes a finished agent. With stop, stops it. With cleanup, removes the worktree and branch of a finished worktree agent. You are notified when an agent finishes, so do not poll.",
         input: {
             type: "object",
             properties: {
                 id: { type: "integer", description: "Agent ID" },
                 text: { type: "string", description: "Message to send" },
-                stop: { type: "boolean", description: "Stop the agent" }
+                stop: { type: "boolean", description: "Stop the agent" },
+                cleanup: { type: "boolean", description: "Remove the worktree and temporary branch of a finished worktree agent" }
             }
         }
     })
