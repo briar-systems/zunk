@@ -131,7 +131,7 @@ If the possible values are only known at runtime, such as the models of an API, 
 | `browser` | `host:port` of pages it can open in the user's browser. Any scope also allows receiving callbacks |
 | `agent` | Extensions whose settings it can override for agents it starts, or `*` |
 
-In scopes, `*` matches anything, and in names it can stand for any part, such as `logs*.example.com:443`. `$name` expands to the value of a setting, or to each item of a list. `$name.field` expands to that field of every value in a table. `~` is the home folder. A scope starting with `!` is excluded: `write = [".", "!.git"]`.
+In scopes, `*` matches anything, and in names it can stand for any part, such as `logs*.example.com:443`. `$name` expands to the value of a setting, or to each item of a list. `$name.field` expands to that field (or each string item if that field is a list) of every value in a table. `~` is the home folder. A scope starting with `!` is excluded: `write = [".", "!.git"]`.
 
 ## Modules
 
@@ -252,6 +252,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `check` | `{ command, ok, code, output }`. Result of the project check |
 | `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent, depends_on }`, `{ id }`, `{}`) |
 | `artifact.add` | Journaled stored artifact metadata (`{ id, hash, kind, title, source, chars, lines }`) |
+| `lsp.allow`, `lsp.revoke` | Session approvals for language server commands (`{ server, command }` and `{ server }`), used by the opt-in `lsp` extension (see [doc/lsp.md](lsp.md)) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |

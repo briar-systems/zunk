@@ -62,6 +62,7 @@ use slab.project.ext.approved.approved_find;
 use slab.project.ext.approved.approved_keep;
 use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
+use slab.project.ext.builtin.builtin_is_optional;
 use slab.project.ext.builtin.builtin_open;
 use slab.project.ext.manage.manage_copy_files;
 #[testing]
@@ -216,6 +217,72 @@ val PROVIDER_MANIFEST: [_]u8;
 #[testing]
 #[embed("../../test/ext/provider/main.mevl")]
 val PROVIDER_MAIN: [_]u8;
+
+# mock stdio LSP server script for end-to-end LSP scenario tests
+#[testing]
+#[embed("../../test/lsp/mock_lsp.py")]
+val LSP_MOCK_SCRIPT: [_]u8;
+
+# unit tests appended to ext/lsp/main.mevl for Content-Length framing, URI conversion, position validation, and in-memory edits
+#[testing]
+val LSP_UNIT_TEST: [_]u8 =
+    \\fun lsp_expect(ok: bool, msg: str) do
+    \\    if not ok do
+    \\        fail msg
+    \\    end
+    \\end
+    \\
+    \\# split-chunk frame with multi-byte UTF-8 and case-insensitive header
+    \\var utf8_msg: str = "\{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\{\"label\":\"café 🚀\"}}"
+    \\var framed1: str = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\ncontent-length: {utf8_msg.len}\r\n\r\n{utf8_msg}"
+    \\var second_msg: str = "\{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":\{\"message\":\"hi\"}}"
+    \\var framed2: str = protocol.encode_message({ jsonrpc: "2.0", method: "window/logMessage", params: { message: "hi" } })
+    \\
+    \\var p: protocol.parser = protocol.parser{}
+    \\p.feed(framed1[..18])
+    \\lsp_expect(p.next_frame() == nil, "partial header must wait")
+    \\p.feed(framed1[19..65])
+    \\lsp_expect(p.next_frame() == nil, "partial header/body boundary must wait")
+    \\p.feed(framed1[66..(framed1.len - 4)])
+    \\lsp_expect(p.next_frame() == nil, "partial UTF-8 body must wait")
+    \\# feed rest of first frame plus whole second frame in one chunk
+    \\p.feed(framed1[(framed1.len - 3)..] + framed2)
+    \\
+    \\var f1: any = p.next_frame()
+    \\lsp_expect(f1 != nil and f1.id == 7 and f1.result.label == "café 🚀", "split UTF-8 frame decode")
+    \\var f2: any = p.next_frame()
+    \\lsp_expect(f2 != nil and f2.method == "window/logMessage" and f2.params.message == "hi", "second frame in same chunk")
+    \\lsp_expect(p.next_frame() == nil, "buffer should now be empty")
+    \\
+    \\# invalid header rejection
+    \\var bad_p: protocol.parser = protocol.parser{ buf: "X-Other: 1\r\n\r\n\{}" }
+    \\var bad_err: err = try do
+    \\    bad_p.next_frame()
+    \\end
+    \\lsp_expect(bad_err != nil, "missing Content-Length must fail")
+    \\
+    \\# file URI <-> workspace relative path round-trip
+    \\var round_uri: str = path_to_uri("src/my file.mach")
+    \\lsp_expect(text.starts(round_uri, "file://") and text.find(round_uri, "%20") > 0, "percent-encode spaces")
+    \\lsp_expect(uri_to_rel(round_uri) == "src/my file.mach", "uri_to_rel round-trip")
+    \\
+    \\# 1-based position validation
+    \\var pos_err: err = try do
+    \\    parse_position_input({ path: "a.mach", line: 0, character: 1 })
+    \\end
+    \\lsp_expect(pos_err != nil, "line 0 must fail")
+    \\var parsed_pos: rec = parse_position_input({ path: "a.mach", line: 3, character: 5 })
+    \\lsp_expect(parsed_pos.pos.line == 2 and parsed_pos.pos.character == 4, "1-based to 0-based conversion")
+    \\
+    \\# in-memory TextEdit application (including UTF-16 surrogate pair before edit)
+    \\var src_text: str = "val x = \"🚀\"; helper(1)\nhelper(2)\n"
+    \\var edits: []any = [
+    \\    { range: { start: { line: 0, character: 14 }, end: { line: 0, character: 20 } }, newText: "assist" },
+    \\    { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 6 } }, newText: "assist" }
+    \\]
+    \\var edited: str = apply_edits_in_memory(src_text, edits)
+    \\lsp_expect(edited == "val x = \"🚀\"; assist(1)\nassist(2)\n", "in-memory edit mismatch: {edited}")
+;
 
 # tests of texts, appended to the terminal's program
 #[testing]
@@ -4546,6 +4613,137 @@ test mcp__stdio_mock_server_and_approval_gate {
         if (!core_change_setting(?s3.core, "mcp", "approved_commands", bytes_str(?approved3), ?s3.why))                                                                           { ret 36; }
         if (!scenario_call(?s3, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"echo\",\"arguments\":{\"text\":\"preapproved\"}}") || !scenario_said(?s3, "echo: preapproved")) { ret 37; }
         if (!scenario_call(?s3, "command.mcp", "{\"text\":\"disconnect mock\"}"))                                                                                                 { ret 38; }
+        ret 0;
+    }
+}
+
+test lsp__parses_frames_uris_positions_and_in_memory_edits {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_tested(?s, "lsp", "", ?LSP_UNIT_TEST[0], $length_of(LSP_UNIT_TEST))) { ret 2; }
+    ret 0;
+}
+
+test lsp__is_optional_and_gates_unapproved_servers {
+    if (!builtin_is_optional("lsp")) { ret 1; }
+
+    # non-interactive session without ask role refuses unapproved server and never auto-runs on startup
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 2; }
+    fin { scenario_close(?s); }
+
+    val cfg: str = "{\"mock\":{\"command\":[\"python3\",\"mock_lsp.py\"],\"extensions\":[\".mach\"]},\"bad\":{\"command\":[],\"extensions\":[\".rs\"]},\"off\":{\"command\":[\"python3\",\"x\"],\"extensions\":[\".py\"],\"enabled\":false}}";
+    if (!scenario_add_builtin(?s, "lsp", "servers", cfg))  { ret 3; }
+    if (!core_start(?s.core))                              { ret 4; }
+    if (!scenario_write(?s, "src/a.mach", "fun f() {}\n")) { ret 5; }
+
+    # startup must not spawn any server process
+    if (scenario_has_entry(?s, "effect.run", ""))                                                                      { ret 6; }
+    if (!scenario_call(?s, "tool.lsp_diagnostics", "{}") || !scenario_said(?s, "No language servers are running yet")) { ret 7; }
+
+    # calling a tool without an ask provider refuses unapproved server launch
+    if (scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/a.mach\",\"line\":1,\"character\":1}") || !scenario_said(?s, "requires user approval")) { ret 8; }
+    if (scenario_has_entry(?s, "effect.run", ""))                                                                                                    { ret 9; }
+
+    # invalid empty command and disabled server fail cleanly before approval/spawn
+    if (scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/a.rs\",\"line\":1,\"character\":1}") || !scenario_said(?s, "no command configured"))      { ret 10; }
+    if (scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/a.py\",\"line\":1,\"character\":1}") || !scenario_said(?s, "no enabled language server")) { ret 11; }
+
+    # when user denies the ask prompt, server never runs and status reflects denied
+    var s2: Scenario;
+    if (!scenario_open(?s2)) { ret 12; }
+    fin { scenario_close(?s2); }
+    if (!scenario_add_builtin(?s2, "lsp", "servers", "{\"mock\":{\"command\":[\"python3\",\"mock_lsp.py\"],\"extensions\":[\".mach\"]}}"))                                       { ret 13; }
+    if (!scenario_add(?s2, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"no\",\"text\":\"not trusted\"}]")) { ret 14; }
+    if (!core_start(?s2.core))                                                                                                                                                   { ret 15; }
+    if (!scenario_write(?s2, "src/a.mach", "fun f() {}\n"))                                                                                                                      { ret 16; }
+
+    if (scenario_call(?s2, "tool.lsp_hover", "{\"path\":\"src/a.mach\",\"line\":1,\"character\":1}") || !scenario_said(?s2, "not trusted")) { ret 17; }
+    if (scenario_has_entry(?s2, "effect.run", ""))                                                                                          { ret 18; }
+    if (!scenario_call(?s2, "command.lsp", "{\"text\":\"status\"}") || !scenario_has_entry(?s2, "note", "mock: denied"))                    { ret 19; }
+    ret 0;
+}
+
+test lsp__end_to_end_stdio_sync_tools_rename_preview_and_shutdown {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+
+        val mock_path: str = path_resolve(s.root, "mock_lsp.py");
+        fin { text_drop(mock_path); }
+        val wrote_mock: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path, ?LSP_MOCK_SCRIPT[0], $length_of(LSP_MOCK_SCRIPT), 0o700, 0o700);
+        if (sel wrote_mock.err) { ret 2; }
+
+        val src_before: str = "fun helper(x: i64) i64 { ERROR_TOKEN; }\nfun caller() i64 { WARN_TOKEN; ret helper(1); }\n";
+        if (!scenario_write(?s, "src/main.mach", src_before)) { ret 3; }
+
+        if (!scenario_add_builtin(?s, "files", nil, nil))                                                                                                       { ret 4; }
+        if (!scenario_add_builtin(?s, "approve", "mode", "\"allow\""))                                                                                          { ret 5; }
+        if (!scenario_add_builtin(?s, "lsp", "servers", "{\"mock\":{\"command\":[\"python3\",\"mock_lsp.py\"],\"extensions\":[\".mach\"]}}"))                   { ret 6; }
+        if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                        { ret 6; }
+        if (!scenario_add(?s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"session\"}]")) { ret 7; }
+        if (!core_start(?s.core))                                                                                                                               { ret 8; }
+
+        # no server runs before first tool call
+        if (scenario_has_entry(?s, "effect.run", "")) { ret 9; }
+
+        # first tool call asks once, lazily initializes (with server->client requests and split frames), opens doc, and gets push diagnostics
+        if (!scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\"}"))        { ret 10; }
+        if (!scenario_said(?s, "src/main.mach:") || !scenario_said(?s, "1:26 [error] (E100)")) { ret 11; }
+        if (!scenario_said(?s, "2:20 [warning] discouraged WARN_TOKEN"))                       { ret 12; }
+        if (!scenario_has_entry(?s, "lsp.allow", "\"server\":\"mock\""))                       { ret 13; }
+        if (!scenario_has_entry(?s, "effect.run", "\"python3\",\"mock_lsp.py\""))              { ret 14; }
+
+        # edit the file via tool.edit -> effect.write triggers textDocument/didChange bumping version to 2
+        if (!scenario_call(?s, "tool.edit", "{\"path\":\"src/main.mach\",\"edits\":[{\"old\":\"ERROR_TOKEN; \",\"new\":\"\"},{\"old\":\"WARN_TOKEN; \",\"new\":\"\"}]}")) { ret 15; }
+
+        # hover shows Doc v2 and 0-based -> 1-based range conversion (1-based input 1:5 -> 0-based 0:4)
+        if (!scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5}")) { ret 16; }
+        if (!scenario_said(?s, "fun helper(x: i64) i64"))                                                    { ret 17; }
+        if (!scenario_said(?s, "Doc v2 at 0:4"))                                                             { ret 18; }
+        if (!scenario_said(?s, "[range 1:5-1:11]"))                                                          { ret 19; }
+
+        # diagnostics cleared after didChange
+        if (!scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\"}")) { ret 20; }
+        if (!scenario_said(?s, "No diagnostics for src/main.mach"))                     { ret 21; }
+
+        # definition converts 0-based target (0, 4) to 1-based (1:5)
+        if (!scenario_call(?s, "tool.lsp_definition", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5}")) { ret 22; }
+        if (!scenario_said(?s, "src/lib.mach:1:5"))                                                               { ret 23; }
+
+        # references honors include_declaration
+        if (!scenario_call(?s, "tool.lsp_references", "{\"path\":\"src/main.mach\",\"line\":2,\"character\":24,\"include_declaration\":true}"))  { ret 24; }
+        if (!scenario_said(?s, "2 reference(s):") || !scenario_said(?s, "src/main.mach:1:5") || !scenario_said(?s, "src/main.mach:2:24"))        { ret 25; }
+        if (!scenario_call(?s, "tool.lsp_references", "{\"path\":\"src/main.mach\",\"line\":2,\"character\":24,\"include_declaration\":false}")) { ret 26; }
+        if (!scenario_said(?s, "1 reference(s):") || scenario_said(?s, "src/main.mach:1:5"))                                                     { ret 27; }
+
+        # symbols: documentSymbol and workspace/symbol
+        if (!scenario_call(?s, "tool.lsp_symbols", "{\"path\":\"src/main.mach\"}"))                       { ret 28; }
+        if (!scenario_said(?s, "[Module] main (1:1)") || !scenario_said(?s, "  [Function] helper (2:5)")) { ret 29; }
+        if (!scenario_call(?s, "tool.lsp_symbols", "{\"query\":\"helper\"}"))                             { ret 30; }
+        if (!scenario_said(?s, "[Function] helper in main (src/main.mach:2:5)"))                          { ret 31; }
+
+        # rename_preview shows diff without modifying files on disk
+        val before_rename: str = "fun helper(x: i64) i64 { }\nfun caller() i64 { ret helper(1); }\n";
+        if (!scenario_file_is(?s, "src/main.mach", before_rename))                                                                            { ret 32; }
+        if (!scenario_call(?s, "tool.lsp_rename_preview", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5,\"new_name\":\"assist\"}")) { ret 33; }
+        if (!scenario_said(?s, "Rename preview (read-only, no files modified)") || !scenario_said(?s, "--- src/main.mach (2 edit(s))"))       { ret 34; }
+        if (!scenario_said(?s, "-fun helper(x: i64) i64 { }") || !scenario_said(?s, "+fun assist(x: i64) i64 { }"))                           { ret 35; }
+        if (!scenario_file_is(?s, "src/main.mach", before_rename))                                                                            { ret 36; }
+
+        # view.lsp and command.lsp status + clean shutdown
+        if (!scenario_call(?s, "view.lsp", "{}"))                                                                              { ret 37; }
+        if (!scenario_gets_entry(?s, "seen", "\"name\":\"lsp\"") || !scenario_gets_entry(?s, "seen", "\"value\":\"running\"")) { ret 38; }
+        if (!scenario_call(?s, "view.lsp", "{\"id\":\"mock\",\"open\":true}"))                                                 { ret 39; }
+        if (!scenario_gets_entry(?s, "seen", "mock-lsp initialized"))                                                          { ret 40; }
+        if (!scenario_call(?s, "command.lsp", "{\"text\":\"stop mock\"}"))                                                     { ret 41; }
+        if (!scenario_call(?s, "command.lsp", "{\"text\":\"status\"}"))                                                        { ret 42; }
+        if (!scenario_has_entry(?s, "note", "mock: stopped"))                                                                  { ret 43; }
         ret 0;
     }
 }

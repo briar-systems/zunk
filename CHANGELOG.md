@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 26 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, plus git, github and mcp, which are disabled by default.
+- 27 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
@@ -52,6 +52,7 @@
 - Opt-in embedded MCP client extension (`ext/mcp`) supporting persistent stdio and Streamable HTTP (JSON and SSE) servers, `allow_tools` / `deny_tools` filtering, `mcp.approved_commands` and interactive `ask` stdio launch gate, `mcp_servers` / `mcp_call` / `mcp_resource` / `mcp_prompt` tools, `/mcp` command, `MCP` sidebar view, and Playwright MCP documentation (`doc/mcp.md`).
 - `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
 - Three-mode tool use feed (`terminal.tool_feed`: `compact`, `normal`, `verbose`, defaulting to `compact`) with `ctrl+o` cycling, single-line tool summaries in `compact`, multi-edit hunks in `normal`/`verbose`, and per-block click toggle.
+- Opt-in embedded LSP client (`ext/lsp`, disabled by default; see [doc/lsp.md](doc/lsp.md)) with `Content-Length` JSON-RPC 2.0 stdio transport, lazy confirmation-gated server launch, automatic `didOpen`/`didChange`/`didClose` sync on `effect.write`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, read-only `lsp_rename_preview`, `/lsp` command, and `LSP` sidebar view.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 

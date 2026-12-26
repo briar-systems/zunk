@@ -1,0 +1,378 @@
+# JSON-RPC 2.0 Content-Length framing and stdio transport over slab.process.start_pipe
+#
+# frames are delimited by "Content-Length: N\r\n\r\n" where N is an exact byte count.
+# incoming server notifications and server-to-client requests are dispatched while
+# waiting for a response by id, preventing deadlocks during initialize or requests.
+
+use slab.json
+use slab.process
+use std.math
+use std.parse
+use std.text
+use std.time
+
+# encode a JSON-RPC payload with its Content-Length byte header
+# ---
+# payload: the JSON-RPC message record
+# ret:     the framed wire bytes
+fun encode_message(payload: any) str do
+    var body: str = json.write(payload)
+    ret "Content-Length: {body.len}\r\n\r\n{body}"
+end
+
+# encode raw JSON body bytes with a Content-Length header
+# ---
+# body: serialized JSON text
+# ret:  the framed wire bytes
+fun encode_json(body: str) str do
+    ret "Content-Length: {body.len}\r\n\r\n{body}"
+end
+
+# incremental Content-Length frame parser over buffered stdout bytes
+# ---
+# buf: unparsed trailing bytes from prior chunks
+def parser as {
+    buf: str = ""
+}
+
+# append a new chunk of stdout bytes to the parser buffer
+# ---
+# chunk: raw bytes read from stdout
+fun parser.feed(chunk: str) do
+    if chunk != "" do
+        this.buf = this.buf + chunk
+    end
+end
+
+# extract the next complete JSON-RPC message from the buffer, or nil if incomplete
+# ---
+# ret: parsed message record, or nil when more bytes are needed
+fun parser.next_frame() any do
+    var hdr_end: int = text.find(this.buf, "\r\n\r\n")
+    if hdr_end == 0 do
+        ret nil
+    end
+
+    var hdr_text: str = ""
+    if hdr_end > 1 do
+        hdr_text = this.buf[..(hdr_end - 1)]
+    end
+
+    var content_len: any = nil
+    for line in text.split(hdr_text, "\r\n") do
+        var colon: int = text.find(line, ":")
+        if colon > 1 do
+            var key: str = text.lower(text.trim(line[..(colon - 1)]))
+            if key == "content-length" do
+                var raw_len: str = ""
+                if colon < line.len do
+                    raw_len = text.trim(line[(colon + 1)..])
+                end
+                content_len = parse.int(raw_len)
+            end
+        end
+    end
+
+    if content_len == nil or (content_len as int) < 0 do
+        fail "invalid LSP frame: missing or invalid Content-Length header"
+    end
+
+    var len_bytes: int = content_len as int
+    var body_start: int = hdr_end + 4
+    var body_end: int = body_start + len_bytes - 1
+    if this.buf.len < body_end do
+        ret nil
+    end
+
+    var body: str = ""
+    if len_bytes > 0 do
+        body = this.buf[body_start..body_end]
+    end
+
+    if body_end < this.buf.len do
+        this.buf = this.buf[(body_end + 1)..]
+    end
+    or do
+        this.buf = ""
+    end
+
+    if text.trim(body) == "" do
+        ret {}
+    end
+    ret json.parse(body)
+end
+
+# stateful stdio JSON-RPC client bound to a kept slab.process pipe job
+# ---
+# name:            configured server name
+# job:             process job id, or 0 when stopped
+# offset:          byte cursor into stdout
+# next_id:         next JSON-RPC request id
+# timeout:         default request timeout in seconds
+# alive:           true while the child process is running
+# ended:           process end status once exited
+# exit_code:       child exit code once exited
+# stderr_tail:     latest stderr text kept separate from stdout framing
+# frame_parser:    incremental Content-Length parser
+# pending:         responses keyed by stringified id
+# on_notification: callback fun(method: str, params: any)
+# on_request:      callback fun(method: str, params: any) any
+def client as {
+    name:            str = ""
+    job:             int = 0
+    offset:          int = 0
+    next_id:         int = 1
+    timeout:         num = 15
+    alive:           bool = false
+    ended:           str = ""
+    exit_code:       int = 0
+    stderr_tail:     str = ""
+    frame_parser:    parser
+    pending:         rec = {}
+    on_notification: any = nil
+    on_request:      any = nil
+}
+
+# start the stdio server process and keep it alive across tool calls
+# ---
+# command: argv list starting with the executable
+fun client.start(command: []str) do
+    this.job = process.start_pipe(command, 0)
+    process.keep(this.job)
+    this.offset = 0
+    this.next_id = 1
+    this.alive = true
+    this.ended = "running"
+    this.exit_code = 0
+    this.stderr_tail = ""
+    this.frame_parser = parser{ buf: "" }
+    this.pending = {}
+end
+
+# send raw JSON text framed with Content-Length
+# ---
+# body: JSON-RPC message text
+fun client.send_raw_json(body: str) do
+    if this.job == 0 or not this.alive do
+        fail "LSP server \"{this.name}\" is not running"
+    end
+    process.write(this.job, encode_json(body))
+end
+
+# send a JSON-RPC value
+# ---
+# payload: record to serialize and frame
+fun client.send(payload: any) do
+    this.send_raw_json(json.write(payload))
+end
+
+# send a JSON-RPC notification without expecting a response
+# ---
+# method: LSP notification method name
+# params: notification parameters, or nil
+fun client.notify(method: str, params: any = nil) do
+    if params == nil do
+        this.send({ jsonrpc: "2.0", method: method })
+        ret
+    end
+    this.send({ jsonrpc: "2.0", method: method, params: params })
+end
+
+# send a successful JSON-RPC response to a server-initiated request
+# ---
+# id:     request id from the server
+# result: result value, or nil for JSON null
+fun client.respond_ok(id: any, result: any) do
+    if result == nil do
+        this.send_raw_json("\{\"jsonrpc\":\"2.0\",\"id\":{json.write(id)},\"result\":null}")
+        ret
+    end
+    this.send({ jsonrpc: "2.0", id: id, result: result })
+end
+
+# send a JSON-RPC error response to a server-initiated request
+# ---
+# id:      request id from the server
+# code:    JSON-RPC error code
+# message: error description
+fun client.respond_error(id: any, code: int, message: str) do
+    this.send({ jsonrpc: "2.0", id: id, error: { code: code, message: message } })
+end
+
+# route a parsed JSON-RPC frame to pending responses, server requests, or notifications
+# ---
+# msg: parsed JSON-RPC object
+fun client.dispatch(msg: any) do
+    if not (msg is rec) do
+        ret
+    end
+    if msg.method != nil and msg.id != nil do
+        var result: any = nil
+        var failure: err = try do
+            if this.on_request != nil do
+                result = this.on_request(msg.method, msg.params)
+            end
+        end
+        if failure != nil do
+            this.respond_error(msg.id, -32603, failure.message)
+            ret
+        end
+        this.respond_ok(msg.id, result)
+        ret
+    end
+    if msg.method != nil do
+        if this.on_notification != nil do
+            try do
+                this.on_notification(msg.method, msg.params)
+            end
+        end
+        ret
+    end
+    if msg.id != nil do
+        this.pending["{msg.id}"] = { ok: msg.error == nil, result: msg.result, error: msg.error }
+    end
+end
+
+# read available stdout bytes and dispatch every complete frame
+# ---
+# ret: true if the process is still running
+fun client.drain_once() bool do
+    if this.job == 0 do
+        this.alive = false
+        ret false
+    end
+
+    var looked: rec = process.look(this.job, this.offset)
+    this.offset = looked.offset as int
+    this.stderr_tail = looked.stderr or ""
+
+    var chunk: str = looked.output or ""
+    if chunk != "" do
+        this.frame_parser.feed(chunk)
+        for do
+            var frame: any = this.frame_parser.next_frame()
+            if frame == nil do
+                brk
+            end
+            this.dispatch(frame)
+        end
+    end
+
+    if looked.ended != "running" do
+        this.alive = false
+        this.ended = looked.ended
+        this.exit_code = looked.code as int
+        ret false
+    end
+    ret true
+end
+
+# pump stdout frames, optionally waiting briefly for new output
+# ---
+# wait_ms: maximum wait in milliseconds when > 0
+# ret:     true if the process is still running
+fun client.pump(wait_ms: int = 0) bool do
+    var running: bool = this.drain_once()
+    if not running or wait_ms <= 0 do
+        ret running
+    end
+    process.wait_output(this.job, wait_ms, 5)
+    ret this.drain_once()
+end
+
+# send a JSON-RPC request and wait for its matching response while dispatching other messages
+# ---
+# method:      LSP request method name
+# params:      request parameters, or nil
+# timeout_sec: override timeout in seconds when > 0
+# raw_params:  optional pre-serialized JSON for params (used when explicit null fields matter)
+# ret:         response result value
+fun client.request(method: str, params: any, timeout_sec: num = 0, raw_params: str = "") any do
+    var id: int = this.next_id
+    this.next_id = this.next_id + 1
+
+    if raw_params != "" do
+        this.send_raw_json("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":{json.write(method)},\"params\":{raw_params}}")
+    end
+    or params == nil do
+        this.send({ jsonrpc: "2.0", id: id, method: method })
+    end
+    or do
+        this.send({ jsonrpc: "2.0", id: id, method: method, params: params })
+    end
+
+    var limit: num = timeout_sec
+    if limit <= 0 do
+        limit = this.timeout
+    end
+    var deadline: num = time.clock() + limit
+
+    for do
+        this.pump(0)
+
+        var key: str = "{id}"
+        var resp: any = this.pending[key]
+        if resp != nil do
+            this.pending[key] = nil
+            if not resp.ok do
+                var err_code: any = (resp.error or {}).code or -32603
+                var err_msg: str = (resp.error or {}).message or "unknown LSP error"
+                fail "LSP {method} failed ({err_code}): {err_msg}"
+            end
+            ret resp.result
+        end
+
+        if not this.alive do
+            var detail: str = "LSP server \"{this.name}\" exited ({this.ended}, code {this.exit_code}) while waiting for {method}"
+            var err_out: str = text.trim(this.stderr_tail)
+            if err_out != "" do
+                if err_out.len > 400 do
+                    err_out = err_out[(err_out.len - 399)..]
+                end
+                detail = "{detail}\nstderr: {err_out}"
+            end
+            fail detail
+        end
+
+        var left: num = deadline - time.clock()
+        if left <= 0 do
+            fail "LSP request {method} timed out after {limit}s"
+        end
+
+        var step_ms: int = math.min(math.max(math.ceil(left * 1000), 10), 100) as int
+        this.pump(step_ms)
+    end
+    ret nil
+end
+
+# gracefully shut down the server with shutdown/exit, closing stdin and stopping if needed
+fun client.shutdown() do
+    if this.job == 0 do
+        ret
+    end
+    if this.alive do
+        try do
+            this.request("shutdown", nil, 2)
+        end
+        try do
+            this.notify("exit", nil)
+        end
+        try do
+            process.close_input(this.job)
+        end
+        var deadline: num = time.clock() + 0.5
+        for this.alive and time.clock() < deadline do
+            this.pump(50)
+        end
+    end
+    if this.alive do
+        try do
+            process.stop(this.job)
+        end
+        try do
+            process.wait(this.job)
+        end
+    end
+    this.job = 0
+    this.alive = false
+end
