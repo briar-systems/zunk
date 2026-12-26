@@ -1,0 +1,575 @@
+# artifacts: journal-backed storage for large outputs and documents
+#
+# each stored artifact saves its full text in the journal blob store via journal.store and
+# records metadata in an artifact.add journal entry { id, hash, kind, title, source, chars, lines }.
+# state replays from journal.read(1) on startup and after any undo.
+
+use slab.journal
+use slab.role
+use slab.utf8
+use slab.view
+use std.list
+use std.math
+use std.parse
+use std.text
+
+# a stored artifact in the session
+# ---
+# id:     sequential session artifact number
+# hash:   sha256 hex hash in the journal blob store
+# kind:   category such as "output" or "text"
+# title:  short human-readable label
+# source: origin such as "shell" or "job 3"
+# chars:  byte length of the stored text
+# lines:  line count of the stored text
+def artifact_item as {
+    id:     int
+    hash:   str
+    kind:   str
+    title:  str
+    source: str
+    chars:  int
+    lines:  int
+}
+
+# every stored artifact in creation order, and the next id to allocate
+var artifacts: []artifact_item = []
+var next_id: int = 1
+
+# parse an integer parameter with a lower bound
+# ---
+# raw:     raw input value
+# name:    parameter name for errors
+# min_val: minimum allowed value
+# ret:     parsed integer
+fun int_parse(raw: any, name: str, min_val: int) int do
+    if raw == nil do
+        fail "{name} is required"
+    end
+    var parsed: any = nil
+    if raw is int do
+        parsed = raw
+    end
+    or raw is num and math.floor(raw) == raw do
+        parsed = raw as int
+    end
+    or do
+        parsed = parse.int("{raw}")
+    end
+    if parsed == nil do
+        fail "{name} must be an integer"
+    end
+    var n: int = parsed as int
+    if n < min_val do
+        fail "{name} must be at least {min_val}"
+    end
+    ret n
+end
+
+# split text into normalized lines without a trailing empty element after final newline
+# ---
+# raw: stored text
+# ret: lines slice
+fun split_lines(raw: str) []str do
+    if raw == "" do
+        ret []
+    end
+    var normalized: str = text.replace(raw, "\r\n", "\n")
+    var lines: []str = text.split(normalized, "\n")
+    if lines.len > 0 and lines[lines.len] == "" do
+        lines.pop()
+    end
+    ret lines
+end
+
+# find an artifact by id
+# ---
+# id:  artifact id
+# ret: matching artifact_item, or nil
+fun artifact_find(id: int) artifact_item do
+    for a in artifacts do
+        if a.id == id do
+            ret a
+        end
+    end
+    ret nil
+end
+
+# remove an artifact from the in-memory list
+# ---
+# id:  artifact id
+# ret: whether one was removed
+fun artifact_remove_local(id: int) bool do
+    for i, a in artifacts do
+        if a.id == id do
+            list.remove(artifacts, i)
+            ret true
+        end
+    end
+    ret false
+end
+
+# load an artifact's metadata and text from the blob store
+# ---
+# id:  artifact id
+# ret: { item, raw }
+fun artifact_load(id: int) any do
+    var a: artifact_item = artifact_find(id)
+    if a == nil do
+        fail "unknown artifact {id}"
+    end
+    var raw: any = journal.blob(a.hash)
+    if raw == nil do
+        fail "artifact {id} contents are not stored anymore"
+    end
+    ret { item: a, raw: raw as str }
+end
+
+# apply a journaled artifact.add payload to the in-memory list
+# ---
+# data: { id, hash, kind, title, source, chars, lines }
+fun entry_apply(data: any) do
+    var id: int = data.id as int
+    if id >= next_id do
+        next_id = id + 1
+    end
+    artifact_remove_local(id)
+    artifacts.push(artifact_item{
+        id: id,
+        hash: "{data.hash or ""}",
+        kind: "{data.kind or "text"}",
+        title: "{data.title or "Artifact {id}"}",
+        source: "{data.source or ""}",
+        chars: (data.chars or 0) as int,
+        lines: (data.lines or 0) as int
+    })
+end
+
+# rebuild artifact state from the journal, dropping entries rolled back by undo
+fun state_rebuild() do
+    var entries: []any = []
+    for entry in journal.read(1) do
+        if entry.kind == "artifact.add" do
+            entries.push(entry)
+        end
+        or entry.kind == "undo" do
+            var turn: int = entry.data.turn as int
+            var kept: []any = []
+            for one in entries do
+                if (one.id as int) < turn do
+                    kept.push(one)
+                end
+            end
+            entries = kept
+        end
+    end
+    artifacts = []
+    next_id = 1
+    for entry in entries do
+        entry_apply(entry.data)
+    end
+end
+
+# role artifacts.put: store text in blob storage and journal its artifact metadata
+# ---
+# input: { text, kind, title, source }
+# ret:   { id, hash, chars, lines }
+fun artifact_put(input: any) any do
+    if input == nil or not (input is rec) do
+        fail "artifact input must be an object"
+    end
+    if not (input.text is str) do
+        fail "text must be a string"
+    end
+    var raw: str = input.text as str
+    var hash: str = journal.store(raw)
+
+    var kind: str = text.trim("{input.kind or "text"}")
+    if kind == "" do
+        kind = "text"
+    end
+    var source: str = text.trim("{input.source or ""}")
+    var id: int = next_id
+    next_id = next_id + 1
+    var title: str = text.trim("{input.title or ""}")
+    if title == "" do
+        title = source
+    end
+    if title == "" do
+        title = "Artifact {id}"
+    end
+
+    var chars: int = raw.len
+    var lines: int = split_lines(raw).len
+    var item: artifact_item = artifact_item{
+        id: id,
+        hash: hash,
+        kind: kind,
+        title: title,
+        source: source,
+        chars: chars,
+        lines: lines
+    }
+    artifacts.push(item)
+    journal.append("artifact.add", {
+        id: id,
+        hash: hash,
+        kind: kind,
+        title: title,
+        source: source,
+        chars: chars,
+        lines: lines
+    })
+    shown.tell()
+    ret { id: id, hash: hash, chars: chars, lines: lines }
+end
+
+# role artifacts.get: fetch stored artifact metadata and full text
+# ---
+# input: { id }
+# ret:   { id, hash, kind, title, source, chars, lines, text }
+fun artifact_get(input: any) any do
+    if input == nil or not (input is rec) do
+        fail "input must be an object"
+    end
+    var id: int = int_parse(input.id, "id", 1)
+    var loaded: any = artifact_load(id)
+    var a: artifact_item = loaded.item as artifact_item
+    ret {
+        id: a.id,
+        hash: a.hash,
+        kind: a.kind,
+        title: a.title,
+        source: a.source,
+        chars: a.chars,
+        lines: a.lines,
+        text: loaded.raw as str
+    }
+end
+
+# tool.artifacts: list all stored artifacts in the session
+# ---
+# _:   not used
+# ret: formatted list of stored artifacts
+fun artifacts_list(_: any) any do
+    if artifacts.len == 0 do
+        ret "no stored artifacts"
+    end
+    var lines: []str = []
+    for a in artifacts do
+        var line: str = "{a.id}  [{a.kind}]  {a.title} ({a.lines} lines, {a.chars} chars)"
+        if a.source != "" and a.source != a.title do
+            line = "{line} - {a.source}"
+        end
+        lines.push(line)
+    end
+    ret text.join(lines, "\n")
+end
+
+# tool.artifact_read: read a line-paginated slice of a stored artifact
+# ---
+# input: { id, from, count, max_chars }
+# ret:   the requested lines with range metadata
+fun artifact_read(input: any) any do
+    if input == nil or not (input is rec) do
+        fail "input must be an object"
+    end
+    var id: int = int_parse(input.id, "id", 1)
+    var from: int = 1
+    if input.from != nil do
+        from = int_parse(input.from, "from", 1)
+    end
+    var count: int = 120
+    if input.count != nil do
+        count = int_parse(input.count, "count", 1)
+    end
+    var max_chars: int = 12000
+    if input.max_chars != nil do
+        max_chars = int_parse(input.max_chars, "max_chars", 1)
+    end
+
+    var loaded: any = artifact_load(id)
+    var lines: []str = split_lines(loaded.raw as str)
+    if lines.len == 0 do
+        if from > 1 do
+            ret "[past end of artifact: 0 lines]"
+        end
+        ret ""
+    end
+    if from > lines.len do
+        if lines.len == 1 do
+            ret "[past end of artifact: 1 line]"
+        end
+        ret "[past end of artifact: {lines.len} lines]"
+    end
+
+    var to: int = math.min(from + count - 1, lines.len) as int
+    var kept: []str = []
+    var used: int = 0
+    var last: int = from - 1
+    var is_cut: bool = false
+    for i in from..to do
+        var line: str = lines[i]
+        var sep: int = 0
+        if kept.len > 0 do
+            sep = 1
+        end
+        if kept.len > 0 and used + sep + line.len > max_chars do
+            brk
+        end
+        if kept.len == 0 and line.len > max_chars do
+            var cut: int = utf8.cut_find(line, max_chars)
+            kept.push(line[..cut])
+            last = i
+            is_cut = true
+            brk
+        end
+        kept.push(line)
+        used = used + sep + line.len
+        last = i
+    end
+
+    var shown_text: str = text.join(kept, "\n")
+    if is_cut do
+        shown_text = "{shown_text}\n[line {from} truncated at {max_chars} chars; lines {from} to {last} of {lines.len}]"
+    end
+    or from > 1 or last < lines.len do
+        shown_text = "{shown_text}\n[lines {from} to {last} of {lines.len}]"
+    end
+    ret shown_text
+end
+
+# tool.artifact_search: search inside a stored artifact by case-insensitive substring
+# ---
+# input: { id, pattern, context_lines, max_matches, max_chars }
+# ret:   matching lines with surrounding context
+fun artifact_search(input: any) any do
+    if input == nil or not (input is rec) do
+        fail "input must be an object"
+    end
+    var id: int = int_parse(input.id, "id", 1)
+    if not (input.pattern is str) or (input.pattern as str) == "" do
+        fail "pattern must not be empty"
+    end
+    var pattern: str = input.pattern as str
+    var context_lines: int = 2
+    if input.context_lines != nil do
+        context_lines = int_parse(input.context_lines, "context_lines", 0)
+    end
+    var max_matches: int = 30
+    if input.max_matches != nil do
+        max_matches = int_parse(input.max_matches, "max_matches", 1)
+    end
+    var max_chars: int = 12000
+    if input.max_chars != nil do
+        max_chars = int_parse(input.max_chars, "max_chars", 1)
+    end
+
+    var loaded: any = artifact_load(id)
+    var lines: []str = split_lines(loaded.raw as str)
+    if lines.len == 0 do
+        ret "[no matches]"
+    end
+
+    var needle: str = text.lower(pattern)
+    var matches: []int = []
+    var is_match: rec = {}
+    var has_more_matches: bool = false
+    for i, line in lines do
+        if text.find(text.lower(line), needle) != 0 do
+            if matches.len >= max_matches do
+                has_more_matches = true
+                brk
+            end
+            matches.push(i)
+            is_match["{i}"] = true
+        end
+    end
+    if matches.len == 0 do
+        ret "[no matches]"
+    end
+
+    # merge overlapping or adjacent context windows into contiguous hunks
+    var hunks: []rec = []
+    for m in matches do
+        var start_line: int = math.max(1, m - context_lines) as int
+        var end_line: int = math.min(lines.len, m + context_lines) as int
+        if hunks.len > 0 and start_line <= (hunks[hunks.len].end_line as int) + 1 do
+            if end_line > (hunks[hunks.len].end_line as int) do
+                hunks[hunks.len].end_line = end_line
+            end
+        end
+        or do
+            hunks.push({ start_line: start_line, end_line: end_line })
+        end
+    end
+
+    var out: []str = []
+    var used: int = 0
+    var char_truncated: bool = false
+    for h_idx, h in hunks do
+        if h_idx > 1 do
+            if used + 3 > max_chars do
+                char_truncated = true
+                brk
+            end
+            out.push("--")
+            used = used + 3
+        end
+        for ln in (h.start_line as int)..(h.end_line as int) do
+            var marker: str = "-"
+            if is_match["{ln}"] == true do
+                marker = ":"
+            end
+            var row: str = "{ln}{marker} {lines[ln]}"
+            var sep: int = 0
+            if out.len > 0 do
+                sep = 1
+            end
+            if out.len > 0 and used + sep + row.len > max_chars do
+                char_truncated = true
+                brk
+            end
+            if out.len == 0 and row.len > max_chars do
+                var cut: int = utf8.cut_find(row, max_chars)
+                out.push(row[..cut])
+                char_truncated = true
+                brk
+            end
+            out.push(row)
+            used = used + sep + row.len
+        end
+        if char_truncated do
+            brk
+        end
+    end
+
+    if has_more_matches do
+        out.push("[results truncated at {max_matches} matches; refine pattern]")
+    end
+    if char_truncated do
+        out.push("[output truncated at {max_chars} chars]")
+    end
+    ret text.join(out, "\n")
+end
+
+# list artifacts for view.artifacts
+# ---
+# ret: { sum, items }
+fun artifact_list() any do
+    var items: []any = []
+    for a in artifacts do
+        var item: any = {
+            id: "{a.id}",
+            label: a.title,
+            value: "{a.lines}L",
+            tags: [{ text: "[{a.kind}] ", fg: "muted" }],
+            has_details: true,
+            mention: "artifact {a.id}"
+        }
+        if a.source != "" and a.source != a.title do
+            item.about = a.source
+        end
+        items.push(item)
+    end
+    if artifacts.len == 0 do
+        ret { sum: "", items: items }
+    end
+    ret { sum: "{artifacts.len}", items: items }
+end
+
+# details of an artifact for view.artifacts
+# ---
+# id:  the artifact id as text
+# ret: details record, or nil
+fun artifact_details(id: str) any do
+    var parsed: any = parse.int(id)
+    if parsed == nil do
+        ret nil
+    end
+    var a: artifact_item = artifact_find(parsed as int)
+    if a == nil do
+        ret nil
+    end
+    var items: []any = [
+        { kind: "fact", label: "ID", value: "{a.id}" },
+        { kind: "fact", label: "Kind", value: a.kind }
+    ]
+    if a.source != "" do
+        items.push({ kind: "fact", label: "Source", value: a.source })
+    end
+    items.push({ kind: "fact", label: "Size", value: "{a.lines} lines, {a.chars} chars" })
+    items.push({ kind: "fact", label: "Hash", value: a.hash })
+    var raw: any = journal.blob(a.hash)
+    if raw != nil do
+        items.push({ kind: "text", value: utf8.start_keep(raw as str, 20000) })
+    end
+    ret { title: a.title, items: items, mention: "artifact {a.id}" }
+end
+
+# the sidebar view
+var shown: view.view = view.view{ name: "artifacts", list: artifact_list, details: artifact_details }
+
+# apply external artifact.add entries arriving on the journal
+# ---
+# entry: the journal entry
+fun entry_hear(entry: any) do
+    if entry.by == "artifacts" do
+        ret
+    end
+    entry_apply(entry.data)
+    shown.tell()
+end
+
+# rebuild state from the journal when turns are undone
+# ---
+# _: the undo entry
+fun undo_hear(_: any) do
+    state_rebuild()
+    shown.tell()
+end
+
+role.provide("artifacts.put", artifact_put)
+role.provide("artifacts.get", artifact_get)
+
+role.provide("tool.artifacts", artifacts_list, {
+    is_read_only: true,
+    about: "List stored large outputs and documents in this session with their IDs, kinds, titles, and sizes.",
+    input: { type: "object", properties: {} }
+})
+
+role.provide("tool.artifact_read", artifact_read, {
+    is_read_only: true,
+    about: "Read a range of lines from a stored artifact by ID.",
+    input: {
+        type: "object",
+        properties: {
+            id: { type: "integer", description: "Artifact ID" },
+            from: { type: "integer", description: "First line to read, starting at 1. Defaults to 1" },
+            count: { type: "integer", description: "Maximum number of lines to read. Defaults to 120" },
+            max_chars: { type: "integer", description: "Maximum characters to return. Defaults to 12000" }
+        },
+        required: ["id"]
+    }
+})
+
+role.provide("tool.artifact_search", artifact_search, {
+    is_read_only: true,
+    about: "Search inside a stored artifact by case-insensitive substring and return matching lines with context.",
+    input: {
+        type: "object",
+        properties: {
+            id: { type: "integer", description: "Artifact ID" },
+            pattern: { type: "string", description: "Text pattern to search for" },
+            context_lines: { type: "integer", description: "Number of surrounding context lines per match. Defaults to 2" },
+            max_matches: { type: "integer", description: "Maximum number of matching lines to return. Defaults to 30" },
+            max_chars: { type: "integer", description: "Maximum characters to return. Defaults to 12000" }
+        },
+        required: ["id", "pattern"]
+    }
+})
+
+shown.provide({ title: "Artifacts", about: "Show stored large outputs and documents", empty: "No stored artifacts" })
+journal.on("artifact.add", entry_hear)
+journal.on("undo", undo_hear)
+state_rebuild()

@@ -10,6 +10,7 @@ use slab.core.ext.instance.instance_add_hook;
 use slab.core.ext.value.value_from_text;
 use slab.core.ext.value.value_read;
 use slab.core.journal.blob.blob_read;
+use slab.core.journal.blob.blob_store;
 use slab.core.journal.journal.JournalEntry;
 use slab.core.journal.journal.journal_append;
 use slab.core.journal.journal.journal_entry_write;
@@ -26,7 +27,12 @@ use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use std.sync.atomic;
+use std.types.size.usize;
 use std.types.string.str;
+use std.types.view.View;
+
+# maximum bytes accepted by slab.journal.store
+val JOURNAL_STORE_MAX_BYTES: usize = 64 << 20;
 
 # the module's declarations
 #[embed("journal.mevl")]
@@ -164,6 +170,22 @@ fun journal_api_blob(call: *vm.Call) vm.Value {
     ret value_from_text(call.vm, out.data, out.len);
 }
 
+# slab.journal.store
+# ---
+# call: the native call
+# ret:  the 64-character sha256 hex hash of the stored text
+fun journal_api_store(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val text: View           = vm.arg_text(call, 0);
+    if (call.failed)                        { ret vm.NIL; }
+    if (text.len > JOURNAL_STORE_MAX_BYTES) { ret vm.fail(call, "text exceeds 64 MB limit"); }
+
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    if (!blob_store(host.core.journal.blobs, text.data, text.len, ?hash)) { ret vm.fail(call, "could not store blob"); }
+    ret value_from_text(call.vm, hash.data, hash.len);
+}
+
 # register the module's native functions
 # ---
 # program: the vm to register the functions with
@@ -175,4 +197,5 @@ pub fun journal_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.journal.last", journal_api_last);
     vm.native(program, "slab.journal.wait", journal_api_wait);
     vm.native(program, "slab.journal.blob", journal_api_blob);
+    vm.native(program, "slab.journal.store", journal_api_store);
 }
