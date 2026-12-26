@@ -1,0 +1,2246 @@
+# opt-in embedded Language Server Protocol client
+#
+# configured language servers in lsp.servers are started lazily on first tool use
+# or explicit /lsp action, never automatically on startup, and always require
+# user confirmation before spawning an unapproved server command.
+
+use protocol
+use slab.diff
+use slab.file
+use slab.journal
+use slab.json
+use slab.role
+use slab.session
+use slab.store
+use slab.view
+use std.list
+use std.math
+use std.parse
+use std.text
+
+# built-in fallback mapping from lowercase file extension (without dot) to LSP languageId
+var DEFAULT_LANGUAGE_IDS: rec = {
+    mach: "mach",
+    mevl: "mevl",
+    rs:   "rust",
+    ts:   "typescript",
+    tsx:  "typescriptreact",
+    mts:  "typescript",
+    cts:  "typescript",
+    js:   "javascript",
+    jsx:  "javascriptreact",
+    mjs:  "javascript",
+    cjs:  "javascript",
+    py:   "python",
+    pyi:  "python",
+    go:   "go",
+    c:    "c",
+    h:    "c",
+    cpp:  "cpp",
+    cc:   "cpp",
+    cxx:  "cpp",
+    hpp:  "cpp",
+    toml: "toml",
+    json: "json",
+    md:   "markdown"
+}
+
+# LSP SymbolKind names (1-based index matches LSP spec SymbolKind 1..26)
+var SYMBOL_KINDS: []str = [
+    "File", "Module", "Namespace", "Package", "Class", "Method", "Property",
+    "Field", "Constructor", "Enum", "Interface", "Function", "Variable",
+    "Constant", "String", "Number", "Boolean", "Array", "Object", "Key",
+    "Null", "EnumMember", "Struct", "Event", "Operator", "TypeParameter"
+]
+
+# active and recently used server state records keyed by configured server name
+var servers: rec = {}
+
+# session-scoped command approvals keyed by "{name}\n{cmd_json}"
+var session_approvals: rec = {}
+
+# --- Path and URI helpers ---
+
+# replace backslashes with forward slashes
+# ---
+# p: raw file path
+# ret: slash-normalized path
+fun normalize_slashes(p: str) str do
+    ret text.replace(p, "\\", "/")
+end
+
+# resolve "." and ".." segments in a forward-slash path
+# ---
+# p:   slash-normalized path
+# ret: cleaned path
+fun normalize_path(p: str) str do
+    var prefix: str = ""
+    var rest: str = p
+    if text.starts(rest, "/") do
+        prefix = "/"
+        rest = rest[2..]
+    end
+    or rest.len >= 3 and rest[2] == ":" and rest[3] == "/" do
+        prefix = rest[..3]
+        rest = rest[4..]
+    end
+
+    var parts: []str = []
+    for seg in text.split(rest, "/") do
+        if seg == "" or seg == "." do
+            cnt
+        end
+        if seg == ".." do
+            if parts.len > 0 and parts[parts.len] != ".." do
+                parts.pop()
+            end
+            or prefix == "" do
+                parts.push("..")
+            end
+            cnt
+        end
+        parts.push(seg)
+    end
+    var joined: str = prefix + text.join(parts, "/")
+    if joined == "" do
+        ret "."
+    end
+    ret joined
+end
+
+# convert a 0..15 integer to an uppercase hex digit
+# ---
+# n:   integer 0..15
+# ret: single hex character
+fun hex_digit(n: int) str do
+    var digits: str = "0123456789ABCDEF"
+    ret digits[n + 1]
+end
+
+# parse a single hex digit into 0..15, or -1 when invalid
+# ---
+# b:   byte code
+# ret: digit value or -1
+fun hex_value(b: int) int do
+    if b >= 48 and b <= 57 do
+        ret b - 48
+    end
+    if b >= 65 and b <= 70 do
+        ret b - 55
+    end
+    if b >= 97 and b <= 102 do
+        ret b - 87
+    end
+    ret -1
+end
+
+# percent-encode bytes in a URI path while keeping path separators and safe characters
+# ---
+# p:   normalized path
+# ret: percent-encoded URI path
+fun percent_encode_uri_path(p: str) str do
+    var out: []str = []
+    for i in 1..p.len do
+        var b: int = text.byte(p, i)
+        var safe: bool = (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or (b >= 48 and b <= 57) or b == 47 or b == 58 or b == 45 or b == 95 or b == 46 or b == 126
+        if safe do
+            out.push(p[i])
+        end
+        or do
+            out.push("%" + hex_digit(b // 16) + hex_digit(b % 16))
+        end
+    end
+    ret text.join(out)
+end
+
+# percent-decode %XX sequences in a URI string
+# ---
+# s:   percent-encoded string
+# ret: decoded bytes
+fun percent_decode(s: str) str do
+    var out: []str = []
+    var i: int = 1
+    for i <= s.len do
+        if s[i] == "%" and i + 2 <= s.len do
+            var hi: int = hex_value(text.byte(s, i + 1))
+            var lo: int = hex_value(text.byte(s, i + 2))
+            if hi >= 0 and lo >= 0 do
+                out.push(text.char(hi * 16 + lo))
+                i = i + 3
+                cnt
+            end
+        end
+        out.push(s[i])
+        i = i + 1
+    end
+    ret text.join(out)
+end
+
+# decode a file:// URI to a normalized local filesystem path
+# ---
+# uri: file:// URI or plain path
+# ret: normalized local path
+fun uri_to_abs(uri: str) str do
+    if not text.starts(uri, "file://") do
+        ret normalize_path(normalize_slashes(uri))
+    end
+    var rest: str = ""
+    if uri.len >= 8 do
+        rest = uri[8..]
+    end
+    if rest.len >= 3 and rest[1] == "/" and rest[3] == ":" do
+        rest = rest[2..]
+    end
+    ret normalize_path(percent_decode(rest))
+end
+
+# convert a workspace-relative, absolute, or file:// path to a normalized absolute path
+# ---
+# p:   input path
+# ret: normalized absolute path
+fun path_to_abs(p: str) str do
+    if text.starts(p, "file://") do
+        ret uri_to_abs(p)
+    end
+    var norm: str = normalize_slashes(p)
+    if text.starts(norm, "/") or (norm.len >= 3 and norm[2] == ":" and norm[3] == "/") do
+        ret normalize_path(norm)
+    end
+    var root: str = normalize_path(normalize_slashes(session.folder()))
+    ret normalize_path("{root}/{norm}")
+end
+
+# convert a normalized absolute path to a file:// URI
+# ---
+# abs_path: normalized absolute path
+# ret:      file:// URI
+fun abs_to_uri(abs_path: str) str do
+    var norm: str = normalize_path(normalize_slashes(abs_path))
+    if text.starts(norm, "/") do
+        ret "file://" + percent_encode_uri_path(norm)
+    end
+    ret "file:///" + percent_encode_uri_path(norm)
+end
+
+# convert a workspace or file:// path to a file:// URI
+# ---
+# p:   workspace-relative, absolute, or file:// path
+# ret: file:// URI
+fun path_to_uri(p: str) str do
+    ret abs_to_uri(path_to_abs(p))
+end
+
+# convert a file:// URI to a workspace-relative path when inside the workspace
+# ---
+# uri: file:// URI
+# ret: workspace-relative path, or decoded absolute path if outside
+fun uri_to_rel(uri: str) str do
+    var abs: str = uri_to_abs(uri)
+    var root: str = normalize_path(normalize_slashes(session.folder()))
+    if abs == root do
+        ret "."
+    end
+    if text.starts(abs, root + "/") do
+        if abs.len >= root.len + 2 do
+            ret abs[(root.len + 2)..]
+        end
+        ret "."
+    end
+    ret abs
+end
+
+# convert a path or URI to a workspace-relative path for slab.file calls
+# ---
+# p:   path or file:// URI
+# ret: workspace-relative path when inside workspace
+fun path_to_rel(p: str) str do
+    ret uri_to_rel(path_to_uri(p))
+end
+
+# extract the lowercase file extension including leading dot, or ""
+# ---
+# p:   file path
+# ret: extension like ".mach" or ""
+fun file_extension(p: str) str do
+    var norm: str = normalize_slashes(p)
+    var last_slash: int = 0
+    var last_dot: int = 0
+    for i in 1..norm.len do
+        if norm[i] == "/" do
+            last_slash = i
+            last_dot = 0
+        end
+        or norm[i] == "." do
+            last_dot = i
+        end
+    end
+    if last_dot == 0 or last_dot == last_slash + 1 or last_dot == norm.len do
+        ret ""
+    end
+    ret text.lower(norm[last_dot..])
+end
+
+# resolve the LSP languageId for a file path and server config
+# ---
+# cfg:  server configuration record
+# path: file path
+# ret:  LSP languageId string
+fun language_id_for(cfg: any, path: str) str do
+    var ext: str = file_extension(path)
+    var ids: any = (cfg or {}).language_ids or {}
+    if ext != "" and ids is rec do
+        if ids[ext] is str and (ids[ext] as str) != "" do
+            ret ids[ext] as str
+        end
+        var bare: str = ext[2..]
+        if ids[bare] is str and (ids[bare] as str) != "" do
+            ret ids[bare] as str
+        end
+    end
+    var bare: str = ""
+    if ext.len > 1 do
+        bare = ext[2..]
+    end
+    if bare != "" and DEFAULT_LANGUAGE_IDS[bare] != nil do
+        ret DEFAULT_LANGUAGE_IDS[bare] as str
+    end
+    if bare != "" do
+        ret bare
+    end
+    ret "plaintext"
+end
+
+# safely convert an int or num value to int, returning fallback when nil or non-numeric
+# ---
+# v:        numeric value or nil
+# fallback: default integer when v is not numeric
+# ret:      converted integer
+fun to_int(v: any, fallback: int = 0) int do
+    if v is int do
+        ret v
+    end
+    if v is num do
+        ret v as int
+    end
+    ret fallback
+end
+
+# check whether a record has no keys
+# ---
+# r:   record to inspect
+# ret: true when r has zero keys
+fun rec_is_empty(r: rec) bool do
+    for _, _ in r do
+        ret false
+    end
+    ret true
+end
+
+# --- Configuration and approval gate ---
+
+# validate a server configuration and return normalized { command, cmd_json, timeout, root_uri }
+# ---
+# name: server name
+# cfg:  server setting record
+# ret:  validated command and options
+fun validate_server_config(name: str, cfg: any) rec do
+    if not (cfg is rec) do
+        fail "language server \"{name}\" configuration must be a table"
+    end
+    if cfg.enabled == false do
+        fail "language server \"{name}\" is disabled"
+    end
+    if not (cfg.command is []any) or (cfg.command as []any).len == 0 do
+        fail "language server \"{name}\" has no command configured"
+    end
+
+    var cmd: []str = []
+    for i, item in cfg.command as []any do
+        if not (item is str) do
+            fail "language server \"{name}\" command argument {i} must be a string"
+        end
+        var s: str = item as str
+        if i == 1 and text.trim(s) == "" do
+            fail "language server \"{name}\" executable must not be empty"
+        end
+        cmd.push(s)
+    end
+
+    var timeout: num = 15
+    if cfg.timeout != nil do
+        if not (cfg.timeout is int or cfg.timeout is num) do
+            fail "language server \"{name}\" timeout must be a number"
+        end
+        timeout = cfg.timeout
+    end
+    if timeout <= 0 do
+        fail "language server \"{name}\" timeout must be greater than 0"
+    end
+
+    var raw_root: str = text.trim(cfg.root_uri or "")
+    var root_uri: str = abs_to_uri(session.folder())
+    if raw_root != "" do
+        root_uri = path_to_uri(raw_root)
+    end
+
+    ret {
+        command: cmd,
+        cmd_json: json.write(cmd),
+        timeout: timeout,
+        root_uri: root_uri
+    }
+end
+
+# build the workspace-scoped persistent approval key
+# ---
+# name:     server name
+# cmd_json: serialized command array
+# ret:      unique key per workspace, server name, and exact command
+fun store_approval_key(name: str, cmd_json: str) str do
+    ret "{session.folder()}\n{name}\n{cmd_json}"
+end
+
+# read persistent workspace approvals, returning {} when shared storage is unavailable
+# ---
+# ret: stored approval map
+fun store_read_approvals() rec do
+    var saved: any = nil
+    try do
+        saved = store.read("approvals")
+    end
+    if saved is rec do
+        ret saved as rec
+    end
+    ret {}
+end
+
+# check whether a server command is approved for this session or persistently for this workspace
+# ---
+# name:     server name
+# cmd_json: serialized command array
+# ret:      true if approved
+fun is_server_approved(name: str, cmd_json: str) bool do
+    if session_approvals["{name}\n{cmd_json}"] == true do
+        ret true
+    end
+    var saved: rec = store_read_approvals()
+    if saved[store_approval_key(name, cmd_json)] == true do
+        ret true
+    end
+    ret false
+end
+
+# record approval for a server command in the journal and optionally in persistent store
+# ---
+# name:       server name
+# cmd_json:   serialized command array
+# persistent: true to also persist across sessions for this workspace
+fun record_approval(name: str, cmd_json: str, persistent: bool) do
+    session_approvals["{name}\n{cmd_json}"] = true
+    journal.append("lsp.allow", { server: name, command: cmd_json })
+    if persistent do
+        try do
+            var held: int = store.hold("approvals")
+            try do
+                var saved: any = store.read("approvals")
+                if not (saved is rec) do
+                    saved = {}
+                end
+                saved[store_approval_key(name, cmd_json)] = true
+                store.write("approvals", saved)
+            end
+            store.release(held)
+        end
+    end
+end
+
+# revoke session and persistent approvals for a server name
+# ---
+# name: server name
+fun revoke_approval(name: str) do
+    var prefix: str = "{name}\n"
+    var drop_keys: []str = []
+    for k, _ in session_approvals do
+        if text.starts(k, prefix) do
+            drop_keys.push(k)
+        end
+    end
+    for k in drop_keys do
+        session_approvals[k] = nil
+    end
+    journal.append("lsp.revoke", { server: name })
+
+    try do
+        var held: int = store.hold("approvals")
+        try do
+            var saved: any = store.read("approvals")
+            if saved is rec do
+                var ws_prefix: str = "{session.folder()}\n{name}\n"
+                var ws_drop: []str = []
+                for k, _ in saved do
+                    if text.starts(k, ws_prefix) do
+                        ws_drop.push(k)
+                    end
+                end
+                for k in ws_drop do
+                    saved[k] = nil
+                end
+                store.write("approvals", saved)
+            end
+        end
+        store.release(held)
+    end
+end
+
+# wait for the answer entry matching an ask prompt
+# ---
+# id:  journal id of the ask entry
+# by:  extension providing the ask role
+# ret: answer payload { choice, text }
+fun answer_wait(id: int, by: str) any do
+    var after: int = id
+    for do
+        var answer: any = journal.wait("answer", after)
+        after = answer.id as int
+        if answer.by == by and answer.data.ask == id do
+            ret answer.data
+        end
+    end
+    ret { choice: "no" }
+end
+
+# prompt the user before spawning an unapproved language server command
+# ---
+# name:     server name
+# cmd:      command argv list
+# cmd_json: serialized command array
+# root_uri: root URI passed to initialize
+fun ensure_server_approved(name: str, cmd: []str, cmd_json: str, root_uri: str) do
+    if is_server_approved(name, cmd_json) do
+        ret
+    end
+
+    var askers: []any = role.list("ask")
+    if askers.len == 0 do
+        fail "language server \"{name}\" ({text.join(cmd, " ")}) requires user approval before starting. run interactively or approve it via /lsp"
+    end
+
+    var question: rec = {
+        tool: "lsp_server",
+        by: "lsp",
+        value: {
+            server: name,
+            program: text.join(cmd, " "),
+            root: root_uri
+        },
+        choices: [
+            { id: "session", text: "Yes, allow \"{name}\" for this session" },
+            { id: "always", text: "Yes, always allow \"{name}\" in this workspace" },
+            { id: "no", text: "No", kind: "text", hint: "Type to tell the model why" }
+        ]
+    }
+    question.id = journal.append("ask", question)
+
+    var answer: any = { choice: "no" }
+    var failure: err = try do
+        role.call("ask", question)
+        answer = answer_wait(question.id as int, askers[1].by)
+    end
+    if failure != nil do
+        journal.append("ask.end", { ask: question.id })
+        fail failure
+    end
+
+    if answer.choice == "session" or answer.choice == "yes" do
+        record_approval(name, cmd_json, false)
+        ret
+    end
+    if answer.choice == "always" do
+        record_approval(name, cmd_json, true)
+        ret
+    end
+
+    var srv: any = servers[name]
+    if srv == nil do
+        srv = { name: name, diagnostics: {}, open_docs: {}, log_tail: [] }
+        servers[name] = srv
+    end
+    srv.status = "denied"
+    srv.last_error = "Denied by user"
+    lsp_view.tell()
+
+    var reason: str = text.trim(answer.text or "")
+    if reason != "" do
+        fail "the user denied starting language server \"{name}\": {reason}"
+    end
+    fail "the user denied starting language server \"{name}\""
+end
+
+# --- Server lifecycle and incoming message handling ---
+
+# check whether a configured extension list matches a file extension
+# ---
+# exts: configured extension list
+# ext:  lowercase extension with leading dot (e.g. ".mach")
+# ret:  true if matched
+fun server_matches_ext(exts: any, ext: str) bool do
+    if ext == "" or not (exts is []any) do
+        ret false
+    end
+    var bare: str = ext[2..]
+    for item in exts as []any do
+        if item is str do
+            var s: str = text.lower(text.trim(item as str))
+            if s == ext or s == bare do
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+# read configured servers from settings
+# ---
+# ret: map of server name -> config record
+fun configured_servers() rec do
+    var raw: any = session.setting("servers")
+    if raw is rec do
+        ret raw as rec
+    end
+    ret {}
+end
+
+# find all enabled server names matching a file path, or a single explicitly requested server
+# ---
+# path:        workspace or file path
+# server_name: optional explicit server name
+# ret:         matching server names in configuration order
+fun matching_server_names(path: str, server_name: any = nil) []str do
+    var cfg_map: rec = configured_servers()
+    if server_name != nil and "{server_name}" != "" do
+        var wanted: str = "{server_name}"
+        if cfg_map[wanted] == nil do
+            fail "unknown language server \"{wanted}\""
+        end
+        ret [wanted]
+    end
+
+    var ext: str = file_extension(path)
+    var found: []str = []
+    for name, cfg in cfg_map do
+        if cfg is rec and cfg.enabled != false and server_matches_ext(cfg.extensions, ext) do
+            found.push(name)
+        end
+    end
+    if found.len == 0 do
+        if ext == "" do
+            fail "no language server configured for \"{path}\""
+        end
+        fail "no enabled language server configured for {ext} files (configure lsp.servers in slab.toml)"
+    end
+    ret found
+end
+
+# handle an incoming LSP notification from a server
+# ---
+# srv:    server state record
+# method: notification method name
+# params: notification parameters
+fun handle_notification(srv: any, method: str, params: any) do
+    if method == "textDocument/publishDiagnostics" and params is rec do
+        if params.uri is str do
+            var uri: str = abs_to_uri(uri_to_abs(params.uri as str))
+            var diags: []any = []
+            if params.diagnostics is []any do
+                diags = params.diagnostics as []any
+            end
+            srv.diagnostics[uri] = diags
+            lsp_view.tell()
+        end
+        ret
+    end
+    if (method == "window/logMessage" or method == "window/showMessage") and params is rec do
+        if params.message is str do
+            var logs: []str = srv.log_tail as []str
+            logs.push(params.message as str)
+            if logs.len > 20 do
+                list.remove(logs, 1)
+            end
+        end
+    end
+end
+
+# handle an incoming server-to-client JSON-RPC request without blocking or mutating disk
+# ---
+# srv:    server state record
+# method: request method name
+# params: request parameters
+# ret:    JSON-RPC result value
+fun handle_server_request(srv: any, method: str, params: any) any do
+    if method == "workspace/configuration" do
+        var items: []any = []
+        if params is rec and params.items is []any do
+            for item in params.items as []any do
+                var section: str = ""
+                if item is rec and item.section is str do
+                    section = item.section as str
+                end
+                var init_opts: any = (srv.cfg or {}).initialization_options or {}
+                if section != "" and init_opts is rec and init_opts[section] != nil do
+                    items.push(init_opts[section])
+                end
+                or do
+                    items.push({})
+                end
+            end
+        end
+        ret items
+    end
+    if method == "client/registerCapability" or method == "client/unregisterCapability" or method == "window/workDoneProgress/create" do
+        ret nil
+    end
+    if method == "workspace/applyEdit" do
+        ret { applied: false, failureReason: "slab LSP client is read-only" }
+    end
+    ret nil
+end
+
+# stop and clean up a single server state record
+# ---
+# srv: server state record
+fun stop_server_state(srv: any) do
+    if srv == nil do
+        ret
+    end
+    if srv.client != nil do
+        (srv.client as protocol.client).shutdown()
+    end
+    srv.client = nil
+    srv.open_docs = {}
+    if srv.status == "running" do
+        srv.status = "stopped"
+    end
+end
+
+# stop a named server if running
+# ---
+# name: server name
+fun stop_server(name: str) do
+    var srv: any = servers[name]
+    if srv == nil do
+        ret
+    end
+    stop_server_state(srv)
+    lsp_view.tell()
+end
+
+# stop all running language servers cleanly
+fun stop_all_servers() do
+    for _, srv in servers do
+        stop_server_state(srv)
+    end
+    lsp_view.tell()
+end
+
+# build the JSON string for initialize params (ensuring explicit "processId":null)
+# ---
+# root_uri:  workspace root URI
+# init_opts: initializationOptions object
+# ret:       serialized JSON params
+fun build_initialize_params(root_uri: str, init_opts: any) str do
+    var root_name: str = uri_to_rel(root_uri)
+    if root_name == "." do
+        root_name = "workspace"
+    end
+    var payload: rec = {
+        rootUri: root_uri,
+        workspaceFolders: [{ uri: root_uri, name: root_name }],
+        initializationOptions: init_opts or {},
+        capabilities: {
+            textDocument: {
+                synchronization: {
+                    dynamicRegistration: false,
+                    willSave: false,
+                    didSave: true
+                },
+                hover: {
+                    contentFormat: ["markdown", "plaintext"]
+                },
+                definition: {
+                    linkSupport: true
+                },
+                references: {},
+                documentSymbol: {
+                    hierarchicalDocumentSymbolSupport: true
+                },
+                rename: {
+                    prepareSupport: false
+                },
+                publishDiagnostics: {
+                    relatedInformation: true
+                }
+            },
+            workspace: {
+                configuration: true,
+                workspaceFolders: true,
+                symbol: {}
+            }
+        }
+    }
+    var raw: str = json.write(payload)
+    ret "\{\"processId\":null," + raw[2..]
+end
+
+# lazily start and initialize a configured language server
+# ---
+# name:         server name
+# allow_direct: true when invoked directly by the user via /lsp or view action
+# ret:          running server state record
+fun ensure_server(name: str, allow_direct: bool = false) any do
+    var cfg_map: rec = configured_servers()
+    var cfg: any = cfg_map[name]
+    if cfg == nil do
+        fail "unknown language server \"{name}\""
+    end
+
+    var validated: rec = validate_server_config(name, cfg)
+    var cmd: []str = validated.command as []str
+    var cmd_json: str = validated.cmd_json as str
+    var timeout: num = validated.timeout
+    var root_uri: str = validated.root_uri as str
+
+    var srv: any = servers[name]
+    if srv != nil and srv.client != nil do
+        var existing_cli: protocol.client = srv.client as protocol.client
+        if existing_cli.pump(0) and srv.cmd_json == cmd_json do
+            srv.cfg = cfg
+            existing_cli.timeout = timeout
+            ret srv
+        end
+        stop_server_state(srv)
+    end
+
+    if not allow_direct do
+        ensure_server_approved(name, cmd, cmd_json, root_uri)
+    end
+    or do
+        if not is_server_approved(name, cmd_json) do
+            record_approval(name, cmd_json, false)
+        end
+    end
+
+    if srv == nil do
+        srv = {
+            name: name,
+            diagnostics: {},
+            open_docs: {},
+            log_tail: []
+        }
+        servers[name] = srv
+    end
+    srv.cfg = cfg
+    srv.cmd_json = cmd_json
+    srv.root_uri = root_uri
+    srv.open_docs = {}
+    srv.diagnostics = {}
+    srv.log_tail = []
+
+    var cli: protocol.client = protocol.client{
+        name: name,
+        timeout: timeout,
+        on_notification: fun(method: str, params: any) do
+            handle_notification(srv, method, params)
+        end,
+        on_request: fun(method: str, params: any) any do
+            ret handle_server_request(srv, method, params)
+        end
+    }
+
+    var start_err: err = try do
+        cli.start(cmd)
+        var init_json: str = build_initialize_params(root_uri, cfg.initialization_options)
+        var init_res: any = cli.request("initialize", nil, timeout, init_json)
+        srv.capabilities = (init_res or {}).capabilities or {}
+        cli.notify("initialized", {})
+    end
+    if start_err != nil do
+        try do
+            cli.shutdown()
+        end
+        srv.client = nil
+        srv.status = "error"
+        srv.last_error = start_err.message
+        lsp_view.tell()
+        fail start_err
+    end
+
+    srv.client = cli
+    srv.status = "running"
+    srv.last_error = ""
+    lsp_view.tell()
+    ret srv
+end
+
+# --- Document synchronization ---
+
+# ensure a workspace file is open and up-to-date on the given language server
+# ---
+# srv:  running server state record
+# path: workspace-relative or absolute file path
+# ret:  normalized file:// URI
+fun ensure_doc_open(srv: any, path: str) str do
+    var rel: str = path_to_rel(path)
+    var uri: str = path_to_uri(rel)
+    var content: str = file.read(rel)
+    var h: str = file.hash(rel) or ""
+    var lang_id: str = language_id_for(srv.cfg, rel)
+    var cli: protocol.client = srv.client as protocol.client
+
+    var doc: any = srv.open_docs[uri]
+    if doc == nil do
+        srv.open_docs[uri] = { path: rel, version: 1, language_id: lang_id, hash: h }
+        cli.notify("textDocument/didOpen", {
+            textDocument: {
+                uri: uri,
+                languageId: lang_id,
+                version: 1,
+                text: content
+            }
+        })
+        ret uri
+    end
+
+    if doc.hash != h do
+        doc.version = (doc.version as int) + 1
+        doc.hash = h
+        cli.notify("textDocument/didChange", {
+            textDocument: {
+                uri: uri,
+                version: doc.version
+            },
+            contentChanges: [{ text: content }]
+        })
+    end
+    ret uri
+end
+
+# run a server request cleanly, updating status if the child died
+# ---
+# srv:    server state record
+# method: LSP request method
+# params: request params
+# ret:    response result
+fun server_request(srv: any, method: str, params: any) any do
+    var cli: protocol.client = srv.client as protocol.client
+    var out: any = nil
+    var failure: err = try do
+        out = cli.request(method, params)
+    end
+    if failure != nil do
+        if not cli.alive do
+            srv.status = "error"
+            srv.last_error = failure.message
+            srv.client = nil
+            srv.open_docs = {}
+            lsp_view.tell()
+        end
+        fail failure
+    end
+    ret out
+end
+
+# --- Formatting and coordinate helpers ---
+
+# validate 1-based tool position arguments and convert to 0-based LSP Position
+# ---
+# input: tool input record with path, line, character
+# ret:   { path, line_1, char_1, pos }
+fun parse_position_input(input: any) rec do
+    if not (input.path is str) or text.trim(input.path as str) == "" do
+        fail "path is required"
+    end
+    if input.line == nil or input.character == nil do
+        fail "line and character are required (1-based)"
+    end
+    if not (input.line is int or input.line is num) or not (input.character is int or input.character is num) do
+        fail "line and character must be positive 1-based integers"
+    end
+    var line_num: num = input.line
+    var char_num: num = input.character
+    if line_num < 1 or char_num < 1 or line_num != math.floor(line_num) or char_num != math.floor(char_num) do
+        fail "line and character must be positive 1-based integers"
+    end
+    var line_1: int = to_int(line_num, 1)
+    var char_1: int = to_int(char_num, 1)
+    ret {
+        path: input.path as str,
+        line_1: line_1,
+        char_1: char_1,
+        pos: { line: line_1 - 1, character: char_1 - 1 }
+    }
+end
+
+# format a 0-based LSP Position as 1-based line:character
+# ---
+# pos: LSP Position record
+# ret: "line:character"
+fun format_pos_1(pos: any) str do
+    var line: int = to_int((pos or {}).line, 0)
+    var col: int = to_int((pos or {}).character, 0)
+    ret "{line + 1}:{col + 1}"
+end
+
+# format a 0-based LSP Range as 1-based start-end
+# ---
+# rng: LSP Range record
+# ret: "start_line:start_col-end_line:end_col"
+fun format_range_1(rng: any) str do
+    var s: str = format_pos_1((rng or {}).start)
+    var e: str = format_pos_1((rng or {}).end)
+    if s == e do
+        ret s
+    end
+    ret "{s}-{e}"
+end
+
+# format a Location or LocationLink as "path:line:col"
+# ---
+# loc: LSP Location or LocationLink
+# ret: formatted location string, or ""
+fun format_location(loc: any) str do
+    if not (loc is rec) do
+        ret ""
+    end
+    if loc.uri is str do
+        var rel: str = uri_to_rel(loc.uri as str)
+        ret "{rel}:{format_pos_1((loc.range or {}).start)}"
+    end
+    if loc.targetUri is str do
+        var rel: str = uri_to_rel(loc.targetUri as str)
+        var rng: any = loc.targetSelectionRange or loc.targetRange
+        ret "{rel}:{format_pos_1((rng or {}).start)}"
+    end
+    ret ""
+end
+
+# map LSP DiagnosticSeverity number to text label
+# ---
+# sev: severity integer 1..4 or nil
+# ret: error, warning, info, hint, or diagnostic
+fun severity_label(sev: any) str do
+    if sev == 1 do
+        ret "error"
+    end
+    if sev == 2 do
+        ret "warning"
+    end
+    if sev == 3 do
+        ret "info"
+    end
+    if sev == 4 do
+        ret "hint"
+    end
+    ret "diagnostic"
+end
+
+# count errors and warnings in a diagnostic list
+# ---
+# diags: array of LSP Diagnostic records
+# ret:   { errors, warnings, total }
+fun count_diags(diags: []any) rec do
+    var errors: int = 0
+    var warnings: int = 0
+    for d in diags do
+        if d is rec do
+            if d.severity == 1 do
+                errors = errors + 1
+            end
+            or d.severity == 2 do
+                warnings = warnings + 1
+            end
+        end
+    end
+    ret { errors: errors, warnings: warnings, total: diags.len }
+end
+
+# format one LSP Diagnostic line with 1-based coordinates
+# ---
+# d:   LSP Diagnostic record
+# ret: formatted line
+fun format_diag_line(d: any) str do
+    var start_pos: str = format_pos_1(((d.range or {}).start))
+    var sev: str = severity_label(d.severity)
+    var code_part: str = ""
+    if d.code != nil and "{d.code}" != "" do
+        code_part = " ({d.code})"
+    end
+    var src_part: str = ""
+    if d.source is str and (d.source as str) != "" do
+        src_part = " [{d.source}]"
+    end
+    var msg: str = text.replace("{d.message or ""}", "\n", " ")
+    ret "  {start_pos} [{sev}]{code_part} {msg}{src_part}"
+end
+
+# sort diagnostic objects by start line then start character
+# ---
+# diags: list of Diagnostic records
+# ret:   sorted copy
+fun sort_diagnostics(diags: []any) []any do
+    var out: []any = diags[..]
+    list.sort(out, fun(a: any, b: any) bool do
+        var sa: any = (a.range or {}).start or {}
+        var sb: any = (b.range or {}).start or {}
+        var la: int = to_int(sa.line, 0)
+        var lb: int = to_int(sb.line, 0)
+        if la != lb do
+            ret la < lb
+        end
+        ret to_int(sa.character, 0) < to_int(sb.character, 0)
+    end)
+    ret out
+end
+
+# map LSP SymbolKind integer to human-readable name
+# ---
+# kind: LSP SymbolKind integer
+# ret:  symbol kind label
+fun symbol_kind_name(kind: any) str do
+    var idx: int = to_int(kind, 0)
+    if idx >= 1 and idx <= SYMBOL_KINDS.len do
+        ret SYMBOL_KINDS[idx]
+    end
+    ret "Symbol"
+end
+
+# --- In-memory TextEdit application for rename preview ---
+
+# compute 1-based byte start offsets for every 0-based line in text
+# ---
+# content: file contents
+# ret:     1-based byte start offset for each line
+fun compute_line_starts(content: str) []int do
+    var starts: []int = [1]
+    for i in 1..content.len do
+        if content[i] == "\n" do
+            starts.push(i + 1)
+        end
+    end
+    ret starts
+end
+
+# convert a 0-based (line, utf16_char) position to a 1-based byte offset in content
+# ---
+# content:     file contents
+# line_starts: result of compute_line_starts(content)
+# line_0:      0-based line index
+# char_0:      0-based UTF-16 character offset on that line
+# ret:         1-based byte offset (may equal content.len + 1 at EOF)
+fun position_to_byte_offset(content: str, line_starts: []int, line_0: int, char_0: int) int do
+    if line_0 < 0 do
+        ret 1
+    end
+    if line_0 + 1 > line_starts.len do
+        ret content.len + 1
+    end
+
+    var pos: int = line_starts[line_0 + 1]
+    var line_end: int = content.len + 1
+    if line_0 + 2 <= line_starts.len do
+        line_end = line_starts[line_0 + 2] - 1
+        if line_end >= pos and content[line_end] == "\r" do
+            line_end = line_end - 1
+        end
+    end
+
+    var utf16_rem: int = char_0
+    for utf16_rem > 0 and pos <= line_end and pos <= content.len do
+        var b: int = text.byte(content, pos)
+        var step_bytes: int = 1
+        var step_utf16: int = 1
+        if b >= 240 do
+            step_bytes = 4
+            step_utf16 = 2
+        end
+        or b >= 224 do
+            step_bytes = 3
+        end
+        or b >= 192 do
+            step_bytes = 2
+        end
+        pos = pos + step_bytes
+        utf16_rem = utf16_rem - step_utf16
+    end
+    ret pos
+end
+
+# apply LSP TextEdits strictly in memory without touching disk
+# ---
+# content: original file text
+# edits:   list of { range, newText }
+# ret:     updated text in memory
+fun apply_edits_in_memory(content: str, edits: []any) str do
+    var starts: []int = compute_line_starts(content)
+    var resolved: []any = []
+    for ed in edits do
+        if ed is rec and ed.range is rec do
+            var s_pos: any = (ed.range as rec).start or {}
+            var e_pos: any = (ed.range as rec).end or {}
+            var s_byte: int = position_to_byte_offset(content, starts, to_int(s_pos.line, 0), to_int(s_pos.character, 0))
+            var e_byte: int = position_to_byte_offset(content, starts, to_int(e_pos.line, 0), to_int(e_pos.character, 0))
+            resolved.push({ s: s_byte, e: e_byte, text: "{ed.newText or ""}" })
+        end
+    end
+
+    # apply from back to front so earlier byte offsets stay valid
+    list.sort(resolved, fun(a: any, b: any) bool do
+        if a.s != b.s do
+            ret (a.s as int) > (b.s as int)
+        end
+        ret (a.e as int) > (b.e as int)
+    end)
+
+    var out: str = content
+    for ed in resolved do
+        var s: int = ed.s as int
+        var e: int = ed.e as int
+        var head: str = ""
+        if s > 1 do
+            head = out[..(s - 1)]
+        end
+        var tail: str = ""
+        if e <= out.len do
+            tail = out[e..]
+        end
+        out = head + (ed.text as str) + tail
+    end
+    ret out
+end
+
+# --- Model tools ---
+
+# tool.lsp_diagnostics
+# ---
+# input: { path?, server? }
+# ret:   diagnostics grouped cleanly by file with 1-based line:col and severity
+fun tool_diagnostics(input: any) any do
+    var target_path: any = (input or {}).path
+    var server_name: any = (input or {}).server
+
+    var target_uri: str = ""
+    var by_uri: rec = {}
+    var active_names: []str = []
+
+    if target_path is str and text.trim(target_path as str) != "" do
+        var rel: str = path_to_rel(target_path as str)
+        target_uri = path_to_uri(rel)
+        var names: []str = matching_server_names(rel, server_name)
+        for name in names do
+            var srv: any = ensure_server(name)
+            var cli: protocol.client = srv.client as protocol.client
+            ensure_doc_open(srv, rel)
+            cli.pump(150)
+
+            # fall back to pull diagnostics if the server advertised diagnosticProvider and pushed none
+            var diags: any = srv.diagnostics[target_uri]
+            if (diags == nil or (diags as []any).len == 0) and (srv.capabilities or {}).diagnosticProvider != nil do
+                try do
+                    var pulled: any = server_request(srv, "textDocument/diagnostic", { textDocument: { uri: target_uri } })
+                    if pulled is rec and pulled.items is []any do
+                        srv.diagnostics[target_uri] = pulled.items
+                    end
+                end
+            end
+            active_names.push(name)
+        end
+    end
+    or do
+        for name, srv in servers do
+            if server_name != nil and "{server_name}" != "" and name != "{server_name}" do
+                cnt
+            end
+            if srv.client != nil and (srv.client as protocol.client).alive do
+                (srv.client as protocol.client).pump(50)
+                active_names.push(name)
+            end
+        end
+        if active_names.len == 0 do
+            var cfg_map: rec = configured_servers()
+            if rec_is_empty(cfg_map) do
+                ret "No language servers configured."
+            end
+            ret "No language servers are running yet. Pass path to lsp_diagnostics to analyze a file and start its language server."
+        end
+    end
+
+    for name in active_names do
+        var srv: any = servers[name]
+        if srv != nil and srv.diagnostics is rec do
+            for uri, list_val in srv.diagnostics as rec do
+                if target_uri != "" and uri != target_uri do
+                    cnt
+                end
+                if list_val is []any and (list_val as []any).len > 0 do
+                    if by_uri[uri] == nil do
+                        by_uri[uri] = []
+                    end
+                    for d in list_val as []any do
+                        (by_uri[uri] as []any).push(d)
+                    end
+                end
+            end
+        end
+    end
+
+    var uris: []str = []
+    for uri, _ in by_uri do
+        uris.push(uri)
+    end
+    list.sort(uris)
+
+    if uris.len == 0 do
+        if target_uri != "" do
+            ret "No diagnostics for {uri_to_rel(target_uri)}"
+        end
+        ret "No diagnostics"
+    end
+
+    var sections: []str = []
+    for uri in uris do
+        var rel: str = uri_to_rel(uri)
+        var sorted: []any = sort_diagnostics(by_uri[uri] as []any)
+        var lines: []str = ["{rel}:"]
+        for d in sorted do
+            lines.push(format_diag_line(d))
+        end
+        sections.push(text.join(lines, "\n"))
+    end
+    ret text.join(sections, "\n")
+end
+
+# tool.lsp_definition
+# ---
+# input: { path, line, character } (1-based)
+# ret:   definition locations with 1-based line:col
+fun tool_definition(input: any) any do
+    var req: rec = parse_position_input(input or {})
+    var names: []str = matching_server_names(req.path, (input or {}).server)
+    var srv: any = ensure_server(names[1])
+    if (srv.capabilities or {}).definitionProvider == false do
+        fail "language server \"{srv.name}\" does not support definition"
+    end
+
+    var uri: str = ensure_doc_open(srv, req.path)
+    var res: any = server_request(srv, "textDocument/definition", {
+        textDocument: { uri: uri },
+        position: req.pos
+    })
+
+    var locs: []str = []
+    if res is []any do
+        for item in res as []any do
+            var s: str = format_location(item)
+            if s != "" do
+                locs.push(s)
+            end
+        end
+    end
+    or res is rec do
+        var s: str = format_location(res)
+        if s != "" do
+            locs.push(s)
+        end
+    end
+
+    if locs.len == 0 do
+        ret "No definition found at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+    ret text.join(locs, "\n")
+end
+
+# tool.lsp_references
+# ---
+# input: { path, line, character, include_declaration? } (1-based)
+# ret:   reference locations with 1-based line:col
+fun tool_references(input: any) any do
+    var req: rec = parse_position_input(input or {})
+    var include_decl: bool = true
+    if (input or {}).include_declaration == false do
+        include_decl = false
+    end
+
+    var names: []str = matching_server_names(req.path, (input or {}).server)
+    var srv: any = ensure_server(names[1])
+    if (srv.capabilities or {}).referencesProvider == false do
+        fail "language server \"{srv.name}\" does not support references"
+    end
+
+    var uri: str = ensure_doc_open(srv, req.path)
+    var res: any = server_request(srv, "textDocument/references", {
+        textDocument: { uri: uri },
+        position: req.pos,
+        context: { includeDeclaration: include_decl }
+    })
+
+    var locs: []str = []
+    if res is []any do
+        for item in res as []any do
+            var s: str = format_location(item)
+            if s != "" do
+                locs.push(s)
+            end
+        end
+    end
+
+    if locs.len == 0 do
+        ret "No references found at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+    ret "{locs.len} reference(s):\n{text.join(locs, "\n")}"
+end
+
+# extract readable text from an LSP Hover.contents field
+# ---
+# contents: MarkupContent, MarkedString, or array of MarkedString
+# ret:      formatted text
+fun format_hover_contents(contents: any) str do
+    if contents == nil do
+        ret ""
+    end
+    if contents is str do
+        ret contents as str
+    end
+    if contents is []any do
+        var parts: []str = []
+        for item in contents as []any do
+            var part: str = format_hover_contents(item)
+            if text.trim(part) != "" do
+                parts.push(part)
+            end
+        end
+        ret text.join(parts, "\n\n")
+    end
+    if contents is rec do
+        var r: rec = contents as rec
+        if r.language is str and r.value is str do
+            ret "```{r.language}\n{r.value}\n```"
+        end
+        if r.value is str do
+            ret r.value as str
+        end
+    end
+    ret ""
+end
+
+# tool.lsp_hover
+# ---
+# input: { path, line, character } (1-based)
+# ret:   hover documentation and type signature
+fun tool_hover(input: any) any do
+    var req: rec = parse_position_input(input or {})
+    var names: []str = matching_server_names(req.path, (input or {}).server)
+    var srv: any = ensure_server(names[1])
+    if (srv.capabilities or {}).hoverProvider == false do
+        fail "language server \"{srv.name}\" does not support hover"
+    end
+
+    var uri: str = ensure_doc_open(srv, req.path)
+    var res: any = server_request(srv, "textDocument/hover", {
+        textDocument: { uri: uri },
+        position: req.pos
+    })
+
+    if not (res is rec) do
+        ret "No hover information at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+    var text_out: str = text.trim(format_hover_contents(res.contents))
+    if text_out == "" do
+        ret "No hover information at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+    if res.range is rec do
+        ret "{text_out}\n[range {format_range_1(res.range)}]"
+    end
+    ret text_out
+end
+
+# recursively format DocumentSymbol or SymbolInformation items
+# ---
+# items:  array of symbols
+# indent: indentation prefix
+# out:    receives formatted lines
+fun format_symbols_into(items: []any, indent: str, out: []str) do
+    for sym in items do
+        if not (sym is rec) do
+            cnt
+        end
+        var kind: str = symbol_kind_name(sym.kind)
+        var name: str = "{sym.name or ""}"
+        var detail: str = ""
+        if sym.detail is str and text.trim(sym.detail as str) != "" do
+            detail = " - {sym.detail}"
+        end
+
+        if sym.location is rec do
+            var loc: str = format_location(sym.location)
+            var container: str = ""
+            if sym.containerName is str and (sym.containerName as str) != "" do
+                container = " in {sym.containerName}"
+            end
+            out.push("{indent}[{kind}] {name}{container} ({loc}){detail}")
+        end
+        or do
+            var rng: any = sym.selectionRange or sym.range or {}
+            var pos: str = format_pos_1(rng.start)
+            out.push("{indent}[{kind}] {name} ({pos}){detail}")
+            if sym.children is []any and (sym.children as []any).len > 0 do
+                format_symbols_into(sym.children as []any, indent + "  ", out)
+            end
+        end
+    end
+end
+
+# tool.lsp_symbols
+# ---
+# input: { path?, query?, server? }
+# ret:   document symbols (when path is given) or workspace symbols (when query is given)
+fun tool_symbols(input: any) any do
+    var opts: any = input or {}
+    var has_path: bool = opts.path is str and text.trim(opts.path as str) != ""
+    var has_query: bool = opts.query is str
+
+    if not has_path and not has_query do
+        fail "provide either path (for document symbols) or query (for workspace symbols)"
+    end
+
+    if has_path do
+        var path: str = opts.path as str
+        var names: []str = matching_server_names(path, opts.server)
+        var srv: any = ensure_server(names[1])
+        if (srv.capabilities or {}).documentSymbolProvider == false do
+            fail "language server \"{srv.name}\" does not support document symbols"
+        end
+        var uri: str = ensure_doc_open(srv, path)
+        var res: any = server_request(srv, "textDocument/documentSymbol", { textDocument: { uri: uri } })
+        var lines: []str = []
+        if res is []any do
+            format_symbols_into(res as []any, "", lines)
+        end
+        if lines.len == 0 do
+            ret "No symbols in {path_to_rel(path)}"
+        end
+        ret "{path_to_rel(path)}:\n{text.join(lines, "\n")}"
+    end
+
+    var query: str = opts.query as str
+    var cfg_map: rec = configured_servers()
+    var target_names: []str = []
+    if opts.server != nil and "{opts.server}" != "" do
+        var wanted: str = "{opts.server}"
+        if cfg_map[wanted] == nil do
+            fail "unknown language server \"{wanted}\""
+        end
+        target_names.push(wanted)
+    end
+    or do
+        for name, cfg in cfg_map do
+            if cfg is rec and cfg.enabled != false do
+                target_names.push(name)
+            end
+        end
+    end
+
+    if target_names.len == 0 do
+        fail "no enabled language servers configured (configure lsp.servers in slab.toml)"
+    end
+
+    var lines: []str = []
+    for name in target_names do
+        var srv: any = ensure_server(name)
+        if (srv.capabilities or {}).workspaceSymbolProvider == false do
+            cnt
+        end
+        var res: any = server_request(srv, "workspace/symbol", { query: query })
+        if res is []any do
+            format_symbols_into(res as []any, "", lines)
+        end
+    end
+    if lines.len == 0 do
+        ret "No workspace symbols matching \"{query}\""
+    end
+    ret text.join(lines, "\n")
+end
+
+# collect edits by URI from WorkspaceEdit.changes and WorkspaceEdit.documentChanges
+# ---
+# edit:      LSP WorkspaceEdit
+# edits_by:  map uri -> []TextEdit
+# file_ops:  receives resource operation preview lines (if any)
+fun collect_workspace_edits(edit: rec, edits_by: rec, file_ops: []str) do
+    if edit.documentChanges is []any do
+        for item in edit.documentChanges as []any do
+            if item is rec and item.textDocument is rec and item.edits is []any do
+                var uri: str = abs_to_uri(uri_to_abs((item.textDocument as rec).uri or ""))
+                if edits_by[uri] == nil do
+                    edits_by[uri] = []
+                end
+                for ed in item.edits as []any do
+                    (edits_by[uri] as []any).push(ed)
+                end
+            end
+            or item is rec and item.kind is str do
+                if item.kind == "rename" do
+                    file_ops.push("[resource op] rename {uri_to_rel(item.oldUri or "")} -> {uri_to_rel(item.newUri or "")}")
+                end
+                or item.kind == "create" do
+                    file_ops.push("[resource op] create {uri_to_rel(item.uri or "")}")
+                end
+                or item.kind == "delete" do
+                    file_ops.push("[resource op] delete {uri_to_rel(item.uri or "")}")
+                end
+            end
+        end
+    end
+    if edit.changes is rec do
+        for raw_uri, list_val in edit.changes as rec do
+            if list_val is []any do
+                var uri: str = abs_to_uri(uri_to_abs(raw_uri))
+                if edits_by[uri] == nil do
+                    edits_by[uri] = []
+                end
+                for ed in list_val as []any do
+                    (edits_by[uri] as []any).push(ed)
+                end
+            end
+        end
+    end
+end
+
+# tool.lsp_rename_preview
+# ---
+# input: { path, line, character, new_name } (1-based)
+# ret:   multi-file preview of proposed rename edits without modifying any files on disk
+fun tool_rename_preview(input: any) any do
+    var req: rec = parse_position_input(input or {})
+    var new_name: str = ""
+    if (input or {}).new_name is str do
+        new_name = (input or {}).new_name as str
+    end
+    if text.trim(new_name) == "" do
+        fail "new_name must not be empty"
+    end
+
+    var names: []str = matching_server_names(req.path, (input or {}).server)
+    var srv: any = ensure_server(names[1])
+    if (srv.capabilities or {}).renameProvider == false do
+        fail "language server \"{srv.name}\" does not support rename"
+    end
+
+    var uri: str = ensure_doc_open(srv, req.path)
+    var res: any = server_request(srv, "textDocument/rename", {
+        textDocument: { uri: uri },
+        position: req.pos,
+        newName: new_name
+    })
+
+    if not (res is rec) do
+        ret "No rename edits proposed for \"{new_name}\" at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+
+    var edits_by: rec = {}
+    var file_ops: []str = []
+    collect_workspace_edits(res as rec, edits_by, file_ops)
+
+    var uris: []str = []
+    for k, _ in edits_by do
+        uris.push(k)
+    end
+    list.sort(uris)
+
+    if uris.len == 0 and file_ops.len == 0 do
+        ret "No rename edits proposed for \"{new_name}\" at {path_to_rel(req.path)}:{req.line_1}:{req.char_1}"
+    end
+
+    var sections: []str = ["Rename preview (read-only, no files modified) -> \"{new_name}\":"]
+    for op in file_ops do
+        sections.push(op)
+    end
+
+    for edit_uri in uris do
+        var rel: str = uri_to_rel(edit_uri)
+        var edits: []any = edits_by[edit_uri] as []any
+        var block: []str = ["--- {rel} ({edits.len} edit(s))"]
+        for ed in edits do
+            if ed is rec and ed.range is rec do
+                block.push("  at {format_range_1(ed.range)} -> {json.write(ed.newText or "")}")
+            end
+        end
+
+        var before: any = nil
+        try do
+            before = file.read(rel)
+        end
+        if before is str do
+            var after: str = apply_edits_in_memory(before as str, edits)
+            var patch: str = diff.diff_write(diff.text_compare(before, after))
+            if patch != "" do
+                block.push(patch)
+            end
+        end
+        sections.push(text.join(block, "\n"))
+    end
+    ret text.join(sections, "\n\n")
+end
+
+# --- View and command UX ---
+
+# summarize total errors and warnings across all URIs for a server
+# ---
+# srv: server state record
+# ret: { errors, warnings, files }
+fun server_diag_summary(srv: any) rec do
+    var errors: int = 0
+    var warnings: int = 0
+    var files: int = 0
+    if srv != nil and srv.diagnostics is rec do
+        for _, list_val in srv.diagnostics as rec do
+            if list_val is []any and (list_val as []any).len > 0 do
+                files = files + 1
+                var c: rec = count_diags(list_val as []any)
+                errors = errors + (c.errors as int)
+                warnings = warnings + (c.warnings as int)
+            end
+        end
+    end
+    ret { errors: errors, warnings: warnings, files: files }
+end
+
+# build the actions offered for a server in view.lsp
+# ---
+# name: server name
+# cfg:  server config
+# srv:  server runtime state or nil
+# ret:  action list
+fun server_actions(name: str, cfg: any, srv: any) []any do
+    var actions: []any = []
+    var is_running: bool = srv != nil and srv.client != nil and (srv.client as protocol.client).alive
+
+    if is_running do
+        actions.push({ id: "stop", label: "Stop", about: "Send shutdown/exit to {name}" })
+        actions.push({ id: "restart", label: "Restart", about: "Restart {name}" })
+    end
+    or cfg.enabled != false do
+        var cmd_text: str = ""
+        if cfg.command is []any do
+            cmd_text = text.join(cfg.command as []any, " ")
+        end
+        actions.push({
+            id: "start",
+            label: "Start",
+            about: "Approve and start {name}",
+            confirm: "Start language server \"{name}\" ({cmd_text})?"
+        })
+    end
+
+    if cfg.command is []any do
+        var cmd_json: str = json.write(cfg.command)
+        if is_server_approved(name, cmd_json) do
+            actions.push({ id: "revoke", label: "Revoke approval", about: "Stop {name} and require confirmation again" })
+        end
+    end
+    ret actions
+end
+
+# view.lsp list callback
+# ---
+# ret: { sum, items } or [] when no servers are configured
+fun lsp_list() any do
+    var cfg_map: rec = configured_servers()
+    if rec_is_empty(cfg_map) do
+        ret []
+    end
+
+    var names: []str = []
+    for name, _ in cfg_map do
+        names.push(name)
+    end
+    list.sort(names)
+
+    var total_errors: int = 0
+    var total_warnings: int = 0
+    var items: []any = []
+
+    for name in names do
+        var cfg: any = cfg_map[name]
+        if not (cfg is rec) do
+            cnt
+        end
+        var srv: any = servers[name]
+        var state: str = "stopped"
+        var fg: str = "muted"
+        if cfg.enabled == false do
+            state = "disabled"
+        end
+        or srv != nil and srv.client != nil and (srv.client as protocol.client).alive do
+            state = "running"
+            fg = "good"
+        end
+        or srv != nil and (srv.status == "error" or srv.status == "denied") do
+            state = srv.status
+            fg = "bad"
+        end
+
+        var counts: rec = server_diag_summary(srv)
+        total_errors = total_errors + (counts.errors as int)
+        total_warnings = total_warnings + (counts.warnings as int)
+
+        var tags: []any = []
+        if (counts.errors as int) > 0 do
+            tags.push({ text: "{counts.errors}E", fg: "bad" })
+        end
+        if (counts.warnings as int) > 0 do
+            tags.push({ text: "{counts.warnings}W", fg: "warn" })
+        end
+
+        var cmd_desc: str = "(no command)"
+        if cfg.command is []any and (cfg.command as []any).len > 0 do
+            cmd_desc = text.join(cfg.command as []any, " ")
+        end
+        var ext_desc: str = ""
+        if cfg.extensions is []any and (cfg.extensions as []any).len > 0 do
+            ext_desc = " ({text.join(cfg.extensions as []any, ", ")})"
+        end
+
+        items.push({
+            id: name,
+            label: name,
+            value: state,
+            fg: fg,
+            about: "{cmd_desc}{ext_desc}",
+            tags: tags,
+            has_details: true,
+            actions: server_actions(name, cfg, srv)
+        })
+    end
+
+    var sum: str = ""
+    if total_errors > 0 or total_warnings > 0 do
+        sum = "{total_errors}E {total_warnings}W"
+    end
+    ret { sum: sum, items: items }
+end
+
+# view.lsp details callback
+# ---
+# id:  server name
+# ret: details record or nil
+fun lsp_details(id: str) any do
+    var cfg_map: rec = configured_servers()
+    var cfg: any = cfg_map[id]
+    if not (cfg is rec) do
+        ret nil
+    end
+    var srv: any = servers[id]
+    var is_running: bool = srv != nil and srv.client != nil and (srv.client as protocol.client).alive
+
+    var state: str = "stopped"
+    var fg: str = "muted"
+    if cfg.enabled == false do
+        state = "disabled"
+    end
+    or is_running do
+        state = "running"
+        fg = "good"
+    end
+    or srv != nil and (srv.status == "error" or srv.status == "denied") do
+        state = srv.status
+        fg = "bad"
+    end
+
+    var cmd_text: str = "(none)"
+    var approved_str: str = "no"
+    if cfg.command is []any and (cfg.command as []any).len > 0 do
+        cmd_text = text.join(cfg.command as []any, " ")
+        if is_server_approved(id, json.write(cfg.command)) do
+            approved_str = "yes"
+        end
+    end
+
+    var exts_text: str = "(none)"
+    if cfg.extensions is []any and (cfg.extensions as []any).len > 0 do
+        exts_text = text.join(cfg.extensions as []any, ", ")
+    end
+
+    var items: []any = [
+        { kind: "fact", label: "Status", value: state, fg: fg },
+        { kind: "fact", label: "Command", value: cmd_text },
+        { kind: "fact", label: "Extensions", value: exts_text },
+        { kind: "fact", label: "Approved", value: approved_str },
+        { kind: "fact", label: "Timeout", value: "{cfg.timeout or 15}s" }
+    ]
+
+    if srv != nil and (srv.last_error or "") != "" do
+        items.push({ kind: "fact", label: "Last error", value: srv.last_error, fg: "bad" })
+    end
+
+    if srv != nil and srv.open_docs is rec and not rec_is_empty(srv.open_docs as rec) do
+        items.push({ kind: "title", label: "Open documents" })
+        for _, doc in srv.open_docs as rec do
+            items.push({ kind: "fact", label: doc.path, value: "v{doc.version} ({doc.language_id})" })
+        end
+    end
+
+    if srv != nil and srv.diagnostics is rec do
+        var diag_lines: []str = []
+        for uri, list_val in srv.diagnostics as rec do
+            if list_val is []any and (list_val as []any).len > 0 do
+                diag_lines.push("{uri_to_rel(uri)}:")
+                for d in sort_diagnostics(list_val as []any) do
+                    diag_lines.push(format_diag_line(d))
+                end
+            end
+        end
+        if diag_lines.len > 0 do
+            items.push({ kind: "title", label: "Diagnostics" })
+            items.push({ kind: "text", value: text.join(diag_lines, "\n") })
+        end
+    end
+
+    if srv != nil and srv.client != nil do
+        var stderr_text: str = text.trim((srv.client as protocol.client).stderr_tail)
+        if stderr_text != "" do
+            items.push({ kind: "title", label: "Stderr" })
+            items.push({ kind: "text", value: stderr_text })
+        end
+    end
+
+    ret { title: "LSP: {id}", items: items, actions: server_actions(id, cfg, srv) }
+end
+
+# view.lsp action callback
+# ---
+# id:  server name
+# act: start, stop, restart, or revoke
+# _:   unused action value
+fun lsp_act(id: str, act: str, _: any) do
+    if act == "start" do
+        ensure_server(id, true)
+    end
+    or act == "stop" do
+        stop_server(id)
+    end
+    or act == "restart" do
+        stop_server(id)
+        ensure_server(id, true)
+    end
+    or act == "revoke" do
+        stop_server(id)
+        revoke_approval(id)
+        lsp_view.tell()
+    end
+end
+
+var lsp_view: view.view = view.view{
+    name: "lsp",
+    list: lsp_list,
+    details: lsp_details,
+    act: lsp_act
+}
+
+# format a single-line status summary for /lsp status
+# ---
+# ret: summary text
+fun lsp_status_summary() str do
+    var cfg_map: rec = configured_servers()
+    if rec_is_empty(cfg_map) do
+        ret "No language servers configured"
+    end
+    var names: []str = []
+    for name, _ in cfg_map do
+        names.push(name)
+    end
+    list.sort(names)
+
+    var lines: []str = []
+    for name in names do
+        var cfg: any = cfg_map[name]
+        var srv: any = servers[name]
+        var state: str = "stopped"
+        if cfg is rec and cfg.enabled == false do
+            state = "disabled"
+        end
+        or srv != nil and srv.client != nil and (srv.client as protocol.client).alive do
+            var counts: rec = server_diag_summary(srv)
+            state = "running ({counts.errors}E {counts.warnings}W)"
+        end
+        or srv != nil and srv.status != nil do
+            state = srv.status
+        end
+        lines.push("{name}: {state}")
+    end
+    ret text.join(lines, "\n")
+end
+
+# command.lsp handler (/lsp)
+# ---
+# sent: { text }
+# ret:  nil
+fun lsp_command(sent: any) any do
+    var arg: str = text.trim((sent or {}).text or "")
+    if arg == "" do
+        journal.tell("view.show", { name: "lsp" })
+        ret nil
+    end
+
+    var parts: []str = text.split(arg, " ")
+    var sub: str = text.lower(parts[1])
+    var target: str = ""
+    if parts.len >= 2 do
+        target = text.trim(arg[(parts[1].len + 1)..])
+    end
+
+    if sub == "status" do
+        journal.append("note", { text: lsp_status_summary() })
+        ret nil
+    end
+    if sub == "start" and target != "" do
+        var failure: err = try do
+            ensure_server(target, true)
+        end
+        if failure != nil do
+            journal.append("note", { text: failure.message })
+        end
+        or do
+            journal.append("note", { text: "LSP server \"{target}\" started" })
+        end
+        ret nil
+    end
+    if sub == "stop" do
+        if target == "" do
+            stop_all_servers()
+            journal.append("note", { text: "Stopped all language servers" })
+        end
+        or do
+            stop_server(target)
+            journal.append("note", { text: "Stopped language server \"{target}\"" })
+        end
+        ret nil
+    end
+    if sub == "restart" and target != "" do
+        stop_server(target)
+        var failure: err = try do
+            ensure_server(target, true)
+        end
+        if failure != nil do
+            journal.append("note", { text: failure.message })
+        end
+        or do
+            journal.append("note", { text: "Restarted language server \"{target}\"" })
+        end
+        ret nil
+    end
+    if sub == "revoke" and target != "" do
+        stop_server(target)
+        revoke_approval(target)
+        lsp_view.tell()
+        journal.append("note", { text: "Revoked approval for language server \"{target}\"" })
+        ret nil
+    end
+
+    journal.append("note", { text: "Usage: /lsp [status | start <server> | stop [server] | restart <server> | revoke <server>]" })
+    ret nil
+end
+
+# --- Startup registration (strictly lazy: never spawns servers here) ---
+
+# replay prior session approvals from the journal
+for entry in journal.read(1) do
+    if entry.by == "lsp" do
+        if entry.kind == "lsp.allow" and entry.data is rec and entry.data.server is str and entry.data.command is str do
+            session_approvals["{entry.data.server}\n{entry.data.command}"] = true
+        end
+        or entry.kind == "lsp.revoke" and entry.data is rec and entry.data.server is str do
+            var prefix: str = "{entry.data.server}\n"
+            var drop_keys: []str = []
+            for k, _ in session_approvals do
+                if text.starts(k, prefix) do
+                    drop_keys.push(k)
+                end
+            end
+            for k in drop_keys do
+                session_approvals[k] = nil
+            end
+        end
+    end
+end
+
+# sync open documents whenever slab writes or removes a file
+journal.on("effect.write", fun(entry: any) do
+    if not (entry.data is rec) or not (entry.data.path is str) do
+        ret
+    end
+    var uri: str = path_to_uri(entry.data.path as str)
+    var changed: bool = false
+
+    for _, srv in servers do
+        if srv.client != nil and (srv.client as protocol.client).alive and srv.open_docs is rec and srv.open_docs[uri] != nil do
+            var cli: protocol.client = srv.client as protocol.client
+            if entry.data.after == nil do
+                try do
+                    cli.notify("textDocument/didClose", { textDocument: { uri: uri } })
+                end
+                srv.open_docs[uri] = nil
+                srv.diagnostics[uri] = nil
+                changed = true
+            end
+            or do
+                var content: any = journal.blob(entry.data.after as str)
+                if content == nil do
+                    try do
+                        content = file.read(path_to_rel(entry.data.path as str))
+                    end
+                end
+                if content is str do
+                    var doc: any = srv.open_docs[uri]
+                    doc.version = (doc.version as int) + 1
+                    doc.hash = entry.data.after
+                    try do
+                        cli.notify("textDocument/didChange", {
+                            textDocument: { uri: uri, version: doc.version },
+                            contentChanges: [{ text: content }]
+                        })
+                    end
+                    changed = true
+                end
+            end
+        end
+    end
+    if changed do
+        lsp_view.tell()
+    end
+end)
+
+# shut down running servers if lsp.servers changes to disable, remove, or modify a command
+journal.on("setting", fun(entry: any) do
+    if entry.data is rec and entry.data.extension == "lsp" and entry.data.name == "servers" do
+        var cfg_map: rec = configured_servers()
+        for name, srv in servers do
+            var cfg: any = cfg_map[name]
+            var keep: bool = false
+            if cfg is rec and cfg.enabled != false and cfg.command is []any do
+                if srv.cmd_json == json.write(cfg.command) do
+                    keep = true
+                end
+            end
+            if not keep do
+                stop_server_state(srv)
+            end
+        end
+        lsp_view.tell()
+    end
+end)
+
+# shut down cleanly before slab reopens or switches sessions
+journal.on("reopen", fun(_: any) do
+    stop_all_servers()
+end)
+
+var PATH_SCHEMA: rec = { type: "string", description: "File path relative to the project folder" }
+var LINE_SCHEMA: rec = { type: "integer", description: "1-based line number" }
+var CHAR_SCHEMA: rec = { type: "integer", description: "1-based character column on the line" }
+var SERVER_SCHEMA: rec = { type: "string", description: "Optional configured server name override" }
+
+role.provide("tool.lsp_diagnostics", tool_diagnostics, {
+    is_read_only: true,
+    about: "Get language server diagnostics (errors, warnings, hints) grouped by file with 1-based line and column numbers. Pass path to open/sync a file and collect fresh diagnostics, or omit path to read cached diagnostics from running servers.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            server: SERVER_SCHEMA
+        }
+    }
+})
+
+role.provide("tool.lsp_definition", tool_definition, {
+    is_read_only: true,
+    about: "Go to definition for a symbol at a 1-based line and character position in a file.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            line: LINE_SCHEMA,
+            character: CHAR_SCHEMA,
+            server: SERVER_SCHEMA
+        },
+        required: ["path", "line", "character"]
+    }
+})
+
+role.provide("tool.lsp_references", tool_references, {
+    is_read_only: true,
+    about: "Find references to a symbol at a 1-based line and character position in a file.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            line: LINE_SCHEMA,
+            character: CHAR_SCHEMA,
+            include_declaration: { type: "boolean", description: "Include the symbol declaration in results. Defaults to true" },
+            server: SERVER_SCHEMA
+        },
+        required: ["path", "line", "character"]
+    }
+})
+
+role.provide("tool.lsp_hover", tool_hover, {
+    is_read_only: true,
+    about: "Get type signature and documentation hover info for a symbol at a 1-based line and character position in a file.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            line: LINE_SCHEMA,
+            character: CHAR_SCHEMA,
+            server: SERVER_SCHEMA
+        },
+        required: ["path", "line", "character"]
+    }
+})
+
+role.provide("tool.lsp_symbols", tool_symbols, {
+    is_read_only: true,
+    about: "List document symbols when path is provided, or search workspace symbols when query is provided.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            query: { type: "string", description: "Symbol search query for workspace/symbol" },
+            server: SERVER_SCHEMA
+        }
+    }
+})
+
+role.provide("tool.lsp_rename_preview", tool_rename_preview, {
+    is_read_only: true,
+    about: "Preview a symbol rename across files using textDocument/rename without modifying any files on disk. Takes 1-based line and character coordinates.",
+    input: {
+        type: "object",
+        properties: {
+            path: PATH_SCHEMA,
+            line: LINE_SCHEMA,
+            character: CHAR_SCHEMA,
+            new_name: { type: "string", description: "Proposed new symbol name" },
+            server: SERVER_SCHEMA
+        },
+        required: ["path", "line", "character", "new_name"]
+    }
+})
+
+role.provide("command.lsp", lsp_command, {
+    about: "Open the LSP sidebar view, or control configured language servers (status, start, stop, restart, revoke)"
+})
+
+lsp_view.provide({
+    title: "LSP",
+    about: "Show configured language servers and diagnostics",
+    empty: "No language servers configured"
+})
