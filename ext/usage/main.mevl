@@ -247,6 +247,36 @@ fun model_items(models: rec) []any do
     ret items
 end
 
+# format a limit with its optional context note
+# ---
+# one: the limit, as limit_list gives it
+# ret: a single formatted line
+fun limit_format(one: any) str do
+    var about: str = one.about or ""
+    if about != "" and one.provider != "" do
+        about = ", " + about
+    end
+    or about != "" do
+        about = " " + about
+    end
+    ret limit_write(one) + about
+end
+
+# format the cost of a count using count.mevl semantics
+# ---
+# one: the count
+# ret: the cost text, or "" when there were no answers
+fun count_cost_text(one: any) str do
+    if one.answers == 0 do
+        ret ""
+    end
+    var cost: str = count.count_cost_write(one)
+    if cost == "" do
+        ret "free or included in plan"
+    end
+    ret cost
+end
+
 # tell what this session used, and what is left
 # ---
 # ret: the details
@@ -269,15 +299,8 @@ fun session_details() any do
     items.push({ kind: "title", label: "Limits" })
     var is_unknown: bool = true
     for one in limit_list() do
-        var about: str = one.about or ""
-        if about != "" and one.provider != "" do
-            about = ", " + about
-        end
-        or about != "" do
-            about = " " + about
-        end
         is_unknown = is_unknown and one.provider == ""
-        items.push({ kind: "fact", label: one.title, value: limit_write(one) + about, fg: limit_color(one) })
+        items.push({ kind: "fact", label: one.title, value: limit_format(one), fg: limit_color(one) })
     end
     if is_unknown do
         items.push({ kind: "fact", label: "", value: "No provider limits reported yet. Most are reported with the first response." })
@@ -403,6 +426,53 @@ journal.on("setting", fun(entry: any) do
     end
 end)
 
+# the usage.status role: report session and last-turn usage, rate, and limits
+# ---
+# _:   not used
+# ret: { session, turn, rate, limits, text }
+fun usage_status(_: any) any do
+    session_read()
+    var rate: any = rate_find()
+    var rate_text: str = ""
+    if rate != nil do
+        rate_text = rate_write(rate)
+    end
+
+    # copy each limit with its formatted text so provider state is not mutated
+    var limits_out: []any = []
+    for one in limit_list() do
+        limits_out.push({
+            title: one.title,
+            provider: one.provider,
+            name: one.name,
+            used: one.used,
+            left: one.left,
+            until: one.until,
+            about: one.about,
+            text: limit_format(one)
+        })
+    end
+
+    ret {
+        session: total,
+        turn: turn,
+        rate: rate,
+        limits: limits_out,
+        text: {
+            session_tokens: count.count_parts_write(total),
+            session_responses: count.answers_write(total.answers),
+            session_cost: count_cost_text(total),
+            session: count.count_write(total),
+            turn_tokens: count.count_parts_write(turn),
+            turn_responses: count.answers_write(turn.answers),
+            turn_cost: count_cost_text(turn),
+            turn: count.count_write(turn),
+            rate: rate_text
+        }
+    }
+end
+
+role.provide("usage.status", usage_status)
 role.provide("usage.look", fun(_: any) any do
     total_tell()
     ret nil
