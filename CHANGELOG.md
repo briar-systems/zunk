@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 23 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
+- 24 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, files, web, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
@@ -45,7 +45,9 @@
 - File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
+- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search.<name>` providers, DuckDuckGo HTML fallback, Brave/Tavily/SearXNG backends, SSRF guard, and HTML-to-markdown extraction (`slab.html`).
+- `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate` decompression, and final `url` reporting.
+- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 
 ### Fixed

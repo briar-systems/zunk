@@ -1,0 +1,1304 @@
+# html entity decoding and readable markdown extraction
+
+use urls: fetch.client.url;
+use http.core.field;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_contains;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+
+# an extracted hyperlink
+# ---
+# text: the visible link label
+# url:  the resolved target url
+pub rec HtmlLink {
+    text: str;
+    url:  str;
+}
+
+# the result of extracting readable content from html
+# ---
+# title: the document title
+# text:  the extracted markdown-like text
+# links: deduplicated hyperlinks from the extracted content
+pub rec HtmlExtracted {
+    title: str;
+    text:  str;
+    links: Vector[HtmlLink];
+}
+
+# a slice of the source html document
+rec HtmlSpan {
+    start: usize;
+    end:   usize;
+}
+
+# a named html entity mapping
+rec HtmlEntity {
+    name: str;
+    text: str;
+}
+
+val HTML_ENTITY_COUNT: usize                         = 13;
+val HTML_ENTITIES:     [HTML_ENTITY_COUNT]HtmlEntity = [HTML_ENTITY_COUNT]HtmlEntity{
+    HtmlEntity{name: "amp", text: "&"},
+    HtmlEntity{name: "lt", text: "<"},
+    HtmlEntity{name: "gt", text: ">"},
+    HtmlEntity{name: "quot", text: "\""},
+    HtmlEntity{name: "apos", text: "'"},
+    HtmlEntity{name: "nbsp", text: " "},
+    HtmlEntity{name: "ndash", text: "\xE2\x80\x93"},
+    HtmlEntity{name: "mdash", text: "\xE2\x80\x94"},
+    HtmlEntity{name: "hellip", text: "\xE2\x80\xA6"},
+    HtmlEntity{name: "lsquo", text: "\xE2\x80\x98"},
+    HtmlEntity{name: "rsquo", text: "\xE2\x80\x99"},
+    HtmlEntity{name: "ldquo", text: "\xE2\x80\x9C"},
+    HtmlEntity{name: "rdquo", text: "\xE2\x80\x9D"}
+};
+
+# release an HtmlExtracted value
+# ---
+# doc: the extracted result
+pub fun html_extracted_drop(doc: *HtmlExtracted) {
+    text_drop(doc.title);
+    text_drop(doc.text);
+    var i: usize = 0;
+    for (i < doc.links.len) {
+        text_drop(doc.links.data[i].text);
+        text_drop(doc.links.data[i].url);
+        i = i + 1;
+    }
+    vector_drop[HtmlLink](?doc.links);
+}
+
+# encode a unicode code point as utf-8
+# ---
+# cp:  the code point
+# out: receives 1 to 4 utf-8 bytes
+fun html_append_utf8(cp: u32, out: *Bytes) {
+    var code: u32 = cp;
+    if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) { code = 0xFFFD; }
+
+    if (code < 0x80) {
+        bytes_append_byte(out, code::u8);
+        ret;
+    }
+    if (code < 0x800) {
+        bytes_append_byte(out, (0xC0 | (code >> 6))::u8);
+        bytes_append_byte(out, (0x80 | (code & 0x3F))::u8);
+        ret;
+    }
+    if (code < 0x10000) {
+        bytes_append_byte(out, (0xE0 | (code >> 12))::u8);
+        bytes_append_byte(out, (0x80 | ((code >> 6) & 0x3F))::u8);
+        bytes_append_byte(out, (0x80 | (code & 0x3F))::u8);
+        ret;
+    }
+    bytes_append_byte(out, (0xF0 | (code >> 18))::u8);
+    bytes_append_byte(out, (0x80 | ((code >> 12) & 0x3F))::u8);
+    bytes_append_byte(out, (0x80 | ((code >> 6) & 0x3F))::u8);
+    bytes_append_byte(out, (0x80 | (code & 0x3F))::u8);
+}
+
+# try to decode one html entity starting at raw.data[pos] == '&'
+# ---
+# raw:  the source view
+# pos:  index of '&'
+# out:  receives the decoded bytes when matched
+# next: receives the index after ';' when matched
+# ret:  true when a valid entity was decoded
+fun html_decode_entity(raw: View, pos: usize, out: *Bytes, next: *usize) bool {
+    var end: usize = pos + 1;
+    for (end < raw.len && end - pos <= 16) {
+        val c: u8 = raw.data[end];
+        if (c == ';')                                                                { brk; }
+        if (c == '&' || c == '<' || c == ' ' || c == '\t' || c == '\n' || c == '\r') { ret false; }
+        end = end + 1;
+    }
+    if (end >= raw.len || raw.data[end] != ';' || end == pos + 1) { ret false; }
+
+    val body_len: usize = end - pos - 1;
+    val body:     *u8   = ?raw.data[pos + 1];
+
+    # numeric or hexadecimal character reference
+    if (body[0] == '#') {
+        if (body_len < 2) { ret false; }
+        var cp: u64 = 0;
+        if (body[1] == 'x' || body[1] == 'X') {
+            if (body_len < 3) { ret false; }
+            var i: usize = 2;
+            for (i < body_len) {
+                val c: u8  = body[i];
+                var d: u64 = 0;
+                if (c >= '0' && c <= '9') { d = (c - '0')::u64; }
+                or (c >= 'a' && c <= 'f') { d = (c - 'a' + 10)::u64; }
+                or (c >= 'A' && c <= 'F') { d = (c - 'A' + 10)::u64; }
+                or                        { ret false; }
+                if (cp <= 0x10FFFF)       { cp = cp * 16 + d; }
+                i = i + 1;
+            }
+        }
+        or {
+            var i: usize = 1;
+            for (i < body_len) {
+                val c: u8 = body[i];
+                if (c < '0' || c > '9') { ret false; }
+                if (cp <= 0x10FFFF)     { cp = cp * 10 + (c - '0')::u64; }
+                i = i + 1;
+            }
+        }
+        if (cp > 0x10FFFF) { cp = 0xFFFD; }
+        html_append_utf8(cp::u32, out);
+        @next = end + 1;
+        ret true;
+    }
+
+    # named entity
+    var i: usize = 0;
+    for (i < HTML_ENTITY_COUNT) {
+        val e: HtmlEntity = HTML_ENTITIES[i];
+        val n: usize      = str_len(e.name);
+        if (n == body_len) {
+            var k: usize = 0;
+            for (k < n && body[k] == e.name[k]) { k = k + 1; }
+            if (k == n) {
+                bytes_append_str(out, e.text);
+                @next = end + 1;
+                ret true;
+            }
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# decode html named and numeric character references to utf-8
+# ---
+# raw: the raw html text
+# out: receives the decoded bytes, appended
+pub fun html_decode(raw: View, out: *Bytes) {
+    var i: usize = 0;
+    for (i < raw.len) {
+        if (raw.data[i] == '&') {
+            var next: usize = 0;
+            if (html_decode_entity(raw, i, out, ?next)) {
+                i = next;
+                cnt;
+            }
+        }
+        bytes_append_byte(out, raw.data[i]);
+        i = i + 1;
+    }
+}
+
+# whether a byte is ascii whitespace
+fun is_ws(c: u8) bool {
+    ret c == ' ' || c == '\t' || c == '\n' || c == '\r';
+}
+
+# whether a byte can start an html tag name
+fun is_tag_start(c: u8) bool {
+    ret (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+# whether a byte can appear inside an html tag name
+fun is_tag_char(c: u8) bool {
+    ret is_tag_start(c) || (c >= '0' && c <= '9') || c == '-' || c == '_';
+}
+
+# whether a view equals a lowercase ascii string case-insensitively
+fun name_is(v: View, target: str) bool {
+    val n: usize = str_len(target);
+    if (v.len != n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (field.lower(v.data[i]) != target[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# find the end of a tag starting at raw.data[pos] == '<', respecting quoted attributes
+# ---
+# raw: the html document
+# pos: index of '<'
+# ret: index one past '>' (or raw.len if unclosed)
+fun html_find_tag_end(raw: View, pos: usize) usize {
+    var i:     usize = pos + 1;
+    var quote: u8    = 0;
+    for (i < raw.len) {
+        val c: u8 = raw.data[i];
+        if (quote != 0) {
+            if (c == quote) { quote = 0; }
+        }
+        or {
+            if (c == '"' || c == '\'') { quote = c; }
+            or (c == '>')              { ret i + 1; }
+        }
+        i = i + 1;
+    }
+    ret raw.len;
+}
+
+# skip an html comment starting at raw.data[pos] == '<' ("<!--")
+# ---
+# raw: the html document
+# pos: index of '<'
+# ret: index after "-->", or raw.len if unclosed
+fun html_skip_comment(raw: View, pos: usize) usize {
+    var i: usize = pos + 4;
+    for (i + 2 < raw.len) {
+        if (raw.data[i] == '-' && raw.data[i + 1] == '-' && raw.data[i + 2] == '>') { ret i + 3; }
+        i = i + 1;
+    }
+    ret raw.len;
+}
+
+# check if raw.data[pos] begins a valid tag, and read its name and closing flag
+# ---
+# raw:        the html document
+# pos:        index of '<'
+# is_close:   receives true for "</tag>"
+# name:       receives the tag name view
+# tag_end:    receives index past '>'
+# self_close: receives true when ending with "/>"
+# ret:        true when raw.data[pos] is a tag (not a stray '<')
+fun html_read_tag(raw: View, pos: usize, is_close: *bool, name: *View, tag_end: *usize, self_close: *bool) bool {
+    @is_close   = false;
+    @self_close = false;
+    if (pos + 1 >= raw.len) { ret false; }
+
+    var at: usize = pos + 1;
+    if (raw.data[at] == '/') {
+        @is_close = true;
+        at        = at + 1;
+    }
+    if (at >= raw.len || !is_tag_start(raw.data[at])) { ret false; }
+
+    val start: usize = at;
+    for (at < raw.len && is_tag_char(raw.data[at])) { at = at + 1; }
+    @name    = View{data: ?raw.data[start], len: at - start};
+    @tag_end = html_find_tag_end(raw, pos);
+    if (!@is_close && @tag_end >= 2 && raw.data[@tag_end - 1] == '>' && raw.data[@tag_end - 2] == '/') {
+        @self_close = true;
+    }
+    ret true;
+}
+
+# extract an attribute's decoded value from inside a tag <tag ...>
+# ---
+# raw:     the html document
+# tag_pos: index of '<'
+# tag_end: index past '>'
+# attr:    lowercase attribute name to look up
+# out:     receives the decoded, trimmed attribute value
+# ret:     true if the attribute was found
+fun html_find_attr(raw: View, tag_pos: usize, tag_end: usize, attr: str, out: *Bytes) bool {
+    var i: usize = tag_pos + 1;
+    for (i < tag_end && is_tag_char(raw.data[i])) { i = i + 1; }
+
+    val want_len: usize = str_len(attr);
+    for (i < tag_end) {
+        for (i < tag_end && (is_ws(raw.data[i]) || raw.data[i] == '/' || raw.data[i] == '>')) { i = i + 1; }
+        if (i >= tag_end) { brk; }
+
+        val k_start: usize = i;
+        for (i < tag_end && !is_ws(raw.data[i]) && raw.data[i] != '=' && raw.data[i] != '>' && raw.data[i] != '/') { i = i + 1; }
+        val key: View = View{data: ?raw.data[k_start], len: i - k_start};
+
+        for (i < tag_end && is_ws(raw.data[i])) { i = i + 1; }
+        var val_view: View = View{data: nil, len: 0};
+        if (i < tag_end && raw.data[i] == '=') {
+            i = i + 1;
+            for (i < tag_end && is_ws(raw.data[i])) { i = i + 1; }
+            if (i < tag_end && (raw.data[i] == '"' || raw.data[i] == '\'')) {
+                val q:       u8    = raw.data[i];
+                val v_start: usize = i + 1;
+                i = v_start;
+                for (i < tag_end && raw.data[i] != q) { i = i + 1; }
+                val_view = View{data: ?raw.data[v_start], len: i - v_start};
+                if (i < tag_end && raw.data[i] == q) { i = i + 1; }
+            }
+            or {
+                val v_start: usize = i;
+                for (i < tag_end && !is_ws(raw.data[i]) && raw.data[i] != '>') { i = i + 1; }
+                val_view = View{data: ?raw.data[v_start], len: i - v_start};
+            }
+        }
+
+        if (key.len == want_len && name_is(key, attr)) {
+            var decoded: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?decoded); }
+            html_decode(val_view, ?decoded);
+            var s: usize = 0;
+            var e: usize = decoded.len;
+            for (s < e && is_ws(decoded.data[s])) { s = s + 1; }
+            for (e > s && is_ws(decoded.data[e - 1])) { e = e - 1; }
+            if (e > s) { bytes_append(out, ?decoded.data[s], e - s); }
+            ret true;
+        }
+    }
+    ret false;
+}
+
+# skip raw text content until </target> (used for script and style)
+# ---
+# raw:    the html document
+# pos:    index right after the opening <tag...>
+# target: lowercase tag name
+# ret:    index after </target>, or raw.len
+fun html_skip_raw_element(raw: View, pos: usize, target: str) usize {
+    var i: usize = pos;
+    for (i < raw.len) {
+        if (raw.data[i] == '<' && i + 1 < raw.len && raw.data[i + 1] == '/') {
+            var is_close:   bool;
+            var name:       View;
+            var tag_end:    usize;
+            var self_close: bool;
+            if (html_read_tag(raw, i, ?is_close, ?name, ?tag_end, ?self_close) && is_close && name_is(name, target)) {
+                ret tag_end;
+            }
+        }
+        i = i + 1;
+    }
+    ret raw.len;
+}
+
+# skip a possibly-nested ignored element (noscript, template, svg, head, nav, footer, aside)
+# ---
+# raw:    the html document
+# pos:    index right after the opening <tag...>
+# target: lowercase tag name
+# ret:    index after the matching </target>, or raw.len
+fun html_skip_element(raw: View, pos: usize, target: str) usize {
+    var depth: usize = 1;
+    var i:     usize = pos;
+    for (i < raw.len) {
+        if (raw.data[i] != '<') {
+            i = i + 1;
+            cnt;
+        }
+        if (i + 3 < raw.len && raw.data[i + 1] == '!' && raw.data[i + 2] == '-' && raw.data[i + 3] == '-') {
+            i = html_skip_comment(raw, i);
+            cnt;
+        }
+        if (i + 1 < raw.len && (raw.data[i + 1] == '!' || raw.data[i + 1] == '?')) {
+            i = html_find_tag_end(raw, i);
+            cnt;
+        }
+        var is_close:   bool;
+        var name:       View;
+        var tag_end:    usize;
+        var self_close: bool;
+        if (!html_read_tag(raw, i, ?is_close, ?name, ?tag_end, ?self_close)) {
+            i = i + 1;
+            cnt;
+        }
+        if (name_is(name, "script") || name_is(name, "style")) {
+            if (!is_close && !self_close) {
+                i = html_skip_raw_element(raw, tag_end, "script");
+                if (name_is(name, "style")) { i = html_skip_raw_element(raw, tag_end, "style"); }
+                cnt;
+            }
+        }
+        if (name_is(name, target)) {
+            if (is_close) {
+                depth = depth - 1;
+                if (depth == 0) { ret tag_end; }
+            }
+            or (!self_close) {
+                depth = depth + 1;
+            }
+        }
+        i = tag_end;
+    }
+    ret raw.len;
+}
+
+# whether a tag name is always skipped (script, style, noscript, template, svg, head)
+fun html_is_ignored_tag(name: View) bool {
+    ret name_is(name, "script") || name_is(name, "style") || name_is(name, "noscript")
+        || name_is(name, "template") || name_is(name, "svg") || name_is(name, "head");
+}
+
+# whether a tag name is boilerplate navigation/chrome
+fun html_is_boilerplate_tag(name: View) bool {
+    ret name_is(name, "nav") || name_is(name, "footer") || name_is(name, "aside");
+}
+
+# whether a tag is an html void element that has no closing tag
+fun html_is_void_tag(name: View) bool {
+    ret name_is(name, "br") || name_is(name, "hr") || name_is(name, "img")
+        || name_is(name, "input") || name_is(name, "meta") || name_is(name, "link")
+        || name_is(name, "area") || name_is(name, "base") || name_is(name, "col")
+        || name_is(name, "embed") || name_is(name, "param") || name_is(name, "source")
+        || name_is(name, "track") || name_is(name, "wbr");
+}
+
+# scan the document for title, main, article, and body spans
+# ---
+# raw:      the html document
+# title:    receives normalized document title
+# main:     receives <main> span if present
+# has_main: set to true if <main> was found
+# articles: receives top-level <article> spans
+# body:     receives <body> span if present
+# has_body: set to true if <body> was found
+fun html_scan_regions(raw: View, title: *Bytes, main: *HtmlSpan, has_main: *bool, articles: *Vector[HtmlSpan], body: *HtmlSpan, has_body: *bool) {
+    @has_main = false;
+    @has_body = false;
+
+    var main_depth:    usize = 0;
+    var article_depth: usize = 0;
+    var article_start: usize = 0;
+    var body_depth:    usize = 0;
+    var i:             usize = 0;
+
+    for (i < raw.len) {
+        if (raw.data[i] != '<') {
+            i = i + 1;
+            cnt;
+        }
+        if (i + 3 < raw.len && raw.data[i + 1] == '!' && raw.data[i + 2] == '-' && raw.data[i + 3] == '-') {
+            i = html_skip_comment(raw, i);
+            cnt;
+        }
+        if (i + 1 < raw.len && (raw.data[i + 1] == '!' || raw.data[i + 1] == '?')) {
+            i = html_find_tag_end(raw, i);
+            cnt;
+        }
+
+        var is_close:   bool;
+        var name:       View;
+        var tag_end:    usize;
+        var self_close: bool;
+        if (!html_read_tag(raw, i, ?is_close, ?name, ?tag_end, ?self_close)) {
+            i = i + 1;
+            cnt;
+        }
+
+        if (!is_close && !self_close && name_is(name, "script")) {
+            i = html_skip_raw_element(raw, tag_end, "script");
+            cnt;
+        }
+        if (!is_close && !self_close && name_is(name, "style")) {
+            i = html_skip_raw_element(raw, tag_end, "style");
+            cnt;
+        }
+        if (!is_close && !self_close && (name_is(name, "noscript") || name_is(name, "template") || name_is(name, "svg"))) {
+            val target: str = text_copy_n(name.data, name.len);
+            fin { text_drop(target); }
+            i = html_skip_element(raw, tag_end, target);
+            cnt;
+        }
+
+        # capture first <title>...</title>
+        if (!is_close && !self_close && name_is(name, "title") && title.len == 0) {
+            val close_end: usize = html_skip_raw_element(raw, tag_end, "title");
+            var text_end:  usize = close_end;
+            var scan:      usize = tag_end;
+            for (scan + 1 < close_end) {
+                if (raw.data[scan] == '<' && raw.data[scan + 1] == '/') {
+                    text_end = scan;
+                    brk;
+                }
+                scan = scan + 1;
+            }
+            var raw_title: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?raw_title); }
+            html_decode(View{data: ?raw.data[tag_end], len: text_end - tag_end}, ?raw_title);
+
+            # collapse whitespace inside the title
+            var k:     usize = 0;
+            var space: bool  = false;
+            for (k < raw_title.len) {
+                val c: u8 = raw_title.data[k];
+                if (is_ws(c)) {
+                    if (title.len > 0) { space = true; }
+                }
+                or {
+                    if (space) {
+                        bytes_append_byte(title, ' ');
+                        space = false;
+                    }
+                    bytes_append_byte(title, c);
+                }
+                k = k + 1;
+            }
+            i = close_end;
+            cnt;
+        }
+
+        if (name_is(name, "main")) {
+            if (!is_close && !self_close) {
+                if (!@has_main) {
+                    @has_main  = true;
+                    main.start = tag_end;
+                    main.end   = raw.len;
+                }
+                main_depth = main_depth + 1;
+            }
+            or (is_close && main_depth > 0) {
+                main_depth = main_depth - 1;
+                if (main_depth == 0 && main.end == raw.len) { main.end = i; }
+            }
+        }
+
+        if (name_is(name, "article")) {
+            if (!is_close && !self_close) {
+                if (article_depth == 0) { article_start = tag_end; }
+                article_depth = article_depth + 1;
+            }
+            or (is_close && article_depth > 0) {
+                article_depth = article_depth - 1;
+                if (article_depth == 0) {
+                    vector_push[HtmlSpan](articles, HtmlSpan{start: article_start, end: i});
+                }
+            }
+        }
+
+        if (name_is(name, "body")) {
+            if (!is_close && !self_close) {
+                if (!@has_body) {
+                    @has_body  = true;
+                    body.start = tag_end;
+                    body.end   = raw.len;
+                }
+                body_depth = body_depth + 1;
+            }
+            or (is_close && body_depth > 0) {
+                body_depth = body_depth - 1;
+                if (body_depth == 0 && body.end == raw.len) { body.end = i; }
+            }
+        }
+
+        i = tag_end;
+    }
+
+    if (article_depth > 0) {
+        vector_push[HtmlSpan](articles, HtmlSpan{start: article_start, end: raw.len});
+    }
+}
+
+# state for rendering html into normalized markdown text and links
+rec HtmlWriter {
+    out:        Bytes;
+    links:      Vector[HtmlLink];
+    base:       urls.Target;
+    has_base:   bool;
+    base_raw:   View;
+    in_pre:     bool;
+    in_code:    bool;
+    in_link:    bool;
+    link_buf:   Bytes;
+    link_href:  Bytes;
+    pending_sp: bool;
+    at_start:   bool;
+    newlines:   usize;
+    non_ws:     usize;
+    in_row:     bool;
+    row_cells:  usize;
+}
+
+fun writer_make(base_url: View) HtmlWriter {
+    var w: HtmlWriter;
+    w.out       = vector_make[u8]();
+    w.links     = vector_make[HtmlLink]();
+    w.base_raw  = base_url;
+    w.has_base  = base_url.len > 0 && urls.split(base_url, ?w.base);
+    w.link_buf  = vector_make[u8]();
+    w.link_href = vector_make[u8]();
+    w.at_start  = true;
+    ret w;
+}
+
+fun writer_drop(w: *HtmlWriter) {
+    vector_drop[u8](?w.out);
+    var i: usize = 0;
+    for (i < w.links.len) {
+        text_drop(w.links.data[i].text);
+        text_drop(w.links.data[i].url);
+        i = i + 1;
+    }
+    vector_drop[HtmlLink](?w.links);
+    vector_drop[u8](?w.link_buf);
+    vector_drop[u8](?w.link_href);
+}
+
+# emit one byte through the whitespace normalizer (or verbatim inside <pre>)
+fun writer_byte(w: *HtmlWriter, c: u8) {
+    if (w.in_link) {
+        if (is_ws(c)) {
+            if (w.link_buf.len > 0 && w.link_buf.data[w.link_buf.len - 1] != ' ') {
+                bytes_append_byte(?w.link_buf, ' ');
+            }
+        }
+        or { bytes_append_byte(?w.link_buf, c); }
+        ret;
+    }
+
+    if (w.in_pre) {
+        if (c != '\r') {
+            bytes_append_byte(?w.out, c);
+            if (!is_ws(c)) { w.non_ws = w.non_ws + 1; }
+        }
+        ret;
+    }
+
+    if (is_ws(c)) {
+        if (!w.at_start) { w.pending_sp = true; }
+        ret;
+    }
+
+    if (w.pending_sp) {
+        bytes_append_byte(?w.out, ' ');
+        w.pending_sp = false;
+    }
+    bytes_append_byte(?w.out, c);
+    w.at_start = false;
+    w.newlines = 0;
+    w.non_ws   = w.non_ws + 1;
+}
+
+# emit a raw ascii marker without collapsing leading space (e.g., "# ", "- ", "`")
+fun writer_marker(w: *HtmlWriter, s: str) {
+    if (w.in_link) { ret; }
+    if (w.pending_sp) {
+        bytes_append_byte(?w.out, ' ');
+        w.pending_sp = false;
+    }
+    bytes_append_str(?w.out, s);
+    w.at_start = false;
+    w.newlines = 0;
+}
+
+# emit decoded html text bytes
+fun writer_text(w: *HtmlWriter, raw: View) {
+    var decoded: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?decoded); }
+    html_decode(raw, ?decoded);
+
+    var i: usize = 0;
+    for (i < decoded.len) {
+        writer_byte(w, decoded.data[i]);
+        i = i + 1;
+    }
+}
+
+# ensure at least one newline if output is non-empty
+fun writer_break_line(w: *HtmlWriter) {
+    if (w.in_link) {
+        if (w.link_buf.len > 0 && w.link_buf.data[w.link_buf.len - 1] != ' ') {
+            bytes_append_byte(?w.link_buf, ' ');
+        }
+        ret;
+    }
+    w.pending_sp = false;
+    if (w.out.len == 0) { ret; }
+    if (w.newlines == 0) {
+        bytes_append_byte(?w.out, '\n');
+        w.newlines = 1;
+    }
+    w.at_start = true;
+}
+
+# ensure a blank line (\n\n) if output is non-empty
+fun writer_break_para(w: *HtmlWriter) {
+    if (w.in_link) {
+        writer_break_line(w);
+        ret;
+    }
+    w.pending_sp = false;
+    if (w.out.len == 0) { ret; }
+    for (w.newlines < 2) {
+        bytes_append_byte(?w.out, '\n');
+        w.newlines = w.newlines + 1;
+    }
+    w.at_start = true;
+}
+
+# resolve an href against base_url, ignoring fragments and non-http schemes
+# ---
+# w:        the writer holding base_url
+# href:     trimmed decoded href
+# resolved: receives resolved url
+# ret:      true if a navigable url was produced
+fun writer_resolve_href(w: *HtmlWriter, href: View, resolved: *Bytes) bool {
+    if (href.len == 0 || href.data[0] == '#') { ret false; }
+
+    # reject non-http(s) schemes such as javascript:, mailto:, data:
+    var colon: usize = 0;
+    for (colon < href.len && href.data[colon] != ':' && href.data[colon] != '/' && href.data[colon] != '?' && href.data[colon] != '#') {
+        colon = colon + 1;
+    }
+    val has_scheme: bool = colon > 0 && colon < href.len && href.data[colon] == ':';
+    if (has_scheme) {
+        val is_http:  bool = href.len >= 7 && name_is(View{data: href.data, len: 7}, "http://");
+        val is_https: bool = href.len >= 8 && name_is(View{data: href.data, len: 8}, "https://");
+        if (!is_http && !is_https) { ret false; }
+        bytes_append(resolved, href.data, href.len);
+        ret true;
+    }
+
+    if (w.has_base) {
+        var buf: [8192]u8;
+        val n:   usize = urls.resolve(w.base, href, ?buf[0], 8192);
+        if (n == 0) { ret false; }
+        bytes_append(resolved, ?buf[0], n);
+        ret true;
+    }
+
+    bytes_append(resolved, href.data, href.len);
+    ret true;
+}
+
+# record a link in the deduplicated links list
+fun writer_add_link(w: *HtmlWriter, text: str, url: str) {
+    var i: usize = 0;
+    for (i < w.links.len) {
+        if (str_equals(w.links.data[i].url, url)) { ret; }
+        i = i + 1;
+    }
+    vector_push[HtmlLink](?w.links, HtmlLink{text: text_copy_n(text, str_len(text)), url: text_copy_n(url, str_len(url))});
+}
+
+# finish an open <a> link and emit [label](url) or plain label
+fun writer_flush_link(w: *HtmlWriter) {
+    if (!w.in_link) { ret; }
+    w.in_link = false;
+
+    for (w.link_buf.len > 0 && w.link_buf.data[w.link_buf.len - 1] == ' ') {
+        w.link_buf.len = w.link_buf.len - 1;
+    }
+    if (w.link_buf.len == 0) {
+        w.link_href.len = 0;
+        ret;
+    }
+
+    var resolved: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?resolved); }
+    val href: View = View{data: w.link_href.data, len: w.link_href.len};
+
+    if (writer_resolve_href(w, href, ?resolved) && resolved.len > 0) {
+        val label: str = text_copy_n(w.link_buf.data, w.link_buf.len);
+        val url:   str = text_copy_n(resolved.data, resolved.len);
+        fin {
+            text_drop(label);
+            text_drop(url);
+        }
+        if (w.pending_sp) {
+            bytes_append_byte(?w.out, ' ');
+            w.pending_sp = false;
+        }
+        bytes_append_byte(?w.out, '[');
+        bytes_append(?w.out, w.link_buf.data, w.link_buf.len);
+        bytes_append_str(?w.out, "](");
+        bytes_append(?w.out, resolved.data, resolved.len);
+        bytes_append_byte(?w.out, ')');
+        w.at_start = false;
+        w.newlines = 0;
+        w.non_ws   = w.non_ws + w.link_buf.len;
+        writer_add_link(w, label, url);
+    }
+    or {
+        var i: usize = 0;
+        for (i < w.link_buf.len) {
+            writer_byte(w, w.link_buf.data[i]);
+            i = i + 1;
+        }
+    }
+
+    w.link_buf.len  = 0;
+    w.link_href.len = 0;
+}
+
+# heading level 1..6 for h1..h6, or 0 for anything else
+fun html_heading_level(name: View) usize {
+    if (name.len != 2 || field.lower(name.data[0]) != 'h') { ret 0; }
+    val d: u8 = name.data[1];
+    if (d >= '1' && d <= '6') { ret (d - '0')::usize; }
+    ret 0;
+}
+
+# render one html span into writer
+# ---
+# raw:              the html document
+# span:             the byte range to render
+# skip_boilerplate: whether to skip <nav>, <footer>, <aside>
+# w:                the output writer
+fun html_render_span(raw: View, span: HtmlSpan, skip_boilerplate: bool, w: *HtmlWriter) {
+    var i: usize = span.start;
+    for (i < span.end) {
+        if (raw.data[i] != '<') {
+            var end: usize = i + 1;
+            for (end < span.end && raw.data[end] != '<') { end = end + 1; }
+            writer_text(w, View{data: ?raw.data[i], len: end - i});
+            i = end;
+            cnt;
+        }
+
+        if (i + 3 < span.end && raw.data[i + 1] == '!' && raw.data[i + 2] == '-' && raw.data[i + 3] == '-') {
+            i = html_skip_comment(raw, i);
+            if (i > span.end) { i = span.end; }
+            cnt;
+        }
+        if (i + 1 < span.end && (raw.data[i + 1] == '!' || raw.data[i + 1] == '?')) {
+            i = html_find_tag_end(raw, i);
+            if (i > span.end) { i = span.end; }
+            cnt;
+        }
+
+        var is_close:   bool;
+        var name:       View;
+        var tag_end:    usize;
+        var self_close: bool;
+        if (!html_read_tag(raw, i, ?is_close, ?name, ?tag_end, ?self_close)) {
+            writer_byte(w, '<');
+            i = i + 1;
+            cnt;
+        }
+        if (tag_end > span.end) { tag_end = span.end; }
+
+        if (!is_close && !self_close && !html_is_void_tag(name)) {
+            if (name_is(name, "script")) {
+                i = html_skip_raw_element(raw, tag_end, "script");
+                cnt;
+            }
+            if (name_is(name, "style")) {
+                i = html_skip_raw_element(raw, tag_end, "style");
+                cnt;
+            }
+            if (html_is_ignored_tag(name) || (skip_boilerplate && html_is_boilerplate_tag(name))) {
+                val target: str = text_copy_n(name.data, name.len);
+                fin { text_drop(target); }
+                i = html_skip_element(raw, tag_end, target);
+                cnt;
+            }
+        }
+
+        # <pre> and <code>
+        if (name_is(name, "pre")) {
+            if (!is_close && !w.in_pre) {
+                writer_flush_link(w);
+                writer_break_para(w);
+                bytes_append_str(?w.out, "```\n");
+                w.in_pre     = true;
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 0;
+            }
+            or (is_close && w.in_pre) {
+                if (w.out.len > 0 && w.out.data[w.out.len - 1] != '\n') { bytes_append_byte(?w.out, '\n'); }
+                bytes_append_str(?w.out, "```\n\n");
+                w.in_pre     = false;
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 2;
+            }
+            i = tag_end;
+            cnt;
+        }
+
+        if (w.in_pre) {
+            if (!is_close && name_is(name, "br")) { bytes_append_byte(?w.out, '\n'); }
+            i = tag_end;
+            cnt;
+        }
+
+        if (name_is(name, "code")) {
+            if (!is_close && !w.in_code && !w.in_link) {
+                writer_marker(w, "`");
+                w.in_code = true;
+            }
+            or (is_close && w.in_code) {
+                if (w.out.len > 0 && w.out.data[w.out.len - 1] == '`') { w.out.len = w.out.len - 1; }
+                or                                                     { bytes_append_byte(?w.out, '`'); }
+                w.in_code    = false;
+                w.pending_sp = false;
+            }
+            i = tag_end;
+            cnt;
+        }
+
+        # links
+        if (name_is(name, "a")) {
+            if (!is_close && !self_close) {
+                if (w.in_link) { writer_flush_link(w); }
+                w.link_buf.len  = 0;
+                w.link_href.len = 0;
+                val has_href: bool = html_find_attr(raw, i, tag_end, "href", ?w.link_href);
+                if (has_href) { w.in_link = true; }
+            }
+            or (is_close) { writer_flush_link(w); }
+            i = tag_end;
+            cnt;
+        }
+
+        # images: emit alt text when present
+        if (!is_close && name_is(name, "img")) {
+            var alt: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?alt); }
+            if (html_find_attr(raw, i, tag_end, "alt", ?alt) && alt.len > 0) {
+                var k: usize = 0;
+                for (k < alt.len) {
+                    writer_byte(w, alt.data[k]);
+                    k = k + 1;
+                }
+            }
+            i = tag_end;
+            cnt;
+        }
+
+        # headings h1..h6
+        val h_level: usize = html_heading_level(name);
+        if (h_level > 0) {
+            writer_flush_link(w);
+            if (!is_close) {
+                writer_break_para(w);
+                var hashes: usize = 0;
+                for (hashes < h_level) {
+                    bytes_append_byte(?w.out, '#');
+                    hashes = hashes + 1;
+                }
+                bytes_append_byte(?w.out, ' ');
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 0;
+            }
+            or { writer_break_para(w); }
+            i = tag_end;
+            cnt;
+        }
+
+        # tables
+        if (name_is(name, "table")) {
+            writer_flush_link(w);
+            if (is_close && w.in_row) {
+                bytes_append_str(?w.out, " |");
+                w.in_row    = false;
+                w.row_cells = 0;
+            }
+            writer_break_para(w);
+            i = tag_end;
+            cnt;
+        }
+        if (name_is(name, "tr")) {
+            writer_flush_link(w);
+            if (!is_close) {
+                if (w.in_row) { bytes_append_str(?w.out, " |"); }
+                writer_break_line(w);
+                w.in_row    = true;
+                w.row_cells = 0;
+            }
+            or {
+                if (w.in_row) {
+                    bytes_append_str(?w.out, " |");
+                    w.in_row    = false;
+                    w.row_cells = 0;
+                }
+                writer_break_line(w);
+            }
+            i = tag_end;
+            cnt;
+        }
+        if (name_is(name, "th") || name_is(name, "td")) {
+            writer_flush_link(w);
+            if (!is_close) {
+                if (!w.in_row) {
+                    writer_break_line(w);
+                    w.in_row    = true;
+                    w.row_cells = 0;
+                }
+                if (w.row_cells == 0) { bytes_append_str(?w.out, "| "); }
+                or                    { bytes_append_str(?w.out, " | "); }
+                w.row_cells  = w.row_cells + 1;
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 0;
+            }
+            i = tag_end;
+            cnt;
+        }
+
+        # lists
+        if (name_is(name, "ul") || name_is(name, "ol")) {
+            writer_flush_link(w);
+            writer_break_para(w);
+            i = tag_end;
+            cnt;
+        }
+        if (name_is(name, "li")) {
+            writer_flush_link(w);
+            if (!is_close) {
+                writer_break_line(w);
+                bytes_append_str(?w.out, "- ");
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 0;
+            }
+            or { writer_break_line(w); }
+            i = tag_end;
+            cnt;
+        }
+
+        # line breaks, rules, paragraphs, blocks
+        if (!is_close && name_is(name, "br")) {
+            if (!w.in_link) {
+                w.pending_sp = false;
+                if (w.out.len > 0 && w.newlines < 2) {
+                    bytes_append_byte(?w.out, '\n');
+                    w.newlines = w.newlines + 1;
+                }
+                w.at_start = true;
+            }
+            i = tag_end;
+            cnt;
+        }
+        if (!is_close && name_is(name, "hr")) {
+            writer_flush_link(w);
+            writer_break_para(w);
+            bytes_append_str(?w.out, "---");
+            w.at_start = false;
+            w.newlines = 0;
+            writer_break_para(w);
+            i = tag_end;
+            cnt;
+        }
+        if (name_is(name, "p") || name_is(name, "blockquote")) {
+            writer_flush_link(w);
+            writer_break_para(w);
+            if (!is_close && name_is(name, "blockquote")) {
+                bytes_append_str(?w.out, "> ");
+                w.at_start   = true;
+                w.pending_sp = false;
+                w.newlines   = 0;
+            }
+            i = tag_end;
+            cnt;
+        }
+        if (name_is(name, "div") || name_is(name, "section") || name_is(name, "article")
+            || name_is(name, "main") || name_is(name, "header") || name_is(name, "dt")
+            || name_is(name, "dd") || name_is(name, "figure") || name_is(name, "figcaption")) {
+            writer_flush_link(w);
+            writer_break_line(w);
+            i = tag_end;
+            cnt;
+        }
+
+        i = tag_end;
+    }
+
+    writer_flush_link(w);
+    if (w.in_pre) {
+        if (w.out.len > 0 && w.out.data[w.out.len - 1] != '\n') { bytes_append_byte(?w.out, '\n'); }
+        bytes_append_str(?w.out, "```");
+        w.in_pre = false;
+    }
+    if (w.in_row) {
+        bytes_append_str(?w.out, " |");
+        w.in_row = false;
+    }
+    for (w.out.len > 0 && (w.out.data[w.out.len - 1] == '\n' || w.out.data[w.out.len - 1] == ' ')) {
+        w.out.len = w.out.len - 1;
+    }
+}
+
+# extract readable markdown-like text, title, and deduplicated links from html
+# ---
+# raw:      the html document
+# base_url: base url for resolving relative links, or empty
+# out:      receives the extracted title, text, and links (released with html_extracted_drop)
+pub fun html_extract(raw: View, base_url: View, out: *HtmlExtracted) {
+    @out      = HtmlExtracted{};
+    out.links = vector_make[HtmlLink]();
+
+    if (raw.len == 0) {
+        out.title = text_copy_n(nil, 0);
+        out.text  = text_copy_n(nil, 0);
+        ret;
+    }
+
+    var title:    Bytes            = vector_make[u8]();
+    var main_sp:  HtmlSpan;
+    var has_main: bool             = false;
+    var articles: Vector[HtmlSpan] = vector_make[HtmlSpan]();
+    var body_sp:  HtmlSpan;
+    var has_body: bool             = false;
+    fin {
+        vector_drop[u8](?title);
+        vector_drop[HtmlSpan](?articles);
+    }
+
+    html_scan_regions(raw, ?title, ?main_sp, ?has_main, ?articles, ?body_sp, ?has_body);
+    out.title = text_copy_n(title.data, title.len);
+
+    var fallback_span: HtmlSpan = HtmlSpan{start: 0, end: raw.len};
+    if (has_body) { fallback_span = body_sp; }
+
+    var body_w: HtmlWriter = writer_make(base_url);
+    html_render_span(raw, fallback_span, true, ?body_w);
+
+    var chosen: *HtmlWriter = ?body_w;
+    var main_w: HtmlWriter  = writer_make(base_url);
+    var art_w:  HtmlWriter  = writer_make(base_url);
+    var raw_w:  HtmlWriter  = writer_make(base_url);
+    fin {
+        writer_drop(?body_w);
+        writer_drop(?main_w);
+        writer_drop(?art_w);
+        writer_drop(?raw_w);
+    }
+
+    # prefer <main> when it holds substantial content
+    var picked: bool = false;
+    if (has_main) {
+        html_render_span(raw, main_sp, true, ?main_w);
+        if (main_w.non_ws > 0 && (main_w.non_ws >= 20 || main_w.non_ws * 2 >= body_w.non_ws)) {
+            chosen = ?main_w;
+            picked = true;
+        }
+    }
+
+    # otherwise prefer <article> regions when they hold substantial content
+    if (!picked && articles.len > 0) {
+        var a: usize = 0;
+        for (a < articles.len) {
+            if (a > 0) { writer_break_para(?art_w); }
+            html_render_span(raw, articles.data[a], true, ?art_w);
+            a = a + 1;
+        }
+        if (art_w.non_ws > 0 && (art_w.non_ws >= 20 || art_w.non_ws * 2 >= body_w.non_ws)) {
+            chosen = ?art_w;
+            picked = true;
+        }
+    }
+
+    # if skipping boilerplate left nothing, render without stripping nav/footer/aside
+    if (!picked && body_w.non_ws == 0) {
+        html_render_span(raw, fallback_span, false, ?raw_w);
+        chosen = ?raw_w;
+    }
+
+    out.text     = text_copy_n(chosen.out.data, chosen.out.len);
+    out.links    = chosen.links;
+    chosen.links = vector_make[HtmlLink]();
+}
+
+test html_decode__handles_named_decimal_and_hex_entities {
+    if (!memory_test_init()) { ret 1; }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    val input: str = "A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39; &apos;p&apos; a&nbsp;b &#65; &#x42; &#x1F600; &unknown; &";
+    html_decode(View{data: input, len: str_len(input)}, ?out);
+    if (!str_equals(bytes_str(?out), "A & B <tag> \"q\" 's' 'p' a b A B \xF0\x9F\x98\x80 &unknown; &")) { ret 2; }
+}
+
+test html_extract__strips_scripts_styles_and_comments {
+    if (!memory_test_init()) { ret 1; }
+    val html: str =
+        \\<!doctype html>
+        \\<html>
+        \\<head><title>Hello &amp; World</title><style>body{color:red}</style><script>alert(1)</script></head>
+        \\<body>
+        \\<!-- hidden comment -->
+        \\<script>var x = "<p>nope</p>";</script>
+        \\<noscript>Enable JS</noscript>
+        \\<template><p>tpl</p></template>
+        \\<svg><text>svg</text></svg>
+        \\<h1>Heading 1</h1>
+        \\<h2>Heading 2</h2>
+        \\<p>First   paragraph   with
+        \\  excess   whitespace.</p>
+        \\</body>
+        \\</html>
+    ;
+    var doc: HtmlExtracted;
+    html_extract(View{data: html, len: str_len(html)}, View{data: "", len: 0}, ?doc);
+    fin { html_extracted_drop(?doc); }
+
+    if (!str_equals(doc.title, "Hello & World"))                            { ret 2; }
+    if (str_contains(doc.text, "alert") || str_contains(doc.text, "nope"))  { ret 3; }
+    if (str_contains(doc.text, "hidden") || str_contains(doc.text, "tpl"))  { ret 4; }
+    if (str_contains(doc.text, "svg") || str_contains(doc.text, "red"))     { ret 5; }
+    if (!str_contains(doc.text, "# Heading 1\n\n## Heading 2"))             { ret 6; }
+    if (!str_contains(doc.text, "First paragraph with excess whitespace.")) { ret 7; }
+}
+
+test html_extract__preserves_pre_whitespace_lists_and_tables {
+    if (!memory_test_init()) { ret 1; }
+    val html: str =
+        \\<ul><li>one</li><li>two</li></ul>
+        \\<pre><code>  line 1
+        \\    line 2   &lt;ok&gt;</code></pre>
+        \\<table><tr><th>Key</th><th>Val</th></tr><tr><td>a</td><td>b</td></tr></table>
+    ;
+    var doc: HtmlExtracted;
+    html_extract(View{data: html, len: str_len(html)}, View{data: "", len: 0}, ?doc);
+    fin { html_extracted_drop(?doc); }
+
+    if (!str_contains(doc.text, "- one\n- two"))                          { ret 2; }
+    if (!str_contains(doc.text, "```\n  line 1\n    line 2   <ok>\n```")) { ret 3; }
+    if (!str_contains(doc.text, "| Key | Val |\n| a | b |"))              { ret 4; }
+}
+
+test html_extract__prefers_main_and_resolves_links {
+    if (!memory_test_init()) { ret 1; }
+    val html: str =
+        \\<html><body>
+        \\<nav><a href="/nav">Nav</a></nav>
+        \\<main>
+        \\  <h1>Doc</h1>
+        \\  <p>Read <a href="../guide/start?a=1&amp;b=2">Start</a> and <a href="../guide/start?a=1&amp;b=2">Again</a> or <a href="/abs">Abs</a>.</p>
+        \\</main>
+        \\<aside>Sidebar</aside>
+        \\<footer><a href="/foot">Footer</a></footer>
+        \\</body></html>
+    ;
+    val base: str = "https://example.com/docs/v1/intro";
+    var doc:  HtmlExtracted;
+    html_extract(View{data: html, len: str_len(html)}, View{data: base, len: str_len(base)}, ?doc);
+    fin { html_extracted_drop(?doc); }
+
+    if (str_contains(doc.text, "Nav") || str_contains(doc.text, "Footer") || str_contains(doc.text, "Sidebar")) { ret 2; }
+    if (!str_contains(doc.text, "[Start](https://example.com/docs/guide/start?a=1&b=2)"))                       { ret 3; }
+    if (!str_contains(doc.text, "[Abs](https://example.com/abs)"))                                              { ret 4; }
+    if (doc.links.len != 2)                                                                                     { ret 5; }
+    if (!str_equals(doc.links.data[0].url, "https://example.com/docs/guide/start?a=1&b=2"))                     { ret 6; }
+    if (!str_equals(doc.links.data[1].url, "https://example.com/abs"))                                          { ret 7; }
+}
+
+test html_extract__handles_malformed_and_empty_html {
+    if (!memory_test_init()) { ret 1; }
+    var empty: HtmlExtracted;
+    html_extract(View{data: "", len: 0}, View{data: "", len: 0}, ?empty);
+    fin { html_extracted_drop(?empty); }
+    if (!str_equals(empty.title, "") || !str_equals(empty.text, "") || empty.links.len != 0) { ret 2; }
+
+    val broken: str = "<h1>Unclosed<p>1 < 2 &amp; 3 > 1<a href=\"/x\">Link<!-- unclosed";
+    var doc:    HtmlExtracted;
+    html_extract(View{data: broken, len: str_len(broken)}, View{data: "https://ex.test/a", len: 16}, ?doc);
+    fin { html_extracted_drop(?doc); }
+    if (!str_contains(doc.text, "# Unclosed"))                { ret 3; }
+    if (!str_contains(doc.text, "1 < 2 & 3 > 1"))             { ret 4; }
+    if (!str_contains(doc.text, "[Link](https://ex.test/x)")) { ret 5; }
+}

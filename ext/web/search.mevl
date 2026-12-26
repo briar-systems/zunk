@@ -1,0 +1,463 @@
+# web search backends and challenge detection
+#
+# supports custom search.<name> role providers, Brave, Tavily, SearXNG, and DuckDuckGo HTML.
+
+use slab.html
+use slab.http
+use slab.json
+use slab.role
+use slab.session
+use std.math
+use std.text
+
+# build common headers for json api requests
+fun json_headers() rec do
+    var h: rec = {}
+    h["Accept"] = "application/json"
+    h["Accept-Encoding"] = "gzip, deflate"
+    ret h
+end
+
+# read an environment variable named by a setting, returning empty if unset
+# ---
+# setting_name: name of the setting holding the env var name
+# ret:          the env var value, or ""
+fun env_value(setting_name: str) str do
+    var name: str = text.trim(session.setting(setting_name) or "")
+    if name == "" do
+        ret ""
+    end
+    ret session.env(name) or ""
+end
+
+# combine a query with an optional domain restriction
+# ---
+# query:  the user's search query
+# domain: domain filter or ""
+# ret:    the effective query string
+fun scoped_query(query: str, domain: str) str do
+    if domain == "" do
+        ret query
+    end
+    ret "{query} site:{domain}"
+end
+
+# detect anti-bot or captcha challenges without bypassing them
+# ---
+# status:    http status code
+# body:      decoded response body
+# is_search: true when checking a search backend response
+# ret:       error message if a challenge was detected, or ""
+fun detect_challenge(status: int, body: str, is_search: bool) str do
+    var low: str = text.lower(body)
+    var markers: []str = [
+        "anomaly-modal",
+        "bots use duckduckgo",
+        "challenge-form",
+        "cf-turnstile",
+        "cf-chl-",
+        "g-recaptcha",
+        "h-captcha",
+        "verify you are human",
+        "are you a robot"
+    ]
+    var hit: bool = false
+    for marker in markers do
+        if text.find(low, marker) != 0 do
+            hit = true
+            brk
+        end
+    end
+
+    if not hit and (status == 403 or status == 429 or status == 503) do
+        if text.find(low, "just a moment") != 0 or text.find(low, "captcha") != 0 or text.find(low, "access denied") != 0 do
+            hit = true
+        end
+    end
+    if not hit and is_search and (status == 202 or text.find(low, "captcha") != 0) do
+        hit = true
+    end
+    if not hit do
+        ret ""
+    end
+    if is_search do
+        ret "search backend returned an anti-bot challenge (HTTP {status}); configure another search_engine (brave, tavily, searxng) or a custom search provider"
+    end
+    ret "target returned an anti-bot challenge (HTTP {status}); cannot fetch automatically"
+end
+
+# strip html tags, decode entities, and collapse whitespace in a snippet
+# ---
+# raw: html fragment
+# ret: clean single-line text
+fun clean_html_text(raw: str) str do
+    var out: []str = []
+    var at: int = 1
+    for at <= raw.len do
+        var open: int = text.find(raw, "<", at)
+        if open == 0 do
+            out.push(raw[at..])
+            brk
+        end
+        if open > at do
+            out.push(raw[at..(open - 1)])
+        end
+        var close: int = text.find(raw, ">", open + 1)
+        if close == 0 do
+            brk
+        end
+        at = close + 1
+    end
+    var decoded: str = html.decode(text.join(out, ""))
+    var parts: []str = []
+    for piece in text.split(text.replace(text.replace(decoded, "\n", " "), "\t", " "), " ") do
+        var trimmed: str = text.trim(piece)
+        if trimmed != "" do
+            parts.push(trimmed)
+        end
+    end
+    ret text.join(parts, " ")
+end
+
+# unwrap duckduckgo redirect links (/l/?uddg=...) and protocol-relative urls
+# ---
+# raw_href: href attribute from a result link
+# ret:      resolved target url
+fun unwrap_ddg_url(raw_href: str) str do
+    var href: str = text.trim(html.decode(raw_href))
+    if href == "" do
+        ret ""
+    end
+    if text.starts(href, "//") do
+        href = "https:" + href
+    end
+    var q_at: int = text.find(href, "?")
+    if q_at != 0 and text.find(href, "uddg=") != 0 do
+        var parsed: rec = http.form_read(href[(q_at + 1)..])
+        if parsed.uddg is str and parsed.uddg != "" do
+            ret parsed.uddg
+        end
+    end
+    ret href
+end
+
+# extract an attribute value from an html opening tag string
+# ---
+# tag:  the opening tag text from "<" to ">"
+# attr: attribute name such as "href"
+# ret:  raw attribute value, or ""
+fun tag_attr(tag: str, attr: str) str do
+    var key: str = "{attr}=\""
+    var at: int = text.find(tag, key)
+    var q: str = "\""
+    if at == 0 do
+        key = "{attr}='"
+        at = text.find(tag, key)
+        q = "'"
+    end
+    if at == 0 do
+        ret ""
+    end
+    var start: int = at + key.len
+    var end_at: int = text.find(tag, q, start)
+    if end_at == 0 or end_at <= start do
+        ret ""
+    end
+    ret tag[start..(end_at - 1)]
+end
+
+# parse duckduckgo html search results
+# ---
+# body:  html response from html.duckduckgo.com
+# limit: maximum number of results to return
+# ret:   list of { title, url, snippet }
+fun parse_duckduckgo(body: str, limit: int) []rec do
+    var results: []rec = []
+    var pos: int = 1
+
+    for results.len < limit do
+        var marker: int = text.find(body, "result__a", pos)
+        if marker == 0 do
+            brk
+        end
+
+        # walk back to the enclosing "<a" tag start
+        var tag_start: int = 0
+        var scan: int = pos
+        for scan < marker do
+            var found: int = text.find(body, "<a", scan)
+            if found == 0 or found > marker do
+                brk
+            end
+            tag_start = found
+            scan = found + 2
+        end
+        if tag_start == 0 do
+            pos = marker + 9
+            cnt
+        end
+
+        var tag_end: int = text.find(body, ">", marker)
+        if tag_end == 0 do
+            brk
+        end
+        var a_close: int = text.find(body, "</a>", tag_end + 1)
+        if a_close == 0 do
+            brk
+        end
+
+        var href: str = unwrap_ddg_url(tag_attr(body[tag_start..tag_end], "href"))
+        var title: str = clean_html_text(body[(tag_end + 1)..(a_close - 1)])
+
+        # locate the snippet before the next result link
+        var next_marker: int = text.find(body, "result__a", a_close + 4)
+        var region_end: int = body.len
+        if next_marker != 0 do
+            region_end = next_marker - 1
+        end
+        var snippet: str = ""
+        var snip_at: int = text.find(body, "result__snippet", a_close + 4)
+        if snip_at != 0 and snip_at < region_end do
+            var snip_open_end: int = text.find(body, ">", snip_at)
+            if snip_open_end != 0 and snip_open_end < region_end do
+                var snip_close: int = text.find(body, "</a>", snip_open_end + 1)
+                var div_close: int = text.find(body, "</div>", snip_open_end + 1)
+                if snip_close == 0 or (div_close != 0 and div_close < snip_close) do
+                    snip_close = div_close
+                end
+                if snip_close != 0 and snip_close <= region_end do
+                    snippet = clean_html_text(body[(snip_open_end + 1)..(snip_close - 1)])
+                end
+            end
+        end
+
+        if title != "" and href != "" and not text.starts(href, "/") do
+            results.push({ title: title, url: href, snippet: snippet })
+        end
+        pos = a_close + 4
+    end
+
+    ret results
+end
+
+# search via Brave Search API
+fun search_brave(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
+    var q: str = scoped_query(query, domain)
+    var qs: str = http.form({ q: q, count: "{limit}" })
+    var headers: rec = json_headers()
+    headers["X-Subscription-Token"] = key
+    var got: rec = http.send(http.request{
+        url: "https://api.search.brave.com/res/v1/web/search?{qs}",
+        headers: headers,
+        seconds: timeout,
+        redirects: 3,
+        max_bytes: 2097152
+    })
+    var challenge: str = detect_challenge(got.status, got.body, true)
+    if challenge != "" do
+        fail challenge
+    end
+    if got.status >= 400 do
+        fail "Brave search failed with HTTP {got.status}"
+    end
+    var data: any = json.parse(got.body)
+    var results: []rec = []
+    for item in ((data.web or {}).results or []) as []any do
+        if results.len >= limit do
+            brk
+        end
+        results.push({
+            title: text.trim(item.title or ""),
+            url: text.trim(item.url or ""),
+            snippet: text.trim(item.description or "")
+        })
+    end
+    ret results
+end
+
+# search via Tavily API
+fun search_tavily(query: str, limit: int, domain: str, key: str, timeout: num) []rec do
+    var payload: rec = {
+        api_key: key,
+        query: query,
+        max_results: limit,
+        search_depth: "basic"
+    }
+    if domain != "" do
+        payload.include_domains = [domain]
+    end
+    var headers: rec = json_headers()
+    headers["Content-Type"] = "application/json"
+    var got: rec = http.send(http.request{
+        method: "POST",
+        url: "https://api.tavily.com/search",
+        headers: headers,
+        body: json.write(payload),
+        seconds: timeout,
+        redirects: 3,
+        max_bytes: 2097152
+    })
+    var challenge: str = detect_challenge(got.status, got.body, true)
+    if challenge != "" do
+        fail challenge
+    end
+    if got.status >= 400 do
+        fail "Tavily search failed with HTTP {got.status}"
+    end
+    var data: any = json.parse(got.body)
+    var results: []rec = []
+    for item in (data.results or []) as []any do
+        if results.len >= limit do
+            brk
+        end
+        results.push({
+            title: text.trim(item.title or ""),
+            url: text.trim(item.url or ""),
+            snippet: text.trim(item.content or "")
+        })
+    end
+    ret results
+end
+
+# search via a configured SearXNG instance
+fun search_searxng(query: str, limit: int, domain: str, base_url: str, timeout: num) []rec do
+    var base: str = text.trim(base_url)
+    for base.len > 0 and text.ends(base, "/") do
+        base = base[..(base.len - 1)]
+    end
+    var qs: str = http.form({ q: scoped_query(query, domain), format: "json" })
+    var got: rec = http.send(http.request{
+        url: "{base}/search?{qs}",
+        headers: json_headers(),
+        seconds: timeout,
+        redirects: 3,
+        max_bytes: 2097152
+    })
+    var challenge: str = detect_challenge(got.status, got.body, true)
+    if challenge != "" do
+        fail challenge
+    end
+    if got.status >= 400 do
+        fail "SearXNG search failed with HTTP {got.status}"
+    end
+    var data: any = json.parse(got.body)
+    var results: []rec = []
+    for item in (data.results or []) as []any do
+        if results.len >= limit do
+            brk
+        end
+        results.push({
+            title: text.trim(item.title or ""),
+            url: text.trim(item.url or ""),
+            snippet: text.trim(item.content or "")
+        })
+    end
+    ret results
+end
+
+# search via DuckDuckGo HTML endpoint
+fun search_duckduckgo(query: str, limit: int, domain: str, timeout: num) []rec do
+    var headers: rec = {}
+    headers["Content-Type"] = "application/x-www-form-urlencoded"
+    headers["Accept"] = "text/html,application/xhtml+xml"
+    headers["Accept-Encoding"] = "gzip, deflate"
+    var got: rec = http.send(http.request{
+        method: "POST",
+        url: "https://html.duckduckgo.com/html/",
+        headers: headers,
+        body: http.form({ q: scoped_query(query, domain) }),
+        seconds: timeout,
+        redirects: 3,
+        max_bytes: 2097152
+    })
+    var challenge: str = detect_challenge(got.status, got.body, true)
+    if challenge != "" do
+        fail challenge
+    end
+    if got.status >= 400 do
+        fail "DuckDuckGo search failed with HTTP {got.status}"
+    end
+    ret parse_duckduckgo(got.body, limit)
+end
+
+# normalize results from a custom search.<name> role provider
+fun normalize_results(raw: any, limit: int) []rec do
+    var results: []rec = []
+    if not (raw is []any) do
+        ret results
+    end
+    for item in raw as []any do
+        if results.len >= limit do
+            brk
+        end
+        if item is rec do
+            results.push({
+                title: text.trim(item.title or ""),
+                url: text.trim(item.url or ""),
+                snippet: text.trim(item.snippet or "")
+            })
+        end
+    end
+    ret results
+end
+
+# execute a web search according to search_engine and configured backends
+# ---
+# query:  search query string
+# limit:  maximum number of results
+# domain: optional domain restriction
+# ret:    array of { title, url, snippet }
+fun run(query: str, limit: int, domain: str) []rec do
+    var engine: str = session.setting("search_engine") or "auto"
+    var timeout: num = session.setting("timeout") as num
+
+    if engine == "auto" do
+        # custom search.<name> role providers take precedence
+        for provider in role.list("search.") do
+            if provider.by != "web" do
+                var got: any = role.call(provider.name, { query: query, limit: limit, domain: domain })
+                ret normalize_results(got, limit)
+            end
+        end
+
+        var brave: str = env_value("brave_key")
+        if brave != "" do
+            ret search_brave(query, limit, domain, brave, timeout)
+        end
+        var tavily: str = env_value("tavily_key")
+        if tavily != "" do
+            ret search_tavily(query, limit, domain, tavily, timeout)
+        end
+        var searxng: str = text.trim(session.setting("searxng_url") or "")
+        if searxng != "" do
+            ret search_searxng(query, limit, domain, searxng, timeout)
+        end
+        ret search_duckduckgo(query, limit, domain, timeout)
+    end
+
+    if engine == "brave" do
+        var key: str = env_value("brave_key")
+        if key == "" do
+            fail "Brave Search API key environment variable is not set"
+        end
+        ret search_brave(query, limit, domain, key, timeout)
+    end
+
+    if engine == "tavily" do
+        var key: str = env_value("tavily_key")
+        if key == "" do
+            fail "Tavily Search API key environment variable is not set"
+        end
+        ret search_tavily(query, limit, domain, key, timeout)
+    end
+
+    if engine == "searxng" do
+        var url: str = text.trim(session.setting("searxng_url") or "")
+        if url == "" do
+            fail "searxng_url setting is not configured"
+        end
+        ret search_searxng(query, limit, domain, url, timeout)
+    end
+
+    ret search_duckduckgo(query, limit, domain, timeout)
+end
