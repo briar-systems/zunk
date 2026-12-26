@@ -28,6 +28,9 @@ var LIVE_BYTES: int = 4000
 # tools whose result is only counted, since it is on disk to look at, and what is counted
 var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 
+# the tool feed modes in cycle order
+var FEED_MODES: []str = ["compact", "normal", "verbose"]
+
 # a piece of the conversation
 # ---
 # kind:   title, user, peer, answer, call, work, note, warn or bad
@@ -41,7 +44,7 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 # rows:   its rows as last laid out, or nil
 # width:  the width they were laid out for
 # space:  how many free rows are above it, 0 or 1
-# is_whole: show it in full
+# override_mode: per-block feed mode override ("compact" or "verbose"), or "" to follow feed_mode
 # turn:   the id of the turn it came in, 0 between turns
 # from:   the session a message is from, { id, name, folder }
 # attachments: the files that went with a message, or nil
@@ -58,7 +61,7 @@ def block as {
     rows:   []any = nil
     width:  int
     space:  int
-    is_whole: bool
+    override_mode: str
     turn:   int
     from:   any
     attachments: any
@@ -82,8 +85,10 @@ var streaming: block = nil
 var is_compacting: bool = false
 var compact_started: num = 0
 
-# show every block in full, and whether the one being laid out is
-var is_all_expanded: bool = false
+# how tool calls are shown ("compact", "normal", or "verbose"), and the effective mode of the
+# block being laid out
+var feed_mode: str = session.setting("tool_feed")
+var block_mode: str = "compact"
 var is_expanded: bool = false
 
 # add a block
@@ -98,10 +103,42 @@ fun block_add(kind: str, said: str, detail: str = "") block do
     ret b
 end
 
-# show every block in full, or cut long ones again
-fun block_toggle_all() do
-    is_all_expanded = not is_all_expanded
+# effective feed mode for a block
+# ---
+# b:   the block
+# ret: "compact", "normal", or "verbose"
+fun block_feed_mode(b: block) str do
+    if b.override_mode != "" do
+        ret b.override_mode
+    end
+    ret feed_mode
+end
+
+# set the global tool feed mode and clear per-block overrides
+# ---
+# mode: "compact", "normal", or "verbose"
+fun feed_set(mode: str) do
+    if list.find(FEED_MODES, mode) == 0 do
+        ret
+    end
+    feed_mode = mode
+    for b in blocks do
+        b.override_mode = ""
+    end
     block_refresh()
+end
+
+# cycle the global tool feed mode: compact -> normal -> verbose -> compact
+# ---
+# ret: the new feed mode
+fun feed_cycle() str do
+    var idx: int = list.find(FEED_MODES, feed_mode)
+    var next: str = FEED_MODES[1]
+    if idx > 0 and idx < FEED_MODES.len do
+        next = FEED_MODES[idx + 1]
+    end
+    feed_set(next)
+    ret next
 end
 
 # have every block laid out again, with the settings as they are now
@@ -113,18 +150,27 @@ fun block_refresh() do
     end
 end
 
-# show the block a row belongs to in full, or cut it again
+# toggle the block a row belongs to between verbose and compact, or back to the global mode
 # ---
 # row: the row, from 1
 fun block_toggle_at(row: int) do
     var at: int = 0
     for b in blocks do
+        if b.rows == nil do
+            ret
+        end
         at = at + b.space
         if row > at and row <= at + b.rows.len do
-            b.is_whole = not b.is_whole
+            if b.override_mode != "" do
+                b.override_mode = ""
+            end
+            or feed_mode == "verbose" do
+                b.override_mode = "compact"
+            end
+            or do
+                b.override_mode = "verbose"
+            end
             b.rows = nil
-        end
-        if b.rows == nil do
             ret
         end
         at = at + b.rows.len
@@ -532,6 +578,17 @@ fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut:
     end
 end
 
+# count lines in text after dropping a single trailing newline
+# ---
+# said: the text
+# ret:  number of lines, 0 when empty
+fun line_count(said: str) int do
+    if said == "" do
+        ret 0
+    end
+    ret text.split(newline_drop(said), "\n").len
+end
+
 # lay out what a call changed in a file
 # ---
 # b:       the call
@@ -542,6 +599,17 @@ fun change_lay(b: block, columns: int) []any do
     if b.text == "edit" and b.input.old is str and b.input.new is str do
         line_append(rows, b.input.old, columns, "- ", look.color.bad, "end", look.color.removed)
         line_append(rows, b.input.new, columns, "+ ", look.color.good, "end", look.color.added)
+    end
+    or b.text == "edit" and b.input.edits is []any do
+        for one in b.input.edits as []any do
+            if one is rec and one.old is str and one.new is str do
+                if rows.len > 0 do
+                    rows.push([look.part("@@", look.color.accent)])
+                end
+                line_append(rows, one.old, columns, "- ", look.color.bad, "end", look.color.removed)
+                line_append(rows, one.new, columns, "+ ", look.color.good, "end", look.color.added)
+            end
+        end
     end
     or b.text == "write" and b.input.text is str do
         line_append(rows, b.input.text, columns, "+ ", look.color.good, "end", look.color.added)
@@ -584,11 +652,15 @@ end
 fun call_lay_body(b: block, columns: int) []any do
     var rows: []any = []
 
-    # while it runs, the last lines it wrote
+    # while it runs, the last lines it wrote (all of them in verbose mode)
     if b.result == nil do
         if b.live != "" do
             var lines: []any = terminal.wrap(newline_drop(plain.output_clean(b.live)), columns)
-            for i in (math.max(lines.len - lines_live + 1, 1) as int)..lines.len do
+            var from: int = 1
+            if not is_expanded do
+                from = math.max(lines.len - lines_live + 1, 1) as int
+            end
+            for i in from..lines.len do
                 rows.push([look.dim(lines[i])])
             end
         end
@@ -637,6 +709,168 @@ fun result_describe(b: block) str do
     ret said
 end
 
+# cut styled parts to fit within a column width
+# ---
+# parts:   the parts
+# columns: maximum terminal width
+# ret:     the parts within columns
+fun parts_cut(parts: []any, columns: int) []any do
+    var kept: []any = []
+    var used: int = 0
+    for p in parts do
+        var text_str: str = p.text
+        var wide: int = terminal.width(text_str)
+        if used + wide <= columns do
+            kept.push(p)
+            used = used + wide
+        end
+        or do
+            var left: int = columns - used
+            if left >= 4 do
+                kept.push(look.part_with(p, "text", plain.line_cut(text_str, left)))
+            end
+            or kept.len > 0 and text.trim(kept[kept.len].text) == "" do
+                kept.pop()
+            end
+            brk
+        end
+    end
+    ret kept
+end
+
+# build the concise right-hand/inline summary parts for a call in compact mode
+# ---
+# b:   the call
+# ret: list of styled parts, or []
+fun compact_summary(b: block) []any do
+    if b.result == nil do
+        var live: str = text.trim(plain.output_clean(b.live))
+        if live != "" do
+            var lines: []str = text.split(live, "\n")
+            var last: str = plain.hidden_reveal(text.trim(lines[lines.len]))
+            if last != "" do
+                ret [look.part("running", look.color.warn), look.dim("  " + last)]
+            end
+        end
+        ret [look.part("running", look.color.warn)]
+    end
+
+    if not b.result.ok do
+        var said: str = path_shorten(text.trim(b.result.text))
+        var first: str = plain.hidden_reveal(text.split(said, "\n")[1])
+        if first == "" do
+            first = "failed"
+        end
+        ret [look.part(first, look.color.bad)]
+    end
+
+    if b.text == "edit" and b.input is rec do
+        if b.input.old is str and b.input.new is str do
+            ret [look.part("+{line_count(b.input.new)}", look.color.good), look.dim(" "), look.part("-{line_count(b.input.old)}", look.color.bad)]
+        end
+        if b.input.edits is []any do
+            var added: int = 0
+            var removed: int = 0
+            var count: int = 0
+            for one in b.input.edits as []any do
+                if one is rec and one.old is str and one.new is str do
+                    added = added + line_count(one.new)
+                    removed = removed + line_count(one.old)
+                    count = count + 1
+                end
+            end
+            if count > 0 do
+                var parts: []any = [look.part("+{added}", look.color.good), look.dim(" "), look.part("-{removed}", look.color.bad)]
+                if count > 1 do
+                    parts.push(look.dim(" ({count} edits)"))
+                end
+                ret parts
+            end
+        end
+    end
+
+    if b.text == "write" and b.input is rec and b.input.text is str do
+        ret [look.part("+{line_count(b.input.text)} lines", look.color.good)]
+    end
+
+    if b.result.attachments != nil do
+        var said: []str = []
+        for one in b.result.attachments as []any do
+            said.push(attachment.measure(one) + omitted_describe(b, one))
+        end
+        if said.len > 0 do
+            ret [look.dim(text.join(said, ", "))]
+        end
+    end
+
+    var said: str = path_shorten(text.trim(b.result.text))
+    if TOOL_COUNTS[b.text] != nil do
+        if said == "" do
+            ret [look.dim("0 {TOOL_COUNTS[b.text]}")]
+        end
+        if text.starts(said, "[") and text.find(said, "\n") == 0 do
+            ret [look.dim(plain.hidden_reveal(said))]
+        end
+        var lines: int = text.split(said, "\n").len
+        ret [look.dim("{lines} {TOOL_COUNTS[b.text]}")]
+    end
+
+    if said == "" do
+        ret []
+    end
+    var lines: int = text.split(said, "\n").len
+    if lines > 1 do
+        ret [look.dim("{lines} lines")]
+    end
+    ret [look.dim(plain.hidden_reveal(said))]
+end
+
+# lay out a call on a single line for compact mode
+# ---
+# rows:  receives the single row
+# b:     the call
+# chip:  the tool chip
+# about: single-line input summary
+# room:  available columns after the chip and its gap
+fun call_lay_compact(rows: []any, b: block, chip: any, about: str, room: int) do
+    var summary: []any = compact_summary(b)
+    var summary_width: int = look.row_width(summary)
+    var row: []any = [look.quiet(look.margin), look.part_with(chip, "quiet", true)]
+
+    if about == "" do
+        if summary_width > 0 and room >= 4 do
+            var cut: []any = parts_cut(summary, room)
+            if cut.len > 0 do
+                row.push(look.quiet("  "))
+                row = look.row_join(row, cut)
+            end
+        end
+        rows.push(row)
+        ret
+    end
+
+    var title_room: int = room
+    if summary_width > 0 do
+        var reserved: int = math.min(summary_width, math.max(room // 2, 12)) as int
+        title_room = math.max(room - reserved - 2, 8) as int
+    end
+    var title: str = plain.line_cut(about, title_room)
+    row.push(look.quiet("  "))
+    row.push(title)
+
+    if summary_width > 0 do
+        var avail: int = room - terminal.width(title) - 2
+        if avail >= 4 do
+            var cut: []any = parts_cut(summary, avail)
+            if cut.len > 0 do
+                row.push(look.dim("  "))
+                row = look.row_join(row, cut)
+            end
+        end
+    end
+    rows.push(row)
+end
+
 # lay out a call: a chip with the tool, what the call is about, and a well for what it wrote
 # or changed
 # ---
@@ -654,6 +888,12 @@ fun call_lay(rows: []any, b: block, columns: int) do
     # names of up to five letters line up with each other
     var chip: any = look.chip("{b.text:<5}", shade)
     var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
+    var about: str = input_describe(b.input)
+
+    if block_mode == "compact" do
+        call_lay_compact(rows, b, chip, about, room)
+        ret
+    end
 
     var command: str = input_find_text(b.input)
     var more: str = ""
@@ -665,10 +905,13 @@ fun call_lay(rows: []any, b: block, columns: int) do
     end
 
     # a title that does not fit is cut with a sign, and shown in full with everything else
-    var about: str = input_describe(b.input)
     var title: str = plain.line_cut(about, math.max(room - more.len, 8) as int)
-    if is_expanded and command != "" and (more != "" or title != about) do
-        for i, line in terminal.wrap(plain.hidden_reveal(command), room) do
+    var full_input: str = command
+    if full_input == "" and title != about do
+        full_input = about
+    end
+    if is_expanded and full_input != "" and (more != "" or title != about) do
+        for i, line in terminal.wrap(plain.hidden_reveal(full_input), room) do
             if i == 1 do
                 rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), line])
             end
@@ -730,6 +973,9 @@ fun work_lay(rows: []any, b: block, columns: int) do
     var room: int = look.band_room(columns) - terminal.width(chip.text) - terminal.width(ended) - 2
     var title: str = plain.line_cut(plain.hidden_reveal(text.split(b.result.title, "\n")[1]), math.max(room, 8) as int)
     rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), title, look.dim(ended)])
+    if block_mode == "compact" do
+        ret
+    end
 
     var inner: []any = []
     if b.result.is_prose == true do
@@ -782,7 +1028,8 @@ end
 # columns: how wide a row may be
 # ret:     its rows
 fun block_lay(b: block, columns: int) []any do
-    is_expanded = is_all_expanded or b.is_whole
+    block_mode = block_feed_mode(b)
+    is_expanded = block_mode == "verbose"
     var rows: []any = []
     if b.kind == "title" do
         title_lay(rows, columns)

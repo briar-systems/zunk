@@ -48,6 +48,7 @@
 - Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search.<name>` providers, DuckDuckGo HTML fallback, Brave/Tavily/SearXNG backends, SSRF guard, and HTML-to-markdown extraction (`slab.html`).
 - Opt-in interactive pseudo-terminal sessions in `shell` (`pty: true`, `rows`, `cols`, `wait_ms`) and `job` (`input`, `keys`, `rows`, `cols`, `interrupt`, `screen`, `wait_ms`) backed by `std.process.pty` and `mach-vt`, supporting incremental output reading and rendered terminal screen snapshots.
 - `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
+- Three-mode tool use feed (`terminal.tool_feed`: `compact`, `normal`, `verbose`, defaulting to `compact`) with `ctrl+o` cycling, single-line tool summaries in `compact`, multi-edit hunks in `normal`/`verbose`, and per-block click toggle.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 
