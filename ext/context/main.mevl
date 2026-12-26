@@ -528,9 +528,16 @@ fun context_build(_: any) any do
             tools.push({ name: tool.name, about: tool.about, input: tool.input })
         end
     end
+    var tokens: int = token_count(found.size)
+    if messages.len > 0 do
+        var injected: str = status_inject_text(found, tokens)
+        if injected != "" do
+            messages.push({ role: "user", text: injected, is_ephemeral: true })
+        end
+    end
     ret {
         system: found.system, messages: messages, tools: tools,
-        size: found.size, limit: found.limit, tokens: token_count(found.size), window: found.window, is_cut: found.is_cut
+        size: found.size, limit: found.limit, tokens: tokens, window: found.window, is_cut: found.is_cut
     }
 end
 
@@ -659,6 +666,182 @@ fun status_usage_line(label: str, count: any, responses: str, cost_text: str) st
     ret "{label}: {input} in{cached_part}, {output} out ({text.join(meta, ", ")})"
 end
 
+# format a token count compactly as 940, 34.1k, 272k, or 1.2M
+# ---
+# count: token count
+# ret:   compact text
+fun short_tokens(count: num) str do
+    if count < 1000 do
+        ret "{count as int}"
+    end
+    if count < 1000000 do
+        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+    end
+    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+end
+
+# format active or configured turn budget caps from loop.status
+# ---
+# ls:  loop.status record
+# ret: summary text, or "" when no turn caps are active or set
+fun loop_budget_text(ls: any) str do
+    if ls == nil do
+        ret ""
+    end
+    var parts: []str = []
+    if ls.active do
+        parts.push("step {ls.step}/{ls.max_steps}")
+        if (ls.max_tokens or 0) > 0 do
+            parts.push("tok {short_tokens(ls.tokens)}/{short_tokens(ls.max_tokens)}")
+        end
+        if (ls.max_cost or 0) > 0 do
+            parts.push("cost ${ls.cost:.2}/${ls.max_cost:.2}")
+        end
+        if (ls.max_seconds or 0) > 0 do
+            parts.push("time {(ls.elapsed or 0) as int}s/{ls.max_seconds as int}s")
+        end
+        ret text.join(parts, ", ")
+    end
+    if (ls.max_tokens or 0) > 0 do
+        parts.push("max {short_tokens(ls.max_tokens)} tokens")
+    end
+    if (ls.max_cost or 0) > 0 do
+        parts.push("max ${ls.max_cost:.2}")
+    end
+    if (ls.max_seconds or 0) > 0 do
+        parts.push("max {ls.max_seconds as int}s")
+    end
+    ret text.join(parts, ", ")
+end
+
+# whether any active turn budget cap has reached >= 75% utilization
+# ---
+# ls:  loop.status record
+# ret: true when near a step, token, cost, or time cap
+fun loop_budget_warn(ls: any) bool do
+    if ls == nil or not ls.active do
+        ret false
+    end
+    if (ls.max_steps or 0) > 0 and ls.step * 100 >= ls.max_steps * 75 do
+        ret true
+    end
+    if (ls.max_tokens or 0) > 0 and ls.tokens * 100 >= ls.max_tokens * 75 do
+        ret true
+    end
+    if (ls.max_cost or 0) > 0 and ls.cost * 100 >= ls.max_cost * 75 do
+        ret true
+    end
+    if (ls.max_seconds or 0) > 0 and (ls.elapsed or 0) * 100 >= ls.max_seconds * 75 do
+        ret true
+    end
+    ret false
+end
+
+# latest loop.status snapshot broadcast by ext/loop
+var loop_state: any = nil
+
+# read latest loop.status without calling back into loop during an active turn
+# ---
+# ret: loop status snapshot with live elapsed seconds, or nil when unavailable
+fun loop_state_read() any do
+    if loop_state == nil and role_has("loop.status") do
+        try do
+            loop_state = role.call("loop.status")
+        end
+    end
+    if loop_state == nil do
+        ret nil
+    end
+    if loop_state.active == true and (loop_state.started or 0) > 0 do
+        var live: rec = {}
+        for k, v in loop_state as rec do
+            live[k] = v
+        end
+        live.elapsed = time.clock() - loop_state.started
+        ret live
+    end
+    ret loop_state
+end
+
+# build the ephemeral [slab status] note according to context.inject_status ("off", "warn", "always")
+# ---
+# found:  result of context_find
+# tokens: estimated context token count
+# ret:    status note text, or "" when nothing should be injected
+fun status_inject_text(found: any, tokens: int) str do
+    var mode: str = session.setting("inject_status") or "off"
+    if mode == "off" do
+        ret ""
+    end
+
+    var usage: any = nil
+    if role_has("usage.status") do
+        try do
+            usage = role.call("usage.status")
+        end
+    end
+    var ls: any = loop_state_read()
+
+    var is_warn: bool = found.is_cut == true
+    if found.window != nil and found.window > 0 and tokens * 100 >= (found.window as num) * 75 do
+        is_warn = true
+    end
+    if found.limit != nil and found.limit > 0 and (found.size as num) * 100 >= (found.limit as num) * 75 do
+        is_warn = true
+    end
+    if usage != nil do
+        var warn_at: num = usage.warn_at or 75
+        for lim in (usage.limits or []) as []any do
+            if lim.used != nil and lim.used * 100 >= warn_at do
+                is_warn = true
+            end
+        end
+    end
+    if loop_budget_warn(ls) do
+        is_warn = true
+    end
+    if mode == "warn" and not is_warn do
+        ret ""
+    end
+
+    var parts: []str = []
+    if found.window != nil and found.window > 0 do
+        var window: int = found.window as int
+        var pct: int = math.round(tokens * 100 / window) as int
+        parts.push("ctx {short_tokens(tokens)}/{short_tokens(window)} ({pct}%)")
+    end
+    or found.limit != nil do
+        var pct: int = math.round((found.size as num) * 100 / (found.limit as num)) as int
+        parts.push("ctx {pct}% char limit")
+    end
+    or do
+        parts.push("ctx ~{short_tokens(tokens)} tok")
+    end
+
+    if usage != nil do
+        if usage.session != nil and (usage.session.answers or 0) > 0 do
+            var ut: any = usage.text
+            var uline: str = "used {ut.session}"
+            if ut.rate != nil and ut.rate != "" do
+                uline = "{uline} ({ut.rate})"
+            end
+            parts.push(uline)
+        end
+        for lim in (usage.limits or []) as []any do
+            parts.push("{lim.title}: {lim.text}")
+        end
+    end
+
+    var budget_said: str = loop_budget_text(ls)
+    if budget_said != "" do
+        parts.push("turn {budget_said}")
+    end
+    if found.is_cut do
+        parts.push("older turns truncated")
+    end
+    ret "[slab status] " + text.join(parts, " | ")
+end
+
 # tool.status: read-only session status report
 # ---
 # _:   not used
@@ -682,6 +865,12 @@ fun status_read(_: any) any do
     end
     or do
         lines.push("Compaction: none")
+    end
+
+    var ls: any = loop_state_read()
+    var budget_said: str = loop_budget_text(ls)
+    if budget_said != "" do
+        lines.push("Turn budget: {budget_said}")
     end
 
     if role_has("usage.status") do
@@ -1024,6 +1213,9 @@ end
 
 role.provide("context", context_build)
 role.provide("context.model", model_tell)
+role.provide("context.enabled_tools", fun(_: any) any do
+    ret session.setting("enabled_tools")
+end)
 role.provide("tool.status", status_read, {
     is_read_only: true,
     about: "Show current session status: model, context window usage, compaction state, token usage, cost, and limits.",
@@ -1050,6 +1242,9 @@ role.provide("page.context", fun(_: any) any do
     ret nil
 end, { title: "Context", about: "Show and edit what is sent to the model" })
 used.shown.provide({ title: "Model", page: "context" })
+journal.on("loop.status", fun(entry: any) do
+    loop_state = entry.data
+end)
 journal.on("setting", fun(_: any) do
     page.page_tell()
 end)

@@ -57,20 +57,42 @@ end
 
 # write the result of a call
 # ---
-# message: the message with it
-# ret:     its first lines, set in
-fun result_write(message: any) str do
+# message:   the message with it
+# max_lines: maximum output lines to include
+# ret:       its first lines, set in
+fun result_write(message: any, max_lines: int) str do
     var lines: []str = text.split(text.trim(message.text), "\n")
     var said: []str = []
     for i, line in lines do
-        if i <= RESULT_LINES do
+        if i <= max_lines do
             said.push("    " + line)
         end
     end
-    if lines.len > RESULT_LINES do
-        said.push("    [{lines.len - RESULT_LINES} more lines]")
+    if lines.len > max_lines do
+        said.push("    [{lines.len - max_lines} more lines]")
     end
     ret text.join(said, "\n")
+end
+
+# write one journal entry cleanly, or "" when it should not be shown
+# ---
+# entry:     the journal entry
+# max_lines: maximum output lines to include for tool results
+# ret:       formatted block, or ""
+fun entry_write(entry: any, max_lines: int) str do
+    if entry.kind == "message" and entry.data.role == "assistant" do
+        ret message_write(entry.data)
+    end
+    if entry.kind == "message" and entry.data.role == "tool" do
+        ret result_write(entry.data, max_lines)
+    end
+    if entry.kind == "message" do
+        ret "> " + text.replace(text.trim(entry.data.text), "\n", "\n> ")
+    end
+    if entry.kind == "turn.end" and entry.data.ended != "done" do
+        ret "[{entry.data.ended}] {entry.data.why}"
+    end
+    ret ""
 end
 
 # write all that was said
@@ -80,20 +102,38 @@ end
 fun talk_write(entries: []any) str do
     var said: []str = []
     for entry in entries do
-        if entry.kind == "message" and entry.data.role == "assistant" do
-            said.push(message_write(entry.data))
-        end
-        or entry.kind == "message" and entry.data.role == "tool" do
-            said.push(result_write(entry.data))
-        end
-        or entry.kind == "message" do
-            said.push("> " + text.replace(text.trim(entry.data.text), "\n", "\n> "))
-        end
-        or entry.kind == "turn.end" and entry.data.ended != "done" do
-            said.push("[{entry.data.ended}] {entry.data.why}")
+        var block: str = entry_write(entry, RESULT_LINES)
+        if block != "" do
+            said.push(block)
         end
     end
     ret text.join(said, "\n\n")
+end
+
+# write the last N visible transcript entries
+# ---
+# entries: the journal
+# count:   maximum trailing entries to include
+# ret:     formatted trailing transcript
+fun talk_tail(entries: []any, count: int) str do
+    if count <= 0 do
+        ret ""
+    end
+    var all: []str = []
+    for entry in entries do
+        var block: str = entry_write(entry, 20)
+        if block != "" do
+            all.push(block)
+        end
+    end
+    var start: int = all.len - count + 1
+    if start < 1 do
+        start = 1
+    end
+    if start > all.len do
+        ret ""
+    end
+    ret text.join(all[start..all.len], "\n\n")
 end
 
 # find the last thing the model said
