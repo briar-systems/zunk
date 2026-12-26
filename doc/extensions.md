@@ -145,7 +145,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.agent` | Start, message, read and stop subagents |
 | `slab.setting` | Read and change the settings of all extensions |
 | `slab.extension` | List, install and manage extensions |
-| `slab.file` | Read, write, find and search files. All changes are journaled |
+| `slab.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
 | `slab.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
 | `slab.process` | Run programs and shell commands, in the foreground or background |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
@@ -255,7 +255,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
 | `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
 | `reopen` | `{ is_other }`. slab is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
-| `effect.write`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any |
+| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.dir` records folder creation and removal (`{ path, before, after }`). `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any |
 | `refused`, `fault` | A denied permission, and an extension error. Written by slab |
 
 ## Interface

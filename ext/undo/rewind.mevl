@@ -22,13 +22,24 @@ end
 
 # list what can be done to go back to before a turn
 # ---
-# paths: the files that it and those after it changed
-# lost:  those of them that something else changed too
-# ret:   the actions, "files" to put files back, "over" to do so even when something else changed
-#        them, and "talk" to leave them
-fun action_list(paths: []str, lost: []str) []any do
-    if paths.len == 0 do
+# paths:     the files that it and those after it changed
+# lost:      those of them that something else changed too
+# dir_paths: the folders that were created or removed when no files changed
+# ret:       the actions, "files" to put files back, "over" to do so even when something else changed
+#            them, and "talk" to leave them
+fun action_list(paths: []str, lost: []str, dir_paths: []str) []any do
+    if paths.len == 0 and dir_paths.len == 0 do
         ret [{ id: "talk", label: "Rewind", about: "No files were changed since" }]
+    end
+    if paths.len == 0 do
+        var folders: str = "{dir_paths.len} folders"
+        if dir_paths.len == 1 do
+            folders = "1 folder"
+        end
+        ret [
+            { id: "files", label: "Rewind and restore {folders}", about: text.join(dir_paths, ", ") },
+            { id: "talk", label: "Rewind conversation only", about: "Folders stay as they are" }
+        ]
     end
     var put: any = { id: "files", label: "Rewind and restore {files_describe(paths.len)}", about: text.join(paths, ", ") }
     if lost.len > 0 do
@@ -48,11 +59,13 @@ fun turn_list() any do
     # from the last one back, each turn adds to what has to be put back
     var turns: []history.turn = history.turn_read()
     var changes: rec = {}
+    var dirs: rec = {}
     var held: rec = {}
     var is_run: bool = false
     for i in 1..turns.len do
         var t: history.turn = turns[turns.len + 1 - i]
         history.change_add(changes, t)
+        history.dir_add(dirs, t)
         if t.is_gone do
             cnt
         end
@@ -68,8 +81,15 @@ fun turn_list() any do
                 lost.push(path)
             end
         end
+        var dir_paths: []str = []
+        for path, d in dirs do
+            var dc: history.dir_change = d as history.dir_change
+            if dc.before != dc.after do
+                dir_paths.push(path)
+            end
+        end
 
-        var item: any = { id: "{t.id}", label: utf8.text_cut(t.said, SAID_COLUMNS), value: "", actions: action_list(paths, lost) }
+        var item: any = { id: "{t.id}", label: utf8.text_cut(t.said, SAID_COLUMNS), value: "", actions: action_list(paths, lost, dir_paths) }
         var values: []str = []
         if t.attached == 1 do
             values.push("1 attachment")

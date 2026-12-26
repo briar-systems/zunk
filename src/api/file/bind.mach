@@ -20,19 +20,28 @@ use slab.core.ext.value.value_from_text;
 use slab.core.grant.GRANT_WRITE;
 use slab.core.journal.blob.blob_hash;
 use slab.core.journal.blob.blob_store;
+use slab.util.json.json_write_bool;
+use slab.util.json.json_write_key;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
+use slab.util.memory.memory_refuse;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use slab.util.memory.vector_push;
 use slab.util.path.path_follow_links;
+use slab.util.path.path_is_inside;
 use slab.util.path.path_is_plain;
 use slab.util.path.path_relative;
 use slab.util.path.path_resolve;
 use slab.util.path.path_resolve_written;
 use slab.util.path.path_touches;
+use A: std.allocator;
+use std.collections.sort;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
@@ -40,9 +49,11 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.path;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_compare;
 use std.types.string.str_equals;
 use std.types.view.View;
 
@@ -54,19 +65,119 @@ pub val FILE_API_DECLARATIONS: [_]u8;
 # settings would be bound by neither
 val FILE_PROTECTED_NAMES: [2]str = [2]str{".slab", "slab.toml"};
 
+# how deep a recursive remove or move walk may go
+val FILE_WALK_MAX_DEPTH: usize = 200;
+
+# one entry collected while walking a folder tree for remove or move
+# ---
+# src:    the real source path, owned
+# rel:    the path relative to the walked root, empty for the root itself, owned
+# is_dir: whether the entry is a folder
+# blob:   the stored content hash for a regular file
+rec FileTreeEntry {
+    src:    str;
+    rel:    str;
+    is_dir: bool;
+    blob:   Bytes;
+}
+
+# resolve a path argument to its clean written form and its real form with links followed
+# ---
+# call:      the native call
+# at:        the argument's index
+# whole_out: receives the clean written path, released with text_drop
+# ret:       the path, absolute and with its links followed, released with text_drop
+fun file_api_resolve_arg(call: *vm.Call, at: u32, whole_out: *str) str {
+    val host:  *ExtensionHost = vm.host(call);
+    val said:  str            = call_copy_text(call, at);
+    val whole: str            = path_resolve_written(host.core.workspace, said);
+    val real:  str            = path_follow_links(whole);
+    text_drop(said);
+    @whole_out = whole;
+    ret real;
+}
+
 # the real path of an argument
 # ---
 # call: the native call
 # at:   the argument's index
 # ret:  the path, absolute and with its links followed, released with text_drop
 fun file_api_path(call: *vm.Call, at: u32) str {
-    val host:  *ExtensionHost = vm.host(call);
-    val said:  str            = call_copy_text(call, at);
-    val whole: str            = path_resolve_written(host.core.workspace, said);
-    val real:  str            = path_follow_links(whole);
-    text_drop(said);
+    var whole: str = nil;
+    val real:  str = file_api_resolve_arg(call, at, ?whole);
     text_drop(whole);
     ret real;
+}
+
+# whether a path itself is a symbolic link
+# ---
+# whole: the clean path before following links
+# ret:   whether it is a symbolic link
+fun file_api_is_symlink(whole: str) bool {
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(whole);
+    ret sel seen.ok && seen.ok.kind == fs.KIND_SYMLINK;
+}
+
+# the parent directory of an absolute path
+# ---
+# p:   the path
+# ret: the parent path, released with text_drop
+fun file_api_parent(p: str) str {
+    val got: res[path.Path, A.Error] = path.parent(memory_allocator, p);
+    if (sel got.err) { memory_refuse(); }
+    ret got.ok;
+}
+
+# release a vector of owned strings
+# ---
+# paths: the vector
+fun file_api_drop_paths(paths: *Vector[str]) {
+    var i: usize = 0;
+    for (i < paths.len) {
+        text_drop(paths.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](paths);
+}
+
+# release a vector of FileTreeEntry values
+# ---
+# entries: the vector
+fun file_api_drop_tree(entries: *Vector[FileTreeEntry]) {
+    var i: usize = 0;
+    for (i < entries.len) {
+        text_drop(entries.data[i].src);
+        text_drop(entries.data[i].rel);
+        vector_drop[u8](?entries.data[i].blob);
+        i = i + 1;
+    }
+    vector_drop[FileTreeEntry](entries);
+}
+
+# join a relative path below a base, returning a copy when rel is empty
+# ---
+# base: the base path
+# rel:  the relative sub-path, or ""
+# ret:  the combined path, released with text_drop
+fun file_api_join_rel(base: str, rel: str) str {
+    if (rel[0] == 0) { ret text_copy(base); }
+    ret path_resolve(base, rel);
+}
+
+# join two relative paths with /
+# ---
+# prefix: the outer relative path, or ""
+# name:   the child entry name
+# ret:    the combined relative path, released with text_drop
+fun file_api_append_rel(prefix: str, name: str) str {
+    if (prefix[0] == 0) { ret text_copy(name); }
+    var buf: Bytes = vector_make[u8]();
+    bytes_append_str(?buf, prefix);
+    bytes_append_byte(?buf, '/');
+    bytes_append_str(?buf, name);
+    val out: str = text_copy(bytes_str(?buf));
+    vector_drop[u8](?buf);
+    ret out;
 }
 
 # check that the calling extension may change a path. the call fails when it may not
@@ -180,6 +291,105 @@ fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes)
     ret effect_record(call, "effect.write", ?data) != 0;
 }
 
+# journal a change to a folder
+# ---
+# call:   the native call
+# p:      the folder's real path
+# before: whether it existed before
+# after:  whether it exists after
+# ret:    whether it was journaled. the call failed when not
+fun file_api_record_dir(call: *vm.Call, p: str, before: bool, after: bool) bool {
+    val host: *ExtensionHost = vm.host(call);
+    var data: Bytes          = effect_begin();
+    val name: str            = path_relative(host.core.workspace, p);
+    effect_add_text(?data, "path", name);
+    text_drop(name);
+
+    json_write_key(?data, "before");
+    json_write_bool(?data, before);
+    json_write_key(?data, "after");
+    json_write_bool(?data, after);
+    ret effect_record(call, "effect.dir", ?data) != 0;
+}
+
+# collect every missing directory from the nearest existing ancestor down to dir_path
+# ---
+# call:     the native call
+# dir_path: the directory's real path
+# out:      receives missing directory paths in creation order (parent before child), each owned
+# ret:      false when an ancestor is not a folder or could not be inspected
+fun file_api_collect_missing_dirs(call: *vm.Call, dir_path: str, out: *Vector[str]) bool {
+    var up: Vector[str] = vector_make[str]();
+    fin { file_api_drop_paths(?up); }
+
+    var cur: str = text_copy(dir_path);
+    for {
+        if (path.is_root(cur)) {
+            text_drop(cur);
+            brk;
+        }
+        val seen: res[fs.Metadata, io_error.Error] = fs.metadata(cur);
+        if (sel seen.ok) {
+            if (seen.ok.kind == fs.KIND_DIR) {
+                text_drop(cur);
+                brk;
+            }
+            text_drop(cur);
+            file_api_refuse(call, dir_path, " has a parent that is not a folder");
+            ret false;
+        }
+        if (seen.err.kind == io_error.NOT_DIRECTORY) {
+            text_drop(cur);
+            file_api_refuse(call, dir_path, " has a parent that is not a folder");
+            ret false;
+        }
+        if (seen.err.kind != io_error.NOT_FOUND) {
+            text_drop(cur);
+            file_api_refuse(call, dir_path, " could not be inspected");
+            ret false;
+        }
+        vector_push[str](?up, cur);
+        cur = file_api_parent(cur);
+    }
+
+    # transfer in reverse so parents come before children
+    for (up.len > 0) {
+        up.len = up.len - 1;
+        vector_push[str](out, up.data[up.len]);
+    }
+    ret true;
+}
+
+# verify write permission for every missing directory in a list
+# ---
+# call: the native call
+# dirs: the missing directory paths
+# ret:  whether every one may be created
+fun file_api_allow_dirs(call: *vm.Call, dirs: *Vector[str]) bool {
+    var i: usize = 0;
+    for (i < dirs.len) {
+        if (!file_api_allow_change(call, dirs.data[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# journal a list of directory state changes in order
+# ---
+# call:   the native call
+# dirs:   the directory paths
+# before: whether each existed before
+# after:  whether each exists after
+# ret:    whether every one was journaled
+fun file_api_record_dirs(call: *vm.Call, dirs: *Vector[str], before: bool, after: bool) bool {
+    var i: usize = 0;
+    for (i < dirs.len) {
+        if (!file_api_record_dir(call, dirs.data[i], before, after)) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
 # slab.file.write
 # ---
 # call: the native call
@@ -191,6 +401,14 @@ fun file_api_write(call: *vm.Call) vm.Value {
     val text: View = vm.arg_text(call, 1);
     if (call.failed || !file_api_allow_change(call, p)) { ret vm.NIL; }
 
+    val parent: str = file_api_parent(p);
+    fin { text_drop(parent); }
+    var missing_dirs: Vector[str] = vector_make[str]();
+    fin { file_api_drop_paths(?missing_dirs); }
+    if (path_is_inside(host.core.workspace, parent) && !str_equals(parent, host.core.workspace)) {
+        if (!file_api_collect_missing_dirs(call, parent, ?missing_dirs)) { ret vm.NIL; }
+    }
+
     var before: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?before); }
     var after: Bytes = vector_make[u8]();
@@ -201,6 +419,7 @@ fun file_api_write(call: *vm.Call) vm.Value {
 
     # a write that changes nothing is no effect
     if (before.len > 0 && str_equals(bytes_str(?before), bytes_str(?after))) { ret vm.NIL; }
+    if (!file_api_record_dirs(call, ?missing_dirs, false, true))             { ret vm.NIL; }
     if (!file_api_record_write(call, p, ?before, ?after))                    { ret vm.NIL; }
 
     # an existing file keeps its mode, so a script stays executable
@@ -213,17 +432,155 @@ fun file_api_write(call: *vm.Call) vm.Value {
     ret vm.NIL;
 }
 
-# slab.file.remove
+# compare two directory entries by name for deterministic walks
+# ---
+# a:   the first entry
+# b:   the second entry
+# ret: below 0 when a comes first
+fun file_api_entry_compare(a: *fs.Entry, b: *fs.Entry) i64 {
+    if (!sel a.listed.name) { ret 0; }
+    if (!sel b.listed.name) { ret 0; }
+    ret str_compare(a.listed.name, b.listed.name);
+}
+
+# resolve the kind of a directory entry without following symbolic links
+# ---
+# dir:   the parent folder's real path
+# name:  the entry's name
+# entry: the directory entry
+# ret:   its kind, or KIND_OTHER when it could not be inspected
+fun file_api_entry_kind(dir: str, name: str, entry: *fs.Entry) fs.Kind {
+    if (sel entry.kind.some) { ret entry.kind.some; }
+    val at:   str                              = path_resolve(dir, name);
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(at);
+    text_drop(at);
+    if (sel seen.err) { ret fs.KIND_OTHER; }
+    ret seen.ok.kind;
+}
+
+# walk a directory tree in pre-order (parents before children), checking grants and refusing links
+# ---
+# call:      the native call
+# src_dir:   the folder's real path
+# rel:       the relative path from the walked root, "" for the root itself
+# dst_root:  destination root when moving, or nil
+# check_dst: whether to check write permissions on mapped destination paths
+# depth:     current recursion depth
+# out:       receives entries in pre-order
+# ret:       false when any check or read failed (call failed)
+fun file_api_walk_dir(call: *vm.Call, src_dir: str, rel: str, dst_root: str, check_dst: bool, depth: usize, out: *Vector[FileTreeEntry]) bool {
+    if (depth > FILE_WALK_MAX_DEPTH) {
+        file_api_refuse(call, src_dir, " is nested too deeply");
+        ret false;
+    }
+    if (!reach_allow_read(call, src_dir) || !file_api_allow_change(call, src_dir)) { ret false; }
+
+    if (check_dst) {
+        val dst: str  = file_api_join_rel(dst_root, rel);
+        val ok:  bool = file_api_allow_change(call, dst);
+        text_drop(dst);
+        if (!ok) { ret false; }
+    }
+
+    var listed: res[Vector[fs.Entry], fs.FsError] = fs.read_dir_entries(memory_allocator, src_dir);
+    if (sel listed.err) {
+        file_api_refuse(call, src_dir, " could not be listed");
+        ret false;
+    }
+    fin { fs.entries_dnit(?listed.ok); }
+
+    # verify every entry name before sorting
+    var i: usize = 0;
+    for (i < listed.ok.len) {
+        if (!sel listed.ok.data[i].listed.name) {
+            file_api_refuse(call, src_dir, " contains an unsupported file name");
+            ret false;
+        }
+        i = i + 1;
+    }
+    sort.sort_by[fs.Entry](listed.ok.data, listed.ok.len, file_api_entry_compare);
+
+    vector_push[FileTreeEntry](out, FileTreeEntry{src: text_copy(src_dir), rel: text_copy(rel), is_dir: true, blob: vector_make[u8]()});
+
+    i = 0;
+    for (i < listed.ok.len) {
+        val entry: *fs.Entry = ?listed.ok.data[i];
+        i = i + 1;
+        if (!sel entry.listed.name) { cnt; }
+
+        val name:      str     = entry.listed.name;
+        val child_src: str     = path_resolve(src_dir, name);
+        val child_rel: str     = file_api_append_rel(rel, name);
+        val kind:      fs.Kind = file_api_entry_kind(src_dir, name, entry);
+
+        if (kind == fs.KIND_SYMLINK) {
+            file_api_refuse(call, child_src, " is a symbolic link and cannot be modified");
+            text_drop(child_src);
+            text_drop(child_rel);
+            ret false;
+        }
+        if (kind == fs.KIND_DIR) {
+            val ok: bool = file_api_walk_dir(call, child_src, child_rel, dst_root, check_dst, depth + 1, out);
+            text_drop(child_src);
+            text_drop(child_rel);
+            if (!ok) { ret false; }
+            cnt;
+        }
+        if (kind != fs.KIND_FILE) {
+            file_api_refuse(call, child_src, " is not a regular file or folder");
+            text_drop(child_src);
+            text_drop(child_rel);
+            ret false;
+        }
+
+        if (!reach_allow_read(call, child_src) || !file_api_allow_change(call, child_src)) {
+            text_drop(child_src);
+            text_drop(child_rel);
+            ret false;
+        }
+        if (check_dst) {
+            val child_dst: str  = file_api_join_rel(dst_root, child_rel);
+            val ok:        bool = file_api_allow_change(call, child_dst);
+            text_drop(child_dst);
+            if (!ok) {
+                text_drop(child_src);
+                text_drop(child_rel);
+                ret false;
+            }
+        }
+        vector_push[FileTreeEntry](out, FileTreeEntry{src: child_src, rel: child_rel, is_dir: false, blob: vector_make[u8]()});
+    }
+    ret true;
+}
+
+# store backups of every regular file in a collected tree before journaling or mutating
+# ---
+# host:    the calling extension
+# call:    the native call
+# entries: the collected tree entries
+# ret:     false when any file could not be read or stored
+fun file_api_store_tree_blobs(host: *ExtensionHost, call: *vm.Call, entries: *Vector[FileTreeEntry]) bool {
+    var i: usize = 0;
+    for (i < entries.len) {
+        val item: *FileTreeEntry = ?entries.data[i];
+        i = i + 1;
+        if (item.is_dir) { cnt; }
+        if (!file_api_store_blob(host, item.src, ?item.blob) || item.blob.len == 0) {
+            file_api_refuse(call, item.src, " could not be backed up");
+            ret false;
+        }
+    }
+    ret true;
+}
+
+# remove a single regular file after journaling it
 # ---
 # call: the native call
+# p:    the file's real path
 # ret:  nil
-fun file_api_remove(call: *vm.Call) vm.Value {
-    val host: *ExtensionHost = vm.host(call);
-    val p:    str            = file_api_path(call, 0);
-    fin { text_drop(p); }
-    if (!file_api_allow_change(call, p)) { ret vm.NIL; }
-
-    var before: Bytes = vector_make[u8]();
+fun file_api_remove_file(call: *vm.Call, p: str) vm.Value {
+    val host:   *ExtensionHost = vm.host(call);
+    var before: Bytes          = vector_make[u8]();
     fin { vector_drop[u8](?before); }
     var after: Bytes = vector_make[u8]();
 
@@ -234,6 +591,424 @@ fun file_api_remove(call: *vm.Call) vm.Value {
     val gone: err[io_error.Error] = fs.remove_file(p);
     if (sel gone.err) { ret file_api_refuse(call, p, " could not be removed"); }
     ret vm.NIL;
+}
+
+# remove an empty or recursive folder after validating, backing up and journaling everything
+# ---
+# call:      the native call
+# p:         the folder's real path
+# recursive: whether to remove descendants too
+# ret:       nil
+fun file_api_remove_dir(call: *vm.Call, p: str, recursive: bool) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (!reach_allow_read(call, p)) { ret vm.NIL; }
+
+    if (!recursive) {
+        var listed: res[Vector[fs.Entry], fs.FsError] = fs.read_dir_entries(memory_allocator, p);
+        if (sel listed.err) { ret file_api_refuse(call, p, " could not be listed"); }
+        val count: usize = listed.ok.len;
+        fs.entries_dnit(?listed.ok);
+
+        if (count > 0)                                  { ret file_api_refuse(call, p, " is not empty; pass recursive: true to remove it"); }
+        if (!file_api_record_dir(call, p, true, false)) { ret vm.NIL; }
+        val gone: err[io_error.Error] = fs.remove_dir(p);
+        if (sel gone.err) { ret file_api_refuse(call, p, " could not be removed"); }
+        ret vm.NIL;
+    }
+
+    var entries: Vector[FileTreeEntry] = vector_make[FileTreeEntry]();
+    fin { file_api_drop_tree(?entries); }
+    if (!file_api_walk_dir(call, p, "", nil, false, 0, ?entries)) { ret vm.NIL; }
+    if (!file_api_store_tree_blobs(host, call, ?entries))         { ret vm.NIL; }
+
+    # journal and delete in reverse pre-order so children precede parents
+    var empty: Bytes = vector_make[u8]();
+    var i:     usize = entries.len;
+    for (i > 0) {
+        i = i - 1;
+        val item: *FileTreeEntry = ?entries.data[i];
+        if (item.is_dir) {
+            if (!file_api_record_dir(call, item.src, true, false)) { ret vm.NIL; }
+        }
+        or {
+            if (!file_api_record_write(call, item.src, ?item.blob, ?empty)) { ret vm.NIL; }
+        }
+    }
+
+    i = entries.len;
+    for (i > 0) {
+        i = i - 1;
+        val item: *FileTreeEntry = ?entries.data[i];
+        if (item.is_dir) {
+            val gone: err[io_error.Error] = fs.remove_dir(item.src);
+            if (sel gone.err) { ret file_api_refuse(call, item.src, " could not be removed"); }
+        }
+        or {
+            val gone: err[io_error.Error] = fs.remove_file(item.src);
+            if (sel gone.err) { ret file_api_refuse(call, item.src, " could not be removed"); }
+        }
+    }
+    ret vm.NIL;
+}
+
+# slab.file.remove
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_remove(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    var whole: str            = nil;
+    val p:     str            = file_api_resolve_arg(call, 0, ?whole);
+    fin {
+        text_drop(whole);
+        text_drop(p);
+    }
+    val recursive: bool = vm.arg_bool_or(call, 1, 0) != 0;
+    if (call.failed || !file_api_allow_change(call, p)) { ret vm.NIL; }
+
+    if (str_equals(p, host.core.workspace) || path.is_root(p)) {
+        ret file_api_refuse(call, p, " is the project folder and cannot be removed");
+    }
+    if (file_api_is_symlink(whole)) {
+        ret file_api_refuse(call, whole, " is a symbolic link and cannot be removed");
+    }
+
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(p);
+    if (sel seen.err) {
+        if (seen.err.kind == io_error.NOT_FOUND) { ret file_api_refuse(call, p, " does not exist"); }
+        ret file_api_refuse(call, p, " could not be inspected");
+    }
+    if (seen.ok.kind == fs.KIND_SYMLINK) { ret file_api_refuse(call, p, " is a symbolic link and cannot be removed"); }
+    if (seen.ok.kind == fs.KIND_DIR)     { ret file_api_remove_dir(call, p, recursive); }
+    if (seen.ok.kind != fs.KIND_FILE)    { ret file_api_refuse(call, p, " is not a regular file or folder"); }
+    ret file_api_remove_file(call, p);
+}
+
+# slab.file.mkdir
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_mkdir(call: *vm.Call) vm.Value {
+    val p: str = file_api_path(call, 0);
+    fin { text_drop(p); }
+    if (!file_api_allow_change(call, p)) { ret vm.NIL; }
+
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata(p);
+    if (sel seen.ok) {
+        if (seen.ok.kind == fs.KIND_DIR) { ret vm.NIL; }
+        ret file_api_refuse(call, p, " already exists and is not a folder");
+    }
+    if (seen.err.kind == io_error.NOT_DIRECTORY) {
+        ret file_api_refuse(call, p, " has a parent that is not a folder");
+    }
+    if (seen.err.kind != io_error.NOT_FOUND) {
+        ret file_api_refuse(call, p, " could not be inspected");
+    }
+
+    var missing: Vector[str] = vector_make[str]();
+    fin { file_api_drop_paths(?missing); }
+    if (!file_api_collect_missing_dirs(call, p, ?missing))  { ret vm.NIL; }
+    if (!file_api_allow_dirs(call, ?missing))               { ret vm.NIL; }
+    if (!file_api_record_dirs(call, ?missing, false, true)) { ret vm.NIL; }
+
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, p, 0o755);
+    if (sel made.err) { ret file_api_refuse(call, p, " could not be created"); }
+    ret vm.NIL;
+}
+
+# copy a regular file atomically when a cross-device rename cannot move it directly
+# ---
+# call: the native call
+# from: the source file path
+# to:   the destination file path
+# mode: the file mode bits to preserve
+# ret:  whether the copy and source removal succeeded
+fun file_api_copy_and_remove_file(call: *vm.Call, from: str, to: str, mode: i32) bool {
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, from);
+    if (sel got.err) {
+        file_api_refuse(call, from, " could not be read");
+        ret false;
+    }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, to, got.ok.data, got.ok.len, mode, 0o755);
+    vector_drop[u8](?got.ok);
+    if (sel wrote.err) {
+        file_api_refuse(call, to, " could not be written");
+        ret false;
+    }
+    val gone: err[io_error.Error] = fs.remove_file(from);
+    if (sel gone.err) {
+        file_api_refuse(call, from, " could not be removed");
+        ret false;
+    }
+    ret true;
+}
+
+# move a regular file after checks, parent creation and journaling
+# ---
+# call:         the native call
+# from:         the source file's real path
+# to:           the destination's real path
+# to_exists:    whether a file already exists at to
+# missing_dirs: missing parent folders of to
+# to_parent:    parent folder of to
+# mode:         file permission bits of from
+# ret:          nil
+fun file_api_move_file(call: *vm.Call, from: str, to: str, to_exists: bool, missing_dirs: *Vector[str], to_parent: str, mode: i32) vm.Value {
+    if (str_equals(from, to)) { ret vm.NIL; }
+
+    val host:      *ExtensionHost = vm.host(call);
+    var from_hash: Bytes          = vector_make[u8]();
+    var to_hash:   Bytes          = vector_make[u8]();
+    var empty:     Bytes          = vector_make[u8]();
+    fin {
+        vector_drop[u8](?from_hash);
+        vector_drop[u8](?to_hash);
+    }
+
+    if (!file_api_store_blob(host, from, ?from_hash) || from_hash.len == 0) {
+        ret file_api_refuse(call, from, " could not be backed up");
+    }
+    if (to_exists && (!file_api_store_blob(host, to, ?to_hash) || to_hash.len == 0)) {
+        ret file_api_refuse(call, to, " could not be backed up");
+    }
+
+    if (!file_api_record_dirs(call, missing_dirs, false, true)) { ret vm.NIL; }
+    if (!file_api_record_write(call, from, ?from_hash, ?empty)) { ret vm.NIL; }
+    if (!file_api_record_write(call, to, ?to_hash, ?from_hash)) { ret vm.NIL; }
+
+    if (missing_dirs.len > 0) {
+        val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, to_parent, 0o755);
+        if (sel made.err) { ret file_api_refuse(call, to, " parent folder could not be created"); }
+    }
+
+    val moved: err[io_error.Error] = fs.rename(from, to);
+    if (sel moved.err) {
+        if (moved.err.kind != io_error.OTHER) { ret file_api_refuse(call, to, " could not be moved"); }
+        file_api_copy_and_remove_file(call, from, to, mode);
+    }
+    ret vm.NIL;
+}
+
+# move a folder across devices by copying its structure and files then removing the source
+# ---
+# call:    the native call
+# to:      destination folder path
+# entries: source tree entries in pre-order
+# ret:     whether the fallback copy and removal succeeded
+fun file_api_move_dir_copy(call: *vm.Call, to: str, entries: *Vector[FileTreeEntry]) bool {
+    var i: usize = 0;
+    for (i < entries.len) {
+        val item: *FileTreeEntry = ?entries.data[i];
+        i = i + 1;
+        val dst: str = file_api_join_rel(to, item.rel);
+        if (item.is_dir) {
+            val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, dst, 0o755);
+            text_drop(dst);
+            if (sel made.err) {
+                file_api_refuse(call, to, " could not be created");
+                ret false;
+            }
+            cnt;
+        }
+        var mode: i32                              = 0o644;
+        val had:  res[fs.Metadata, io_error.Error] = fs.metadata_link(item.src);
+        if (sel had.ok) { mode = (had.ok.mode & 0o777)::i32; }
+        var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, item.src);
+        if (sel got.err) {
+            text_drop(dst);
+            file_api_refuse(call, item.src, " could not be read");
+            ret false;
+        }
+        val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, dst, got.ok.data, got.ok.len, mode, 0o755);
+        vector_drop[u8](?got.ok);
+        text_drop(dst);
+        if (sel wrote.err) {
+            file_api_refuse(call, to, " could not be written");
+            ret false;
+        }
+    }
+
+    i = entries.len;
+    for (i > 0) {
+        i = i - 1;
+        val item: *FileTreeEntry = ?entries.data[i];
+        if (item.is_dir) {
+            val gone: err[io_error.Error] = fs.remove_dir(item.src);
+            if (sel gone.err) {
+                file_api_refuse(call, item.src, " could not be removed");
+                ret false;
+            }
+        }
+        or {
+            val gone: err[io_error.Error] = fs.remove_file(item.src);
+            if (sel gone.err) {
+                file_api_refuse(call, item.src, " could not be removed");
+                ret false;
+            }
+        }
+    }
+    ret true;
+}
+
+# move a folder after validation, backing up files and journaling all effects
+# ---
+# call:             the native call
+# from:             the source folder's real path
+# to:               the destination's real path
+# to_was_empty_dir: whether to already exists as an empty folder
+# missing_dirs:     missing parent folders of to
+# to_parent:        parent folder of to
+# ret:              nil
+fun file_api_move_dir(call: *vm.Call, from: str, to: str, to_was_empty_dir: bool, missing_dirs: *Vector[str], to_parent: str) vm.Value {
+    if (path_is_inside(from, to)) {
+        ret file_api_refuse(call, to, " cannot move a folder into itself");
+    }
+
+    val host:    *ExtensionHost        = vm.host(call);
+    var entries: Vector[FileTreeEntry] = vector_make[FileTreeEntry]();
+    fin { file_api_drop_tree(?entries); }
+    if (!file_api_walk_dir(call, from, "", to, true, 0, ?entries)) { ret vm.NIL; }
+    if (!file_api_store_tree_blobs(host, call, ?entries))          { ret vm.NIL; }
+
+    # journal missing parents, then dest dirs (parent before child), files, and source dirs (child before parent)
+    if (!file_api_record_dirs(call, missing_dirs, false, true)) { ret vm.NIL; }
+
+    var i: usize = 0;
+    for (i < entries.len) {
+        val item: *FileTreeEntry = ?entries.data[i];
+        i = i + 1;
+        if (!item.is_dir)                         { cnt; }
+        if (item.rel[0] == 0 && to_was_empty_dir) { cnt; }
+        val dst: str  = file_api_join_rel(to, item.rel);
+        val ok:  bool = file_api_record_dir(call, dst, false, true);
+        text_drop(dst);
+        if (!ok) { ret vm.NIL; }
+    }
+
+    var empty: Bytes = vector_make[u8]();
+    i = 0;
+    for (i < entries.len) {
+        val item: *FileTreeEntry = ?entries.data[i];
+        i = i + 1;
+        if (item.is_dir) { cnt; }
+        val dst:    str  = file_api_join_rel(to, item.rel);
+        val ok_src: bool = file_api_record_write(call, item.src, ?item.blob, ?empty);
+        val ok_dst: bool = ok_src && file_api_record_write(call, dst, ?empty, ?item.blob);
+        text_drop(dst);
+        if (!ok_dst) { ret vm.NIL; }
+    }
+
+    i = entries.len;
+    for (i > 0) {
+        i = i - 1;
+        val item: *FileTreeEntry = ?entries.data[i];
+        if (!item.is_dir)                                      { cnt; }
+        if (!file_api_record_dir(call, item.src, true, false)) { ret vm.NIL; }
+    }
+
+    if (missing_dirs.len > 0) {
+        val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, to_parent, 0o755);
+        if (sel made.err) { ret file_api_refuse(call, to, " parent folder could not be created"); }
+    }
+    if (to_was_empty_dir) {
+        val gone: err[io_error.Error] = fs.remove_dir(to);
+        if (sel gone.err) { ret file_api_refuse(call, to, " could not be replaced"); }
+    }
+
+    val moved: err[io_error.Error] = fs.rename(from, to);
+    if (sel moved.err) {
+        if (moved.err.kind != io_error.OTHER) { ret file_api_refuse(call, to, " could not be moved"); }
+        file_api_move_dir_copy(call, to, ?entries);
+    }
+    ret vm.NIL;
+}
+
+# slab.file.move
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_move(call: *vm.Call) vm.Value {
+    val host:       *ExtensionHost = vm.host(call);
+    var from_whole: str            = nil;
+    var to_whole:   str            = nil;
+    val from:       str            = file_api_resolve_arg(call, 0, ?from_whole);
+    val to:         str            = file_api_resolve_arg(call, 1, ?to_whole);
+    fin {
+        text_drop(from_whole);
+        text_drop(to_whole);
+        text_drop(from);
+        text_drop(to);
+    }
+    val overwrite: bool = vm.arg_bool_or(call, 2, 0) != 0;
+    if (call.failed) { ret vm.NIL; }
+
+    if (!reach_allow_read(call, from) || !file_api_allow_change(call, from) || !file_api_allow_change(call, to)) {
+        ret vm.NIL;
+    }
+    if (str_equals(from, host.core.workspace) || path.is_root(from)) {
+        ret file_api_refuse(call, from, " is the project folder and cannot be moved");
+    }
+    if (file_api_is_symlink(from_whole)) {
+        ret file_api_refuse(call, from_whole, " is a symbolic link and cannot be moved");
+    }
+    if (file_api_is_symlink(to_whole)) {
+        ret file_api_refuse(call, to_whole, " is a symbolic link and cannot be overwritten");
+    }
+
+    val from_seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(from);
+    if (sel from_seen.err) {
+        if (from_seen.err.kind == io_error.NOT_FOUND) { ret file_api_refuse(call, from, " does not exist"); }
+        ret file_api_refuse(call, from, " could not be inspected");
+    }
+    if (from_seen.ok.kind == fs.KIND_SYMLINK) { ret file_api_refuse(call, from, " is a symbolic link and cannot be moved"); }
+    if (from_seen.ok.kind != fs.KIND_FILE && from_seen.ok.kind != fs.KIND_DIR) {
+        ret file_api_refuse(call, from, " is not a regular file or folder");
+    }
+
+    var to_exists:        bool                             = false;
+    var to_was_empty_dir: bool                             = false;
+    val to_seen:          res[fs.Metadata, io_error.Error] = fs.metadata_link(to);
+    if (sel to_seen.err) {
+        if (to_seen.err.kind == io_error.NOT_DIRECTORY) {
+            ret file_api_refuse(call, to, " has a parent that is not a folder");
+        }
+        if (to_seen.err.kind != io_error.NOT_FOUND) {
+            ret file_api_refuse(call, to, " could not be inspected");
+        }
+    }
+    or {
+        if (!str_equals(from, to)) {
+            if (!overwrite)                         { ret file_api_refuse(call, to, " already exists; pass overwrite: true to replace it"); }
+            if (to_seen.ok.kind == fs.KIND_SYMLINK) { ret file_api_refuse(call, to, " is a symbolic link and cannot be overwritten"); }
+            if (from_seen.ok.kind == fs.KIND_FILE && to_seen.ok.kind == fs.KIND_DIR) {
+                ret file_api_refuse(call, to, " is a folder and cannot be replaced by a file");
+            }
+            if (from_seen.ok.kind == fs.KIND_DIR && to_seen.ok.kind != fs.KIND_DIR) {
+                ret file_api_refuse(call, to, " is a file and cannot be replaced by a folder");
+            }
+            if (to_seen.ok.kind == fs.KIND_DIR) {
+                var listed: res[Vector[fs.Entry], fs.FsError] = fs.read_dir_entries(memory_allocator, to);
+                if (sel listed.err) { ret file_api_refuse(call, to, " could not be listed"); }
+                val count: usize = listed.ok.len;
+                fs.entries_dnit(?listed.ok);
+                if (count > 0) { ret file_api_refuse(call, to, " is a non-empty folder and cannot be replaced"); }
+                to_was_empty_dir = true;
+            }
+            to_exists = true;
+        }
+    }
+
+    val to_parent: str = file_api_parent(to);
+    fin { text_drop(to_parent); }
+    var missing_dirs: Vector[str] = vector_make[str]();
+    fin { file_api_drop_paths(?missing_dirs); }
+    if (!file_api_collect_missing_dirs(call, to_parent, ?missing_dirs)) { ret vm.NIL; }
+    if (!file_api_allow_dirs(call, ?missing_dirs))                      { ret vm.NIL; }
+
+    if (from_seen.ok.kind == fs.KIND_DIR) {
+        ret file_api_move_dir(call, from, to, to_was_empty_dir, ?missing_dirs, to_parent);
+    }
+    ret file_api_move_file(call, from, to, to_exists, ?missing_dirs, to_parent, (from_seen.ok.mode & 0o777)::i32);
 }
 
 # slab.file.list
@@ -318,6 +1093,8 @@ pub fun file_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.file.read", file_api_read);
     vm.native(program, "slab.file.write", file_api_write);
     vm.native(program, "slab.file.remove", file_api_remove);
+    vm.native(program, "slab.file.mkdir", file_api_mkdir);
+    vm.native(program, "slab.file.move", file_api_move);
     vm.native(program, "slab.file.list", file_api_list);
     vm.native(program, "slab.file.hash", file_api_hash);
     vm.native(program, "slab.file.find", file_api_find);

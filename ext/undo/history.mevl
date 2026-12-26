@@ -6,26 +6,40 @@
 use slab.attachment
 use slab.file
 use slab.journal
+use std.list
 
 # a turn
 # ---
-# id:      the id of its turn.start entry
-# said:    the first line of the message it began with, which can be the end of something in the background
+# id:       the id of its turn.start entry
+# said:     the first line of the message it began with, which can be the end of something in the background
 # attached: how many attachments that message has
-# why:     why it failed, or ""
-# writes:  its changes to files, each { path, before, after }, the hashes nil for no file
-# is_run:  whether it ran a command, other than the project's check
-# is_gone: whether it was taken back
-# is_back: whether its files were put back
+# why:      why it failed, or ""
+# writes:   its changes to files, each { path, before, after }, the hashes nil for no file
+# dirs:     its changes to folders, each { path, before, after }, booleans for whether it existed
+# is_run:   whether it ran a command, other than the project's check
+# is_gone:  whether it was taken back
+# is_back:  whether its files were put back
 def turn as {
-    id:      int
-    said:    str
+    id:       int
+    said:     str
     attached: int
-    why:     str
-    writes:  []any
-    is_run:  bool
-    is_gone: bool
-    is_back: bool
+    why:      str
+    writes:   []any
+    dirs:     []any
+    is_run:   bool
+    is_gone:  bool
+    is_back:  bool
+}
+
+# what some turns in a row did to a folder
+# ---
+# path:   the folder
+# before: whether it existed before the first change
+# after:  whether it existed after the last change
+def dir_change as {
+    path:   str
+    before: bool
+    after:  bool
 }
 
 # what some turns in a row did to a file. each hash is nil for no file
@@ -69,6 +83,9 @@ fun turn_read() []turn do
         or entry.kind == "effect.write" and entry.data.agent != nil and last != nil do
             last.writes.push(entry.data)
         end
+        or entry.kind == "effect.dir" and entry.data.agent != nil and last != nil do
+            last.dirs.push(entry.data)
+        end
         or entry.kind == "effect.run" and entry.data.agent != nil and entry.by != "check" and last != nil do
             last.is_run = true
         end
@@ -81,6 +98,9 @@ fun turn_read() []turn do
         end
         or entry.kind == "effect.write" do
             open.writes.push(entry.data)
+        end
+        or entry.kind == "effect.dir" do
+            open.dirs.push(entry.data)
         end
         or entry.kind == "effect.run" and entry.by != "check" do
             open.is_run = true
@@ -160,4 +180,58 @@ fun change_revert(c: change) do
         ret
     end
     file.write(c.path, journal.blob(c.before))
+end
+
+# add what a turn did to folders to what the turns after it did
+# ---
+# dirs: a dir_change for each path, receives those of the turn
+# t:    the turn
+fun dir_add(dirs: rec, t: turn) do
+    if t.is_back do
+        ret
+    end
+    for i in 1..t.dirs.len do
+        var d: any = t.dirs[t.dirs.len + 1 - i]
+        var held: any = dirs[d.path]
+        if held == nil do
+            dirs[d.path] = dir_change{ path: d.path, before: d.before as bool, after: d.after as bool }
+            cnt
+        end
+        (held as dir_change).before = d.before as bool
+    end
+end
+
+# put folders back to whether they existed before
+# ---
+# dirs: a dir_change for each folder path
+fun dir_revert(dirs: rec) do
+    var created: []str = []
+    var removed: []str = []
+    for path, d in dirs do
+        var dc: dir_change = d as dir_change
+        if not dc.before and dc.after do
+            created.push(path)
+        end
+        or dc.before and not dc.after do
+            removed.push(path)
+        end
+    end
+
+    # remove created folders deepest-first, leaving any non-empty ones alone
+    list.sort(created, fun(a: any, b: any) bool do
+        ret (a as str).len > (b as str).len
+    end)
+    for path in created do
+        try do
+            file.remove(path)
+        end
+    end
+
+    # recreate removed folders shallowest-first
+    list.sort(removed, fun(a: any, b: any) bool do
+        ret (a as str).len < (b as str).len
+    end)
+    for path in removed do
+        file.mkdir(path)
+    end
 end
