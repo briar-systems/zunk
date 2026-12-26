@@ -521,6 +521,32 @@ fun scenario_file_is(scenario: *Scenario, name: str, text: str) bool {
     ret str_equals(held, text);
 }
 
+# whether a folder exists in the workspace
+# ---
+# scenario: the session
+# name:     the folder, from the workspace
+# ret:      whether it exists as a folder
+#[testing]
+fun scenario_dir_exists(scenario: *Scenario, name: str) bool {
+    val path: str = path_resolve(scenario.root, name);
+    fin { text_drop(path); }
+    val got: res[bool, io_error.Error] = fs.is_dir(path);
+    ret sel got.ok && got.ok;
+}
+
+# create a folder in the workspace for test setup
+# ---
+# scenario: the session
+# name:     the folder's path from the workspace
+# ret:      whether it was created
+#[testing]
+fun scenario_mkdir(scenario: *Scenario, name: str) bool {
+    val path: str = path_resolve(scenario.root, name);
+    fin { text_drop(path); }
+    val made: err[io_error.Error] = fs.create_dir(path, 0o700);
+    ret sel made.ok;
+}
+
 # find the first entry of a kind with a text in its payload
 # ---
 # scenario: the session
@@ -1990,4 +2016,169 @@ test history__reads_summary_turns_and_messages {
     if (!scenario_call(?s, "tool.history", "{}") || scenario_said(?s, "#3")) { ret 26; }
     if (scenario_said(?s, "third question"))                                 { ret 27; }
     if (scenario_call(?s, "tool.history", "{\"turn\":3}"))                   { ret 28; }
+}
+
+test refactor__moves_edits_and_undoes {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"move\",\"input\":{\"from\":\"src/old.mach\",\"to\":\"src/sub/new.mach\"}},{\"id\":\"2\",\"name\":\"edit\",\"input\":{\"path\":\"src/a.mach\",\"old\":\"use app.old;\\nfun run_a() { old.greet(); }\",\"new\":\"use app.sub.new;\\nfun run_a() { new.greet(); }\"}},{\"id\":\"3\",\"name\":\"edit\",\"input\":{\"path\":\"src/b.mach\",\"edits\":[{\"old\":\"use app.old;\\nval\",\"new\":\"use app.sub.new;\\nval\"},{\"old\":\"1;\\nuse app.old;\",\"new\":\"1;\\nuse app.sub.new;\"}]}}]},{\"text\":\"refactored\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "src/old.mach", "pub fun greet() {}"))                        { ret 2; }
+    if (!scenario_write(?s, "src/a.mach", "use app.old;\nfun run_a() { old.greet(); }"))  { ret 3; }
+    if (!scenario_write(?s, "src/b.mach", "use app.old;\nval x: i64 = 1;\nuse app.old;")) { ret 4; }
+    if (!core_start(?s.core))                                                             { ret 5; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"rename\"}") || !scenario_said(?s, "refactored"))    { ret 6; }
+    if (!scenario_file_is(?s, "src/old.mach", nil))                                                 { ret 7; }
+    if (!scenario_file_is(?s, "src/sub/new.mach", "pub fun greet() {}"))                            { ret 8; }
+    if (!scenario_file_is(?s, "src/a.mach", "use app.sub.new;\nfun run_a() { new.greet(); }"))      { ret 9; }
+    if (!scenario_file_is(?s, "src/b.mach", "use app.sub.new;\nval x: i64 = 1;\nuse app.sub.new;")) { ret 10; }
+
+    if (!scenario_call(?s, "command.undo", "{}"))                                             { ret 11; }
+    if (!scenario_file_is(?s, "src/old.mach", "pub fun greet() {}"))                          { ret 12; }
+    if (!scenario_file_is(?s, "src/sub/new.mach", nil) || scenario_dir_exists(?s, "src/sub")) { ret 13; }
+    if (!scenario_file_is(?s, "src/a.mach", "use app.old;\nfun run_a() { old.greet(); }"))    { ret 14; }
+    if (!scenario_file_is(?s, "src/b.mach", "use app.old;\nval x: i64 = 1;\nuse app.old;"))   { ret 15; }
+}
+
+test file__delete_and_undo {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"delete\",\"input\":{\"path\":\"a.txt\"}},{\"id\":\"2\",\"name\":\"delete\",\"input\":{\"path\":\"empty\"}},{\"id\":\"3\",\"name\":\"delete\",\"input\":{\"path\":\"tree\"}},{\"id\":\"4\",\"name\":\"delete\",\"input\":{\"path\":\"tree\",\"recursive\":true}}]},{\"text\":\"deleted\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "a.txt", "one"))            { ret 2; }
+    if (!scenario_write(?s, "tree/x.txt", "two"))       { ret 3; }
+    if (!scenario_write(?s, "tree/sub/y.txt", "three")) { ret 4; }
+    if (!scenario_mkdir(?s, "empty"))                   { ret 5; }
+    if (!scenario_mkdir(?s, "tree/empty_sub"))          { ret 6; }
+    if (!core_start(?s.core))                           { ret 7; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"clean\"}") || !scenario_said(?s, "deleted")) { ret 8; }
+    if (!scenario_has_entry(?s, "message", "recursive"))                                     { ret 9; }
+    if (!scenario_file_is(?s, "a.txt", nil) || scenario_dir_exists(?s, "empty"))             { ret 10; }
+    if (scenario_dir_exists(?s, "tree"))                                                     { ret 11; }
+
+    if (!scenario_call(?s, "command.undo", "{}"))                                   { ret 12; }
+    if (!scenario_file_is(?s, "a.txt", "one") || !scenario_dir_exists(?s, "empty")) { ret 13; }
+    if (!scenario_file_is(?s, "tree/x.txt", "two"))                                 { ret 14; }
+    if (!scenario_file_is(?s, "tree/sub/y.txt", "three"))                           { ret 15; }
+    if (!scenario_dir_exists(?s, "tree/empty_sub"))                                 { ret 16; }
+}
+
+test file__mkdir_write_and_undo {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"mkdir\",\"input\":{\"path\":\"deep/nest\"}},{\"id\":\"2\",\"name\":\"mkdir\",\"input\":{\"path\":\"deep/nest\"}},{\"id\":\"3\",\"name\":\"write\",\"input\":{\"path\":\"deep/nest/sub/file.txt\",\"text\":\"hi\"}}]},{\"text\":\"made\"},{\"calls\":[{\"id\":\"4\",\"name\":\"mkdir\",\"input\":{\"path\":\"keep/inner\"}}]},{\"text\":\"kept\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 2; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"make\"}") || !scenario_said(?s, "made")) { ret 3; }
+    if (!scenario_file_is(?s, "deep/nest/sub/file.txt", "hi"))                           { ret 4; }
+    if (!scenario_has_entry(?s, "effect.dir", "\"path\":\"deep\""))                      { ret 5; }
+
+    if (!scenario_call(?s, "command.undo", "{}"))                                                { ret 6; }
+    if (!scenario_file_is(?s, "deep/nest/sub/file.txt", nil) || scenario_dir_exists(?s, "deep")) { ret 7; }
+
+    # an external file placed inside a created parent keeps that folder intact on undo
+    if (!scenario_call(?s, "loop", "{\"text\":\"keep\"}") || !scenario_said(?s, "kept"))        { ret 8; }
+    if (!scenario_write(?s, "keep/external.txt", "mine"))                                       { ret 9; }
+    if (!scenario_call(?s, "command.undo", "{}"))                                               { ret 10; }
+    if (scenario_dir_exists(?s, "keep/inner"))                                                  { ret 11; }
+    if (!scenario_dir_exists(?s, "keep") || !scenario_file_is(?s, "keep/external.txt", "mine")) { ret 12; }
+}
+
+test file__moves_folder_and_undoes {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"move\",\"input\":{\"from\":\"pkg\",\"to\":\"moved/pkg\"}},{\"id\":\"2\",\"name\":\"move\",\"input\":{\"from\":\"src.txt\",\"to\":\"dst.txt\",\"overwrite\":true}}]},{\"text\":\"moved\"},{\"calls\":[{\"id\":\"3\",\"name\":\"mkdir\",\"input\":{\"path\":\"chain/sub\"}},{\"id\":\"4\",\"name\":\"write\",\"input\":{\"path\":\"chain/sub/f.txt\",\"text\":\"v1\"}}]},{\"text\":\"one\"},{\"calls\":[{\"id\":\"5\",\"name\":\"delete\",\"input\":{\"path\":\"chain\",\"recursive\":true}}]},{\"text\":\"two\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "pkg/a.txt", "alpha"))    { ret 2; }
+    if (!scenario_write(?s, "pkg/sub/b.txt", "beta")) { ret 3; }
+    if (!scenario_write(?s, "src.txt", "from"))       { ret 4; }
+    if (!scenario_write(?s, "dst.txt", "old"))        { ret 5; }
+    if (!scenario_mkdir(?s, "pkg/empty"))             { ret 6; }
+    if (!core_start(?s.core))                         { ret 7; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"move\"}") || !scenario_said(?s, "moved"))  { ret 8; }
+    if (scenario_dir_exists(?s, "pkg"))                                                    { ret 9; }
+    if (!scenario_file_is(?s, "moved/pkg/a.txt", "alpha"))                                 { ret 10; }
+    if (!scenario_file_is(?s, "moved/pkg/sub/b.txt", "beta"))                              { ret 11; }
+    if (!scenario_dir_exists(?s, "moved/pkg/empty"))                                       { ret 12; }
+    if (!scenario_file_is(?s, "src.txt", nil) || !scenario_file_is(?s, "dst.txt", "from")) { ret 13; }
+
+    if (!scenario_call(?s, "command.undo", "{}"))                                            { ret 14; }
+    if (scenario_dir_exists(?s, "moved"))                                                    { ret 15; }
+    if (!scenario_file_is(?s, "pkg/a.txt", "alpha"))                                         { ret 16; }
+    if (!scenario_file_is(?s, "pkg/sub/b.txt", "beta"))                                      { ret 17; }
+    if (!scenario_dir_exists(?s, "pkg/empty"))                                               { ret 18; }
+    if (!scenario_file_is(?s, "src.txt", "from") || !scenario_file_is(?s, "dst.txt", "old")) { ret 19; }
+
+    # multi-turn create then delete collapses cleanly on rewind
+    if (!scenario_call(?s, "loop", "{\"text\":\"t1\"}") || !scenario_said(?s, "one")) { ret 20; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"t2\"}") || !scenario_said(?s, "two")) { ret 21; }
+    if (scenario_dir_exists(?s, "chain"))                                             { ret 22; }
+    if (!scenario_rewind(?s, "files", 2))                                             { ret 23; }
+    if (scenario_dir_exists(?s, "chain"))                                             { ret 24; }
+}
+
+test file__enforces_boundaries_and_edit_atomicity {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "files", nil, nil) || !core_start(?s.core)) { ret 2; }
+    if (!scenario_write(?s, "a.txt", "alpha"))                                { ret 3; }
+    if (!scenario_write(?s, "b.txt", "one\ntwo\n"))                           { ret 4; }
+    if (!scenario_write(?s, "dir/f.txt", "in dir"))                           { ret 5; }
+    if (!scenario_write(?s, "slab.toml", "keep"))                             { ret 6; }
+
+    # protected paths and paths outside the workspace are refused
+    if (scenario_call(?s, "tool.mkdir", "{\"path\":\".git/hooks\"}"))                  { ret 7; }
+    if (scenario_call(?s, "tool.mkdir", "{\"path\":\".slab/sub\"}"))                   { ret 8; }
+    if (scenario_call(?s, "tool.mkdir", "{\"path\":\"../slab-test-mkdir-out\"}"))      { ret 9; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"slab.toml\"}"))                  { ret 10; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\".slab\",\"recursive\":true}"))   { ret 11; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"../slab-test-del-out\"}"))       { ret 12; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"slab.toml\",\"to\":\"x.txt\"}"))   { ret 13; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"a.txt\",\"to\":\".git/x\"}"))      { ret 14; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"a.txt\",\"to\":\"../slab-out\"}")) { ret 15; }
+    if (!scenario_file_is(?s, "slab.toml", "keep"))                                    { ret 16; }
+
+    # moving a folder into itself, overwriting without overwrite, and file/folder mismatches fail
+    if (scenario_call(?s, "tool.move", "{\"from\":\"dir\",\"to\":\"dir/sub\"}"))                  { ret 17; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"a.txt\",\"to\":\"b.txt\"}"))                  { ret 18; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"a.txt\",\"to\":\"dir\",\"overwrite\":true}")) { ret 19; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"dir\",\"to\":\"b.txt\",\"overwrite\":true}")) { ret 20; }
+    if (!scenario_file_is(?s, "a.txt", "alpha") || !scenario_file_is(?s, "b.txt", "one\ntwo\n"))  { ret 21; }
+
+    # multi-edit fails atomically without writing partial edits and names the failing index
+    if (scenario_call(?s, "tool.edit", "{\"path\":\"b.txt\",\"edits\":[{\"old\":\"one\",\"new\":\"ONE\"},{\"old\":\"missing\",\"new\":\"X\"}]}")) { ret 22; }
+    if (!scenario_said(?s, "edit 2") || !scenario_file_is(?s, "b.txt", "one\ntwo\n"))                                                             { ret 23; }
+
+    # symlinks inside a directory cannot be deleted or moved
+    $if ($mach.build.sys != $mach.sys.windows) {
+        val target: str = path_resolve(s.root, "a.txt");
+        val link:   str = path_resolve(s.root, "dir/link");
+        fin {
+            text_drop(target);
+            text_drop(link);
+        }
+        val linked: err[io_error.Error] = fs.symlink(target, link);
+        if (sel linked.err)                                                                          { ret 24; }
+        if (scenario_call(?s, "tool.delete", "{\"path\":\"dir\",\"recursive\":true}"))               { ret 25; }
+        if (scenario_call(?s, "tool.move", "{\"from\":\"dir\",\"to\":\"dir2\"}"))                    { ret 26; }
+        if (!scenario_file_is(?s, "dir/f.txt", "in dir") || !scenario_file_is(?s, "a.txt", "alpha")) { ret 27; }
+    }
+}
+
+test agent__mkdir_move_and_undo {
+    var s:           Scenario;
+    val agent_steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"mkdir\",\"input\":{\"path\":\"sub/leaf\"}},{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"sub/leaf/a.txt\",\"text\":\"one\"}},{\"id\":\"3\",\"name\":\"move\",\"input\":{\"from\":\"sub/leaf/a.txt\",\"to\":\"sub/b.txt\"}}]},{\"text\":\"done\"}]";
+    if (!scenario_open_agents(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"make\",\"title\":\"one\"}}]}]", agent_steps)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))             { ret 2; }
+    if (!scenario_file_is(?s, "sub/b.txt", "one"))                                 { ret 3; }
+    if (!scenario_has_entry(?s, "effect.dir", "\"agent\":"))                       { ret 4; }
+    if (!scenario_call(?s, "command.undo", "{}"))                                  { ret 5; }
+    if (!scenario_file_is(?s, "sub/b.txt", nil) || scenario_dir_exists(?s, "sub")) { ret 6; }
 }

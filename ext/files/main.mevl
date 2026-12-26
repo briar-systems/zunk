@@ -146,29 +146,90 @@ fun file_write(input: any) any do
     ret "wrote {input.path}"
 end
 
-# tool.edit
+# replace one unique occurrence of old with new in content
 # ---
-# input: { path, old, new }
-# ret:   that it was edited. fails unless old is in the file exactly once
-fun file_edit(input: any) any do
-    var old: str = input.old
-    var new: str = input.new
-    if old == nil or old == "" do
-        fail "old must not be empty"
+# content: the text to edit
+# path:    the file path, for error messages
+# old:     the text to replace
+# new:     the replacement text
+# label:   step prefix for error messages, or ""
+# ret:     the updated text
+fun text_replace_once(content: str, path: str, old: any, new: any, label: str) str do
+    if not (old is str) or (old as str) == "" do
+        fail "{label}old must not be empty"
+    end
+    if not (new is str) do
+        fail "{label}new must be text"
     end
 
     # a text that is there twice does not say which one is meant
-    var before: str = file.read(input.path)
-    var at: int = text.find(before, old)
+    var wanted: str = old as str
+    var at: int = text.find(content, wanted)
     if at == 0 do
-        fail "old was not found in {input.path}. it must match exactly, including whitespace"
+        fail "{label}old was not found in {path}. it must match exactly, including whitespace"
     end
-    if text.find(before, old, at + 1) != 0 do
-        fail "old occurs more than once in {input.path}. include more surrounding lines"
+    if text.find(content, wanted, at + 1) != 0 do
+        fail "{label}old occurs more than once in {path}. include more surrounding lines"
     end
 
-    file.write(input.path, before[..(at - 1)] + new + before[(at + old.len)..])
+    ret content[..(at - 1)] + (new as str) + content[(at + wanted.len)..]
+end
+
+# tool.edit
+# ---
+# input: { path, old, new } or { path, edits: [{ old, new }, ...] }
+# ret:   that it was edited. fails unless every old occurs in the buffer exactly once
+fun file_edit(input: any) any do
+    if input.edits != nil do
+        if input.old != nil or input.new != nil do
+            fail "provide either old and new, or edits, not both"
+        end
+        if not (input.edits is []any) or (input.edits as []any).len == 0 do
+            fail "edits must be a non-empty list of \{ old, new }"
+        end
+
+        var content: str = file.read(input.path)
+        for i, one in input.edits as []any do
+            if not (one is rec) do
+                fail "edit {i}: must be \{ old, new }"
+            end
+            content = text_replace_once(content, input.path, one.old, one.new, "edit {i}: ")
+        end
+        file.write(input.path, content)
+        ret "edited {input.path}"
+    end
+
+    var before: str = file.read(input.path)
+    var after: str = text_replace_once(before, input.path, input.old, input.new, "")
+    file.write(input.path, after)
     ret "edited {input.path}"
+end
+
+# tool.move
+# ---
+# input: { from, to, overwrite }
+# ret:   that it was moved
+fun file_move(input: any) any do
+    file.move(input.from, input.to, input.overwrite or false)
+    ret "moved {input.from} to {input.to}"
+end
+
+# tool.delete
+# ---
+# input: { path, recursive }
+# ret:   that it was deleted
+fun file_delete(input: any) any do
+    file.remove(input.path, input.recursive or false)
+    ret "deleted {input.path}"
+end
+
+# tool.mkdir
+# ---
+# input: { path }
+# ret:   that it was created
+fun folder_make(input: any) any do
+    file.mkdir(input.path)
+    ret "created {input.path}"
 end
 
 # the json schema of a tool's input
@@ -226,10 +287,43 @@ role.provide("tool.write", file_write, {
     }, ["path", "text"])
 })
 role.provide("tool.edit", file_edit, {
-    about: "Replace text in a file. old must match exactly and occur only once.",
+    about: "Replace text in a file. Pass old and new for one change, or edits for several in order. Each old must match exactly and occur only once.",
     input: input_schema({
         path: PATH_SCHEMA,
         old: { type: "string", description: "Text to replace" },
-        new: { type: "string", description: "Replacement text" }
-    }, ["path", "old", "new"])
+        new: { type: "string", description: "Replacement text" },
+        edits: {
+            type: "array",
+            description: "Ordered list of \{ old, new } replacements to apply atomically",
+            items: {
+                type: "object",
+                properties: {
+                    old: { type: "string", description: "Text to replace" },
+                    new: { type: "string", description: "Replacement text" }
+                },
+                required: ["old", "new"]
+            }
+        }
+    }, ["path"])
+})
+role.provide("tool.move", file_move, {
+    about: "Move or rename a file or folder.",
+    input: input_schema({
+        from: PATH_SCHEMA,
+        to: PATH_SCHEMA,
+        overwrite: { type: "boolean", description: "Replace an existing file at the destination. Defaults to false" }
+    }, ["from", "to"])
+})
+role.provide("tool.delete", file_delete, {
+    about: "Delete a file or folder. Folders must be empty unless recursive is true.",
+    input: input_schema({
+        path: PATH_SCHEMA,
+        recursive: { type: "boolean", description: "Delete a non-empty folder and everything in it. Defaults to false" }
+    }, ["path"])
+})
+role.provide("tool.mkdir", folder_make, {
+    about: "Create a folder and any missing parent folders.",
+    input: input_schema({
+        path: PATH_SCHEMA
+    }, ["path"])
 })

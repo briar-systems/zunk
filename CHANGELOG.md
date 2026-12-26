@@ -41,7 +41,7 @@
 - Git extension with views for the branch, issues, pull requests with CI status, and the commit graph, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. Issues, pull requests, CI runs and commits can be opened in the browser, and their URLs and hashes copied. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
 - Tools that declare themselves as read-only run without approval, which can be changed in the settings.
 - Extensions can require other extensions.
-- File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
+- File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
