@@ -18,6 +18,7 @@ use slab.api.http.client.HttpHeader;
 use slab.api.http.client.HttpRequest;
 use slab.api.http.client.HttpStep;
 use slab.api.http.client.HttpStream;
+use slab.api.http.client.http_check_public_host;
 use slab.api.http.client.http_request_drop;
 use slab.api.http.client.http_stream_close;
 use slab.api.http.client.http_stream_next_event;
@@ -25,6 +26,8 @@ use slab.api.http.client.http_stream_open;
 use slab.api.http.client.http_stream_read;
 use slab.api.seen.seen_record;
 use slab.core.core.ExtensionHost;
+#[testing]
+use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.Resource;
 use slab.core.ext.instance.resource_drop;
 use slab.core.ext.instance.resource_find;
@@ -33,6 +36,12 @@ use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.core.ext.value.value_read;
 use slab.core.grant.GRANT_NET;
+#[testing]
+use slab.core.grant.Grant;
+#[testing]
+use slab.core.grant.grant_kind_find;
+#[testing]
+use slab.core.grant.grant_list_drop;
 use slab.core.grant.url_copy_host;
 use slab.core.grant.url_copy_shown;
 use slab.util.memory.Bytes;
@@ -49,12 +58,15 @@ use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.url.url_read_form;
 use slab.util.url.url_write_part;
+#[testing]
+use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 use std.types.view.View;
 
 # the module's declarations
@@ -111,6 +123,7 @@ fun http_api_build_request(call: *vm.Call, whole: bool, request: *HttpRequest) b
     request.quiet   = (vm.as_num(vm.at(call.vm, of, "seconds")) * 1000.0)::i64;
     request.whole   = 0;
     if (whole) { request.whole = request.quiet; }
+    request.public_only = vm.as_bool(vm.at(call.vm, of, "public_only"));
 
     val body: View = vm.as_str(vm.at(call.vm, of, "body"));
     bytes_append(?request.body, body.data, body.len);
@@ -123,6 +136,23 @@ fun http_api_build_request(call: *vm.Call, whole: bool, request: *HttpRequest) b
         vector_push[HttpHeader](?request.headers, HttpHeader{name: http_api_copy_text(key), value: http_api_copy_text(held)});
     }
     ret true;
+}
+
+# validate the initial request URL under public_only before connecting
+# ---
+# request: the built request
+# why:     receives the denial reason on failure
+# ret:     true when allowed
+fun http_api_check_public_url(request: *HttpRequest, why: *Bytes) bool {
+    var target: urls.Target;
+    val raw:    View = View{data: request.url, len: str_len(request.url)};
+    if (!urls.split(raw, ?target)) {
+        bytes_append_str(why, "invalid request");
+        ret false;
+    }
+    var wait_ms: i64 = request.whole;
+    if (wait_ms <= 0) { wait_ms = request.quiet; }
+    ret http_check_public_host(target.host, wait_ms, why);
 }
 
 # send the request a call describes and wait for the head of its answer
@@ -139,8 +169,14 @@ fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
         ret nil;
     }
 
-    var why: Bytes       = vector_make[u8]();
-    val x:   *HttpStream = http_stream_open(request, http_api_find_stop(call), ?why);
+    var why: Bytes = vector_make[u8]();
+    if (request.public_only && !http_api_check_public_url(?request, ?why)) {
+        http_request_drop(?request);
+        call_fail(call, ?why);
+        ret nil;
+    }
+
+    val x: *HttpStream = http_stream_open(request, http_api_find_stop(call), ?why);
     if (x == nil) {
         call_fail(call, ?why);
         ret nil;
@@ -197,13 +233,17 @@ fun http_api_headers(call: *vm.Call, x: *HttpStream) vm.Value {
 
 # context passed to mach-fetch's per-hop redirect allow hook
 # ---
-# call:   the native call owning the net grant
-# denied: set to true when a redirect target lacks a net grant
-# why:    the human-readable denial reason when denied is true
+# call:        the native call owning the net grant
+# public_only: whether to enforce public IP/DNS checks on every redirect target
+# timeout_ms:  timeout budget for DNS resolution during redirect checks
+# denied:      set to true when a redirect target lacks a net grant or fails public_only
+# why:         the human-readable denial reason when denied is true
 rec HttpRedirectAllow {
-    call:   *vm.Call;
-    denied: bool;
-    why:    Bytes;
+    call:        *vm.Call;
+    public_only: bool;
+    timeout_ms:  i64;
+    denied:      bool;
+    why:         Bytes;
 }
 
 # format a redirect target as host:port matching url_copy_host
@@ -250,7 +290,7 @@ fun http_api_format_host(target: *urls.Target) str {
     ret host;
 }
 
-# per-hop redirect callback enforcing net grants before mach-fetch connects
+# per-hop redirect callback enforcing net grants and public_only before mach-fetch connects
 # ---
 # ctx:    HttpRedirectAllow pointer
 # target: resolved redirect target
@@ -261,22 +301,32 @@ fun http_api_allow_redirect(ctx: ptr, target: *urls.Target) bool {
     val host:  str                = http_api_format_host(target);
     fin { text_drop(host); }
 
-    if (call_has_grant(state.call, GRANT_NET, host)) { ret true; }
+    if (!call_has_grant(state.call, GRANT_NET, host)) {
+        val ext: *ExtensionHost = vm.host(state.call);
+        state.denied  = true;
+        state.why.len = 0;
+        bytes_append_str(?state.why, ext.instance.about.name);
+        bytes_append_str(?state.why, " has no ");
+        bytes_append_str(?state.why, GRANT_NET);
+        bytes_append_str(?state.why, " grant for ");
+        bytes_append_str(?state.why, host);
 
-    val ext: *ExtensionHost = vm.host(state.call);
-    state.denied  = true;
-    state.why.len = 0;
-    bytes_append_str(?state.why, ext.instance.about.name);
-    bytes_append_str(?state.why, " has no ");
-    bytes_append_str(?state.why, GRANT_NET);
-    bytes_append_str(?state.why, " grant for ");
-    bytes_append_str(?state.why, host);
+        var data: Bytes = effect_begin();
+        effect_add_text(?data, "grant", GRANT_NET);
+        effect_add_text(?data, "subject", host);
+        effect_record(state.call, "refused", ?data);
+        ret false;
+    }
 
-    var data: Bytes = effect_begin();
-    effect_add_text(?data, "grant", GRANT_NET);
-    effect_add_text(?data, "subject", host);
-    effect_record(state.call, "refused", ?data);
-    ret false;
+    if (state.public_only) {
+        state.why.len = 0;
+        if (!http_check_public_host(target.host, state.timeout_ms, ?state.why)) {
+            state.denied = true;
+            ret false;
+        }
+    }
+
+    ret true;
 }
 
 # collect a streamed response body within limit (mach-fetch handles decompression)
@@ -326,10 +376,22 @@ fun http_api_send(call: *vm.Call) vm.Value {
         ret vm.NIL;
     }
 
+    var why: Bytes = vector_make[u8]();
+    if (req.public_only && !http_api_check_public_url(?req, ?why)) {
+        http_request_drop(?req);
+        ret call_fail(call, ?why);
+    }
+
     var limit: usize = HTTP_API_BODY_MAX;
     if (max_bytes > 0 && max_bytes::usize < HTTP_API_BODY_MAX) { limit = max_bytes::usize; }
 
-    var allow: HttpRedirectAllow = HttpRedirectAllow{call: call, denied: false, why: vector_make[u8]()};
+    var allow: HttpRedirectAllow = HttpRedirectAllow{
+        call:        call,
+        public_only: req.public_only,
+        timeout_ms:  req.whole,
+        denied:      false,
+        why:         vector_make[u8]()
+    };
     fin { vector_drop[u8](?allow.why); }
 
     req.decompress = true;
@@ -337,8 +399,7 @@ fun http_api_send(call: *vm.Call) vm.Value {
     req.redirects  = redirect.Policy{limit: max_redirects::usize, downgrade: false,
         fn_allow: http_api_allow_redirect, allow_ctx: ?allow};
 
-    var why: Bytes       = vector_make[u8]();
-    val x:   *HttpStream = http_stream_open(req, http_api_find_stop(call), ?why);
+    val x: *HttpStream = http_stream_open(req, http_api_find_stop(call), ?why);
     if (x == nil) {
         if (allow.denied) {
             vector_drop[u8](?why);
@@ -511,4 +572,48 @@ test http_api_format_host__formats_ipv4_ipv6_and_ports {
     val s6: str         = http_api_format_host(?t6);
     fin { text_drop(s6); }
     if (!str_equals(s6, "[::1]:8080")) { ret 3; }
+}
+
+test http_api_allow_redirect__enforces_public_only_before_connecting {
+    if (!memory_test_init()) { ret 1; }
+    var scopes: Vector[str] = vector_make[str]();
+    vector_push[str](?scopes, text_copy_n("*", 1));
+    var inst: Instance;
+    inst.about.name   = text_copy_n("test", 4);
+    inst.about.grants = vector_make[Grant]();
+    vector_push[Grant](?inst.about.grants, Grant{kind: grant_kind_find(GRANT_NET), scopes: scopes});
+    fin {
+        text_drop(inst.about.name);
+        grant_list_drop(?inst.about.grants);
+    }
+
+    var host:    ExtensionHost = ExtensionHost{instance: ?inst};
+    var program: vm.Vm;
+    program.ctx = ?host;
+    var call: vm.Call = vm.Call{vm: ?program};
+
+    var state: HttpRedirectAllow = HttpRedirectAllow{
+        call:        ?call,
+        public_only: true,
+        timeout_ms:  1000,
+        denied:      false,
+        why:         vector_make[u8]()
+    };
+    fin { vector_drop[u8](?state.why); }
+
+    val blocked: [8]str = [8]str{
+        "127.0.0.1", "10.0.0.1", "100.64.0.1", "::1",
+        "fe80::1", "fc00::1", "::ffff:192.168.1.1", "localhost"
+    };
+    var i: usize = 0;
+    for (i < 8) {
+        state.denied = false;
+        var t: urls.Target = urls.Target{host: View{data: blocked[i], len: str_len(blocked[i])}, port: 80, secure: false};
+        if (http_api_allow_redirect(?state, ?t) || !state.denied) { ret 2 + i::i32; }
+        i = i + 1;
+    }
+
+    state.denied = false;
+    var pub_t: urls.Target = urls.Target{host: View{data: "8.8.8.8", len: 7}, port: 443, secure: true};
+    if (!http_api_allow_redirect(?state, ?pub_t) || state.denied) { ret 20; }
 }

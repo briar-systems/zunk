@@ -1,16 +1,28 @@
 # native functions of slab.html, which html.mevl documents
 
 use mevl.vm;
+use slab.api.html.extract.HTML_MODE_ARTICLE;
+use slab.api.html.extract.HTML_MODE_FULL;
+use slab.api.html.extract.HTML_MODE_TEXT;
 use slab.api.html.extract.HtmlExtracted;
+use slab.api.html.extract.HtmlMode;
 use slab.api.html.extract.html_decode;
-use slab.api.html.extract.html_extract;
+use slab.api.html.extract.html_extract_mode;
 use slab.api.html.extract.html_extracted_drop;
 use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
 use std.types.view.View;
 
 # the module's declarations
@@ -31,6 +43,18 @@ fun html_api_decode(call: *vm.Call) vm.Value {
     ret value_from_text(call.vm, out.data, out.len);
 }
 
+# whether a view equals a known ascii string
+fun view_is(v: View, target: str) bool {
+    val n: usize = str_len(target);
+    if (v.len != n) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (v.data[i] != target[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
 # slab.html.extract
 # ---
 # call: the native call
@@ -38,10 +62,25 @@ fun html_api_decode(call: *vm.Call) vm.Value {
 fun html_api_extract(call: *vm.Call) vm.Value {
     val raw:      View = vm.arg_text(call, 0);
     val base_url: View = vm.arg_text(call, 1);
-    if (call.failed) { ret vm.NIL; }
+    var mode_arg: View = View{data: "article", len: 7};
+    if (call.count > 2 && !vm.is_nil(vm.arg(call, 2))) { mode_arg = vm.arg_text(call, 2); }
+    if (call.failed)                                   { ret vm.NIL; }
+
+    var mode: HtmlMode = HTML_MODE_ARTICLE;
+    if (mode_arg.len == 0 || view_is(mode_arg, "article")) { mode = HTML_MODE_ARTICLE; }
+    or (view_is(mode_arg, "full"))                         { mode = HTML_MODE_FULL; }
+    or (view_is(mode_arg, "text"))                         { mode = HTML_MODE_TEXT; }
+    or {
+        var why: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?why); }
+        bytes_append_str(?why, "invalid html.extract mode \"");
+        bytes_append(?why, mode_arg.data, mode_arg.len);
+        bytes_append_str(?why, "\"; expected article, full, or text");
+        ret vm.fail(call, bytes_str(?why));
+    }
 
     var doc: HtmlExtracted;
-    html_extract(raw, base_url, ?doc);
+    html_extract_mode(raw, base_url, mode, ?doc);
     fin { html_extracted_drop(?doc); }
 
     val links: vm.Value = vm.array(call.vm);
