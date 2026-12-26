@@ -77,7 +77,11 @@ use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
 use slab.util.path.path_follow_links;
+use slab.util.path.path_is_inside;
+use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
 use std.sync.atomic;
 use std.sync.condition;
 use std.sync.mutex;
@@ -85,6 +89,7 @@ use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
@@ -179,18 +184,20 @@ pub rec Store {
     drop:               fun(ptr);
 }
 
-# what an agent is to be: a session that works for another one, its owner, in the same folder. it
-# has a journal of its own, asks the gates of its owner, and what it does outside is journaled in
-# both
+# what an agent is to be: a session that works for another one, its owner, in the same folder or
+# a subfolder inside it. it has a journal of its own, asks the gates of its owner, and what it
+# does outside is journaled in both
 # ---
 # id:       its number, which no other agent of its owner has
 # name:     what a person calls it
 # settings: settings that are different for it, each as ext.key=value. those the command line gave
 #           are added when it is opened
+# folder:   subfolder inside the owner's workspace, or nil / empty for the owner's workspace
 pub rec AgentStart {
     id:       i64;
     name:     str;
     settings: Vector[str];
+    folder:   str;
 }
 
 # an extension that cannot run
@@ -348,6 +355,40 @@ pub fun core_open_agent(owner: *Core, start: *AgentStart, core: *Core, why: *Byt
         ret false;
     }
     ret owner.store.agent_open(owner.store.context, owner, start, core, why);
+}
+
+# resolve and validate the folder an agent runs in: either the owner's workspace when folder is
+# empty, or a real directory strictly inside it
+# ---
+# owner:  the core the agent works for
+# folder: requested folder (absolute or relative to owner.workspace), or nil / empty
+# why:    receives why it could not be used, appended
+# ret:    the canonical workspace path, released with text_drop, or nil on failure
+pub fun core_resolve_agent_folder(owner: *Core, folder: str, why: *Bytes) str {
+    if (folder == nil || folder[0] == 0) { ret text_copy(owner.workspace); }
+
+    val resolved:  str = path_resolve(owner.workspace, folder);
+    val canonical: str = path_follow_links(resolved);
+    text_drop(resolved);
+
+    if (!path_is_inside(owner.workspace, canonical) || str_equals(owner.workspace, canonical)) {
+        text_drop(canonical);
+        bytes_append_str(why, "agent folder must lie strictly inside the workspace");
+        ret nil;
+    }
+
+    val dir: res[bool, io_error.Error] = fs.is_dir(canonical);
+    if (sel dir.err) {
+        text_drop(canonical);
+        bytes_append_str(why, "agent folder does not exist or is not a directory");
+        ret nil;
+    }
+    if (!dir.ok) {
+        text_drop(canonical);
+        bytes_append_str(why, "agent folder does not exist or is not a directory");
+        ret nil;
+    }
+    ret canonical;
 }
 
 # find where the journal of an agent is
