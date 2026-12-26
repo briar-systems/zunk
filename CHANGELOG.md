@@ -45,3 +45,7 @@
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
+
+### Fixed
+
+- `read` reports `[past end of file: ...]` cleanly instead of a reversed line range when `from` exceeds the file length, and rejects non-positive `count`.
