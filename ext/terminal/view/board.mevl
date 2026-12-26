@@ -28,10 +28,12 @@ var is_counting: bool = false
 # a board
 # ---
 # only:         the name of the one view on it, or "" for those of the sidebar
+# tab:          active sidebar tab group ("work", "repo", "services"), or ""
 # marked:       the key of the marked entry, as entry_list gives it
 # marked_at:    its place among the entries, for when it is gone
 # filter:       what the items are searched for
 # folded:       which views are folded, by their names
+# user_folded:  explicit user fold overrides by view name (true, false, or nil)
 # whole:        which views show all of their items, by their names
 # wanted:       the view that was asked for, which is there even with nothing in it, or ""
 # top:          the first row that is shown
@@ -40,10 +42,12 @@ var is_counting: bool = false
 # acts:         what a click on each row that was laid out last does, an entry or nil
 def board as {
     only:         str
+    tab:          str
     marked:       str
     marked_at:    int
     filter:       str
     folded:       any
+    user_folded:  any
     whole:        any
     wanted:       str
     top:          int
@@ -57,7 +61,7 @@ def board as {
 # only: the name of the one view on it, or "" for those of the sidebar
 # ret:  the board
 fun board_make(only: str = "") board do
-    ret board{ only: only, wanted: only, marked_at: 1, folded: {}, whole: {}, top: 1, top_last: 1, is_following: true }
+    ret board{ only: only, wanted: only, marked_at: 1, folded: {}, user_folded: {}, whole: {}, top: 1, top_last: 1, is_following: true }
 end
 
 # list the views on it
@@ -65,7 +69,7 @@ end
 # ret: the views as views.view_list gives them
 fun board.view_list() []any do
     if this.only == "" do
-        ret views.view_list_beside()
+        ret views.view_list_beside(this.tab)
     end
     var one: any = views.view_find(this.only)
     if one == nil do
@@ -76,7 +80,11 @@ end
 
 # have every view on it tell what is in it
 fun board.ask() do
-    for one in this.view_list() do
+    var target: []any = this.view_list()
+    if this.only == "" do
+        target = views.view_list_beside()
+    end
+    for one in target do
         views.view_ask(one.name)
     end
 end
@@ -85,12 +93,84 @@ end
 # ---
 # ret: whether there is
 fun board.has_any() bool do
-    for one in this.view_list() do
+    var target: []any = this.view_list()
+    if this.only == "" do
+        target = views.view_list_beside()
+    end
+    for one in target do
         if one.name == this.wanted or views.view_items(one.name).len > 0 do
             ret true
         end
     end
     ret false
+end
+
+# whether an idle or completed-only sidebar section should auto-fold by default
+# ---
+# name: the view's name
+# ret:  whether it defaults to folded
+fun board.auto_folded(name: str) bool do
+    var items: []any = views.view_items(name)
+    if items.len == 0 do
+        ret true
+    end
+    if name == "agents" or name == "jobs" do
+        for item in items do
+            if item.since != nil do
+                ret false
+            end
+        end
+        ret true
+    end
+    if name == "check" do
+        for item in items do
+            if item.fg == "bad" or item.fg == "warn" or item.since != nil do
+                ret false
+            end
+        end
+        ret true
+    end
+    if name == "tasks" do
+        for item in items do
+            if item.kind == "title" do
+                cnt
+            end
+            var lead: []any = item.lead or []
+            if lead.len == 0 or not text.starts(lead[1].text or "", "[x]") do
+                ret false
+            end
+        end
+        ret true
+    end
+    if name == "pulls" or name == "issues" do
+        for item in items do
+            if item.fg == "bad" or item.fg == "warn" do
+                ret false
+            end
+        end
+        ret (views.told[name] or {}).sum == "0 open"
+    end
+    if name == "log" do
+        ret true
+    end
+    ret false
+end
+
+# whether a view section is currently folded
+# ---
+# name: the view's name
+# ret:  whether it is folded
+fun board.is_folded(name: str) bool do
+    if this.only != "" do
+        ret false
+    end
+    if this.user_folded[name] != nil do
+        ret this.user_folded[name] == true
+    end
+    if this.wanted == name do
+        ret false
+    end
+    ret this.auto_folded(name)
 end
 
 # whether an item is one that is searched for
@@ -123,12 +203,13 @@ fun board.entry_list() []any do
         end
 
         # the keys go from item to item, and to a name only when nothing below it can be marked
-        var heading: any = { key: one.name, kind: "heading", view: one, is_stop: this.only == "" and (found.len == 0 or this.filter == "" and this.folded[one.name] == true) }
+        var is_fold: bool = this.filter == "" and this.is_folded(one.name)
+        var heading: any = { key: one.name, kind: "heading", view: one, is_stop: this.only == "" and (found.len == 0 or is_fold) }
         entries.push(heading)
         if found.len == 0 do
             entries.push({ key: one.name + "/", kind: "none", view: one, is_stop: false })
         end
-        if this.filter == "" and this.folded[one.name] do
+        if is_fold do
             cnt
         end
 
@@ -201,6 +282,7 @@ end
 fun board.want(name: str) do
     this.wanted = name
     this.filter = ""
+    this.user_folded[name] = false
     this.folded[name] = false
     this.mark(name)
     for one in this.entry_list() do
@@ -265,9 +347,22 @@ fun board.fold(name: str, wanted: bool) do
     if this.only != "" do
         ret
     end
+    this.user_folded[name] = wanted
     this.folded[name] = wanted
+    if wanted and this.wanted == name do
+        this.wanted = ""
+    end
     if wanted do
         this.mark(name)
+        ret
+    end
+    if this.marked == name do
+        for one in this.entry_list() do
+            if one.view.name == name and one.kind == "item" and one.is_stop do
+                this.mark(one.key)
+                ret
+            end
+        end
     end
 end
 
@@ -403,16 +498,74 @@ fun lead_lay(lead: any, most: int) []any do
     ret row
 end
 
+# lay out a dense single-line sidebar item, with at most 1 concise about line when marked
+# ---
+# on:        what receives the rows
+# entry:     its entry
+# is_marked: whether it is marked while focused
+# shade:     its shade, "" for that of the board
+fun item_lay_dense(on: sheet, entry: any, is_marked: bool, shade: str) do
+    var one: any = entry.item
+    var value: str = one.value or ""
+    if one.since != nil do
+        is_counting = true
+        value = text.trim("{value} {clock.duration_write(time.now() - one.since)}")
+    end
+
+    var fg: str = look.color[one.fg or ""] or ""
+    if is_marked do
+        fg = look.color.accent
+    end
+
+    var row: []any = lead_lay(one.lead, math.max(on.room // 4, 4) as int)
+    var avail: int = math.max(on.room - look.row_width(row), 1) as int
+    var label: str = one.label or ""
+    var right: []any = []
+
+    if label == "" and value != "" do
+        right.push(look.dim(plain.line_cut(value, avail)))
+        on.add(look.row_join(row, right), entry, shade)
+    end
+    or value == "" do
+        row.push(look.part(plain.line_cut(label, avail), fg, is_marked))
+        on.add(row, entry, shade)
+    end
+    or avail < 8 do
+        row.push(look.part(plain.line_cut(label, avail), fg, is_marked))
+        on.add(row, entry, shade)
+    end
+    or do
+        # keep enough room for the label while cutting any overly long value cleanly
+        var min_label: int = math.min(terminal.width(label), math.max(avail // 2, 6)) as int
+        var max_val: int = math.max(avail - min_label - 2, 4) as int
+        var val_cut: str = plain.line_cut(value, max_val)
+        var max_label: int = math.max(avail - terminal.width(val_cut) - 2, 4) as int
+        row.push(look.part(plain.line_cut(label, max_label), fg, is_marked))
+        right.push(look.dim(val_cut))
+        on.add(look.row_split(row, right, on.room), entry, shade)
+    end
+
+    if is_marked and (one.about or "") != "" and on.room > ABOUT_INDENT.len + 4 do
+        var concise: str = text.replace(text.trim(plain.hidden_reveal(one.about)), "\n", " ")
+        on.add([look.quiet(ABOUT_INDENT), look.dim(plain.line_cut(concise, on.room - ABOUT_INDENT.len))], entry, shade)
+    end
+end
+
 # lay out an item
 # ---
 # on:        what receives the rows
 # entry:     its entry
 # is_marked: whether it is marked
 # shade:     its shade, "" for that of the board
-fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str) do
+# is_dense:  whether to use strict single-line sidebar rows
+fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str, is_dense: bool = false) do
     var one: any = entry.item
     if one.kind == "title" do
         on.add([look.dim(plain.line_cut(one.label, on.room))])
+        ret
+    end
+    if is_dense do
+        item_lay_dense(on, entry, is_marked, shade)
         ret
     end
     var value: str = one.value or ""
@@ -482,6 +635,61 @@ fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str) do
     end
 end
 
+# summary text shown on the right of a section heading
+# ---
+# name:      the view's name
+# is_folded: whether the section is currently folded
+# ret:       summary string, or ""
+fun heading_sum(name: str, is_folded: bool) str do
+    var sum: str = (views.told[name] or {}).sum or ""
+    if sum != "" or not is_folded do
+        ret sum
+    end
+    var items: []any = views.view_items(name)
+    var count: int = 0
+    var running: int = 0
+    var failed: int = 0
+    for item in items do
+        if item.kind != "title" do
+            count = count + 1
+            if item.since != nil do
+                running = running + 1
+            end
+            if item.fg == "bad" do
+                failed = failed + 1
+            end
+        end
+    end
+    if count == 0 do
+        ret ""
+    end
+    if name == "check" and count == 1 do
+        ret items[1].value or ""
+    end
+    if name == "agents" or name == "jobs" do
+        if running > 0 do
+            ret "{running} running"
+        end
+        if failed == count do
+            ret "{failed} failed"
+        end
+        if failed > 0 do
+            ret "{count - failed} done, {failed} failed"
+        end
+        ret "{count} done"
+    end
+    if name == "log" do
+        if count == 1 do
+            ret "1 commit"
+        end
+        ret "{count} commits"
+    end
+    if count == 1 do
+        ret "1 item"
+    end
+    ret "{count} items"
+end
+
 # lay out the name of a view
 # ---
 # on:        what receives the rows
@@ -492,7 +700,8 @@ fun board.heading_lay(on: sheet, entry: any, shade: str, is_marked: bool) do
     if on.rows.len > 0 do
         on.add([])
     end
-    var sum: str = (views.told[entry.view.name] or {}).sum or ""
+    var is_fold: bool = this.only == "" and this.filter == "" and this.is_folded(entry.view.name)
+    var sum: str = heading_sum(entry.view.name, is_fold)
     var right: []any = []
     if sum != "" do
         right.push(look.dim(plain.line_cut(sum, on.room // 2)))
@@ -500,7 +709,7 @@ fun board.heading_lay(on: sheet, entry: any, shade: str, is_marked: bool) do
     var mark: str = ""
     if this.only == "" do
         mark = "▾"
-        if this.folded[entry.view.name] and this.filter == "" do
+        if is_fold do
             mark = "▸"
         end
     end
@@ -547,7 +756,7 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
             this.heading_lay(on, one, shade, is_marked)
         end
         or one.kind == "item" do
-            item_lay(on, one, is_marked, shade)
+            item_lay(on, one, is_marked, shade, this.only == "")
         end
         or one.kind == "more" do
             var said: any = look.dim("Show {one.left} more")

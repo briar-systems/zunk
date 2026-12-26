@@ -4,9 +4,16 @@
 # item are in place of the conversation too, so the list they are from and the message box stay in
 # sight. the keyboard goes from the message box to the views, to the details and back.
 
+use draw.look
+use draw.plain
 use input.key
+use slab.terminal
+use std.list
+use std.math
+use std.text
 use view.board
 use view.details
+use view.hud
 use view.views
 
 # how much of the height one key scrolls
@@ -28,9 +35,70 @@ var main: board.board = nil
 # whether the window has room for the sidebar, which the screen sets before it asks for anything
 var has_room: bool = true
 
+# the sidebar's last laid out rows and how many belong to the pinned header (hud + tabs)
+var side_rows: []any = []
+var header_rows: int = 0
+
+# remembered mark, fallback index, and scroll position per sidebar tab
+var tab_marks: any = {}
+var tab_mark_ats: any = {}
+var tab_tops: any = {}
+
 # opens a page, and puts a text into the message box, which the screen sets
 var page_open: fun(str, any) = nil
 var mention: fun(str) = nil
+
+# ensure the sidebar has a valid active tab when tabs exist
+fun side_tab_ensure() do
+    var tabs: []str = views.view_tab_groups()
+    if tabs.len == 0 do
+        side.tab = ""
+        ret
+    end
+    if side.tab == "" or list.find(tabs, side.tab) == 0 do
+        side.tab = tabs[1]
+    end
+end
+
+# switch the active sidebar tab to a named group if available
+# ---
+# group: "work", "repo", or "services"
+fun side_tab_set(group: str) do
+    var tabs: []str = views.view_tab_groups()
+    if list.find(tabs, group) == 0 do
+        ret
+    end
+    if side.tab != "" and side.tab != group do
+        tab_marks[side.tab] = side.marked
+        tab_mark_ats[side.tab] = side.marked_at
+        tab_tops[side.tab] = side.top
+    end
+    if side.tab != group do
+        side.tab = group
+        side.filter = ""
+        side.marked = tab_marks[group] or ""
+        side.marked_at = tab_mark_ats[group] or 1
+        side.top = tab_tops[group] or 1
+        side.is_following = true
+    end
+end
+
+# cycle the active sidebar tab by a signed step
+# ---
+# step: 1 for next, -1 for previous
+fun side_tab_step(step: int) do
+    var tabs: []str = views.view_tab_groups()
+    if tabs.len <= 1 do
+        ret
+    end
+    side_tab_ensure()
+    var at: int = list.find(tabs, side.tab)
+    if at == 0 do
+        at = 1
+    end
+    var next: int = (at - 1 + step + tabs.len) % tabs.len + 1
+    side_tab_set(tabs[next])
+end
 
 # find the board that has the keyboard, or would get it
 # ---
@@ -46,7 +114,7 @@ end
 # ---
 # ret: whether it is
 fun side_is_shown() bool do
-    ret is_on and has_room and side.has_any()
+    ret is_on and has_room and (hud.is_shown() or side.has_any())
 end
 
 # whether something is in place of the conversation. in a window without room for the sidebar that
@@ -70,12 +138,16 @@ fun side_switch(wanted: bool) do
     is_on = wanted
     if is_on do
         side.ask()
+        for one in views.view_list_hud() do
+            views.view_ask(one.name)
+        end
     end
 end
 
 # give the keyboard to the views of the sidebar
 fun side_focus() do
     side_switch(true)
+    side_tab_ensure()
     main = nil
     focus = "views"
     side.is_following = true
@@ -86,6 +158,10 @@ end
 # name: its name
 fun view_focus(name: str) do
     if views.view_is_beside(name) do
+        var one: any = views.view_find(name)
+        if one != nil do
+            side_tab_set(one.group)
+        end
         side_focus()
         side.want(name)
         ret
@@ -189,7 +265,7 @@ end
 fun entry_open(entry: any) do
     var on: board.board = board_find()
     if entry.kind == "heading" do
-        on.fold(entry.view.name, not on.folded[entry.view.name])
+        on.fold(entry.view.name, not on.is_folded(entry.view.name))
         ret
     end
     if entry.kind == "more" do
@@ -234,6 +310,14 @@ end
 # ret:   whether it was used
 fun views_key_take(event: any) bool do
     var on: board.board = board_find()
+    if main == nil and key.key_does(event, "sidebar_prev_tab") do
+        side_tab_step(-1)
+        ret true
+    end
+    if main == nil and key.key_does(event, "sidebar_next_tab") do
+        side_tab_step(1)
+        ret true
+    end
     var entry: any = on.find()
     var name: str = key.key_name(event)
     var filter: str = on.filter
@@ -387,13 +471,178 @@ fun open_key() str do
     ret "{details.opened[1].view}/{details.opened[1].id}"
 end
 
+# take a click in the sidebar, dispatching between the pinned header and scrolling board
+# ---
+# x:        column relative to the sidebar's left edge, from 0
+# y:        row from top of sidebar, from 0
+# is_right: whether it was the right mouse button
+fun side_click(x: int, y: int, is_right: bool = false) do
+    if y < header_rows do
+        if not is_right and y >= 0 and y < side_rows.len do
+            look.row_click(side_rows[y + 1], x)
+        end
+        ret
+    end
+    views_click(y - header_rows, true, is_right)
+end
+
+# compute live activity badge count and color for a tab group
+# ---
+# group: "work", "repo", or "services"
+# ret:   { count, fg }
+fun tab_activity(group: str) any do
+    var active: int = 0
+    var fallback: int = 0
+    var has_bad: bool = false
+    var has_warn: bool = false
+    for one in views.view_list_beside(group) do
+        for item in views.view_items(one.name) do
+            if item.kind == "title" do
+                cnt
+            end
+            if item.fg == "bad" do
+                has_bad = true
+                active = active + 1
+            end
+            or item.since != nil do
+                active = active + 1
+            end
+            or one.name == "tasks" and item.lead != nil and (item.lead as []any).len > 0 do
+                var mark: str = item.lead[1].text or ""
+                if text.starts(mark, "[~]") do
+                    active = active + 1
+                end
+                or text.starts(mark, "[!]") do
+                    has_warn = true
+                    active = active + 1
+                end
+            end
+            or item.fg == "warn" do
+                has_warn = true
+                active = active + 1
+            end
+            or one.name == "changes" do
+                fallback = fallback + 1
+            end
+            or group == "services" do
+                fallback = fallback + 1
+            end
+        end
+    end
+    var fg: str = ""
+    if has_bad do
+        fg = look.color.bad
+    end
+    or has_warn do
+        fg = look.color.warn
+    end
+    or active > 0 do
+        fg = look.color.accent
+    end
+    if active > 0 do
+        ret { count: active, fg: fg }
+    end
+    ret { count: fallback, fg: "" }
+end
+
+# lay out the compact clickable tab strip row
+# ---
+# columns: sidebar width
+# ret:     the shaded tab row
+fun tabs_lay(columns: int) []any do
+    var tabs: []str = views.view_tab_groups()
+    var room: int = math.max(columns - 4, 4) as int
+    var blocks: []any = []
+    for g in tabs do
+        var title: str = views.view_tab_title(g)
+        var badge: any = tab_activity(g)
+        var is_active: bool = g == side.tab
+        var parts: []any = []
+        if is_active do
+            parts.push(look.part(title, look.color.accent, true))
+        end
+        or do
+            parts.push(look.dim(title))
+        end
+        if badge.count > 0 do
+            var count_fg: str = badge.fg
+            if count_fg == "" do
+                count_fg = look.color.muted
+                if is_active do
+                    count_fg = look.color.accent
+                end
+            end
+            parts.push(look.part(" {badge.count}", count_fg, is_active or badge.fg != ""))
+        end
+        var target: str = g
+        parts = look.row_act(parts, fun(_: int) do
+            side_tab_set(target)
+            side_focus()
+        end)
+        blocks.push(parts)
+    end
+
+    var gap: str = "   "
+    var total: int = 0
+    for b in blocks do
+        total = total + look.row_width(b)
+    end
+    if total + math.max(blocks.len - 1, 0) * 3 > room do
+        gap = "  "
+    end
+    if total + math.max(blocks.len - 1, 0) * 2 > room do
+        gap = " "
+    end
+
+    var row: []any = [look.quiet("  ")]
+    var used: int = 0
+    for i, b in blocks do
+        var w: int = look.row_width(b)
+        if i > 1 do
+            if used + gap.len + w > room do
+                brk
+            end
+            row.push(look.quiet(gap))
+            used = used + gap.len
+        end
+        or w > room do
+            # cut first tab cleanly if extremely narrow
+            row.push(look.row_act([look.part(plain.line_cut(views.view_tab_title(tabs[i]), room), look.color.accent, true)], b[1].act))
+            brk
+        end
+        row = look.row_join(row, b)
+        used = used + w
+    end
+    ret look.row_shade(row, columns, look.color.panel)
+end
+
 # lay out the sidebar
 # ---
 # columns: how wide it is
 # height:  how many rows it has
 # ret:     exactly that many rows
 fun side_lay(columns: int, height: int) []any do
-    ret side.lay(columns, height, focus == "views" and main == nil, open_key())
+    side_tab_ensure()
+    var header: []any = hud.lay(columns)
+    var tabs: []str = views.view_tab_groups()
+    if tabs.len > 0 do
+        if header.len == 0 do
+            header.push(look.row_shade([], columns, look.color.panel))
+        end
+        header.push(tabs_lay(columns))
+    end
+    if header.len > height do
+        header = header[..height]
+    end
+    header_rows = header.len
+    var rows: []any = header[..]
+    if height - header_rows > 0 do
+        for row in side.lay(columns, height - header_rows, focus == "views" and main == nil, open_key()) do
+            rows.push(row)
+        end
+    end
+    side_rows = rows
+    ret rows
 end
 
 # lay out the views in place of the conversation
@@ -419,7 +668,7 @@ fun able_find() any do
     end
     if entry.kind == "heading" do
         var said: str = "collapse"
-        if board_find().folded[entry.view.name] do
+        if board_find().is_folded(entry.view.name) do
             said = "expand"
         end
         ret { enter: said, act: false, fold: false, resize: side_is_shown() }
@@ -437,14 +686,36 @@ fun able_find() any do
     or open_key() == entry.key do
         shown = "focus details"
     end
-    ret { enter: shown, act: can_act, fold: main == nil, resize: side_is_shown() }
+    ret { enter: shown, act: can_act, fold: main == nil, tabs: main == nil and views.view_tab_groups().len > 1, resize: side_is_shown() }
+end
+
+# copy a flat record map so keep/restore does not alias live board state
+# ---
+# src: source record or nil
+# ret: copied record
+fun copy_map(src: any) any do
+    var out: any = {}
+    if src != nil do
+        for k, v in src do
+            out[k] = v
+        end
+    end
+    ret out
 end
 
 # say what is shown, to show it again after slab opened the session anew
 # ---
 # ret: what area_restore takes
 fun area_keep() any do
-    var held: any = { is_on: is_on, folded: side.folded, whole: side.whole, marked: side.marked, focus: focus }
+    var held: any = {
+        is_on: is_on,
+        tab: side.tab,
+        user_folded: copy_map(side.user_folded),
+        folded: copy_map(side.folded),
+        whole: copy_map(side.whole),
+        marked: side.marked,
+        focus: focus
+    }
     if main != nil do
         held.main = { name: main.only, marked: main.marked }
     end
@@ -460,9 +731,13 @@ end
 # held: what area_keep gave
 fun area_restore(held: any) do
     side_switch(held.is_on)
-    side.folded = held.folded
-    side.whole = held.whole
-    side.marked = held.marked
+    if held.tab != nil do
+        side_tab_set(held.tab)
+    end
+    side.user_folded = copy_map(held.user_folded)
+    side.folded = copy_map(held.folded)
+    side.whole = copy_map(held.whole)
+    side.marked = held.marked or ""
     if held.main != nil and views.view_find(held.main.name) != nil do
         view_focus(held.main.name)
         if main != nil do
