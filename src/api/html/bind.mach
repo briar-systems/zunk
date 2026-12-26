@@ -1,0 +1,70 @@
+# native functions of slab.html, which html.mevl documents
+
+use mevl.vm;
+use slab.api.html.extract.HtmlExtracted;
+use slab.api.html.extract.html_decode;
+use slab.api.html.extract.html_extract;
+use slab.api.html.extract.html_extracted_drop;
+use slab.core.ext.value.value_from_str;
+use slab.core.ext.value.value_from_text;
+use slab.util.memory.Bytes;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use std.types.size.usize;
+use std.types.view.View;
+
+# the module's declarations
+#[embed("html.mevl")]
+pub val HTML_API_DECLARATIONS: [_]u8;
+
+# slab.html.decode
+# ---
+# call: the native call
+# ret:  the decoded text
+fun html_api_decode(call: *vm.Call) vm.Value {
+    val raw: View = vm.arg_text(call, 0);
+    if (call.failed) { ret vm.NIL; }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    html_decode(raw, ?out);
+    ret value_from_text(call.vm, out.data, out.len);
+}
+
+# slab.html.extract
+# ---
+# call: the native call
+# ret:  { title, text, links }
+fun html_api_extract(call: *vm.Call) vm.Value {
+    val raw:      View = vm.arg_text(call, 0);
+    val base_url: View = vm.arg_text(call, 1);
+    if (call.failed) { ret vm.NIL; }
+
+    var doc: HtmlExtracted;
+    html_extract(raw, base_url, ?doc);
+    fin { html_extracted_drop(?doc); }
+
+    val links: vm.Value = vm.array(call.vm);
+    var i:     usize    = 0;
+    for (i < doc.links.len) {
+        val item: vm.Value = vm.record(call.vm);
+        vm.put(call.vm, item, "text", value_from_str(call.vm, doc.links.data[i].text));
+        vm.put(call.vm, item, "url", value_from_str(call.vm, doc.links.data[i].url));
+        vm.push(call.vm, links, item);
+        i = i + 1;
+    }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "title", value_from_str(call.vm, doc.title));
+    vm.put(call.vm, gave, "text", value_from_str(call.vm, doc.text));
+    vm.put(call.vm, gave, "links", links);
+    ret gave;
+}
+
+# register the module's native functions
+# ---
+# program: the vm to register the functions with
+pub fun html_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.html.decode", html_api_decode);
+    vm.native(program, "slab.html.extract", html_api_extract);
+}

@@ -1,7 +1,10 @@
 # native functions of slab.http, which http.mevl documents
 
+use fetch.client.redirect;
+use urls: fetch.client.url;
 use fetch.events;
 use http.core.field;
+use http.core.status;
 use mevl.vm;
 use slab.api.call.call_fail;
 use slab.api.call.call_is_granted;
@@ -15,6 +18,8 @@ use slab.api.http.client.HttpHeader;
 use slab.api.http.client.HttpRequest;
 use slab.api.http.client.HttpStep;
 use slab.api.http.client.HttpStream;
+use slab.api.http.client.http_decompress_body;
+use slab.api.http.client.http_request_clone;
 use slab.api.http.client.http_request_drop;
 use slab.api.http.client.http_stream_close;
 use slab.api.http.client.http_stream_next_event;
@@ -26,6 +31,7 @@ use slab.core.ext.instance.Resource;
 use slab.core.ext.instance.resource_drop;
 use slab.core.ext.instance.resource_find;
 use slab.core.ext.instance.resource_hold;
+use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_from_text;
 use slab.core.ext.value.value_read;
 use slab.core.grant.GRANT_NET;
@@ -36,11 +42,15 @@ use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.text_copy;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use slab.util.memory.vector_push;
+use slab.util.memory.vector_remove;
 use slab.util.url.url_read_form;
 use slab.util.url.url_write_part;
 use std.types.bool.bool;
@@ -49,6 +59,7 @@ use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 use std.types.view.View;
 
 # the module's declarations
@@ -57,6 +68,9 @@ pub val HTTP_API_DECLARATIONS: [_]u8;
 
 # the largest answer slab.http.send collects
 val HTTP_API_BODY_MAX: usize = 64 << 20;
+
+# the longest url a redirect may resolve to
+val HTTP_API_URL_MAX: usize = 8192;
 
 # copy a vm string
 # ---
@@ -87,23 +101,23 @@ fun http_api_find_stop(call: *vm.Call) *i64 {
     ret ?host.instance.mailbox.stop;
 }
 
-# send the request a call describes and wait for the head of its answer
+# build an HttpRequest from the first argument of a native call
 # ---
-# call:  the native call
-# whole: the request's seconds limit the whole answer, and not how long the peer may be silent
-# ret:   the stream, released with http_stream_close, or nil when the call failed
-fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
+# call:    the native call
+# whole:   whether seconds bounds the whole answer rather than peer silence
+# request: receives the built request, released with http_request_drop
+# ret:     false when the call failed
+fun http_api_build_request(call: *vm.Call, whole: bool, request: *HttpRequest) bool {
     val of: vm.Value = vm.arg_some(call, 0);
-    if (call.failed) { ret nil; }
+    if (call.failed) { ret false; }
 
-    var request: HttpRequest;
+    @request        = HttpRequest{};
     request.method  = http_api_copy_text(vm.at(call.vm, of, "method"));
     request.url     = http_api_copy_text(vm.at(call.vm, of, "url"));
     request.headers = vector_make[HttpHeader]();
     request.body    = vector_make[u8]();
     request.quiet   = (vm.as_num(vm.at(call.vm, of, "seconds")) * 1000.0)::i64;
     request.whole   = 0;
-
     if (whole) { request.whole = request.quiet; }
 
     val body: View = vm.as_str(vm.at(call.vm, of, "body"));
@@ -116,6 +130,17 @@ fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
     for (vm.is_record(said) && vm.next(call.vm, said, ?place, ?key, ?held)) {
         vector_push[HttpHeader](?request.headers, HttpHeader{name: http_api_copy_text(key), value: http_api_copy_text(held)});
     }
+    ret true;
+}
+
+# send the request a call describes and wait for the head of its answer
+# ---
+# call:  the native call
+# whole: the request's seconds limit the whole answer, and not how long the peer may be silent
+# ret:   the stream, released with http_stream_close, or nil when the call failed
+fun http_api_begin(call: *vm.Call, whole: bool) *HttpStream {
+    var request: HttpRequest;
+    if (!http_api_build_request(call, whole, ?request)) { ret nil; }
 
     if (!http_api_check_grant(call, ?request)) {
         http_request_drop(?request);
@@ -178,40 +203,176 @@ fun http_api_headers(call: *vm.Call, x: *HttpStream) vm.Value {
     ret gave;
 }
 
+# remove a named header from a request, case-insensitively
+# ---
+# request: the request
+# target:  lowercase header name to remove
+fun http_api_strip_header(request: *HttpRequest, target: str) {
+    val want: View  = View{data: target, len: str_len(target)};
+    var i:    usize = 0;
+    for (i < request.headers.len) {
+        val h:    *HttpHeader = ?request.headers.data[i];
+        val name: View        = View{data: h.name, len: str_len(h.name)};
+        if (field.name_equal(name, want)) {
+            text_drop(h.name);
+            text_drop(h.value);
+            vector_remove[HttpHeader](?request.headers, i, 1);
+            cnt;
+        }
+        i = i + 1;
+    }
+}
+
+# advance request to a redirect target, enforcing RFC 9110 and origin safety
+# ---
+# request: the request to mutate in place
+# code:    the 3xx status code
+# loc:     the location header value
+# why:     receives failure reason
+# ret:     true if the redirect is valid and request was updated
+fun http_api_apply_redirect(request: *HttpRequest, code: i64, loc: View, why: *Bytes) bool {
+    var cur_target: urls.Target;
+    if (!urls.split(View{data: request.url, len: str_len(request.url)}, ?cur_target)) {
+        bytes_append_str(why, "invalid request url");
+        ret false;
+    }
+
+    var resolved:     [HTTP_API_URL_MAX]u8;
+    val resolved_len: usize = urls.resolve(cur_target, loc, ?resolved[0], HTTP_API_URL_MAX);
+    if (resolved_len == 0) {
+        bytes_append_str(why, "invalid redirect location");
+        ret false;
+    }
+
+    var next_target: urls.Target;
+    if (!urls.split(View{data: ?resolved[0], len: resolved_len}, ?next_target)) {
+        bytes_append_str(why, "invalid redirect location");
+        ret false;
+    }
+
+    if (cur_target.secure && !next_target.secure) {
+        bytes_append_str(why, "redirect from https to http");
+        ret false;
+    }
+
+    if (!urls.same_origin(cur_target, next_target)) {
+        http_api_strip_header(request, "authorization");
+        http_api_strip_header(request, "cookie");
+        http_api_strip_header(request, "host");
+    }
+
+    # RFC 9110 section 15.4 method switching
+    val drop_body: bool = (code == 303 && !str_equals(request.method, "GET") && !str_equals(request.method, "HEAD"))
+        || ((code == 301 || code == 302) && str_equals(request.method, "POST"));
+    if (drop_body) {
+        text_drop(request.method);
+        request.method   = text_copy("GET");
+        request.body.len = 0;
+        http_api_strip_header(request, "content-length");
+        http_api_strip_header(request, "content-type");
+    }
+
+    text_drop(request.url);
+    request.url = text_copy_n(?resolved[0], resolved_len);
+    ret true;
+}
+
+# read and decompress a stream's response body within limit
+# ---
+# x:     the open stream
+# stop:  cancellation flag
+# limit: max received and decompressed bytes
+# out:   receives the final decoded body
+# why:   receives failure reason
+# ret:   true on success
+fun http_api_read_body(x: *HttpStream, stop: *i64, limit: usize, out: *Bytes, why: *Bytes) bool {
+    var raw:   Bytes    = vector_make[u8]();
+    var piece: View;
+    var step:  HttpStep = http_stream_read(x, stop, ?piece, why);
+    fin { vector_drop[u8](?raw); }
+
+    for (step == HTTP_STEP_MORE) {
+        if (raw.len + piece.len > limit) {
+            bytes_append_str(why, "response too large");
+            ret false;
+        }
+        bytes_append(?raw, piece.data, piece.len);
+        step = http_stream_read(x, stop, ?piece, why);
+    }
+    if (step == HTTP_STEP_FAILED) { ret false; }
+
+    var encoding: View = View{data: nil, len: 0};
+    if (x.answer != nil) {
+        val enc: *field.Field = field.find_first(x.answer, View{data: field.CONTENT_ENCODING, len: str_len(field.CONTENT_ENCODING)});
+        if (enc != nil) { encoding = enc.value; }
+    }
+    ret http_decompress_body(encoding, raw.data, raw.len, limit, out, why);
+}
+
 # slab.http.send
 # ---
 # call: the native call
-# ret:  { status, headers, body }
+# ret:  { status, headers, body, url }
 fun http_api_send(call: *vm.Call) vm.Value {
-    val x: *HttpStream = http_api_begin(call, true);
-    if (x == nil) { ret vm.NIL; }
+    var req: HttpRequest;
+    if (!http_api_build_request(call, true, ?req)) { ret vm.NIL; }
+    fin { http_request_drop(?req); }
+
+    val of:            vm.Value = vm.arg_some(call, 0);
+    val max_redirects: i64      = vm.as_int(vm.at(call.vm, of, "redirects"));
+    val max_bytes:     i64      = vm.as_int(vm.at(call.vm, of, "max_bytes"));
+    if (max_redirects < 0) { ret vm.fail(call, "invalid redirect limit"); }
+    if (max_bytes < 0)     { ret vm.fail(call, "invalid max_bytes"); }
+
+    var limit: usize = HTTP_API_BODY_MAX;
+    if (max_bytes > 0 && max_bytes::usize < HTTP_API_BODY_MAX) { limit = max_bytes::usize; }
+
     val stop: *i64 = http_api_find_stop(call);
-    fin { http_stream_close(x); }
+    var hops: i64  = 0;
 
-    var out:   Bytes    = vector_make[u8]();
-    var why:   Bytes    = vector_make[u8]();
-    var piece: View;
-    var step:  HttpStep = http_stream_read(x, stop, ?piece, ?why);
+    for {
+        if (!http_api_check_grant(call, ?req)) { ret vm.NIL; }
 
-    for (step == HTTP_STEP_MORE) {
-        if (out.len + piece.len > HTTP_API_BODY_MAX) {
-            bytes_append_str(?why, "response too large");
-            step = HTTP_STEP_FAILED;
-            brk;
+        var why: Bytes       = vector_make[u8]();
+        val x:   *HttpStream = http_stream_open(http_request_clone(?req), stop, ?why);
+        if (x == nil) { ret call_fail(call, ?why); }
+
+        # follow redirects hop-by-hop so each target checks grants before connecting
+        var loc: View = View{data: nil, len: 0};
+        if (max_redirects > 0 && x.answer != nil) { loc = redirect.location(x.status::status.Status, x.answer); }
+        if (loc.len > 0) {
+            if (hops >= max_redirects) {
+                http_stream_close(x);
+                vector_drop[u8](?why);
+                ret vm.fail(call, "too many redirects");
+            }
+            val redirected: bool = http_api_apply_redirect(?req, x.status, loc, ?why);
+            http_stream_close(x);
+            if (!redirected) { ret call_fail(call, ?why); }
+            vector_drop[u8](?why);
+            hops = hops + 1;
+            cnt;
         }
-        bytes_append(?out, piece.data, piece.len);
-        step = http_stream_read(x, stop, ?piece, ?why);
+
+        var body: Bytes = vector_make[u8]();
+        val ok:   bool  = http_api_read_body(x, stop, limit, ?body, ?why);
+        if (!ok) {
+            http_stream_close(x);
+            vector_drop[u8](?body);
+            ret call_fail(call, ?why);
+        }
+        vector_drop[u8](?why);
+
+        val gave: vm.Value = vm.record(call.vm);
+        vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
+        vm.put(call.vm, gave, "headers", http_api_headers(call, x));
+        vm.put(call.vm, gave, "body", value_from_text(call.vm, body.data, body.len));
+        vm.put(call.vm, gave, "url", value_from_str(call.vm, req.url));
+        http_stream_close(x);
+        vector_drop[u8](?body);
+        ret gave;
     }
-
-    fin { vector_drop[u8](?out); }
-    if (step == HTTP_STEP_FAILED) { ret call_fail(call, ?why); }
-    vector_drop[u8](?why);
-
-    val gave: vm.Value = vm.record(call.vm);
-    vm.put(call.vm, gave, "status", vm.int(call.vm, x.status));
-    vm.put(call.vm, gave, "headers", http_api_headers(call, x));
-    vm.put(call.vm, gave, "body", value_from_text(call.vm, out.data, out.len));
-    ret gave;
+    ret vm.NIL;
 }
 
 # slab.http.open. the stream is a resource of the message being handled
@@ -344,4 +505,40 @@ pub fun http_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.http.close", http_api_close);
     vm.native(program, "slab.http.form", http_api_form);
     vm.native(program, "slab.http.form_read", http_api_form_read);
+}
+
+test http_api_apply_redirect__enforces_rfc9110_and_origin_safety {
+    if (!memory_test_init()) { ret 1; }
+
+    var req: HttpRequest;
+    req.method  = text_copy("POST");
+    req.url     = text_copy("https://a.example/dir/start");
+    req.headers = vector_make[HttpHeader]();
+    req.body    = vector_make[u8]();
+    fin { http_request_drop(?req); }
+
+    bytes_append_str(?req.body, "payload");
+    vector_push[HttpHeader](?req.headers, HttpHeader{name: text_copy("Authorization"), value: text_copy("Bearer x")});
+    vector_push[HttpHeader](?req.headers, HttpHeader{name: text_copy("Cookie"), value: text_copy("s=1")});
+    vector_push[HttpHeader](?req.headers, HttpHeader{name: text_copy("X-Keep"), value: text_copy("yes")});
+
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+
+    # 307 same-origin keeps POST, body, and credentials
+    if (!http_api_apply_redirect(?req, 307, View{data: "../next", len: 7}, ?why)) { ret 2; }
+    if (!str_equals(req.url, "https://a.example/next"))                           { ret 3; }
+    if (!str_equals(req.method, "POST") || req.body.len != 7)                     { ret 4; }
+    if (req.headers.len != 3)                                                     { ret 5; }
+
+    # 302 cross-origin switches POST -> GET, clears body, and strips auth + cookie
+    if (!http_api_apply_redirect(?req, 302, View{data: "https://b.example/done", len: 22}, ?why)) { ret 6; }
+    if (!str_equals(req.url, "https://b.example/done"))                                           { ret 7; }
+    if (!str_equals(req.method, "GET") || req.body.len != 0)                                      { ret 8; }
+    if (req.headers.len != 1 || !str_equals(req.headers.data[0].name, "X-Keep"))                  { ret 9; }
+
+    # https -> http downgrade is refused
+    why.len = 0;
+    if (http_api_apply_redirect(?req, 302, View{data: "http://b.example/plain", len: 22}, ?why)) { ret 10; }
+    if (!str_equals(bytes_str(?why), "redirect from https to http"))                             { ret 11; }
 }

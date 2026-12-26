@@ -1,0 +1,325 @@
+# web search and readable url fetching tools
+
+use search
+use slab.html
+use slab.http
+use slab.role
+use slab.session
+use slab.utf8
+use std.math
+use std.parse
+use std.text
+
+# whether a string consists purely of ascii digits
+fun is_digits(s: str) bool do
+    if s == "" do
+        ret false
+    end
+    for i in 1..s.len do
+        var b: int = text.byte(s, i)
+        if b < 48 or b > 57 do
+            ret false
+        end
+    end
+    ret true
+end
+
+# parse a dotted-quad ipv4 address into 4 octets, or nil if not ipv4
+fun parse_ipv4(host: str) any do
+    var parts: []str = text.split(host, ".")
+    if parts.len != 4 do
+        ret nil
+    end
+    var octets: []int = []
+    for part in parts do
+        if not is_digits(part) do
+            ret nil
+        end
+        var n: any = parse.int(part)
+        if n == nil or n < 0 or n > 255 do
+            ret nil
+        end
+        octets.push(n as int)
+    end
+    ret octets
+end
+
+# check whether a host is localhost, loopback, unspecified, or private network space
+# ---
+# host: lowercase host without port
+# ret:  true if local or private
+fun is_local_host(host: str) bool do
+    var clean: str = host
+    for clean.len > 0 and text.ends(clean, ".") do
+        clean = clean[..(clean.len - 1)]
+    end
+    if clean == "" do
+        ret true
+    end
+    if clean == "localhost" or text.ends(clean, ".localhost") or clean == "0.0.0.0" do
+        ret true
+    end
+
+    # ipv6 addresses in brackets
+    if text.starts(clean, "[") do
+        if not text.ends(clean, "]") do
+            ret true
+        end
+        if clean == "[::1]" or clean == "[::]" or clean == "[0:0:0:0:0:0:0:1]" do
+            ret true
+        end
+        if text.starts(clean, "[fe80:") or text.starts(clean, "[fc") or text.starts(clean, "[fd") or text.starts(clean, "[::ffff:") do
+            ret true
+        end
+        ret false
+    end
+
+    var ip: any = parse_ipv4(clean)
+    if ip == nil do
+        ret false
+    end
+    var a: int = ip[1] as int
+    var b: int = ip[2] as int
+    if a == 127 or a == 0 or a == 10 do
+        ret true
+    end
+    if a == 192 and b == 168 do
+        ret true
+    end
+    if a == 172 and b >= 16 and b <= 31 do
+        ret true
+    end
+    if a == 169 and b == 254 do
+        ret true
+    end
+    ret false
+end
+
+# validate url scheme and enforce ssrf guard when allow_local is false
+# ---
+# url:         url to check
+# allow_local: whether private and loopback hosts are permitted
+fun check_url(url: str, allow_local: bool) do
+    var low: str = text.lower(url)
+    var rest: str = ""
+    if text.starts(low, "https://") do
+        rest = url[9..]
+    end
+    or text.starts(low, "http://") do
+        rest = url[8..]
+    end
+    or do
+        fail "unsupported URL scheme: only http and https are allowed"
+    end
+
+    var auth_end: int = rest.len
+    for sep in ["/", "?", "#"] do
+        var at: int = text.find(rest, sep)
+        if at != 0 and at - 1 < auth_end do
+            auth_end = at - 1
+        end
+    end
+    if auth_end == 0 do
+        fail "invalid URL: missing host"
+    end
+    var authority: str = rest[1..auth_end]
+    if text.find(authority, "@") != 0 do
+        fail "invalid URL: userinfo is not allowed"
+    end
+
+    var host: str = text.lower(authority)
+    if text.starts(host, "[") do
+        var close: int = text.find(host, "]")
+        if close == 0 do
+            fail "invalid URL: malformed IPv6 host"
+        end
+        host = host[1..close]
+    end
+    or do
+        var colon: int = text.find(host, ":")
+        if colon != 0 do
+            host = host[..(colon - 1)]
+        end
+    end
+
+    if host == "" do
+        fail "invalid URL: missing host"
+    end
+    if not allow_local and is_local_host(host) do
+        fail "blocked request to local or private address ({host}); enable web.allow_local to permit"
+    end
+end
+
+# extract the media type (without parameters) in lowercase
+fun media_type(headers: rec) str do
+    var raw: str = text.trim(text.lower(headers["content-type"] or ""))
+    var semi: int = text.find(raw, ";")
+    if semi != 0 do
+        raw = text.trim(raw[..(semi - 1)])
+    end
+    ret raw
+end
+
+# whether a media type is html
+fun is_html_type(ctype: str, body: str) bool do
+    if ctype == "text/html" or ctype == "application/xhtml+xml" do
+        ret true
+    end
+    if ctype == "" do
+        var trimmed: str = text.trim(body)
+        ret text.starts(trimmed, "<")
+    end
+    ret false
+end
+
+# whether a media type is readable text
+fun is_text_type(ctype: str) bool do
+    if ctype == "" or text.starts(ctype, "text/") do
+        ret true
+    end
+    if ctype == "application/json" or ctype == "application/xml" or ctype == "application/javascript" or ctype == "application/yaml" or ctype == "application/x-yaml" do
+        ret true
+    end
+    ret text.ends(ctype, "+json") or text.ends(ctype, "+xml")
+end
+
+# tool.web_search
+# ---
+# input: { query, limit, domain }
+# ret:   compact numbered search results
+fun web_search(input: any) any do
+    var query: str = text.trim(input.query or "")
+    if query == "" do
+        fail "query must not be empty"
+    end
+    var max_r: int = session.setting("max_results") as int
+    var limit: int = math.min(math.max(input.limit or max_r, 1), max_r) as int
+    var domain: str = text.trim(input.domain or "")
+
+    var results: []rec = search.run(query, limit, domain)
+    if results.len == 0 do
+        ret "[no results found]"
+    end
+
+    var out: []str = []
+    for i in 1..results.len do
+        var item: rec = results[i]
+        var block: []str = ["{i}. {item.title}", "   {item.url}"]
+        if item.snippet != "" do
+            block.push("   {item.snippet}")
+        end
+        out.push(text.join(block, "\n"))
+    end
+    ret text.join(out, "\n\n")
+end
+
+# tool.web_fetch
+# ---
+# input: { url, max_chars, links }
+# ret:   title, final url, bounded readable content, and optional extracted links
+fun web_fetch(input: any) any do
+    var url: str = text.trim(input.url or "")
+    if url == "" do
+        fail "url must not be empty"
+    end
+
+    var allow_local: bool = session.setting("allow_local") as bool
+    check_url(url, allow_local)
+
+    var setting_chars: int = session.setting("max_chars") as int
+    var limit_chars: int = math.min(math.max(input.max_chars or setting_chars, 1), setting_chars) as int
+    var timeout: num = session.setting("timeout") as num
+
+    var headers: rec = {}
+    headers["Accept"] = "text/html, application/xhtml+xml, text/markdown, text/plain, application/json;q=0.9, */*;q=0.5"
+    headers["Accept-Encoding"] = "gzip, deflate"
+    headers["User-Agent"] = "slab/0.1"
+
+    var got: rec = http.send(http.request{
+        method: "GET",
+        url: url,
+        headers: headers,
+        seconds: timeout,
+        redirects: 5,
+        max_bytes: 4194304
+    })
+
+    # re-check final url after redirects against ssrf guard
+    var final_url: str = got.url or url
+    check_url(final_url, allow_local)
+
+    var challenge: str = search.detect_challenge(got.status, got.body, false)
+    if challenge != "" do
+        fail challenge
+    end
+    if got.status >= 400 do
+        fail "HTTP {got.status} fetching {final_url}"
+    end
+
+    var ctype: str = media_type(got.headers)
+    var title: str = ""
+    var text_body: str = ""
+    var page_links: []any = []
+
+    if is_html_type(ctype, got.body) do
+        var extracted: rec = html.extract(got.body, final_url)
+        title = extracted.title or ""
+        text_body = extracted.text or ""
+        page_links = extracted.links or []
+    end
+    or is_text_type(ctype) do
+        text_body = got.body
+    end
+    or do
+        fail "refused binary content-type {ctype} ({got.body.len} bytes) from {final_url}"
+    end
+
+    var bounded: str = utf8.start_keep(text_body, limit_chars)
+    var lines: []str = []
+    if title != "" do
+        lines.push("Title: {title}")
+    end
+    lines.push("URL: {final_url}")
+    lines.push("")
+    lines.push(bounded)
+
+    if input.links == true and page_links.len > 0 do
+        lines.push("")
+        lines.push("Links:")
+        var count: int = math.min(page_links.len, 50) as int
+        for i in 1..count do
+            var link: any = page_links[i]
+            lines.push("- [{link.text}]({link.url})")
+        end
+    end
+
+    ret text.join(lines, "\n")
+end
+
+role.provide("tool.web_search", web_search, {
+    is_read_only: true,
+    about: "Search the web for information, documentation, or URLs.",
+    input: {
+        type: "object",
+        properties: {
+            query: { type: "string", description: "Search query" },
+            limit: { type: "integer", description: "Maximum number of results to return" },
+            domain: { type: "string", description: "Optional domain to restrict results to" }
+        },
+        required: ["query"]
+    }
+})
+
+role.provide("tool.web_fetch", web_fetch, {
+    is_read_only: true,
+    about: "Fetch a URL and extract its readable text content.",
+    input: {
+        type: "object",
+        properties: {
+            url: { type: "string", description: "HTTP or HTTPS URL to fetch" },
+            max_chars: { type: "integer", description: "Maximum characters of text to return" },
+            links: { type: "boolean", description: "Include extracted links from the page" }
+        },
+        required: ["url"]
+    }
+})
