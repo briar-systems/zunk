@@ -150,7 +150,8 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.process` | Run programs and shell commands, in the foreground or background |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
 | `slab.turn` | Count turns started by an extension, to limit how many follow each other |
-| `slab.http` | HTTP requests, response headers, streaming, server-sent events and forms |
+| `slab.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events and forms |
+| `slab.html` | Decode HTML entities and extract readable markdown text and links. No permission required |
 | `slab.browser` | Open a page in the user's browser and receive the callback |
 | `slab.secret` | Store credentials in files only the user can read |
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
@@ -196,6 +197,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
+| `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search` |
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
 
@@ -244,6 +246,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `watch.seen`, `watch.end` | `{ watch, seen }`, `{ watch }`. Its new state, and the end of the watch. Used internally by `git` |
 | `forge.change` | `{ forge }`. The account of a forge changed, so everything read from it is outdated. Transient |
 | `check` | `{ command, ok, code, output }`. Result of the project check |
+| `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent }`, `{ id }`, `{}`) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
