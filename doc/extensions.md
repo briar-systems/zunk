@@ -147,7 +147,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.extension` | List, install and manage extensions |
 | `slab.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
 | `slab.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
-| `slab.process` | Run programs and shell commands, in the foreground, background, or an interactive PTY with VT screen snapshots |
+| `slab.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
 | `slab.timer` | Call a function after a delay, without blocking the extension |
 | `slab.turn` | Count turns started by an extension, to limit how many follow each other |
 | `slab.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events and forms |
