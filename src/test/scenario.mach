@@ -339,6 +339,60 @@ val HTTP_SEND_TEST_MAIN: [_]u8 =
     \\end)
 ;
 
+# extension testing slab.process.start_pipe, close_input, write, wait_output, look, keep, and stop
+#[testing]
+val PIPE_TEST_MANIFEST: [_]u8 =
+    \\name = "pipetest"
+    \\version = "0.1.0"
+    \\about = "process.start_pipe test"
+    \\[grant]
+    \\run = ["sh"]
+;
+
+#[testing]
+val PIPE_TEST_MAIN: [_]u8 =
+    \\use slab.process
+    \\use slab.role
+    \\var active_job: int = 0
+    \\role.provide("pipe.start", fun(asked: any) any do
+    \\    var argv: []str = []
+    \\    for item in asked.args do
+    \\        argv.push(item as str)
+    \\    end
+    \\    active_job = process.start_pipe(argv, asked.seconds or 0)
+    \\    if asked.keep == true do
+    \\        process.keep(active_job)
+    \\    end
+    \\    ret active_job
+    \\end)
+    \\role.provide("pipe.bad_shell", fun(_: any) any do
+    \\    ret process.start_pipe("sh -c echo" as any)
+    \\end)
+    \\role.provide("pipe.write", fun(asked: any) any do
+    \\    process.write(active_job, asked.text)
+    \\    process.wait_output(active_job, asked.wait_ms or 2000, asked.idle_ms or 50)
+    \\    ret process.look(active_job, asked.from or 0)
+    \\end)
+    \\role.provide("pipe.close_input", fun(_: any) any do
+    \\    process.close_input(active_job)
+    \\    ret nil
+    \\end)
+    \\role.provide("pipe.wait", fun(_: any) any do
+    \\    ret process.wait(active_job)
+    \\end)
+    \\role.provide("pipe.look", fun(asked: any) any do
+    \\    ret process.look(active_job, asked.from or 0)
+    \\end)
+    \\role.provide("pipe.wait_output", fun(asked: any) any do
+    \\    process.wait_output(active_job, asked.wait_ms or 2000, asked.idle_ms or 50)
+    \\    ret process.look(active_job, asked.from or 0)
+    \\end)
+    \\role.provide("pipe.stop", fun(_: any) any do
+    \\    process.stop(active_job)
+    \\    ret process.wait(active_job)
+    \\end)
+;
+
 # a session under test
 # ---
 # core: its core
@@ -2873,5 +2927,85 @@ test pty__tui_screen_resize_keys_and_interrupt {
 
         if (!scenario_call_about(?s, "tool.job", work_id, "\"stop\":true")) { ret 16; }
         if (!scenario_gets_entry(?s, "work.end", "stopped"))                { ret 17; }
+    }
+}
+
+test pipe__bidirectional_stderr_separation_close_input_and_grants {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_add(?s, ?PIPE_TEST_MANIFEST[0], $length_of(PIPE_TEST_MANIFEST), ?PIPE_TEST_MAIN[0], $length_of(PIPE_TEST_MAIN), nil, nil)) { ret 2; }
+        if (!core_start(?s.core))                                                                                                                { ret 3; }
+
+        # argv-only: shell string, empty list, and ungranted program are refused
+        if (scenario_call(?s, "pipe.bad_shell", "{}"))                                                            { ret 4; }
+        if (scenario_call(?s, "pipe.start", "{\"args\":[]}") || !scenario_said(?s, "a command must be a list"))   { ret 4; }
+        if (scenario_call(?s, "pipe.start", "{\"args\":[\"other_prog\"]}") || !scenario_said(?s, "no run grant")) { ret 5; }
+
+        # start bidirectional pipe session and keep it alive across role calls
+        val start_req: str = "{\"args\":[\"sh\",\"-c\",\"echo BOOT_ERR >&2; while IFS= read -r line; do printf 'O:%s\\\\n' \\\"$line\\\"; printf 'E:%s\\\\n' \\\"$line\\\" >&2; done; echo EOF_OUT; echo EOF_ERR >&2\"],\"keep\":true}";
+        if (!scenario_call(?s, "pipe.start", start_req))                      { ret 6; }
+        if (!scenario_has_entry(?s, "effect.run", "\"args\":[\"sh\",\"-c\"")) { ret 7; }
+
+        # initial look shows pipe flags and running state
+        if (!scenario_call(?s, "pipe.look", "{}"))                                            { ret 8; }
+        if (!scenario_said(?s, "\"is_pipe\":true") || !scenario_said(?s, "\"is_pty\":false")) { ret 9; }
+        if (!scenario_said(?s, "\"ended\":\"running\""))                                      { ret 10; }
+
+        # write to stdin, wait_output wakes on stdout, stderr remains strictly separated
+        if (!scenario_call(?s, "pipe.write", "{\"text\":\"SECRET_STDIN_PAYLOAD\\n\"}")) { ret 11; }
+        if (!scenario_said(?s, "\"output\":\"O:SECRET_STDIN_PAYLOAD\\n\""))             { ret 12; }
+        if (!scenario_said(?s, "\"stderr\":\"BOOT_ERR\\nE:SECRET_STDIN_PAYLOAD\\n\""))  { ret 13; }
+        if (!scenario_said(?s, "\"offset\":23"))                                        { ret 14; }
+
+        # stdin bytes must never be logged to any journal entry
+        var jid: i64 = 1;
+        for (jid <= journal_last_id(?s.core.journal)) {
+            if (str_contains(journal_get(?s.core.journal, jid).data, "SECRET_STDIN_PAYLOAD")) { ret 15; }
+            jid = jid + 1;
+        }
+
+        # incremental look from offset 23 returns only new stdout bytes
+        if (!scenario_call(?s, "pipe.write", "{\"text\":\"SECOND\\n\",\"from\":23}"))                        { ret 16; }
+        if (!scenario_said(?s, "\"output\":\"O:SECOND\\n\"") || scenario_said(?s, "O:SECRET_STDIN_PAYLOAD")) { ret 17; }
+        if (!scenario_said(?s, "E:SECOND\\n") || !scenario_said(?s, "\"offset\":32"))                        { ret 18; }
+
+        # close_input sends EOF without killing the child; subsequent write fails clearly
+        if (!scenario_call(?s, "pipe.close_input", "{}"))                                                                    { ret 19; }
+        if (scenario_call(?s, "pipe.write", "{\"text\":\"AFTER_EOF\\n\"}") || !scenario_said(?s, "stdin is already closed")) { ret 20; }
+
+        # process finishes flushing stdout and stderr and exits 0
+        if (!scenario_call(?s, "pipe.wait", "{}"))                                        { ret 21; }
+        if (!scenario_said(?s, "\"ended\":\"exit\"") || !scenario_said(?s, "\"code\":0")) { ret 22; }
+        if (!scenario_said(?s, "EOF_OUT\\n") || !scenario_said(?s, "EOF_ERR\\n"))         { ret 23; }
+        ret 0;
+    }
+}
+
+test pipe__stop_and_unload_terminate_cleanly {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_add(?s, ?PIPE_TEST_MANIFEST[0], $length_of(PIPE_TEST_MANIFEST), ?PIPE_TEST_MAIN[0], $length_of(PIPE_TEST_MAIN), nil, nil)) { ret 2; }
+        if (!core_start(?s.core))                                                                                                                { ret 3; }
+
+        if (!scenario_call(?s, "pipe.start", "{\"args\":[\"sh\",\"-c\",\"echo STARTED; exec sleep 60\"],\"keep\":true}")) { ret 4; }
+        if (!scenario_call(?s, "pipe.wait_output", "{}"))                                                                 { ret 5; }
+        if (!scenario_said(?s, "STARTED\\n") || !scenario_said(?s, "\"ended\":\"running\""))                              { ret 6; }
+
+        if (!scenario_call(?s, "pipe.stop", "{}"))       { ret 7; }
+        if (!scenario_said(?s, "\"ended\":\"stopped\"")) { ret 8; }
+
+        # start another kept sleeping job and verify scenario_close unloads and joins cleanly
+        if (!scenario_call(?s, "pipe.start", "{\"args\":[\"sh\",\"-c\",\"exec sleep 60\"],\"keep\":true}")) { ret 9; }
+        ret 0;
     }
 }

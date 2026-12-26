@@ -3,6 +3,13 @@
 # one belongs to the message that started it, and is ended with it, until it is kept. it is
 # ended with its extension at the latest.
 
+use slab.api.process.pipe.PipeSession;
+use slab.api.process.pipe.pipe_session_drop;
+use slab.api.process.pipe.pipe_session_mark_done;
+use slab.api.process.pipe.pipe_session_read;
+use slab.api.process.pipe.pipe_session_run;
+use slab.api.process.pipe.pipe_session_start;
+use slab.api.process.pipe.pipe_session_stop;
 use slab.api.process.pty.PtySession;
 use slab.api.process.pty.pty_session_drop;
 use slab.api.process.pty.pty_session_read;
@@ -82,7 +89,8 @@ val JOB_POLL_NS: i64 = 4000000;
 # lock:     guards how and is_kept
 # how:      how it ended, or JOB_RUNNING
 # is_kept:  it outlives its message, and its end is told
-# pty:      interactive PTY session state, or nil for piped jobs
+# pty:      interactive PTY session state, or nil for other jobs
+# pipe:     interactive pipe session state, or nil for other jobs
 pub rec Job {
     id:       i64;
     host:     *ExtensionHost;
@@ -101,6 +109,7 @@ pub rec Job {
     how:      ProcessEnd;
     is_kept:  bool;
     pty:      *PtySession;
+    pipe:     *PipeSession;
 }
 
 # guards job_all and job_count
@@ -213,11 +222,41 @@ pub fun job_start_pty(host: *ExtensionHost, args: Vector[str], is_shell: bool, r
     ret job;
 }
 
+# start an argv-only command with separate stdin, stdout, and stderr pipes
+# ---
+# host:  the extension that starts it
+# args:  program args ended by nil (owned by this call)
+# ms:    time limit in milliseconds, or 0 for unlimited
+# began: last journal entry id before the job started
+# why:   receives failure message on error, appended
+# ret:   the job, or nil on failure
+pub fun job_start_pipe(host: *ExtensionHost, args: Vector[str], ms: i64, began: i64, why: *Bytes) *Job {
+    val session: *PipeSession = pipe_session_start(args.data, host.core.workspace, why);
+    if (session == nil) {
+        job_drop_args(?args);
+        ret nil;
+    }
+
+    val job: *Job = object_make[Job]();
+    job.host  = host;
+    job.began = began;
+    job.args  = args;
+    job.why   = vector_make[u8]();
+    job.lock  = mutex.make();
+    job.how   = JOB_RUNNING;
+    job.pipe  = session;
+    if (ms > 0) { job.until = clock_now() + ms; }
+
+    if (!job_launch(host, job, job_run_pipe, why)) { ret nil; }
+    ret job;
+}
+
 # release a job whose thread does not run
 # ---
 # job: the job
 fun job_drop(job: *Job) {
-    if (job.pty != nil) { pty_session_drop(job.pty); }
+    if (job.pty != nil)  { pty_session_drop(job.pty); }
+    or (job.pipe != nil) { pipe_session_drop(job.pipe); }
     or {
         val gone: err[io_error.Error] = fs.temp_close_and_remove(?job.kept);
     }
@@ -232,7 +271,8 @@ fun job_finish(job: *Job, how: ProcessEnd) {
     job.how = how;
     val is_kept: bool = job.is_kept;
     mutex.unlock(?job.lock);
-    if (is_kept) { job_tell_end(job); }
+    if (job.pipe != nil) { pipe_session_mark_done(job.pipe); }
+    if (is_kept)         { job_tell_end(job); }
     atomic.fetch_add(?job.host.core.working, -1);
 }
 
@@ -253,6 +293,15 @@ fun job_run(arg: *u8) {
 fun job_run_pty(arg: *u8) {
     val job: *Job       = arg::*Job;
     val how: ProcessEnd = pty_session_run(job.pty, ?job.until, ?job.stop, ?job.code, job_on_output, job);
+    job_finish(job, how);
+}
+
+# the thread of a pipe job: drive pipe readers until exit or stop
+# ---
+# arg: the job
+fun job_run_pipe(arg: *u8) {
+    val job: *Job       = arg::*Job;
+    val how: ProcessEnd = pipe_session_run(job.pipe, ?job.until, ?job.stop, ?job.code, job_on_output, job);
     job_finish(job, how);
 }
 
@@ -348,6 +397,10 @@ pub fun job_read_from(job: *Job, from: usize, out: *Bytes, next_offset: *usize) 
         pty_session_read(job.pty, from, out, next_offset);
         ret;
     }
+    if (job.pipe != nil) {
+        pipe_session_read(job.pipe, from, out, next_offset);
+        ret;
+    }
 
     var all: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?all); }
@@ -409,7 +462,8 @@ pub fun job_keep(job: *Job) {
 # job: the job
 pub fun job_stop(job: *Job) {
     atomic.store(?job.stop, 1);
-    if (job.pty != nil) { pty_session_stop(job.pty); }
+    if (job.pty != nil)  { pty_session_stop(job.pty); }
+    if (job.pipe != nil) { pipe_session_stop(job.pipe); }
 }
 
 # end a job and release it

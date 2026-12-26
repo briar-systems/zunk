@@ -1,0 +1,748 @@
+# bidirectional piped process session with separate stdin, stdout, and stderr streams
+#
+# a PipeSession spawns an argv-only child with three OS pipes: writable stdin,
+# readable stdout (buffered up to PROCESS_OUTPUT_MAX), and readable stderr
+# (captured in a separate bounded tail buffer). dedicated reader threads drain
+# stdout and stderr concurrently so stderr never mixes with stdout and never
+# blocks the child.
+
+use slab.util.clock.clock_after;
+use slab.util.clock.clock_now;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_str;
+#[testing]
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.process.PROCESS_EXITED;
+use slab.util.process.PROCESS_FLOODED;
+use slab.util.process.PROCESS_OUTPUT_MAX;
+use slab.util.process.PROCESS_STOPPED;
+use slab.util.process.PROCESS_TIMED_OUT;
+use slab.util.process.ProcessEnd;
+use slab.util.process.ProcessListener;
+use std.memory;
+use std.process.exec;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.mutex;
+use std.sync.thread;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
+use std.types.view.View;
+
+# maximum stderr bytes retained in the rolling tail buffer
+pub val PIPE_STDERR_MAX: usize = 256 << 10;
+
+# read chunk size for stdout and stderr reader threads
+val PIPE_READ_BUF: usize = 4096;
+
+# poll interval for supervision checks when no output event arrives
+val PIPE_POLL_MS: i64 = 25;
+
+# step interval for condition waits so extension stop flags cancel promptly
+val PIPE_WAIT_STEP_MS: i64 = 25;
+
+# how often live stdout listeners are notified
+val PIPE_FOLLOW_MS: i64 = 250;
+
+# sleep interval while waiting for a child that closed its pipes before exiting
+val PIPE_REAP_POLL_NS: i64 = 2000000;
+
+# live bidirectional piped process session owned by a background Job
+#
+# lock discipline: ctl_lock, proc_lock, and state_lock are leaf locks that are
+# never nested.
+# ---
+# ctl_lock:       guards in_w and in_open
+# in_w:           parent write end of child stdin, os.INVALID_HANDLE when closed
+# in_open:        whether stdin is still open for writing
+# proc_lock:      guards child, child_live, and killed
+# child:          spawned child handle
+# child_live:     true until exec.try_wait or exec.wait reaps child
+# killed:         true once exec.kill_group has been issued
+# out_r:          parent read end of child stdout, owned by stdout reader until joined
+# err_r:          parent read end of child stderr, owned by stderr reader until joined
+# state_lock:     guards stdout_buf, stderr_buf, stderr_head, stderr_wrapped,
+#                 seq, total_bytes, flooded, out_eof, err_eof, and done
+# cond:           notifies waiters when stdout arrives, readers hit EOF, or session ends
+# stdout_buf:     captured stdout bytes indexed by cursor offset
+# stderr_buf:     bounded rolling tail buffer of captured stderr bytes
+# stderr_head:    oldest-byte index in stderr_buf once wrapped
+# stderr_wrapped: true once stderr_buf has wrapped into a fixed-size ring
+# seq:            monotonically incremented each time stdout bytes arrive
+# total_bytes:    total stdout bytes read for flood protection
+# flooded:        true once stdout exceeded PROCESS_OUTPUT_MAX
+# out_eof:        true once the stdout reader thread reached EOF
+# err_eof:        true once the stderr reader thread reached EOF
+# done:           true once readers joined, pipes closed, and child reaped
+pub rec PipeSession {
+    ctl_lock:       mutex.Mutex;
+    in_w:           usize;
+    in_open:        bool;
+    proc_lock:      mutex.Mutex;
+    child:          exec.Child;
+    child_live:     bool;
+    killed:         bool;
+    out_r:          usize;
+    err_r:          usize;
+    state_lock:     mutex.Mutex;
+    cond:           condition.Condition;
+    stdout_buf:     Bytes;
+    stderr_buf:     Bytes;
+    stderr_head:    usize;
+    stderr_wrapped: bool;
+    seq:            u64;
+    total_bytes:    usize;
+    flooded:        bool;
+    out_eof:        bool;
+    err_eof:        bool;
+    done:           bool;
+}
+
+# close a handle if it is not os.INVALID_HANDLE
+fun close_if_open(fd: *usize) {
+    if (@fd != os.INVALID_HANDLE) {
+        val rc: i64 = os.close(@fd);
+        @fd = os.INVALID_HANDLE;
+    }
+}
+
+# append stderr bytes into the bounded rolling tail buffer while state_lock is held
+fun pipe_stderr_append_bounded(s: *PipeSession, data: *u8, len: usize, cap: usize) {
+    if (len == 0 || cap == 0) { ret; }
+
+    if (!s.stderr_wrapped && s.stderr_buf.len + len <= cap) {
+        bytes_append(?s.stderr_buf, data, len);
+        ret;
+    }
+
+    var src: *u8   = data;
+    var rem: usize = len;
+    if (!s.stderr_wrapped) {
+        val fill: usize = cap - s.stderr_buf.len;
+        if (fill > 0) { bytes_append(?s.stderr_buf, src, fill); }
+        s.stderr_head    = 0;
+        s.stderr_wrapped = true;
+        src              = ?src[fill];
+        rem              = rem - fill;
+    }
+    if (rem == 0) { ret; }
+
+    if (rem >= cap) {
+        memory.copy[u8](s.stderr_buf.data, ?src[rem - cap], cap);
+        s.stderr_head = 0;
+        ret;
+    }
+
+    var first: usize = cap - s.stderr_head;
+    if (first > rem) { first = rem; }
+    memory.copy[u8](?s.stderr_buf.data[s.stderr_head], src, first);
+    if (rem > first) { memory.copy[u8](s.stderr_buf.data, ?src[first], rem - first); }
+    s.stderr_head = (s.stderr_head + rem) % cap;
+}
+
+# copy all retained stderr bytes in chronological order while state_lock is held
+fun pipe_stderr_copy_bounded(s: *PipeSession, out: *Bytes, cap: usize) {
+    if (!s.stderr_wrapped) {
+        if (s.stderr_buf.len > 0) { bytes_append(out, s.stderr_buf.data, s.stderr_buf.len); }
+        ret;
+    }
+    val tail: usize = cap - s.stderr_head;
+    if (tail > 0)          { bytes_append(out, ?s.stderr_buf.data[s.stderr_head], tail); }
+    if (s.stderr_head > 0) { bytes_append(out, s.stderr_buf.data, s.stderr_head); }
+}
+
+# reader thread draining child stdout into stdout_buf until EOF
+fun pipe_stdout_reader(arg: *u8) {
+    val s:         *PipeSession = arg::*PipeSession;
+    var buf:       [PIPE_READ_BUF]u8;
+    var hit_flood: bool         = false;
+
+    for {
+        val n: i64 = os.read(s.out_r, ?buf[0], PIPE_READ_BUF);
+        if (n <= 0) { brk; }
+
+        val got: usize = n::usize;
+        mutex.lock(?s.state_lock);
+        if (!hit_flood) {
+            s.total_bytes = s.total_bytes + got;
+            if (s.total_bytes > PROCESS_OUTPUT_MAX) {
+                s.flooded = true;
+                hit_flood = true;
+            }
+            or {
+                bytes_append(?s.stdout_buf, ?buf[0], got);
+                s.seq = s.seq + 1;
+            }
+            condition.broadcast(?s.cond);
+        }
+        mutex.unlock(?s.state_lock);
+    }
+
+    mutex.lock(?s.state_lock);
+    s.out_eof = true;
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+}
+
+# reader thread draining child stderr into the bounded tail buffer until EOF
+fun pipe_stderr_reader(arg: *u8) {
+    val s:   *PipeSession = arg::*PipeSession;
+    var buf: [PIPE_READ_BUF]u8;
+
+    for {
+        val n: i64 = os.read(s.err_r, ?buf[0], PIPE_READ_BUF);
+        if (n <= 0) { brk; }
+
+        mutex.lock(?s.state_lock);
+        pipe_stderr_append_bounded(s, ?buf[0], n::usize, PIPE_STDERR_MAX);
+        mutex.unlock(?s.state_lock);
+    }
+
+    mutex.lock(?s.state_lock);
+    s.err_eof = true;
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+}
+
+# start an argv-only child process connected via three separate OS pipes
+# ---
+# args: nil-terminated argument array, program path first
+# cwd:  working directory, or nil to inherit
+# why:  receives failure message on error, appended
+# ret:  the session, or nil on failure
+pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
+    if (args == nil || args[0] == nil) {
+        bytes_append_str(why, "a command must be a list starting with the program name");
+        ret nil;
+    }
+
+    val found: res[str, exec.Error] = exec.resolve(memory_allocator, args[0]);
+    if (sel found.err) {
+        bytes_append_str(why, "program not found: ");
+        bytes_append_str(why, args[0]);
+        ret nil;
+    }
+    val exec_path: str = found.ok;
+    fin { text_drop(exec_path); }
+
+    var in_r:  usize = os.INVALID_HANDLE;
+    var in_w:  usize = os.INVALID_HANDLE;
+    var out_r: usize = os.INVALID_HANDLE;
+    var out_w: usize = os.INVALID_HANDLE;
+    var err_r: usize = os.INVALID_HANDLE;
+    var err_w: usize = os.INVALID_HANDLE;
+
+    var rc: i64 = os.pipe(?in_r, ?in_w);
+    if (rc == 0) { rc = os.pipe(?out_r, ?out_w); }
+    if (rc == 0) { rc = os.pipe(?err_r, ?err_w); }
+    if (rc < 0) {
+        close_if_open(?in_r);
+        close_if_open(?in_w);
+        close_if_open(?out_r);
+        close_if_open(?out_w);
+        close_if_open(?err_r);
+        close_if_open(?err_w);
+        bytes_append_str(why, os.error_message(rc));
+        ret nil;
+    }
+
+    var opts: exec.SpawnOptions = exec.spawn_options();
+    opts.cwd     = cwd;
+    opts.stdin   = in_r;
+    opts.stdout  = out_w;
+    opts.stderr  = err_w;
+    opts.grouped = true;
+    $if ($mach.build.sys != $mach.sys.windows) { opts.detached = true; }
+
+    val spawned: res[exec.Child, exec.Error] = exec.spawn_with_options(exec_path, args::**u8, os.Environment.inherit{}, opts);
+
+    # close parent copies of child pipe ends immediately so EOF works cleanly
+    close_if_open(?in_r);
+    close_if_open(?out_w);
+    close_if_open(?err_w);
+
+    if (sel spawned.err) {
+        close_if_open(?in_w);
+        close_if_open(?out_r);
+        close_if_open(?err_r);
+        bytes_append_str(why, exec.message(spawned.err));
+        ret nil;
+    }
+
+    val s: *PipeSession = object_make[PipeSession]();
+    s.ctl_lock   = mutex.make();
+    s.in_w       = in_w;
+    s.in_open    = true;
+    s.proc_lock  = mutex.make();
+    s.child      = spawned.ok;
+    s.child_live = true;
+    s.out_r      = out_r;
+    s.err_r      = err_r;
+    s.state_lock = mutex.make();
+    s.cond       = condition.make();
+    s.stdout_buf = vector_make[u8]();
+    s.stderr_buf = vector_make[u8]();
+    ret s;
+}
+
+# reap the child process once both reader threads have reached EOF, respecting stop and deadline
+fun pipe_session_reap(s: *PipeSession, until: *i64, stop: *i64, code: *i64, how: *ProcessEnd) {
+    for {
+        if (@how == PROCESS_EXITED) {
+            val last: i64 = atomic.load(until);
+            if (atomic.load(stop) != 0)          { @how = PROCESS_STOPPED; }
+            or (last != 0 && clock_now() > last) { @how = PROCESS_TIMED_OUT; }
+            if (@how != PROCESS_EXITED)          { pipe_session_stop(s); }
+        }
+
+        var reaped: bool = false;
+        mutex.lock(?s.proc_lock);
+        if (!s.child_live) {
+            reaped = true;
+        }
+        or {
+            val st: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(s.child);
+            if (sel st.err) {
+                s.child_live = false;
+                reaped       = true;
+            }
+            or {
+                val got: opt[exec.ExitStatus] = st.ok;
+                if (sel got.some) {
+                    val status: exec.ExitStatus = got.some;
+                    @code = exec.code(status)::i64;
+                    if (exec.signaled(status)) { @code = 128 + exec.signal(status)::i64; }
+                    s.child_live = false;
+                    reaped       = true;
+                }
+            }
+        }
+        mutex.unlock(?s.proc_lock);
+        if (reaped) { brk; }
+
+        os.sleep(PIPE_REAP_POLL_NS);
+    }
+}
+
+# drive stdout/stderr reader threads until EOF, stop, deadline, or flood limit
+# ---
+# s:        the active pipe session
+# until:    deadline in monotonic ms (0 for unlimited)
+# stop:     nonzero once caller requested stop
+# code:     receives exit code (or 128 + signal)
+# listener: callback for periodic live stdout notifications
+# context:  first argument passed to listener
+# ret:      how the session ended
+pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
+    var out_thread: thread.Thread;
+    var err_thread: thread.Thread;
+
+    val out_spawned: thread.Operation = thread.spawn_with(pipe_stdout_reader, s::*u8, ?out_thread);
+    if (sel out_spawned.err) {
+        pipe_session_stop(s);
+        close_if_open(?s.out_r);
+        close_if_open(?s.err_r);
+        var dummy_how: ProcessEnd = PROCESS_STOPPED;
+        pipe_session_reap(s, until, stop, code, ?dummy_how);
+        ret PROCESS_STOPPED;
+    }
+
+    val err_spawned: thread.Operation = thread.spawn_with(pipe_stderr_reader, s::*u8, ?err_thread);
+    if (sel err_spawned.err) {
+        pipe_session_stop(s);
+        val out_joined: thread.Operation = thread.join(?out_thread);
+        close_if_open(?s.out_r);
+        close_if_open(?s.err_r);
+        var dummy_how: ProcessEnd = PROCESS_STOPPED;
+        pipe_session_reap(s, until, stop, code, ?dummy_how);
+        ret PROCESS_STOPPED;
+    }
+
+    var how:    ProcessEnd = PROCESS_EXITED;
+    var next:   i64        = clock_now() + PIPE_FOLLOW_MS;
+    var follow: Bytes      = vector_make[u8]();
+    var cursor: usize      = 0;
+    fin { vector_drop[u8](?follow); }
+
+    for {
+        mutex.lock(?s.state_lock);
+        val eof_all: bool = s.out_eof && s.err_eof;
+        val flooded: bool = s.flooded;
+        mutex.unlock(?s.state_lock);
+
+        if (how == PROCESS_EXITED) {
+            val last: i64 = atomic.load(until);
+            if (atomic.load(stop) != 0)          { how = PROCESS_STOPPED; }
+            or (last != 0 && clock_now() > last) { how = PROCESS_TIMED_OUT; }
+            or (flooded)                         { how = PROCESS_FLOODED; }
+
+            if (how != PROCESS_EXITED) { pipe_session_stop(s); }
+        }
+
+        if (listener != nil && clock_now() >= next) {
+            follow.len = 0;
+            pipe_session_read(s, cursor, ?follow, ?cursor);
+            if (follow.len > 0) { listener(context, View{data: follow.data, len: follow.len}); }
+            next = clock_now() + PIPE_FOLLOW_MS;
+        }
+
+        if (eof_all) { brk; }
+
+        mutex.lock(?s.state_lock);
+        if (!(s.out_eof && s.err_eof) && !s.flooded && atomic.load(stop) == 0) {
+            val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(PIPE_POLL_MS));
+        }
+        mutex.unlock(?s.state_lock);
+    }
+
+    val joined_out: thread.Operation = thread.join(?out_thread);
+    val joined_err: thread.Operation = thread.join(?err_thread);
+
+    close_if_open(?s.out_r);
+    close_if_open(?s.err_r);
+    pipe_session_close_input(s);
+    pipe_session_reap(s, until, stop, code, ?how);
+
+    if (how == PROCESS_EXITED && atomic.load(stop) != 0) { how = PROCESS_STOPPED; }
+    ret how;
+}
+
+# mark the session as done and wake any wait_output waiters
+#
+# called after the owning Job has recorded its final state so waking waiters
+# always observe the completed job state.
+# ---
+# s: the session
+pub fun pipe_session_mark_done(s: *PipeSession) {
+    mutex.lock(?s.state_lock);
+    s.done = true;
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+}
+
+# close stdin cleanly without killing the child process
+# ---
+# s: the session
+pub fun pipe_session_close_input(s: *PipeSession) {
+    mutex.lock(?s.ctl_lock);
+    fin { mutex.unlock(?s.ctl_lock); }
+    if (!s.in_open) { ret; }
+    close_if_open(?s.in_w);
+    s.in_open = false;
+}
+
+# terminate the child process group, close stdin, and wake waiters
+# ---
+# s: the session
+pub fun pipe_session_stop(s: *PipeSession) {
+    # kill the group before taking ctl_lock so any blocked os.write unblocks with EPIPE
+    mutex.lock(?s.proc_lock);
+    if (s.child_live && !s.killed) {
+        val kerr: err[exec.Error] = exec.kill_group(s.child);
+        s.killed = true;
+    }
+    mutex.unlock(?s.proc_lock);
+
+    pipe_session_close_input(s);
+
+    mutex.lock(?s.state_lock);
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+}
+
+# release a PipeSession after its worker thread has joined (or failed to start)
+# ---
+# s: the session to release
+pub fun pipe_session_drop(s: *PipeSession) {
+    if (s == nil) { ret; }
+    mutex.lock(?s.proc_lock);
+    if (s.child_live) {
+        if (!s.killed) {
+            val kerr: err[exec.Error] = exec.kill_group(s.child);
+            s.killed = true;
+        }
+        val waited: res[exec.ExitStatus, exec.Error] = exec.wait(s.child);
+        s.child_live = false;
+    }
+    mutex.unlock(?s.proc_lock);
+
+    pipe_session_close_input(s);
+    close_if_open(?s.out_r);
+    close_if_open(?s.err_r);
+    vector_drop[u8](?s.stdout_buf);
+    vector_drop[u8](?s.stderr_buf);
+    object_drop[PipeSession](s);
+}
+
+# write raw bytes to the child's stdin pipe, failing if stdin is already closed
+# ---
+# s:    the session
+# data: input bytes
+# len:  byte count
+# why:  receives failure reason on error
+# ret:  true on success
+pub fun pipe_session_write(s: *PipeSession, data: *u8, len: usize, why: *Bytes) bool {
+    mutex.lock(?s.ctl_lock);
+    fin { mutex.unlock(?s.ctl_lock); }
+
+    if (!s.in_open) {
+        if (why != nil) { bytes_append_str(why, "stdin is already closed"); }
+        ret false;
+    }
+    if (len == 0) { ret true; }
+
+    var sent: usize = 0;
+    for (sent < len) {
+        val n: i64 = os.write(s.in_w, ?data[sent], len - sent);
+        if (n < 0) {
+            if (why != nil) { bytes_append_str(why, os.error_message(n)); }
+            ret false;
+        }
+        if (n == 0) {
+            if (why != nil) { bytes_append_str(why, "could not write to stdin"); }
+            ret false;
+        }
+        sent = sent + n::usize;
+    }
+    ret true;
+}
+
+# wait briefly for stdout bytes or session exit, settling once stdout pauses for idle_ms
+# ---
+# s:       the session
+# stop:    nonzero once the calling extension is told to stop
+# wait_ms: maximum wait duration in milliseconds
+# idle_ms: settle window after the last received stdout chunk
+# ret:     false if stop became nonzero
+pub fun pipe_session_wait_output(s: *PipeSession, stop: *i64, wait_ms: i64, idle_ms: i64) bool {
+    if (wait_ms <= 0) { ret atomic.load(stop) == 0; }
+
+    val start:    i64 = clock_now();
+    val deadline: i64 = start + wait_ms;
+
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+
+    val initial_seq: u64 = s.seq;
+    var last_seq:    u64 = s.seq;
+    var last_change: i64 = start;
+
+    for {
+        if (atomic.load(stop) != 0) { ret false; }
+        if (s.done)                 { ret true; }
+
+        val now: i64 = clock_now();
+        if (s.seq != last_seq) {
+            last_seq    = s.seq;
+            last_change = now;
+        }
+        if (now >= deadline)                                                        { ret true; }
+        if (last_seq != initial_seq && idle_ms > 0 && now - last_change >= idle_ms) { ret true; }
+
+        var step: i64 = deadline - now;
+        if (step > PIPE_WAIT_STEP_MS) { step = PIPE_WAIT_STEP_MS; }
+        if (last_seq != initial_seq && idle_ms > 0) {
+            val left_idle: i64 = last_change + idle_ms - now;
+            if (left_idle < step) { step = left_idle; }
+        }
+        if (step <= 0) { step = 1; }
+
+        val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(step));
+    }
+    ret true;
+}
+
+# read captured stdout bytes starting at byte offset from
+# ---
+# s:           the session
+# from:        byte offset in stdout_buf
+# out:         receives newly appended stdout bytes
+# next_offset: receives total stdout bytes captured so far
+pub fun pipe_session_read(s: *PipeSession, from: usize, out: *Bytes, next_offset: *usize) {
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+
+    var start: usize = from;
+    if (start > s.stdout_buf.len) { start = s.stdout_buf.len; }
+    if (s.stdout_buf.len > start) { bytes_append(out, ?s.stdout_buf.data[start], s.stdout_buf.len - start); }
+    @next_offset = s.stdout_buf.len;
+}
+
+# read captured stderr bytes (up to the latest PIPE_STDERR_MAX bytes)
+# ---
+# s:   the session
+# out: receives captured stderr bytes, appended
+pub fun pipe_session_read_stderr(s: *PipeSession, out: *Bytes) {
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+    pipe_stderr_copy_bounded(s, out, PIPE_STDERR_MAX);
+}
+
+test pipe_stderr__bounded_ring_preserves_tail_order {
+    if (!memory_test_init()) { ret 1; }
+    var s: PipeSession;
+    s.stdout_buf = vector_make[u8]();
+    s.stderr_buf = vector_make[u8]();
+    fin {
+        vector_drop[u8](?s.stdout_buf);
+        vector_drop[u8](?s.stderr_buf);
+    }
+
+    pipe_stderr_append_bounded(?s, "abcd", 4, 8);
+    pipe_stderr_append_bounded(?s, "ef", 2, 8);
+    var out1: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out1); }
+    pipe_stderr_copy_bounded(?s, ?out1, 8);
+    if (!str_equals(bytes_str(?out1), "abcdef")) { ret 2; }
+
+    # wrap across ring boundary
+    pipe_stderr_append_bounded(?s, "ghij", 4, 8);
+    var out2: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out2); }
+    pipe_stderr_copy_bounded(?s, ?out2, 8);
+    if (!str_equals(bytes_str(?out2), "cdefghij")) { ret 3; }
+
+    # single append larger than ring capacity retains only final cap bytes
+    pipe_stderr_append_bounded(?s, "0123456789XY", 12, 8);
+    var out3: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out3); }
+    pipe_stderr_copy_bounded(?s, ?out3, 8);
+    if (!str_equals(bytes_str(?out3), "456789XY")) { ret 4; }
+    ret 0;
+}
+
+#[testing]
+rec PipeTestRunner {
+    s:     *PipeSession;
+    until: *i64;
+    stop:  *i64;
+    code:  *i64;
+    how:   ProcessEnd;
+}
+
+#[testing]
+fun pipe_test_runner(p: *u8) {
+    val r: *PipeTestRunner = p::*PipeTestRunner;
+    r.how = pipe_session_run(r.s, r.until, r.stop, r.code, nil, nil);
+    pipe_session_mark_done(r.s);
+}
+
+test pipe_session__bidirectional_stderr_separation_close_input_and_stop {
+    if (!memory_test_init()) { ret 1; }
+    os.ignore_sigpipe();
+
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var argv: [4]str;
+        argv[0] = "sh";
+        argv[1] = "-c";
+        argv[2] = "echo ERR_ONE >&2; while IFS= read -r line; do echo \"OUT:$line\"; echo \"ERR:$line\" >&2; done; echo BYE_OUT; echo BYE_ERR >&2";
+        argv[3] = nil;
+
+        var why: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?why); }
+        val s: *PipeSession = pipe_session_start(?argv[0], nil, ?why);
+        if (s == nil) { ret 2; }
+        fin { pipe_session_drop(s); }
+
+        var until:   i64              = 0;
+        var stop:    i64              = 0;
+        var code:    i64              = 0;
+        var ctx:     PipeTestRunner   = PipeTestRunner{s: s, until: ?until, stop: ?stop, code: ?code};
+        var worker:  thread.Thread;
+        val spawned: thread.Operation = thread.spawn_with(pipe_test_runner, (?ctx)::*u8, ?worker);
+        if (sel spawned.err) { ret 3; }
+
+        if (!pipe_session_write(s, "alpha\n", 6, ?why))    { ret 4; }
+        if (!pipe_session_wait_output(s, ?stop, 2000, 50)) { ret 5; }
+
+        var out:  Bytes = vector_make[u8]();
+        var err:  Bytes = vector_make[u8]();
+        var next: usize = 0;
+        fin {
+            vector_drop[u8](?out);
+            vector_drop[u8](?err);
+        }
+        pipe_session_read(s, 0, ?out, ?next);
+        pipe_session_read_stderr(s, ?err);
+        if (!str_equals(bytes_str(?out), "OUT:alpha\n"))          { ret 6; }
+        if (!str_equals(bytes_str(?err), "ERR_ONE\nERR:alpha\n")) { ret 7; }
+        if (next != 10)                                           { ret 8; }
+
+        # closing stdin sends EOF without killing the process, letting it flush and exit cleanly
+        pipe_session_close_input(s);
+        if (pipe_session_write(s, "beta\n", 5, ?why)) { ret 9; }
+        if (str_len(bytes_str(?why)) == 0)            { ret 10; }
+
+        val joined: thread.Operation = thread.join(?worker);
+        if (ctx.how != PROCESS_EXITED || code != 0) { ret 11; }
+
+        out.len = 0;
+        err.len = 0;
+        pipe_session_read(s, next, ?out, ?next);
+        pipe_session_read_stderr(s, ?err);
+        if (!str_equals(bytes_str(?out), "BYE_OUT\n"))                     { ret 12; }
+        if (!str_equals(bytes_str(?err), "ERR_ONE\nERR:alpha\nBYE_ERR\n")) { ret 13; }
+        ret 0;
+    }
+}
+
+test pipe_session__stop_terminates_blocked_child_cleanly {
+    if (!memory_test_init()) { ret 1; }
+    os.ignore_sigpipe();
+
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var argv: [4]str;
+        argv[0] = "sh";
+        argv[1] = "-c";
+        argv[2] = "echo READY; exec sleep 60";
+        argv[3] = nil;
+
+        var why: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?why); }
+        val s: *PipeSession = pipe_session_start(?argv[0], nil, ?why);
+        if (s == nil) { ret 2; }
+        fin { pipe_session_drop(s); }
+
+        var until:   i64              = 0;
+        var stop:    i64              = 0;
+        var code:    i64              = 0;
+        var ctx:     PipeTestRunner   = PipeTestRunner{s: s, until: ?until, stop: ?stop, code: ?code};
+        var worker:  thread.Thread;
+        val spawned: thread.Operation = thread.spawn_with(pipe_test_runner, (?ctx)::*u8, ?worker);
+        if (sel spawned.err) { ret 3; }
+
+        if (!pipe_session_wait_output(s, ?stop, 2000, 50)) { ret 4; }
+        atomic.store(?stop, 1);
+        pipe_session_stop(s);
+
+        val joined: thread.Operation = thread.join(?worker);
+        if (ctx.how != PROCESS_STOPPED) { ret 5; }
+        ret 0;
+    }
+}
