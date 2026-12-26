@@ -198,6 +198,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 | `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search` |
+| `artifacts.put` | `{ text, kind, title, source }` | `{ id, hash, chars, lines }` after storing `text` via `journal.store` and recording an `artifact.add` entry |
+| `artifacts.get` | `{ id }` | `{ id, hash, kind, title, source, chars, lines, text }` for a stored artifact |
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
 
@@ -247,6 +249,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `forge.change` | `{ forge }`. The account of a forge changed, so everything read from it is outdated. Transient |
 | `check` | `{ command, ok, code, output }`. Result of the project check |
 | `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent, depends_on }`, `{ id }`, `{}`) |
+| `artifact.add` | Journaled stored artifact metadata (`{ id, hash, kind, title, source, chars, lines }`) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |

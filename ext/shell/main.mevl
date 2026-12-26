@@ -10,6 +10,7 @@ use slab.session
 use slab.utf8
 use std.list
 use std.math
+use std.text
 use std.time
 
 # the ids of the work.start entries of what goes on in the background
@@ -20,6 +21,34 @@ var works: []int = []
 # ret: whether there is
 fun job_can() bool do
     ret role.list("tool.job").len > 0
+end
+
+# truncate oversized output and spill the full text into an artifact when available
+# ---
+# raw:     full command output
+# limit:   maximum characters kept inline
+# command: command string used for the artifact title
+# ret:     inline output with an artifact pointer appended when spilled
+fun output_spill(raw: str, limit: int, command: str) str do
+    if raw.len <= limit do
+        ret raw
+    end
+    var shown: str = utf8.ends_keep(raw, limit)
+    if role.list("artifacts.put").len == 0 do
+        ret shown
+    end
+    var title: str = utf8.text_cut(text.trim(text.replace(command, "\n", " ")), 120)
+    if title == "" do
+        title = "shell output"
+    end
+    var stored: any = nil
+    var failure: err = try do
+        stored = role.call("artifacts.put", { text: raw, kind: "output", title: title, source: "shell" })
+    end
+    if failure != nil or stored == nil do
+        ret shown
+    end
+    ret "{shown}\n[full output stored as artifact {stored.id} ({stored.lines} lines, {stored.chars} chars); use artifact_search or artifact_read with id {stored.id}]"
 end
 
 # let a command go on in the background
@@ -72,7 +101,7 @@ fun command_run_pty(input: any) any do
     process.wait_output(job, wait_ms, 0)
 
     var result: rec = process.look(job, 0)
-    var output: str = utf8.ends_keep(result.output, session.setting("output_limit") as int)
+    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
 
     if result.ended == "running" do
         var work: int = journal.append("work.start", {
@@ -119,7 +148,7 @@ fun command_run(input: any) any do
     end
     var result: rec = process.wait(job, until)
     # errors and results are at the start and at the end
-    var output: str = utf8.ends_keep(result.output, session.setting("output_limit") as int)
+    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
 
     if result.ended == "running" do
         var work: int = job_keep(job, input.command, started)
