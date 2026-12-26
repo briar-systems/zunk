@@ -30,7 +30,7 @@ end
 # ret:     what the model calls it
 fun job_keep(job: int, command: str, started: num) int do
     # it can have ended already, and whoever hears of that has to know it by then
-    var work: int = journal.append("work.start", { kind: "job", title: command, job: job, started: started })
+    var work: int = journal.append("work.start", { kind: "job", title: command, job: job, started: started, pty: false, cursor: 0 })
     works.push(work)
     process.keep(job)
     ret work
@@ -51,11 +51,61 @@ fun job_start(command: str) str do
     ret "running in the background as job {work}"
 end
 
+# run an interactive PTY command, keeping it in jobs only if it outlives wait_ms
+# ---
+# input: tool input with command, rows, cols, and wait_ms
+# ret:   output or live pty job handle summary
+fun command_run_pty(input: any) any do
+    if not job_can() do
+        fail "background jobs are not available, the jobs extension is disabled"
+    end
+    if works.len >= session.setting("max_jobs") do
+        fail "the limit of {works.len} background jobs is reached. stop one first"
+    end
+
+    var rows: int = math.min(math.max(input.rows or 24, 1), 500) as int
+    var cols: int = math.min(math.max(input.cols or 80, 1), 500) as int
+    var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), 30000) as int
+    var started: num = time.now()
+
+    var job: int = process.start_pty(input.command, rows, cols, 0)
+    process.wait_output(job, wait_ms, 0)
+
+    var result: rec = process.look(job, 0)
+    var output: str = utf8.ends_keep(result.output, session.setting("output_limit") as int)
+
+    if result.ended == "running" do
+        var work: int = journal.append("work.start", {
+            kind: "job", title: input.command, job: job, started: started, pty: true, cursor: result.offset
+        })
+        works.push(work)
+        process.keep(job)
+        if output == "" do
+            ret "pty job {work} running ({rows}x{cols})"
+        end
+        ret "pty job {work} running ({rows}x{cols})\n" + output
+    end
+
+    if result.ended == "flooded" do
+        fail "stopped, output exceeded 64 MB\n" + output
+    end
+    if result.code != 0 do
+        fail "exit {result.code}\n" + output
+    end
+    if output == "" do
+        ret "exit 0, no output"
+    end
+    ret output
+end
+
 # tool.shell
 # ---
-# input: { command, seconds, background }
+# input: { command, seconds, background, pty, rows, cols, wait_ms }
 # ret:   the output. fails with the exit code and the output when the command does
 fun command_run(input: any) any do
+    if input.pty == true do
+        ret command_run_pty(input)
+    end
     if input.background == true do
         ret job_start(input.command)
     end
@@ -107,7 +157,11 @@ role.provide("tool.shell", command_run, {
         properties: {
             command: { type: "string", description: "Command to run" },
             seconds: { type: "integer", description: "Timeout in seconds" },
-            background: { type: "boolean", description: "Run in the background without a timeout, for servers or slow commands. You are notified when it finishes, so do not poll: continue with other work or end your turn. Use the job tool to read its output or stop it" }
+            background: { type: "boolean", description: "Run in the background without a timeout, for servers or slow commands. You are notified when it finishes, so do not poll: continue with other work or end your turn. Use the job tool to read its output or stop it" },
+            pty: { type: "boolean", description: "Run attached to an interactive pseudo-terminal (use for REPLs, prompts, or full-screen TUIs). If still running after wait_ms, returns a job ID for interaction via the job tool" },
+            rows: { type: "integer", description: "Initial terminal rows when pty is true (default 24)" },
+            cols: { type: "integer", description: "Initial terminal columns when pty is true (default 80)" },
+            wait_ms: { type: "integer", description: "Initial settle wait in milliseconds when pty is true (default 500)" }
         },
         required: ["command"]
     }

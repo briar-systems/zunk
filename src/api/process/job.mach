@@ -3,6 +3,12 @@
 # one belongs to the message that started it, and is ended with it, until it is kept. it is
 # ended with its extension at the latest.
 
+use slab.api.process.pty.PtySession;
+use slab.api.process.pty.pty_session_drop;
+use slab.api.process.pty.pty_session_read;
+use slab.api.process.pty.pty_session_run;
+use slab.api.process.pty.pty_session_start;
+use slab.api.process.pty.pty_session_stop;
 use slab.core.core.ExtensionHost;
 use slab.core.core.core_tell;
 use slab.core.ext.instance.Instance;
@@ -76,6 +82,7 @@ val JOB_POLL_NS: i64 = 4000000;
 # lock:     guards how and is_kept
 # how:      how it ended, or JOB_RUNNING
 # is_kept:  it outlives its message, and its end is told
+# pty:      interactive PTY session state, or nil for piped jobs
 pub rec Job {
     id:       i64;
     host:     *ExtensionHost;
@@ -93,6 +100,7 @@ pub rec Job {
     lock:     mutex.Mutex;
     how:      ProcessEnd;
     is_kept:  bool;
+    pty:      *PtySession;
 }
 
 # guards job_all and job_count
@@ -112,6 +120,26 @@ pub fun job_drop_args(args: *Vector[str]) {
         i = i + 1;
     }
     vector_drop[str](args);
+}
+
+# spawn the worker thread for a job and register it in job_all
+fun job_launch(host: *ExtensionHost, job: *Job, entry: fun(*u8), why: *Bytes) bool {
+    atomic.fetch_add(?host.core.working, 1);
+    val spawned: thread.Operation = thread.spawn_with(entry, job::*u8, ?job.worker);
+    if (sel spawned.err) {
+        atomic.fetch_add(?host.core.working, -1);
+        job_drop(job);
+        bytes_append_str(why, "could not create a thread");
+        ret false;
+    }
+
+    mutex.lock(?job_lock);
+    fin { mutex.unlock(?job_lock); }
+    if (job_all.data == nil) { job_all = vector_make[*Job](); }
+    job_count = job_count + 1;
+    job.id    = job_count;
+    vector_push[*Job](?job_all, job);
+    ret true;
 }
 
 # start a command
@@ -145,21 +173,43 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_qu
     job.how      = JOB_RUNNING;
     if (ms > 0) { job.until = clock_now() + ms; }
 
-    atomic.fetch_add(?host.core.working, 1);
-    val spawned: thread.Operation = thread.spawn_with(job_run, job::*u8, ?job.worker);
-    if (sel spawned.err) {
-        atomic.fetch_add(?host.core.working, -1);
-        job_drop(job);
-        bytes_append_str(why, "could not create a thread");
+    if (!job_launch(host, job, job_run, why)) { ret nil; }
+    ret job;
+}
+
+# start a command on an interactive pseudo-terminal
+# ---
+# host:     the extension that starts it
+# args:     program args ended by nil, or a single shell command line (owned by this call)
+# is_shell: whether args holds a shell command line
+# rows:     initial terminal rows
+# cols:     initial terminal columns
+# ms:       time limit in milliseconds, or 0 for unlimited
+# began:    last journal entry id before the job started
+# why:      receives failure message on error, appended
+# ret:      the job, or nil on failure
+pub fun job_start_pty(host: *ExtensionHost, args: Vector[str], is_shell: bool, rows: u16, cols: u16, ms: i64, began: i64, why: *Bytes) *Job {
+    var command: ProcessCommand = ProcessCommand.args{args.data};
+    if (is_shell) { command = ProcessCommand.shell{args.data[0]}; }
+
+    val session: *PtySession = pty_session_start(command, host.core.workspace, rows, cols, why);
+    if (session == nil) {
+        job_drop_args(?args);
         ret nil;
     }
 
-    mutex.lock(?job_lock);
-    fin { mutex.unlock(?job_lock); }
-    if (job_all.data == nil) { job_all = vector_make[*Job](); }
-    job_count = job_count + 1;
-    job.id    = job_count;
-    vector_push[*Job](?job_all, job);
+    val job: *Job = object_make[Job]();
+    job.host     = host;
+    job.began    = began;
+    job.args     = args;
+    job.is_shell = is_shell;
+    job.why      = vector_make[u8]();
+    job.lock     = mutex.make();
+    job.how      = JOB_RUNNING;
+    job.pty      = session;
+    if (ms > 0) { job.until = clock_now() + ms; }
+
+    if (!job_launch(host, job, job_run_pty, why)) { ret nil; }
     ret job;
 }
 
@@ -167,10 +217,23 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_qu
 # ---
 # job: the job
 fun job_drop(job: *Job) {
-    val gone: err[io_error.Error] = fs.temp_close_and_remove(?job.kept);
+    if (job.pty != nil) { pty_session_drop(job.pty); }
+    or {
+        val gone: err[io_error.Error] = fs.temp_close_and_remove(?job.kept);
+    }
     job_drop_args(?job.args);
     vector_drop[u8](?job.why);
     object_drop[Job](job);
+}
+
+# record job completion and notify listeners if kept
+fun job_finish(job: *Job, how: ProcessEnd) {
+    mutex.lock(?job.lock);
+    job.how = how;
+    val is_kept: bool = job.is_kept;
+    mutex.unlock(?job.lock);
+    if (is_kept) { job_tell_end(job); }
+    atomic.fetch_add(?job.host.core.working, -1);
 }
 
 # the thread of a job: run its command and tell of the end
@@ -181,13 +244,16 @@ fun job_run(arg: *u8) {
     var command: ProcessCommand = ProcessCommand.args{job.args.data};
     if (job.is_shell) { command = ProcessCommand.shell{job.args.data[0]}; }
     val how: ProcessEnd = process_run_into(?job.kept, command, job.host.core.workspace, nil, ?job.until, ?job.stop, ?job.code, ?job.why, job_on_output, job);
+    job_finish(job, how);
+}
 
-    mutex.lock(?job.lock);
-    job.how = how;
-    val is_kept: bool = job.is_kept;
-    mutex.unlock(?job.lock);
-    if (is_kept) { job_tell_end(job); }
-    atomic.fetch_add(?job.host.core.working, -1);
+# the thread of a PTY job: drive PTY output until exit or stop
+# ---
+# arg: the job
+fun job_run_pty(arg: *u8) {
+    val job: *Job       = arg::*Job;
+    val how: ProcessEnd = pty_session_run(job.pty, ?job.until, ?job.stop, ?job.code, job_on_output, job);
+    job_finish(job, how);
 }
 
 # tell the listeners of process.end that a job has ended
@@ -266,13 +332,39 @@ pub fun job_state(job: *Job) ProcessEnd {
     ret job.how;
 }
 
+# read what a job wrote from offset `from`, returning the next cursor offset
+# ---
+# job:         the job
+# from:        byte offset to read from
+# out:         receives new output bytes, appended
+# next_offset: receives the updated cursor offset
+pub fun job_read_from(job: *Job, from: usize, out: *Bytes, next_offset: *usize) {
+    if (job_state(job) == PROCESS_NOT_STARTED) {
+        bytes_append(out, job.why.data, job.why.len);
+        @next_offset = 0;
+        ret;
+    }
+    if (job.pty != nil) {
+        pty_session_read(job.pty, from, out, next_offset);
+        ret;
+    }
+
+    var all: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?all); }
+    process_read_output(?job.kept, ?all);
+    var start: usize = from;
+    if (start > all.len) { start = all.len; }
+    if (all.len > start) { bytes_append(out, ?all.data[start], all.len - start); }
+    @next_offset = all.len;
+}
+
 # read what a job wrote so far, or why it was not started
 # ---
 # job: the job
 # out: receives it, appended
 pub fun job_read(job: *Job, out: *Bytes) {
-    if (job_state(job) == PROCESS_NOT_STARTED) { bytes_append(out, job.why.data, job.why.len); }
-    or                                         { process_read_output(?job.kept, out); }
+    var unused: usize = 0;
+    job_read_from(job, 0, out, ?unused);
 }
 
 # wait for the end of a job
@@ -317,6 +409,7 @@ pub fun job_keep(job: *Job) {
 # job: the job
 pub fun job_stop(job: *Job) {
     atomic.store(?job.stop, 1);
+    if (job.pty != nil) { pty_session_stop(job.pty); }
 }
 
 # end a job and release it

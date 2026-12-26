@@ -10,6 +10,7 @@ use slab.session
 use slab.timer
 use slab.utf8
 use slab.view
+use std.math
 use std.text
 use std.time
 
@@ -23,6 +24,8 @@ use std.time
 # ended:    how it ended, "" while it runs
 # is_bad:   whether it ended badly
 # stopped:  who had it end, "model", "person" or ""
+# is_pty:   whether it runs inside an interactive pseudo-terminal
+# cursor:   byte offset up to which incremental PTY output has been reported
 def work as {
     id:      int
     job:     int
@@ -32,6 +35,8 @@ def work as {
     ended:   str
     is_bad:  bool
     stopped: str
+    is_pty:  bool
+    cursor:  int
 }
 
 # every command, oldest first
@@ -163,7 +168,14 @@ end
 # entry: the work.start entry
 fun work_take(entry: any) do
     if entry.data.kind == "job" do
-        works.push(work{ id: entry.id as int, job: entry.data.job as int, title: entry.data.title, started: entry.data.started })
+        works.push(work{
+            id: entry.id as int,
+            job: entry.data.job as int,
+            title: entry.data.title,
+            started: entry.data.started,
+            is_pty: entry.data.pty == true,
+            cursor: entry.data.cursor or 0
+        })
         shown.tell()
     end
 end
@@ -182,18 +194,121 @@ fun work_describe_all() str do
     ret text.join(lines, "\n")
 end
 
+# format the current rendered screen snapshot of a PTY job
+# ---
+# one: the command
+# ret: header line plus screen contents
+fun pty_screen_format(one: work) str do
+    var scr: rec = process.screen(one.job)
+    var head: str = "[screen {scr.cols}x{scr.rows} cursor {scr.cursor_x},{scr.cursor_y}"
+    if scr.alt_screen do
+        head = head + " alt"
+    end
+    if scr.title != "" do
+        head = head + " title=\"{scr.title}\""
+    end
+    head = head + "]"
+    ret "{head}\n{scr.text}"
+end
+
+# inspect an interactive PTY job incrementally, optionally sending input, keys, resize, interrupt, or screen snapshot
+# ---
+# one:   the PTY work entry
+# input: tool.job arguments
+# ret:   formatted incremental output and/or screen snapshot
+fun job_interact_pty(one: work, input: any) str do
+    if one.job == 0 do
+        fail "job {one.id} ran in an earlier slab process"
+    end
+
+    if input.stop == true and one.ended == "" do
+        one.stopped = "model"
+        process.stop(one.job)
+        process.wait(one.job)
+        var final_res: rec = process.look(one.job, one.cursor)
+        one.cursor = final_res.offset as int
+        var parts: []str = ["stopped"]
+        if input.screen == true do
+            parts.push(pty_screen_format(one))
+        end
+        if final_res.output != "" do
+            parts.push(utf8.ends_keep(final_res.output, session.setting("output_limit") as int))
+        end
+        ret text.join(parts, "\n\n")
+    end
+
+    var has_resize: bool = input.rows != nil or input.cols != nil
+    var has_action: bool = has_resize or input.interrupt == true or input.input != nil or (input.keys != nil and (input.keys as []any).len > 0)
+    if has_action and one.ended != "" do
+        fail "job {one.id} has already ended ({one.ended})"
+    end
+
+    if has_resize do
+        var scr_now: rec = process.screen(one.job)
+        var rows: int = math.min(math.max(input.rows or scr_now.rows, 1), 500) as int
+        var cols: int = math.min(math.max(input.cols or scr_now.cols, 1), 500) as int
+        process.resize(one.job, rows, cols)
+    end
+    if input.interrupt == true do
+        process.interrupt(one.job)
+    end
+    if input.input != nil do
+        process.write(one.job, input.input as str)
+    end
+    if input.keys != nil do
+        for k in input.keys as []any do
+            process.send_key(one.job, k as str)
+        end
+    end
+
+    if one.ended == "" do
+        var want_wait: bool = input.wait_ms != nil or has_action
+        if want_wait do
+            var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), 30000) as int
+            process.wait_output(one.job, wait_ms)
+        end
+    end
+
+    var looked: rec = process.look(one.job, one.cursor)
+    one.cursor = looked.offset as int
+
+    var blocks: []str = [state_describe(one)]
+    if input.screen == true do
+        blocks.push(pty_screen_format(one))
+    end
+    if looked.output != "" do
+        blocks.push(utf8.ends_keep(looked.output, session.setting("output_limit") as int))
+    end
+    or input.screen != true do
+        blocks.push("(no new output)")
+    end
+    ret text.join(blocks, "\n\n")
+end
+
 # tool.job
 # ---
-# input: { id, stop }
+# input: { id, stop, input, keys, rows, cols, interrupt, screen, wait_ms }
 # ret:   what the model is told
 fun job_read(input: any) any do
+    var has_pty_args: bool = input.input != nil or input.keys != nil or input.rows != nil or input.cols != nil or input.interrupt == true or input.screen == true or input.wait_ms != nil
     if input.id == nil do
+        if has_pty_args do
+            fail "id is required for pty operations"
+        end
         ret work_describe_all()
     end
+
     var one: work = work_find(input.id)
     if one == nil do
         fail "unknown job {input.id}. existing jobs:\n{work_describe_all()}"
     end
+    if has_pty_args and not one.is_pty do
+        fail "job {one.id} is not a pty session"
+    end
+    if one.is_pty do
+        ret job_interact_pty(one, input)
+    end
+
     if input.stop == true and one.ended == "" do
         # its end is taken in after this
         one.stopped = "model"
@@ -259,11 +374,18 @@ fun work_details(id: str) any do
         timer.set(clock, OUTPUT_SECONDS)
         state = { kind: "fact", label: "State", value: "running for", since: one.started }
     end
+    var body: str = output_read(one, session.setting("display_limit"))
+    if one.is_pty and one.job != 0 and one.ended == "" do
+        var scr: rec = process.screen(one.job)
+        if scr.alt_screen and scr.text != "" do
+            body = pty_screen_format(one)
+        end
+    end
     ret {
         title: one.title, actions: action_list(one), is_tail: one.ended == "",
         items: [
             state,
-            { kind: "text", value: output_read(one, session.setting("display_limit")) }
+            { kind: "text", value: body }
         ]
     }
 end
@@ -297,7 +419,14 @@ role.provide("tool.job", job_read, {
         type: "object",
         properties: {
             id: { type: "integer", description: "Job ID" },
-            stop: { type: "boolean", description: "Stop the job" }
+            stop: { type: "boolean", description: "Stop the job" },
+            input: { type: "string", description: "Raw text to write to a pty job stdin (include \\n when sending a line)" },
+            keys: { type: "array", items: { type: "string" }, description: "Structured key presses to send to a pty job (for example ctrl+c, alt+enter, up, enter, f5, q)" },
+            rows: { type: "integer", description: "Resize terminal rows for a pty job" },
+            cols: { type: "integer", description: "Resize terminal columns for a pty job" },
+            interrupt: { type: "boolean", description: "Send Ctrl-C interrupt to a pty job" },
+            screen: { type: "boolean", description: "Include a rendered terminal screen snapshot and cursor state" },
+            wait_ms: { type: "integer", description: "Wait up to this many milliseconds for output or exit before reading" }
         }
     }
 })

@@ -1,0 +1,756 @@
+# interactive pseudo-terminal session backed by std.process.pty and mach-vt
+#
+# a PtySession pairs one child process attached to a pseudo-terminal with a headless
+# VT100/xterm screen state and an incremental ANSI-stripped output log. one dedicated
+# reader thread owns pty_output until EOF, so ctl_lock (child/pty control) and
+# state_lock (vt/log/condition) are never held at the same time.
+
+use slab.util.clock.clock_after;
+use slab.util.clock.clock_now;
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+use slab.util.memory.bytes_str;
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+use slab.util.memory.object_drop;
+use slab.util.memory.object_make;
+use slab.util.memory.text_drop;
+use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
+use slab.util.process.PROCESS_EXITED;
+use slab.util.process.PROCESS_FLOODED;
+use slab.util.process.PROCESS_OUTPUT_MAX;
+use slab.util.process.PROCESS_STOPPED;
+use slab.util.process.PROCESS_TIMED_OUT;
+use slab.util.process.ProcessCommand;
+use slab.util.process.ProcessEnd;
+use slab.util.process.ProcessListener;
+use A: std.allocator;
+use std.process.exec;
+use std.process.pty;
+use std.sync.atomic;
+use std.sync.condition;
+use std.sync.mutex;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.view.View;
+use vt_key:    vt.key;
+use vt_screen: vt.screen;
+
+# scrollback kept inside the headless terminal emulator
+val PTY_HISTORY_LIMIT: usize = 2000;
+
+# default and maximum dimensions allowed for a PTY session
+val PTY_DEFAULT_ROWS: u16 = 24;
+val PTY_DEFAULT_COLS: u16 = 80;
+val PTY_MAX_DIM:      u16 = 500;
+
+# how long wait_read polls before rechecking stop, deadlines, and size limits
+val PTY_READ_POLL_MS: i64 = 50;
+
+# step interval for condition waits so extension stop flags cancel promptly
+val PTY_WAIT_STEP_MS: i64 = 25;
+
+# how often live output listeners are notified
+val PTY_FOLLOW_MS: i64 = 250;
+
+# read chunk size from the PTY output descriptor
+val PTY_READ_BUF: usize = 4096;
+
+# states for stripping VT/ANSI escape sequences across chunk boundaries
+def StripState: u8;
+val STRIP_TEXT:    StripState = 0;
+val STRIP_ESC:     StripState = 1;
+val STRIP_ESC_TWO: StripState = 2;
+val STRIP_CSI:     StripState = 3;
+val STRIP_OSC:     StripState = 4;
+val STRIP_STR:     StripState = 5;
+val STRIP_ST:      StripState = 6;
+
+# incremental ANSI/VT byte-stream stripper keeping UTF-8, '\n', and '\t'
+# ---
+# state: current parser state across read boundaries
+pub rec PtyStripper {
+    state: StripState;
+}
+
+# captured viewport state of a PTY session
+# ---
+# text:       visible rows separated by newlines, trailing spaces trimmed
+# rows:       terminal height in rows
+# cols:       terminal width in columns
+# cursor_x:   zero-based cursor column
+# cursor_y:   zero-based cursor row
+# alt_screen: whether the alternate screen buffer is active
+# title:      window title set via OSC 0/2
+pub rec PtyScreen {
+    text:       Bytes;
+    rows:       i64;
+    cols:       i64;
+    cursor_x:   i64;
+    cursor_y:   i64;
+    alt_screen: bool;
+    title:      Bytes;
+}
+
+# live interactive PTY session owned by a background Job
+# ---
+# ctl_lock:    guards pty_handle and pty_open (never locked alongside state_lock)
+# pty_handle:  control handle for writing, resizing, interrupting, and reaping
+# pty_open:    whether pty_handle has not yet been closed
+# pty_output:  output stream owned solely by pty_session_run until EOF
+# state_lock:  guards vt, stripper, log, seq, total_bytes, and done
+# cond:        notifies waiters when new output arrives or the session ends
+# vt:          headless terminal emulator tracking the visible screen
+# stripper:    incremental escape stripper feeding log
+# log:         readable plain-text log indexed by cursor offset
+# seq:         monotonically incremented each time output bytes arrive
+# total_bytes: total raw bytes read from the PTY for flood protection
+# done:        true once the reader has hit EOF, reaped, and closed output
+pub rec PtySession {
+    ctl_lock:    mutex.Mutex;
+    pty_handle:  pty.Pty;
+    pty_open:    bool;
+    pty_output:  pty.Output;
+    state_lock:  mutex.Mutex;
+    cond:        condition.Condition;
+    vt:          vt_screen.Vt;
+    stripper:    PtyStripper;
+    log:         Bytes;
+    seq:         u64;
+    total_bytes: usize;
+    done:        bool;
+}
+
+# named key mapping entry
+rec NamedKey {
+    name:    str;
+    special: vt_key.Special;
+}
+
+val NAMED_KEYS: [23]NamedKey = [23]NamedKey{
+    NamedKey{name: "enter", special: vt_key.ENTER},
+    NamedKey{name: "return", special: vt_key.ENTER},
+    NamedKey{name: "tab", special: vt_key.TAB},
+    NamedKey{name: "backspace", special: vt_key.BACKSPACE},
+    NamedKey{name: "bs", special: vt_key.BACKSPACE},
+    NamedKey{name: "escape", special: vt_key.ESCAPE},
+    NamedKey{name: "esc", special: vt_key.ESCAPE},
+    NamedKey{name: "up", special: vt_key.UP},
+    NamedKey{name: "down", special: vt_key.DOWN},
+    NamedKey{name: "left", special: vt_key.LEFT},
+    NamedKey{name: "right", special: vt_key.RIGHT},
+    NamedKey{name: "home", special: vt_key.HOME},
+    NamedKey{name: "end", special: vt_key.END},
+    NamedKey{name: "page_up", special: vt_key.PAGE_UP},
+    NamedKey{name: "pageup", special: vt_key.PAGE_UP},
+    NamedKey{name: "pgup", special: vt_key.PAGE_UP},
+    NamedKey{name: "page_down", special: vt_key.PAGE_DOWN},
+    NamedKey{name: "pagedown", special: vt_key.PAGE_DOWN},
+    NamedKey{name: "pgdn", special: vt_key.PAGE_DOWN},
+    NamedKey{name: "insert", special: vt_key.INSERT},
+    NamedKey{name: "ins", special: vt_key.INSERT},
+    NamedKey{name: "delete", special: vt_key.DELETE},
+    NamedKey{name: "del", special: vt_key.DELETE}
+};
+
+# clamp a requested row or column count to valid terminal bounds
+# ---
+# asked: requested dimension, <= 0 uses fallback
+# base:  default dimension when asked <= 0
+# ret:   clamped u16 dimension in 1..PTY_MAX_DIM
+pub fun pty_clamp_dim(asked: i64, base: u16) u16 {
+    if (asked <= 0)               { ret base; }
+    if (asked > PTY_MAX_DIM::i64) { ret PTY_MAX_DIM; }
+    ret asked::u16;
+}
+
+# release a PtyScreen snapshot
+# ---
+# screen: the snapshot to release
+pub fun pty_screen_drop(screen: *PtyScreen) {
+    vector_drop[u8](?screen.text);
+    vector_drop[u8](?screen.title);
+}
+
+# feed raw PTY bytes through the stateful escape stripper into out
+# ---
+# st:   stripper state preserved across read calls
+# data: raw PTY output bytes
+# len:  byte count in data
+# out:  destination buffer receiving stripped text
+pub fun pty_stripper_feed(st: *PtyStripper, data: *u8, len: usize, out: *Bytes) {
+    var i: usize = 0;
+    for (i < len) {
+        val b: u8 = data[i];
+        i = i + 1;
+
+        if (st.state == STRIP_TEXT) {
+            if (b == 0x1B)                                        { st.state = STRIP_ESC; }
+            or (b == '\n' || b == '\t' || b >= 0x20 && b != 0x7F) { bytes_append_byte(out, b); }
+        }
+        or (st.state == STRIP_ESC) {
+            if (b == '[')                                                                         { st.state = STRIP_CSI; }
+            or (b == ']')                                                                         { st.state = STRIP_OSC; }
+            or (b == 'P' || b == 'X' || b == '^' || b == '_')                                     { st.state = STRIP_STR; }
+            or (b == '(' || b == ')' || b == '*' || b == '+' || b == '#' || b == ' ' || b == '%') { st.state = STRIP_ESC_TWO; }
+            or                                                                                    { st.state = STRIP_TEXT; }
+        }
+        or (st.state == STRIP_ESC_TWO) {
+            st.state = STRIP_TEXT;
+        }
+        or (st.state == STRIP_CSI) {
+            if (b == 0x1B)              { st.state = STRIP_ESC; }
+            or (b >= 0x40 && b <= 0x7E) { st.state = STRIP_TEXT; }
+        }
+        or (st.state == STRIP_OSC || st.state == STRIP_STR) {
+            if (b == 0x07 && st.state == STRIP_OSC) { st.state = STRIP_TEXT; }
+            or (b == 0x1B)                          { st.state = STRIP_ST; }
+        }
+        or (st.state == STRIP_ST) {
+            if (b == '\\') { st.state = STRIP_TEXT; }
+            or (b != 0x1B) { st.state = STRIP_STR; }
+        }
+    }
+}
+
+# lowercase a single ascii letter
+fun ascii_lower(b: u8) u8 {
+    if (b >= 'A' && b <= 'Z') { ret b + 32; }
+    ret b;
+}
+
+# compare a byte slice with a lowercase ascii string case-insensitively
+fun view_eq_ci(data: *u8, len: usize, word: str) bool {
+    var i: usize = 0;
+    for (i < len && word[i] != 0) {
+        if (ascii_lower(data[i]) != word[i]) { ret false; }
+        i = i + 1;
+    }
+    ret i == len && word[i] == 0;
+}
+
+# decode a slice consisting of exactly one valid UTF-8 codepoint
+fun decode_single_codepoint(data: *u8, len: usize, out: *u32) bool {
+    if (len == 0) { ret false; }
+    val b0: u8 = data[0];
+    if (b0 < 0x80) {
+        @out = b0::u32;
+        ret len == 1;
+    }
+
+    var need: usize = 0;
+    var cp:   u32   = 0;
+    var min:  u32   = 0;
+    if ((b0 & 0xE0) == 0xC0) {
+        need = 2;
+        cp   = (b0 & 0x1F)::u32;
+        min  = 0x80;
+    }
+    or ((b0 & 0xF0) == 0xE0) {
+        need = 3;
+        cp   = (b0 & 0x0F)::u32;
+        min  = 0x800;
+    }
+    or ((b0 & 0xF8) == 0xF0) {
+        need = 4;
+        cp   = (b0 & 0x07)::u32;
+        min  = 0x10000;
+    }
+    or { ret false; }
+
+    if (len != need) { ret false; }
+    var i: usize = 1;
+    for (i < need) {
+        val c: u8 = data[i];
+        if ((c & 0xC0) != 0x80) { ret false; }
+        cp = (cp << 6) | (c & 0x3F)::u32;
+        i  = i + 1;
+    }
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) { ret false; }
+    @out = cp;
+    ret true;
+}
+
+# parse a key description such as "ctrl+c", "alt+enter", "f5", or "q" into a vt.key.Key
+# ---
+# spec: key specification slice
+# out:  receives the parsed Key
+# ret:  true when valid
+pub fun pty_parse_key(spec: View, out: *vt_key.Key) bool {
+    if (spec.len == 0 || spec.data == nil) { ret false; }
+
+    var start: usize = 0;
+    var mods:  u8    = 0;
+
+    # consume leading modifier prefixes separated by '+' or '-'
+    for {
+        var sep: usize = start;
+        for (sep < spec.len && spec.data[sep] != '+' && spec.data[sep] != '-') { sep = sep + 1; }
+        if (sep >= spec.len || sep == start || sep + 1 >= spec.len) { brk; }
+
+        val plen: usize = sep - start;
+        val p:    *u8   = ?spec.data[start];
+        if (view_eq_ci(p, plen, "ctrl") || view_eq_ci(p, plen, "control") || view_eq_ci(p, plen, "c")) {
+            mods  = mods | vt_key.CTRL;
+            start = sep + 1;
+        }
+        or (view_eq_ci(p, plen, "alt") || view_eq_ci(p, plen, "meta") || view_eq_ci(p, plen, "opt") || view_eq_ci(p, plen, "m")) {
+            mods  = mods | vt_key.ALT;
+            start = sep + 1;
+        }
+        or (view_eq_ci(p, plen, "shift") || view_eq_ci(p, plen, "s")) {
+            mods  = mods | vt_key.SHIFT;
+            start = sep + 1;
+        }
+        or { brk; }
+    }
+
+    val rem:     *u8   = ?spec.data[start];
+    val rem_len: usize = spec.len - start;
+    if (view_eq_ci(rem, rem_len, "space")) {
+        @out = vt_key.char(' ', mods);
+        ret true;
+    }
+
+    # function keys f1..f12
+    if ((rem_len == 2 || rem_len == 3) && ascii_lower(rem[0]) == 'f') {
+        val d1: u8 = rem[1];
+        if (d1 >= '1' && d1 <= '9') {
+            var fn_num: u8 = d1 - '0';
+            if (rem_len == 3) {
+                val d2: u8 = rem[2];
+                if (d1 == '1' && d2 >= '0' && d2 <= '2') { fn_num = 10 + (d2 - '0'); }
+                or                                       { fn_num = 0; }
+            }
+            if (fn_num >= 1 && fn_num <= 12) {
+                @out = vt_key.special(vt_key.fn_key(fn_num), mods);
+                ret true;
+            }
+        }
+    }
+
+    var k: usize = 0;
+    for (k < 23) {
+        if (view_eq_ci(rem, rem_len, NAMED_KEYS[k].name)) {
+            @out = vt_key.special(NAMED_KEYS[k].special, mods);
+            ret true;
+        }
+        k = k + 1;
+    }
+
+    var cp: u32 = 0;
+    if (!decode_single_codepoint(rem, rem_len, ?cp)) { ret false; }
+    @out = vt_key.char(cp, mods);
+    ret true;
+}
+
+# start a child command on a new pseudo-terminal and initialize its VT state
+# ---
+# command: program args or shell command line
+# cwd:     working directory, or nil to inherit
+# rows:    initial terminal rows
+# cols:    initial terminal columns
+# why:     receives failure message on error, appended
+# ret:     the session, or nil on failure
+pub fun pty_session_start(command: ProcessCommand, cwd: str, rows: u16, cols: u16, why: *Bytes) *PtySession {
+    val s: *PtySession = object_make[PtySession]();
+    s.ctl_lock   = mutex.make();
+    s.state_lock = mutex.make();
+    s.cond       = condition.make();
+    s.log        = vector_make[u8]();
+
+    val vt_err: err[A.Error] = vt_screen.init(?s.vt, memory_allocator, rows::i32, cols::i32, PTY_HISTORY_LIMIT);
+    if (sel vt_err.err) {
+        vector_drop[u8](?s.log);
+        object_drop[PtySession](s);
+        bytes_append_str(why, "could not initialize terminal emulator");
+        ret nil;
+    }
+
+    var opts: pty.Options = pty.options();
+    opts.cwd  = cwd;
+    opts.rows = rows;
+    opts.cols = cols;
+
+    var spawned: res[pty.Session, pty.Error];
+    if (sel command.shell) {
+        spawned = pty.spawn_shell(command.shell, os.Environment.inherit{}, opts);
+    }
+    or {
+        val found: res[str, exec.Error] = exec.resolve(memory_allocator, command.args[0]);
+        if (sel found.err) {
+            bytes_append_str(why, "program not found: ");
+            bytes_append_str(why, command.args[0]);
+            vt_screen.dnit(?s.vt);
+            vector_drop[u8](?s.log);
+            object_drop[PtySession](s);
+            ret nil;
+        }
+        val exec_path: str = found.ok;
+        fin { text_drop(exec_path); }
+        spawned = pty.spawn(exec_path, command.args::**u8, os.Environment.inherit{}, opts);
+    }
+
+    if (sel spawned.err) {
+        bytes_append_str(why, pty.message(spawned.err));
+        vt_screen.dnit(?s.vt);
+        vector_drop[u8](?s.log);
+        object_drop[PtySession](s);
+        ret nil;
+    }
+
+    s.pty_handle = spawned.ok.pty;
+    s.pty_output = spawned.ok.output;
+    s.pty_open   = true;
+    ret s;
+}
+
+# record raw PTY bytes into VT state and stripped log, and collect any VT reply
+fun pty_session_ingest(s: *PtySession, data: *u8, len: usize, reply: *Bytes, overflow: *bool) {
+    mutex.lock(?s.state_lock);
+    s.total_bytes = s.total_bytes + len;
+    if (s.total_bytes > PROCESS_OUTPUT_MAX) { @overflow = true; }
+
+    val ferr: err[A.Error] = vt_screen.feed(?s.vt, data, len);
+    pty_stripper_feed(?s.stripper, data, len, ?s.log);
+    val rerr: err[A.Error] = vt_screen.take_reply(?s.vt, reply);
+    s.seq = s.seq + 1;
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+}
+
+# write raw bytes to pty_handle while ctl_lock is held
+fun pty_session_write_locked(s: *PtySession, data: *u8, len: usize, why: *Bytes) bool {
+    mutex.lock(?s.ctl_lock);
+    fin { mutex.unlock(?s.ctl_lock); }
+
+    if (!s.pty_open) {
+        if (why != nil) { bytes_append_str(why, "process has already ended"); }
+        ret false;
+    }
+
+    val written: err[pty.Error] = pty.write_all(?s.pty_handle, data, len);
+    if (sel written.err) {
+        if (why != nil) { bytes_append_str(why, pty.message(written.err)); }
+        ret false;
+    }
+    ret true;
+}
+
+# drive reading from pty_output until EOF, stop, deadline, or flood limit
+# ---
+# s:        the active PTY session
+# until:    deadline in monotonic ms (0 for unlimited)
+# stop:     nonzero once caller requested stop
+# code:     receives exit code (or 128 + signal)
+# listener: callback for periodic live output notifications
+# context:  first argument passed to listener
+# ret:      how the session ended
+pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
+    var how:    ProcessEnd = PROCESS_EXITED;
+    var next:   i64        = clock_now() + PTY_FOLLOW_MS;
+    var buf:    [PTY_READ_BUF]u8;
+    var reply:  Bytes      = vector_make[u8]();
+    var follow: Bytes      = vector_make[u8]();
+    var cursor: usize      = 0;
+    fin {
+        vector_drop[u8](?reply);
+        vector_drop[u8](?follow);
+    }
+
+    for {
+        if (how == PROCESS_EXITED) {
+            val last: i64 = atomic.load(until);
+            if (atomic.load(stop) != 0)          { how = PROCESS_STOPPED; }
+            or (last != 0 && clock_now() > last) { how = PROCESS_TIMED_OUT; }
+
+            if (how != PROCESS_EXITED) { pty_session_stop(s); }
+        }
+
+        val ready: res[bool, pty.Error] = pty.wait_read(?s.pty_output, PTY_READ_POLL_MS);
+        if (sel ready.err) { brk; }
+        if (ready.ok) {
+            val n: res[usize, pty.Error] = pty.read(?s.pty_output, ?buf[0], PTY_READ_BUF);
+            if (sel n.err) { brk; }
+            if (n.ok == 0) { brk; }
+
+            reply.len = 0;
+            var overflow: bool = false;
+            pty_session_ingest(s, ?buf[0], n.ok, ?reply, ?overflow);
+            if (reply.len > 0) { pty_session_write_locked(s, reply.data, reply.len, nil); }
+
+            if (overflow && how == PROCESS_EXITED) {
+                how = PROCESS_FLOODED;
+                pty_session_stop(s);
+            }
+        }
+
+        if (listener != nil && clock_now() >= next) {
+            follow.len = 0;
+            pty_session_read(s, cursor, ?follow, ?cursor);
+            if (follow.len > 0) { listener(context, View{data: follow.data, len: follow.len}); }
+            next = clock_now() + PTY_FOLLOW_MS;
+        }
+    }
+
+    if (how == PROCESS_EXITED && atomic.load(stop) != 0) { how = PROCESS_STOPPED; }
+
+    val cerr: err[pty.Error] = pty.close_output(?s.pty_output);
+
+    # reap leader cleanly under ctl_lock if stop did not already close pty_handle
+    mutex.lock(?s.ctl_lock);
+    if (s.pty_open) {
+        val st: res[exec.ExitStatus, pty.Error] = pty.wait(?s.pty_handle);
+        if (sel st.ok) {
+            @code = exec.code(st.ok)::i64;
+            if (exec.signaled(st.ok)) { @code = 128 + exec.signal(st.ok)::i64; }
+        }
+        val perr: err[pty.Error] = pty.close(?s.pty_handle);
+        s.pty_open = false;
+    }
+    mutex.unlock(?s.ctl_lock);
+
+    mutex.lock(?s.state_lock);
+    s.done = true;
+    condition.broadcast(?s.cond);
+    mutex.unlock(?s.state_lock);
+    ret how;
+}
+
+# stop the PTY child process group immediately without touching pty_output
+# ---
+# s: the session
+pub fun pty_session_stop(s: *PtySession) {
+    mutex.lock(?s.ctl_lock);
+    if (s.pty_open) {
+        val err_close: err[pty.Error] = pty.close(?s.pty_handle);
+        s.pty_open = false;
+    }
+    mutex.unlock(?s.ctl_lock);
+}
+
+# release a PtySession after its reader thread has joined
+# ---
+# s: the session to release
+pub fun pty_session_drop(s: *PtySession) {
+    if (s == nil) { ret; }
+    vt_screen.dnit(?s.vt);
+    vector_drop[u8](?s.log);
+    object_drop[PtySession](s);
+}
+
+# write raw input bytes to the PTY
+# ---
+# s:    the session
+# data: input bytes
+# len:  byte count
+# why:  receives failure reason on error
+# ret:  true on success
+pub fun pty_session_write(s: *PtySession, data: *u8, len: usize, why: *Bytes) bool {
+    ret pty_session_write_locked(s, data, len, why);
+}
+
+# encode and write a structured key press to the PTY
+# ---
+# s:    the session
+# spec: key string such as "ctrl+c", "up", "enter", or "q"
+# why:  receives failure reason on error
+# ret:  true on success
+pub fun pty_session_send_key(s: *PtySession, spec: View, why: *Bytes) bool {
+    var k: vt_key.Key;
+    if (!pty_parse_key(spec, ?k)) {
+        bytes_append_str(why, "invalid key specification");
+        ret false;
+    }
+
+    var encoded: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?encoded); }
+
+    mutex.lock(?s.state_lock);
+    val enc_err: err[A.Error] = vt_screen.encode_key(?s.vt, k, ?encoded);
+    mutex.unlock(?s.state_lock);
+    if (sel enc_err.err) {
+        bytes_append_str(why, "could not encode key");
+        ret false;
+    }
+
+    ret pty_session_write_locked(s, encoded.data, encoded.len, why);
+}
+
+# resize both the headless VT grid and the OS PTY window
+# ---
+# s:    the session
+# rows: requested row count
+# cols: requested column count
+# why:  receives failure reason on error
+# ret:  true on success
+pub fun pty_session_resize(s: *PtySession, rows: u16, cols: u16, why: *Bytes) bool {
+    mutex.lock(?s.state_lock);
+    val vt_err: err[A.Error] = vt_screen.resize(?s.vt, rows::i32, cols::i32);
+    mutex.unlock(?s.state_lock);
+    if (sel vt_err.err) {
+        bytes_append_str(why, "could not resize terminal");
+        ret false;
+    }
+
+    mutex.lock(?s.ctl_lock);
+    fin { mutex.unlock(?s.ctl_lock); }
+    if (!s.pty_open) {
+        bytes_append_str(why, "process has already ended");
+        ret false;
+    }
+
+    val rerr: err[pty.Error] = pty.resize(?s.pty_handle, rows, cols);
+    if (sel rerr.err) {
+        bytes_append_str(why, pty.message(rerr.err));
+        ret false;
+    }
+    ret true;
+}
+
+# send Ctrl-C interrupt to the PTY session
+# ---
+# s:   the session
+# why: receives failure reason on error
+# ret: true on success
+pub fun pty_session_interrupt(s: *PtySession, why: *Bytes) bool {
+    mutex.lock(?s.ctl_lock);
+    fin { mutex.unlock(?s.ctl_lock); }
+    if (!s.pty_open) {
+        bytes_append_str(why, "process has already ended");
+        ret false;
+    }
+
+    val ierr: err[pty.Error] = pty.interrupt(?s.pty_handle);
+    if (sel ierr.err) {
+        bytes_append_str(why, pty.message(ierr.err));
+        ret false;
+    }
+    ret true;
+}
+
+# wait briefly for PTY output or session exit, settling once output pauses for idle_ms
+# ---
+# s:       the session
+# stop:    nonzero once the calling extension is told to stop
+# wait_ms: maximum wait duration in milliseconds
+# idle_ms: settle window after the last received chunk
+# ret:     false if stop became nonzero
+pub fun pty_session_wait_output(s: *PtySession, stop: *i64, wait_ms: i64, idle_ms: i64) bool {
+    if (wait_ms <= 0) { ret atomic.load(stop) == 0; }
+
+    val start:    i64 = clock_now();
+    val deadline: i64 = start + wait_ms;
+
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+
+    val initial_seq: u64 = s.seq;
+    var last_seq:    u64 = s.seq;
+    var last_change: i64 = start;
+
+    for {
+        if (atomic.load(stop) != 0) { ret false; }
+        if (s.done)                 { ret true; }
+
+        val now: i64 = clock_now();
+        if (s.seq != last_seq) {
+            last_seq    = s.seq;
+            last_change = now;
+        }
+        if (now >= deadline)                                                        { ret true; }
+        if (last_seq != initial_seq && idle_ms > 0 && now - last_change >= idle_ms) { ret true; }
+
+        var step: i64 = deadline - now;
+        if (step > PTY_WAIT_STEP_MS) { step = PTY_WAIT_STEP_MS; }
+        if (last_seq != initial_seq && idle_ms > 0) {
+            val left_idle: i64 = last_change + idle_ms - now;
+            if (left_idle < step) { step = left_idle; }
+        }
+        if (step <= 0) { step = 1; }
+
+        val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(step));
+    }
+    ret true;
+}
+
+# read stripped plain-text output starting at byte offset from
+# ---
+# s:           the session
+# from:        byte offset in log (<= 0 reads from start)
+# out:         receives newly appended output bytes
+# next_offset: receives new cursor offset
+pub fun pty_session_read(s: *PtySession, from: usize, out: *Bytes, next_offset: *usize) {
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+
+    var start: usize = from;
+    if (start > s.log.len) { start = s.log.len; }
+    if (s.log.len > start) { bytes_append(out, ?s.log.data[start], s.log.len - start); }
+    @next_offset = s.log.len;
+}
+
+# snapshot the rendered terminal screen state
+# ---
+# s:   the session
+# out: receives the snapshot, released with pty_screen_drop
+pub fun pty_session_screen(s: *PtySession, out: *PtyScreen) {
+    out.text  = vector_make[u8]();
+    out.title = vector_make[u8]();
+
+    mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
+
+    val serr: err[A.Error] = vt_screen.snapshot_text(?s.vt, ?out.text);
+    out.rows       = s.vt.rows::i64;
+    out.cols       = s.vt.cols::i64;
+    out.cursor_x   = s.vt.x::i64;
+    out.cursor_y   = s.vt.y::i64;
+    out.alt_screen = s.vt.alt;
+
+    val t: View = vt_screen.title(?s.vt);
+    if (t.len > 0 && t.data != nil) { bytes_append(?out.title, t.data, t.len); }
+}
+
+test pty_parse_key__handles_specials_chars_and_modifiers {
+    var k: vt_key.Key;
+    if (!pty_parse_key(View{data: "ctrl+c", len: 6}, ?k) || !vt_key.same(k, vt_key.char('c', vt_key.CTRL)))                               { ret 1; }
+    if (!pty_parse_key(View{data: "Alt-Shift-Up", len: 12}, ?k) || !vt_key.same(k, vt_key.special(vt_key.UP, vt_key.ALT | vt_key.SHIFT))) { ret 2; }
+    if (!pty_parse_key(View{data: "enter", len: 5}, ?k) || !vt_key.same(k, vt_key.special(vt_key.ENTER, 0)))                              { ret 3; }
+    if (!pty_parse_key(View{data: "F12", len: 3}, ?k) || !vt_key.same(k, vt_key.special(vt_key.F12, 0)))                                  { ret 4; }
+    if (!pty_parse_key(View{data: "space", len: 5}, ?k) || !vt_key.same(k, vt_key.char(' ', 0)))                                          { ret 5; }
+    if (!pty_parse_key(View{data: "Q", len: 1}, ?k) || !vt_key.same(k, vt_key.char('Q', 0)))                                              { ret 6; }
+    if (pty_parse_key(View{data: "", len: 0}, ?k))                                                                                        { ret 7; }
+    if (pty_parse_key(View{data: "abc", len: 3}, ?k))                                                                                     { ret 8; }
+    if (pty_parse_key(View{data: "ctrl+", len: 5}, ?k))                                                                                   { ret 9; }
+    ret 0;
+}
+
+test pty_stripper__strips_split_csi_osc_and_cr {
+    if (!memory_test_init()) { ret 1; }
+    var st:  PtyStripper;
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    val c1: str = "hello\r\n\x1b[31";
+    val c2: str = "mworld\x1b[0m\x1b]0;mytitle\x07!";
+    val c3: str = "\x1bPignored\x1b\\ok";
+    pty_stripper_feed(?st, c1, str_len(c1), ?out);
+    pty_stripper_feed(?st, c2, str_len(c2), ?out);
+    pty_stripper_feed(?st, c3, str_len(c3), ?out);
+    if (!str_equals(bytes_str(?out), "hello\nworld!ok")) { ret 2; }
+    ret 0;
+}

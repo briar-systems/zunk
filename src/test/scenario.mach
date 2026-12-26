@@ -2768,3 +2768,86 @@ test http__send_redirects_decompresses_and_checks_grants {
     bytes_append_str(?payload, ",\"redirects\":3}");
     if (scenario_call(?s, "http.probe", bytes_str(?payload)) || !scenario_said(?s, "blocked.example:80")) { ret 8; }
 }
+
+test pty__short_lived_command_returns_directly {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "shell", nil, nil) || !scenario_add_builtin(?s, "jobs", nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                        { ret 3; }
+
+    var req: str = "{\"command\":\"if [ -t 0 ]; then echo QUICK_TTY; else echo NOT_TTY; fi\",\"pty\":true,\"wait_ms\":3000}";
+    $if ($mach.build.sys == $mach.sys.windows) {
+        req = "{\"command\":\"echo QUICK_TTY\",\"pty\":true,\"wait_ms\":3000}";
+    }
+    if (!scenario_call(?s, "tool.shell", req))    { ret 4; }
+    if (!scenario_said(?s, "QUICK_TTY"))          { ret 5; }
+    if (scenario_said(?s, "pty job "))            { ret 6; }
+    if (scenario_has_entry(?s, "work.start", "")) { ret 7; }
+}
+
+test pty__interactive_repl_persists_state_across_job_calls {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_add_builtin(?s, "shell", nil, nil) || !scenario_add_builtin(?s, "jobs", nil, nil)) { ret 2; }
+        if (!core_start(?s.core))                                                                        { ret 3; }
+
+        if (!scenario_call(?s, "tool.shell", "{\"command\":\"sh\",\"pty\":true,\"wait_ms\":300}")) { ret 4; }
+        if (!scenario_said(?s, "pty job "))                                                        { ret 5; }
+
+        val work_id: i64 = scenario_find_entry(?s, "work.start", "\"pty\":true");
+        if (work_id <= 0) { ret 6; }
+
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"input\":\"test -t 0 && echo IS_TTY_STEP1; FOO=slab_pty_42\\n\",\"wait_ms\":1000")) { ret 7; }
+        if (!scenario_said(?s, "IS_TTY_STEP1"))                                                                                                 { ret 8; }
+
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"input\":\"echo VAL:$FOO\\n\",\"wait_ms\":1000")) { ret 9; }
+        if (!scenario_said(?s, "VAL:slab_pty_42") || scenario_said(?s, "IS_TTY_STEP1"))                       { ret 10; }
+
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"stop\":true")) { ret 11; }
+        if (!scenario_gets_entry(?s, "work.end", "stopped"))                { ret 12; }
+    }
+}
+
+test pty__tui_screen_resize_keys_and_interrupt {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_add_builtin(?s, "shell", nil, nil) || !scenario_add_builtin(?s, "jobs", nil, nil)) { ret 2; }
+        if (!core_start(?s.core))                                                                        { ret 3; }
+
+        if (!scenario_call(?s, "tool.shell", "{\"command\":\"sh\",\"pty\":true,\"rows\":24,\"cols\":80,\"wait_ms\":300}")) { ret 4; }
+        val work_id: i64 = scenario_find_entry(?s, "work.start", "\"pty\":true");
+        if (work_id <= 0) { ret 5; }
+
+        # draw on alternate screen and verify screen snapshot reflects cursor, alt mode, and text
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"input\":\"printf '\\\\033[?1049h\\\\033[2J\\\\033[2;4HHELLO_TUI'\\n\",\"screen\":true,\"wait_ms\":1000")) { ret 6; }
+        if (!scenario_said(?s, "[screen 80x24") || !scenario_said(?s, "alt") || !scenario_said(?s, "HELLO_TUI"))                                                       { ret 7; }
+
+        # resize terminal and check both screen header and stty dimensions inside child
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"rows\":30,\"cols\":100,\"input\":\"printf '\\\\033[?1049l'; stty size\\n\",\"screen\":true,\"wait_ms\":1000")) { ret 8; }
+        if (!scenario_said(?s, "[screen 100x30") || !scenario_said(?s, "30 100"))                                                                                           { ret 9; }
+
+        # send structured key presses
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"keys\":[\"e\",\"c\",\"h\",\"o\",\"space\",\"K\",\"E\",\"Y\",\"_\",\"O\",\"K\",\"enter\"],\"wait_ms\":1000")) { ret 10; }
+        if (!scenario_said(?s, "KEY_OK"))                                                                                                                                 { ret 11; }
+
+        # interrupt a blocking foreground program (cat) with Ctrl-C, leaving parent shell alive
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"input\":\"cat\\n\",\"wait_ms\":300"))             { ret 12; }
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"interrupt\":true,\"wait_ms\":500"))               { ret 13; }
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"input\":\"echo AFTER_INT\\n\",\"wait_ms\":1000")) { ret 14; }
+        if (!scenario_said(?s, "AFTER_INT"))                                                                   { ret 15; }
+
+        if (!scenario_call_about(?s, "tool.job", work_id, "\"stop\":true")) { ret 16; }
+        if (!scenario_gets_entry(?s, "work.end", "stopped"))                { ret 17; }
+    }
+}

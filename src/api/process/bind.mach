@@ -13,12 +13,22 @@ use slab.api.process.job.job_drop_args;
 use slab.api.process.job.job_end_unkept;
 use slab.api.process.job.job_find;
 use slab.api.process.job.job_keep;
-use slab.api.process.job.job_read;
+use slab.api.process.job.job_read_from;
 use slab.api.process.job.job_scope;
 use slab.api.process.job.job_start;
+use slab.api.process.job.job_start_pty;
 use slab.api.process.job.job_state;
 use slab.api.process.job.job_stop;
 use slab.api.process.job.job_wait;
+use slab.api.process.pty.PtyScreen;
+use slab.api.process.pty.pty_clamp_dim;
+use slab.api.process.pty.pty_screen_drop;
+use slab.api.process.pty.pty_session_interrupt;
+use slab.api.process.pty.pty_session_resize;
+use slab.api.process.pty.pty_session_screen;
+use slab.api.process.pty.pty_session_send_key;
+use slab.api.process.pty.pty_session_wait_output;
+use slab.api.process.pty.pty_session_write;
 use slab.api.seen.seen_record;
 use slab.core.core.ExtensionHost;
 use slab.core.ext.instance.Resource;
@@ -47,6 +57,7 @@ use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.size.usize;
 use std.types.string.str;
 use std.types.view.View;
 
@@ -89,6 +100,45 @@ fun process_api_read_args(call: *vm.Call, given: vm.Value, args: *Vector[str], d
     ret call_is_granted(call, GRANT_RUN, args.data[0]);
 }
 
+# parse command arguments, check the run grant, and record the effect entry
+# ---
+# call:     the native call
+# given:    program args array or shell command string
+# is_quiet: true to journal as effect.read via seen_record
+# args:     receives allocated command vector, owned by caller on true
+# is_shell: set to true when given is a shell command string
+# began:    receives journal entry id at command start
+# ret:      true when allowed and recorded
+fun process_api_prepare(call: *vm.Call, given: vm.Value, is_quiet: bool, args: *Vector[str], is_shell: *bool, began: *i64) bool {
+    val host: *ExtensionHost = vm.host(call);
+    var data: Bytes          = effect_begin();
+    @args     = vector_make[str]();
+    @is_shell = vm.is_str(given);
+
+    var ok: bool = false;
+    if (@is_shell) {
+        val line: View = vm.as_str(given);
+        vector_push[str](args, text_copy_n(line.data, line.len));
+        effect_add_text(?data, "shell", args.data[0]);
+        ok = call_is_granted(call, GRANT_RUN, JOB_SHELL_SCOPE);
+    }
+    or { ok = process_api_read_args(call, given, args, ?data); }
+
+    # whoever sees the entry can already append one that is about the command
+    @began = journal_last_id(?host.core.journal);
+    if (!ok)      { vector_drop[u8](?data); }
+    or (is_quiet) { ok = seen_record(call, "effect.read", ?data); }
+    or {
+        @began = effect_record(call, "effect.run", ?data);
+        ok     = @began != 0;
+    }
+    if (!ok) {
+        job_drop_args(args);
+        ret false;
+    }
+    ret true;
+}
+
 # start a command that a person's grants allow, and journal it
 # ---
 # call:     the native call. its first argument is a list with a program and its arguments, or a
@@ -102,32 +152,13 @@ fun process_api_begin(call: *vm.Call, is_quiet: bool) *Job {
     val seconds: f64            = vm.arg_num(call, 1);
     if (call.failed) { ret nil; }
 
-    var data: Bytes       = effect_begin();
-    var args: Vector[str] = vector_make[str]();
-    var ok:   bool        = false;
-    if (vm.is_str(given)) {
-        val line: View = vm.as_str(given);
-        vector_push[str](?args, text_copy_n(line.data, line.len));
-        effect_add_text(?data, "shell", args.data[0]);
-        ok = call_is_granted(call, GRANT_RUN, JOB_SHELL_SCOPE);
-    }
-    or { ok = process_api_read_args(call, given, ?args, ?data); }
-
-    # whoever sees the entry can already append one that is about the command
-    var began: i64 = journal_last_id(?host.core.journal);
-    if (!ok)      { vector_drop[u8](?data); }
-    or (is_quiet) { ok = seen_record(call, "effect.read", ?data); }
-    or {
-        began = effect_record(call, "effect.run", ?data);
-        ok    = began != 0;
-    }
-    if (!ok) {
-        job_drop_args(?args);
-        ret nil;
-    }
+    var args:     Vector[str];
+    var is_shell: bool = false;
+    var began:    i64  = 0;
+    if (!process_api_prepare(call, given, is_quiet, ?args, ?is_shell, ?began)) { ret nil; }
 
     var why: Bytes = vector_make[u8]();
-    val job: *Job  = job_start(host, args, vm.is_str(given), is_quiet, (seconds * 1000.0)::i64, began, ?why);
+    val job: *Job  = job_start(host, args, is_shell, is_quiet, (seconds * 1000.0)::i64, began, ?why);
     if (job == nil) {
         call_fail(call, ?why);
         ret nil;
@@ -141,18 +172,22 @@ fun process_api_begin(call: *vm.Call, is_quiet: bool) *Job {
 # ---
 # call: the native call
 # job:  the job
-# ret:  { code, output, ended }. the call fails when it could not run or was stopped
-fun process_api_result(call: *vm.Call, job: *Job) vm.Value {
-    val how: ProcessEnd = job_state(job);
-    var out: Bytes      = vector_make[u8]();
+# from: byte offset to read incremental output from
+# ret:  { code, output, ended, is_pty, offset }. the call fails when it could not run or was stopped
+fun process_api_result(call: *vm.Call, job: *Job, from: usize) vm.Value {
+    val how:  ProcessEnd = job_state(job);
+    var out:  Bytes      = vector_make[u8]();
+    var next: usize      = from;
     fin { vector_drop[u8](?out); }
-    job_read(job, ?out);
+    job_read_from(job, from, ?out, ?next);
     if (how == PROCESS_NOT_STARTED) { ret vm.fail(call, bytes_str(?out)); }
 
     val gave: vm.Value = vm.record(call.vm);
     vm.put(call.vm, gave, "code", vm.int(call.vm, job.code));
     vm.put(call.vm, gave, "output", value_from_text(call.vm, out.data, out.len));
     vm.put(call.vm, gave, "ended", value_from_str(call.vm, PROCESS_API_ENDS[how]));
+    vm.put(call.vm, gave, "is_pty", vm.bool(job.pty != nil));
+    vm.put(call.vm, gave, "offset", vm.int(call.vm, next::i64));
     ret gave;
 }
 
@@ -160,14 +195,14 @@ fun process_api_result(call: *vm.Call, job: *Job) vm.Value {
 # ---
 # call:     the native call
 # is_quiet: it only reads something
-# ret:      { code, output, ended }
+# ret:      { code, output, ended, is_pty, offset }
 fun process_api_finish(call: *vm.Call, is_quiet: bool) vm.Value {
     val host: *ExtensionHost = vm.host(call);
     val job:  *Job           = process_api_begin(call, is_quiet);
     if (job == nil)                                       { ret vm.NIL; }
     if (!job_wait(job, ?host.instance.mailbox.stop, nil)) { ret vm.fail(call, ROLE_STOPPED); }
     if (job_state(job) == PROCESS_FLOODED)                { ret vm.fail(call, "stopped, output exceeded 64 MB"); }
-    ret process_api_result(call, job);
+    ret process_api_result(call, job, 0);
 }
 
 # slab.process.run and slab.process.shell
@@ -194,6 +229,45 @@ fun process_api_start(call: *vm.Call) vm.Value {
     val job: *Job = process_api_begin(call, false);
     if (job == nil) { ret vm.NIL; }
     ret vm.int(call.vm, job.id);
+}
+
+# slab.process.start_pty
+# ---
+# call: the native call
+# ret:  the job's number
+fun process_api_start_pty(call: *vm.Call) vm.Value {
+    val host:    *ExtensionHost = vm.host(call);
+    val given:   vm.Value       = vm.arg_some(call, 0);
+    val rows:    i64            = vm.arg_int(call, 1);
+    val cols:    i64            = vm.arg_int(call, 2);
+    val seconds: f64            = vm.arg_num(call, 3);
+    if (call.failed) { ret vm.NIL; }
+
+    var args:     Vector[str];
+    var is_shell: bool = false;
+    var began:    i64  = 0;
+    if (!process_api_prepare(call, given, false, ?args, ?is_shell, ?began)) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    val job: *Job  = job_start_pty(host, args, is_shell, pty_clamp_dim(rows, 24), pty_clamp_dim(cols, 80), (seconds * 1000.0)::i64, began, ?why);
+    if (job == nil) {
+        call_fail(call, ?why);
+        ret vm.NIL;
+    }
+    vector_drop[u8](?why);
+    job.held = resource_hold(host.instance, job, job_end_unkept);
+    ret vm.int(call.vm, job.id);
+}
+
+# find a PTY job by id, failing clearly if it is a plain piped job
+fun process_api_pty_job(call: *vm.Call) *Job {
+    val job: *Job = process_api_job(call);
+    if (job == nil) { ret nil; }
+    if (job.pty == nil) {
+        vm.fail(call, "job is not a pty session");
+        ret nil;
+    }
+    ret job;
 }
 
 # find the job an argument names. the call fails without one, and when it is of another extension
@@ -228,17 +302,20 @@ fun process_api_wait(call: *vm.Call) vm.Value {
     var kind: str = until;
     if (until[0] == 0)                                     { kind = nil; }
     if (!job_wait(job, ?host.instance.mailbox.stop, kind)) { ret vm.fail(call, ROLE_STOPPED); }
-    ret process_api_result(call, job);
+    ret process_api_result(call, job, 0);
 }
 
 # slab.process.look
 # ---
 # call: the native call
-# ret:  { code, output, ended }
+# ret:  { code, output, ended, is_pty, offset }
 fun process_api_look(call: *vm.Call) vm.Value {
-    val job: *Job = process_api_job(call);
-    if (job == nil) { ret vm.NIL; }
-    ret process_api_result(call, job);
+    val job:  *Job = process_api_job(call);
+    var from: i64  = 0;
+    if (call.count > 1)            { from = vm.arg_int(call, 1); }
+    if (job == nil || call.failed) { ret vm.NIL; }
+    if (from < 0)                  { from = 0; }
+    ret process_api_result(call, job, from::usize);
 }
 
 # slab.process.keep
@@ -268,6 +345,104 @@ fun process_api_stop(call: *vm.Call) vm.Value {
     ret vm.NIL;
 }
 
+# slab.process.write
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_write(call: *vm.Call) vm.Value {
+    val job:  *Job = process_api_pty_job(call);
+    val text: View = vm.arg_text(call, 1);
+    if (job == nil || call.failed) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!pty_session_write(job.pty, text.data, text.len, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.process.send_key
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_send_key(call: *vm.Call) vm.Value {
+    val job:  *Job = process_api_pty_job(call);
+    val spec: View = vm.arg_text(call, 1);
+    if (job == nil || call.failed) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!pty_session_send_key(job.pty, spec, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.process.resize
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_resize(call: *vm.Call) vm.Value {
+    val job:  *Job = process_api_pty_job(call);
+    val rows: i64  = vm.arg_int(call, 1);
+    val cols: i64  = vm.arg_int(call, 2);
+    if (job == nil || call.failed) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!pty_session_resize(job.pty, pty_clamp_dim(rows, 24), pty_clamp_dim(cols, 80), ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.process.interrupt
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_interrupt(call: *vm.Call) vm.Value {
+    val job: *Job = process_api_pty_job(call);
+    if (job == nil) { ret vm.NIL; }
+
+    var why: Bytes = vector_make[u8]();
+    if (!pty_session_interrupt(job.pty, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret vm.NIL;
+}
+
+# slab.process.wait_output
+# ---
+# call: the native call
+# ret:  nil
+fun process_api_wait_output(call: *vm.Call) vm.Value {
+    val host:    *ExtensionHost = vm.host(call);
+    val job:     *Job           = process_api_pty_job(call);
+    val wait_ms: i64            = vm.arg_int(call, 1);
+    val idle_ms: i64            = vm.arg_int(call, 2);
+    if (job == nil || call.failed) { ret vm.NIL; }
+
+    if (!pty_session_wait_output(job.pty, ?host.instance.mailbox.stop, wait_ms, idle_ms)) { ret vm.fail(call, ROLE_STOPPED); }
+    ret vm.NIL;
+}
+
+# slab.process.screen
+# ---
+# call: the native call
+# ret:  { text, rows, cols, cursor_x, cursor_y, alt_screen, title }
+fun process_api_screen(call: *vm.Call) vm.Value {
+    val job: *Job = process_api_pty_job(call);
+    if (job == nil) { ret vm.NIL; }
+
+    var scr: PtyScreen;
+    fin { pty_screen_drop(?scr); }
+    pty_session_screen(job.pty, ?scr);
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "text", value_from_text(call.vm, scr.text.data, scr.text.len));
+    vm.put(call.vm, gave, "rows", vm.int(call.vm, scr.rows));
+    vm.put(call.vm, gave, "cols", vm.int(call.vm, scr.cols));
+    vm.put(call.vm, gave, "cursor_x", vm.int(call.vm, scr.cursor_x));
+    vm.put(call.vm, gave, "cursor_y", vm.int(call.vm, scr.cursor_y));
+    vm.put(call.vm, gave, "alt_screen", vm.bool(scr.alt_screen));
+    vm.put(call.vm, gave, "title", value_from_text(call.vm, scr.title.data, scr.title.len));
+    ret gave;
+}
+
 # slab.process.host
 # ---
 # call: the native call
@@ -284,9 +459,16 @@ pub fun process_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.process.read", process_api_read);
     vm.native(program, "slab.process.shell", process_api_run);
     vm.native(program, "slab.process.start", process_api_start);
+    vm.native(program, "slab.process.start_pty", process_api_start_pty);
     vm.native(program, "slab.process.wait", process_api_wait);
     vm.native(program, "slab.process.look", process_api_look);
     vm.native(program, "slab.process.keep", process_api_keep);
     vm.native(program, "slab.process.stop", process_api_stop);
+    vm.native(program, "slab.process.write", process_api_write);
+    vm.native(program, "slab.process.send_key", process_api_send_key);
+    vm.native(program, "slab.process.resize", process_api_resize);
+    vm.native(program, "slab.process.interrupt", process_api_interrupt);
+    vm.native(program, "slab.process.wait_output", process_api_wait_output);
+    vm.native(program, "slab.process.screen", process_api_screen);
     vm.native(program, "slab.process.host", process_api_host);
 }
