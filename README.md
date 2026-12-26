@@ -86,6 +86,7 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/clear` | Start a new session |
 | `/sessions` | Show the sessions of this project, to open, rename, delete or search them |
 | `/rename` | Rename the session |
+| `/tasks` | Show and manage the session task checklist |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
 | `/extensions` | Install and manage extensions |
