@@ -43,6 +43,7 @@
 - Extensions can require other extensions.
 - File tools for reading, writing, finding and searching that respect `.gitignore` and need no shell.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
+- Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 

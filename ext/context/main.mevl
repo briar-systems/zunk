@@ -18,6 +18,7 @@ use slab.journal
 use slab.role
 use slab.session
 use slab.setting
+use slab.utf8
 use std.list
 use std.math
 use std.text
@@ -48,6 +49,12 @@ var TOKEN_SIZE: num = 4
 
 # how many characters are sent at most when nobody knows how much the model can take
 var LIMIT_UNKNOWN: num = 400000
+
+# bounds for tool.history output and previews
+var HISTORY_DEFAULT_CHARS: int = 12000
+var HISTORY_MAX_CHARS: int = 48000
+var HISTORY_TOOL_CHARS: int = 2000
+var HISTORY_TURN_COLUMNS: int = 100
 
 # how many characters the tokens of this conversation have. it starts low, so that one with short
 # tokens still fits, and is then what an answer counted for what was sent
@@ -564,8 +571,475 @@ fun model_tell(_: any) any do
     ret nil
 end
 
+# check whether a role with an exact name is provided
+# ---
+# name: the role's exact name
+# ret:  whether an extension provides it
+fun role_has(name: str) bool do
+    for provided in role.list(name) do
+        if provided.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# format the model line for tool.status
+# ---
+# model: { name, provider, note, why } as model_find gives it
+# ret:   the line
+fun status_model_line(model: any) str do
+    if model.name == "" do
+        if model.why != nil and model.why != "" do
+            ret "Model: unknown ({model.why})"
+        end
+        ret "Model: unknown"
+    end
+    var line: str = "Model: {model.name}"
+    if model.provider != nil and model.provider != "" do
+        line = "{line} (provider: {model.provider})"
+    end
+    ret line
+end
+
+# format the context window and size line for tool.status
+# ---
+# found:  what context_find returned
+# tokens: token count from token_count
+# ret:    the line
+fun status_context_line(found: any, tokens: int) str do
+    if found.window != nil and found.window > 0 do
+        var window: int = found.window as int
+        var remaining: int = math.max(window - tokens, 0) as int
+        var pct: int = math.round(tokens * 100 / window) as int
+        var line: str = "Context: {tokens} / {window} tokens ({pct}%, {remaining} remaining), {found.size as int} chars"
+        if found.limit != nil do
+            line = "{line} (char limit {found.limit as int})"
+        end
+        ret line
+    end
+    if found.limit != nil do
+        var limit: int = found.limit as int
+        var size: int = found.size as int
+        var remaining: int = math.max(limit - size, 0) as int
+        var pct: int = 0
+        if limit > 0 do
+            pct = math.round(size * 100 / limit) as int
+        end
+        ret "Context: {size} / {limit} chars ({pct}%, {remaining} remaining; ~{tokens} tokens, window unknown)"
+    end
+    ret "Context: {found.size as int} chars (~{tokens} tokens, window unknown)"
+end
+
+# format a single usage count summary for tool.status
+# ---
+# label:     section label
+# count:     { answers, input, output, cached, cost, unknown }
+# responses: formatted response count
+# cost_text: formatted cost text or ""
+# ret:       the line
+fun status_usage_line(label: str, count: any, responses: str, cost_text: str) str do
+    var input: int = (count.input or 0) as int
+    var cached: int = (count.cached or 0) as int
+    var output: int = (count.output or 0) as int
+    var cached_part: str = ""
+    if cached > 0 and input > 0 do
+        cached_part = ", {cached} cached ({math.round(cached * 100 / input) as int}%)"
+    end
+    or cached > 0 do
+        cached_part = ", {cached} cached"
+    end
+    var meta: []str = [responses]
+    if cost_text != "" do
+        meta.push(cost_text)
+    end
+    ret "{label}: {input} in{cached_part}, {output} out ({text.join(meta, ", ")})"
+end
+
+# tool.status: read-only session status report
+# ---
+# _:   not used
+# ret: compact plain-text status report
+fun status_read(_: any) any do
+    var found: any = context_find()
+    var tokens: int = token_count(found.size)
+    var lines: []str = [
+        status_model_line(found.model),
+        status_context_line(found, tokens)
+    ]
+
+    var trunc: str = "no"
+    if found.is_cut do
+        trunc = "yes (older turns dropped before #{found.first})"
+    end
+    lines.push("Turns: {turns.len}, truncated: {trunc}")
+
+    if found.told != nil do
+        lines.push("Compaction: active (summary entry {found.told.id}, compacted up to entry {found.told.to}, {found.told.text.len} chars)")
+    end
+    or do
+        lines.push("Compaction: none")
+    end
+
+    if role_has("usage.status") do
+        var usage: any = role.call("usage.status")
+        var s: any = usage.session
+        var ut: any = usage.text
+        if s.answers == 0 do
+            lines.push("Usage: no responses yet")
+        end
+        or do
+            lines.push(status_usage_line("Usage", s, ut.session_responses, ut.session_cost))
+            if usage.turn.answers > 0 do
+                lines.push(status_usage_line("Last turn", usage.turn, ut.turn_responses, ut.turn_cost))
+            end
+        end
+        if ut.rate != nil and ut.rate != "" do
+            lines.push("Rate: {ut.rate}")
+        end
+        for lim in (usage.limits or []) as []any do
+            lines.push("Limit ({lim.title}): {lim.text}")
+        end
+    end
+
+    if role_has("tasks.status") do
+        var tasks: any = role.call("tasks.status")
+        if tasks is str and tasks != "" do
+            lines.push("Tasks: {tasks}")
+        end
+        or tasks is rec do
+            var task_text: str = tasks.text or ""
+            if task_text == "" do
+                task_text = tasks.summary or ""
+            end
+            if task_text != "" do
+                lines.push("Tasks: {task_text}")
+            end
+        end
+    end
+
+    ret text.join(lines, "\n")
+end
+
+# read a positive integer argument, failing clearly if invalid
+# ---
+# value: the argument value
+# name:  its parameter name
+# ret:   the integer (>= 1)
+fun pos_int_read(value: any, name: str) int do
+    var parsed: int = 0
+    if value is int do
+        parsed = value
+    end
+    or value is num and math.floor(value) == value do
+        parsed = value as int
+    end
+    or do
+        fail "{name} must be an integer"
+    end
+    if parsed < 1 do
+        fail "{name} must be at least 1"
+    end
+    ret parsed
+end
+
+# whether every entry of a turn is covered by the active compaction summary
+# ---
+# t:   the turn
+# to:  the summary's last compacted entry id, or 0
+# ret: true when the turn is fully compacted
+fun turn_is_compacted(t: turn, to: int) bool do
+    if to <= 0 do
+        ret false
+    end
+    if t.messages.len == 0 do
+        ret t.id <= to
+    end
+    ret (t.messages[t.messages.len].id as int) <= to
+end
+
+# find the first-line preview of a turn from its first user message
+# ---
+# t:   the turn
+# ret: single-line cut preview
+fun turn_preview(t: turn) str do
+    var fallback: any = nil
+    for message in t.messages do
+        if message.role == "user" do
+            var title: str = text.trim(attachment.title({ text: message.text or "", attachments: message.attachments }))
+            if message.by == nil and title != "" do
+                ret utf8.text_cut(title, HISTORY_TURN_COLUMNS)
+            end
+            if fallback == nil and title != "" do
+                fallback = title
+            end
+        end
+    end
+    if fallback != nil do
+        ret utf8.text_cut(fallback as str, HISTORY_TURN_COLUMNS)
+    end
+    ret "(no user message)"
+end
+
+# format attachment names without exposing binary content or raw journal data
+# ---
+# attachments: list of attachment records or nil
+# ret:         summary lines
+fun message_attachment_lines(attachments: any) []str do
+    var lines: []str = []
+    for one in (attachments or []) as []any do
+        var kind: str = attachment.kind(one)
+        var label: str = one.name or ""
+        if label == "" do
+            label = one.path or "attachment"
+        end
+        if kind != "" do
+            lines.push("[attachment: {label} ({kind})]")
+        end
+        or do
+            lines.push("[attachment: {label}]")
+        end
+    end
+    ret lines
+end
+
+# format one message cleanly without exposing raw JSONL or secrets
+# ---
+# message:  the message entry data
+# tool_cap: max characters for a single tool output
+# ret:      formatted text
+fun message_format(message: any, tool_cap: int) str do
+    if message.role == "assistant" do
+        var head: str = "Assistant:"
+        if message.model != nil and message.model != "" do
+            head = "Assistant ({message.model}):"
+        end
+        var parts: []str = []
+        var body: str = text.trim(message.text or "")
+        if body != "" do
+            parts.push(body)
+        end
+        for call in (message.calls or []) as []any do
+            parts.push("[call {call.name}]")
+        end
+        if parts.len == 0 do
+            ret head
+        end
+        ret "{head}\n{text.join(parts, "\n")}"
+    end
+
+    if message.role == "tool" do
+        var status: str = "ok"
+        if message.ok == false do
+            status = "error"
+        end
+        var name: str = message.name or "tool"
+        var body: str = text.trim(message.text or "")
+        var parts: []str = []
+        if body != "" do
+            parts.push(utf8.start_keep(body, tool_cap))
+        end
+        for line in message_attachment_lines(message.attachments) do
+            parts.push(line)
+        end
+        if parts.len == 0 do
+            ret "Tool {name} ({status})"
+        end
+        ret "Tool {name} ({status}):\n{text.join(parts, "\n")}"
+    end
+
+    var head: str = "User:"
+    if message.role != "user" do
+        var role_name: str = message.role or ""
+        if role_name == "" do
+            role_name = "Message"
+        end
+        head = "{role_name}:"
+    end
+    or message.from != nil do
+        var sender: str = message.from.name or ""
+        if sender == "" do
+            sender = message.from.id or "peer"
+        end
+        head = "User (from {sender}):"
+    end
+    or message.by != nil do
+        head = "User ({message.by}):"
+    end
+    var parts: []str = []
+    var body: str = text.trim(message.text or "")
+    if body != "" do
+        parts.push(body)
+    end
+    for line in message_attachment_lines(message.attachments) do
+        parts.push(line)
+    end
+    if parts.len == 0 do
+        ret head
+    end
+    ret "{head}\n{text.join(parts, "\n")}"
+end
+
+# return the active compaction summary bounded by max_chars
+# ---
+# max_chars: maximum characters to return
+# ret:       formatted summary or "[no compaction summary]"
+fun history_summary(max_chars: int) str do
+    var told: summary = summary_find()
+    if told == nil do
+        ret "[no compaction summary]"
+    end
+    var header: str = "Summary (entry {told.id}, compacted up to entry {told.to}):"
+    ret utf8.start_keep("{header}\n\n{told.text}", max_chars)
+end
+
+# list all non-undone turns with compaction status and preview
+# ---
+# max_chars: maximum characters to return
+# ret:       turn listing or "[no turns]"
+fun history_turns(max_chars: int) str do
+    if turns.len == 0 do
+        ret "[no turns]"
+    end
+    var told: summary = summary_find()
+    var to: int = 0
+    if told != nil do
+        to = told.to
+    end
+    var lines: []str = []
+    for i, t in turns do
+        var state: str = "active"
+        if turn_is_compacted(t, to) do
+            state = "compacted"
+        end
+        var word: str = "messages"
+        if t.messages.len == 1 do
+            word = "message"
+        end
+        lines.push("#{i} (entry {t.id}) [{state}] ({t.messages.len} {word}): {turn_preview(t)}")
+    end
+    ret utf8.start_keep(text.join(lines, "\n"), max_chars)
+end
+
+# retrieve formatted messages for one turn or a slice of turns
+# ---
+# input:     { turn, from, count }
+# max_chars: maximum characters to return
+# ret:       formatted conversation slice
+fun history_messages(input: any, max_chars: int) str do
+    if turns.len == 0 do
+        if input.turn != nil or input.from != nil do
+            fail "no turns in conversation"
+        end
+        ret "[no turns]"
+    end
+
+    var start_turn: int = 1
+    var end_turn: int = turns.len
+    if input.turn != nil do
+        var t_num: int = pos_int_read(input.turn, "turn")
+        if t_num > turns.len do
+            fail "turn {t_num} is out of range (1..{turns.len})"
+        end
+        start_turn = t_num
+        end_turn = t_num
+    end
+    or do
+        if input.from != nil do
+            start_turn = pos_int_read(input.from, "from")
+            if start_turn > turns.len do
+                fail "from {start_turn} is out of range (1..{turns.len})"
+            end
+        end
+        if input.count != nil do
+            var n: int = pos_int_read(input.count, "count")
+            end_turn = math.min(start_turn + n - 1, turns.len) as int
+        end
+    end
+
+    var told: summary = summary_find()
+    var to: int = 0
+    if told != nil do
+        to = told.to
+    end
+    var tool_cap: int = math.min(HISTORY_TOOL_CHARS, max_chars) as int
+    var blocks: []str = []
+    for i in start_turn..end_turn do
+        var t: turn = turns[i]
+        var state: str = "active"
+        if turn_is_compacted(t, to) do
+            state = "compacted"
+        end
+        var lines: []str = ["=== Turn #{i} (entry {t.id}) [{state}] ==="]
+        for message in t.messages do
+            lines.push(message_format(message, tool_cap))
+        end
+        if t.messages.len == 0 do
+            lines.push("[no messages]")
+        end
+        blocks.push(text.join(lines, "\n\n"))
+    end
+    ret utf8.start_keep(text.join(blocks, "\n\n"), max_chars)
+end
+
+# tool.history: read compaction summary, turn list, or formatted messages on demand
+# ---
+# input: { what, turn, from, count, max_chars }
+# ret:   formatted history text
+fun history_read(input: any) any do
+    turn_read_new()
+    var args: any = input or {}
+    var max_chars: int = HISTORY_DEFAULT_CHARS
+    if args.max_chars != nil do
+        max_chars = math.min(pos_int_read(args.max_chars, "max_chars"), HISTORY_MAX_CHARS) as int
+    end
+
+    var what: any = args.what
+    if what == nil do
+        if args.turn != nil or args.from != nil do
+            what = "messages"
+        end
+        or do
+            what = "turns"
+        end
+    end
+    if not (what is str) do
+        fail "what must be a string"
+    end
+
+    if what == "summary" do
+        ret history_summary(max_chars)
+    end
+    if what == "turns" do
+        ret history_turns(max_chars)
+    end
+    if what == "messages" do
+        ret history_messages(args, max_chars)
+    end
+    fail "unknown history mode \"{what}\". expected summary, turns, or messages"
+end
+
 role.provide("context", context_build)
 role.provide("context.model", model_tell)
+role.provide("tool.status", status_read, {
+    is_read_only: true,
+    about: "Show current session status: model, context window usage, compaction state, token usage, cost, and limits.",
+    input: { type: "object", properties: {} }
+})
+role.provide("tool.history", history_read, {
+    is_read_only: true,
+    about: "Read conversation history on demand: active compaction summary, list of turns, or messages from specific turns (including compacted turns).",
+    input: {
+        type: "object",
+        properties: {
+            what: { type: "string", enum: ["summary", "turns", "messages"], description: "What to read: \"summary\", \"turns\", or \"messages\". Defaults to \"messages\" if turn or from is given, else \"turns\"." },
+            turn: { type: "integer", description: "1-based turn number to read when what is \"messages\"" },
+            from: { type: "integer", description: "First 1-based turn number to read when what is \"messages\"" },
+            count: { type: "integer", description: "Number of turns to read starting at from" },
+            max_chars: { type: "integer", description: "Maximum characters to return (default 12000, capped at 48000)" }
+        }
+    }
+})
 role.provide("choice.context.model_overrides", model_offer)
 role.provide("choice.context.tools", tool_offer)
 role.provide("page.context", fun(_: any) any do
