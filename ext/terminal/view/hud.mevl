@@ -1,0 +1,365 @@
+# the pinned hud at the top of the sidebar: active model, context window bar, and session usage
+#
+# stays fixed above the tabbed panes whenever context or usage is enabled and not hidden, and
+# opens /context, /provider, or usage details when clicked.
+
+use draw.look
+use draw.plain
+use slab.terminal
+use std.math
+use std.text
+use view.views
+
+# left and right padding inside the hud
+var HUD_LEFT: str = "  "
+var HUD_PAD: int = 4
+
+# model and context state mirrored from main.mevl
+var model_name: str = ""
+var model_note: str = ""
+var model_problem: str = ""
+var model_tokens: num = nil
+var model_window: num = nil
+
+# click handlers wired by main.mevl
+var on_context: fun() = nil
+var on_provider: fun() = nil
+var on_usage: fun() = nil
+
+# update the mirrored model and token figures
+# ---
+# name:    active model name, or ""
+# note:    optional model note
+# problem: reason no model is available, or ""
+# tokens:  tokens in the last context, or nil
+# window:  model context window size, or nil
+fun model_set(name: str, note: str, problem: str, tokens: num, window: num) do
+    model_name = name
+    model_note = note
+    model_problem = problem
+    model_tokens = tokens
+    model_window = window
+end
+
+# whether a named view is active in the hud (enabled and not in sidebar_hidden)
+# ---
+# name: the view name
+# ret:  whether it is shown in the hud
+fun has_view(name: str) bool do
+    for one in views.view_list_hud() do
+        if one.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# whether the hud is shown at all
+# ---
+# ret: whether at least one hud view is enabled and not hidden
+fun is_shown() bool do
+    ret views.view_list_hud().len > 0
+end
+
+# format a token count compactly as 940, 42k, or 1.1M
+# ---
+# count: token count
+# ret:   formatted count
+fun count_write(count: num) str do
+    if count < 1000 do
+        ret "{count as int}"
+    end
+    if count < 1000000 do
+        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+    end
+    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+end
+
+# build a shaded hud row with optional click callback
+# ---
+# parts:   the content parts, no wider than columns - HUD_PAD
+# columns: total sidebar width
+# act:     click handler fun(int), or nil
+# ret:     the shaded row
+fun hud_row(parts: []any, columns: int, act: any = nil) []any do
+    var row: []any = look.row_join([look.quiet(HUD_LEFT)], parts)
+    if act != nil do
+        row = look.row_act(row, act)
+    end
+    ret look.row_shade(row, columns, look.color.panel)
+end
+
+# find the model item from view.context if told
+# ---
+# ret: the model item, or nil
+fun context_model_item() any do
+    for item in views.view_items("context") do
+        if item.id == "model" do
+            ret item
+        end
+    end
+    ret nil
+end
+
+# find the context usage item from view.context if told
+# ---
+# ret: the context bar item, or nil
+fun context_usage_item() any do
+    for item in views.view_items("context") do
+        if item.id != "model" do
+            ret item
+        end
+    end
+    ret nil
+end
+
+# lay out row 1: model name or missing-model warning
+# ---
+# columns: sidebar width
+# room:    usable inner width
+# ret:     the row
+fun model_row_lay(columns: int, room: int) []any do
+    var item: any = context_model_item()
+    var label: str = model_name
+    var note: str = model_note
+    var is_missing: bool = model_problem != ""
+
+    if not is_missing and item != nil and (item.fg == "warn" or item.page == "provider") do
+        is_missing = true
+    end
+    if label == "" and item != nil do
+        label = item.label or ""
+        if note == "" do
+            note = item.about or ""
+        end
+    end
+
+    if is_missing do
+        var click: any = fun(_: int) do
+            if on_provider != nil do
+                on_provider()
+            end
+        end
+        var right: []any = []
+        if room >= 20 do
+            right = [look.dim("providers ›")]
+        end
+        var warn_text: str = plain.line_cut("No model", math.max(room - look.row_width(right) - 2, 6) as int)
+        ret hud_row(look.row_split([look.part(warn_text, look.color.warn, true)], right, room), columns, click)
+    end
+
+    if label == "" do
+        label = "Model"
+    end
+    var click: any = fun(_: int) do
+        if on_context != nil do
+            on_context()
+        end
+    end
+    var right: []any = []
+    var max_label: int = room
+    if note != "" and room >= 20 do
+        var note_cut: str = plain.line_cut(note, room // 3)
+        var remain: int = room - terminal.width(note_cut) - 2
+        if remain >= math.min(terminal.width(label), room // 2) do
+            right = [look.dim(note_cut)]
+            max_label = remain
+        end
+    end
+    var left: []any = [look.part(plain.line_cut(label, max_label), "", true)]
+    ret hud_row(look.row_split(left, right, room), columns, click)
+end
+
+# lay out an inline meter bar matching context usage ratio
+# ---
+# part: ratio from 0 to 1
+# wide: width in columns
+# ret:  parts of the bar
+fun bar_lay(part: num, wide: int) []any do
+    var full: int = math.clamp(math.round(part * wide), 0, wide) as int
+    if part > 0 and full == 0 do
+        full = 1
+    end
+    var fg: str = look.color.accent
+    if part >= 0.9 do
+        fg = look.color.bad
+    end
+    or part >= 0.75 do
+        fg = look.color.warn
+    end
+    ret [look.quiet(text.repeat("━", full), fg), look.quiet(text.repeat("━", wide - full), look.color.marked)]
+end
+
+# lay out row 2: inline context bar
+# ---
+# columns: sidebar width
+# room:    usable inner width
+# ret:     the row
+fun context_row_lay(columns: int, room: int) []any do
+    var click: any = fun(_: int) do
+        if on_context != nil do
+            on_context()
+        end
+    end
+
+    var label: str = ""
+    var pct: str = ""
+    var part: num = nil
+    var item: any = context_usage_item()
+    if item != nil do
+        label = text.replace(item.label or "", " of ", " / ")
+        pct = item.value or ""
+        part = item.part
+    end
+    or model_tokens != nil do
+        if model_window != nil and model_window > 0 do
+            label = "{count_write(model_tokens)} / {count_write(model_window)}"
+            pct = "{math.round(model_tokens * 100 / model_window) as int}%"
+            part = model_tokens / model_window
+        end
+        or do
+            label = "{count_write(model_tokens)} tok"
+        end
+    end
+    or do
+        label = "0 tokens"
+    end
+
+    if part == nil or room < 18 do
+        ret hud_row([look.dim(plain.line_cut(label, room))], columns, click)
+    end
+
+    var pct_fg: str = look.color.muted
+    if part >= 0.9 do
+        pct_fg = look.color.bad
+    end
+    or part >= 0.75 do
+        pct_fg = look.color.warn
+    end
+
+    var label_w: int = terminal.width(label)
+    var pct_label: str = "{pct} "
+    var avail_bar: int = room - label_w - terminal.width(pct_label) - 2
+    if avail_bar < 4 do
+        var max_lbl: int = math.max(room - terminal.width(pct) - 2, 6) as int
+        ret hud_row(look.row_split([look.part(plain.line_cut(label, max_lbl))], [look.part(pct, pct_fg)], room), columns, click)
+    end
+
+    var bar_w: int = math.clamp(avail_bar, 4, 14) as int
+    var right: []any = [look.part(pct_label, pct_fg)]
+    right = look.row_join(right, bar_lay(part, bar_w))
+    ret hud_row(look.row_split([look.part(label)], right, room), columns, click)
+end
+
+# shorten usage text for compact hud display
+# ---
+# text_in: formatted usage text
+# ret:     shortened text
+fun compact_tokens(text_in: str) str do
+    var out: str = text.replace(text_in, " · unknown cost", "")
+    out = text.replace(out, "unknown cost", "")
+    ret text.replace(out, " tokens", " tok")
+end
+
+# lay out row 3: session usage summary and inline limit warning tag if present
+# ---
+# columns: sidebar width
+# room:    usable inner width
+# ret:     the row, or nil when nothing is shown for usage
+fun usage_row_lay(columns: int, room: int) any do
+    if not has_view("usage") do
+        ret nil
+    end
+    var items: []any = views.view_items("usage")
+    var session_item: any = nil
+    var month_item: any = nil
+    var worst_limit: any = nil
+    for one in items do
+        if one.id == "session" do
+            session_item = one
+        end
+        or one.id == "month" do
+            month_item = one
+        end
+        or one.part != nil do
+            if worst_limit == nil or (one.part as num) > (worst_limit.part as num) do
+                worst_limit = one
+            end
+        end
+    end
+
+    # omit the third line before the first response unless usage is the only hud view
+    if session_item == nil and worst_limit == nil and month_item == nil and has_view("context") do
+        ret nil
+    end
+
+    var summary: str = ""
+    if session_item != nil do
+        summary = compact_tokens(session_item.value or "")
+        if (session_item.about or "") != "" do
+            if summary != "" do
+                summary = "{summary} · {session_item.about}"
+            end
+            or do
+                summary = session_item.about
+            end
+        end
+    end
+    or month_item != nil do
+        summary = "30d {compact_tokens(month_item.value or "")}"
+    end
+    or do
+        summary = "No usage yet"
+    end
+
+    var right: []any = []
+    if worst_limit != nil do
+        var pct: int = math.round((worst_limit.part as num) * 100) as int
+        var tag_bg: str = look.color.warn
+        if worst_limit.fg == "bad" do
+            tag_bg = look.color.bad
+        end
+        var tag_text: str = "{pct}% limit"
+        if worst_limit.label == "Budget" do
+            tag_text = "{pct}% budget"
+        end
+        if room < 30 do
+            tag_text = "{pct}%"
+        end
+        right.push(look.chip(tag_text, tag_bg))
+    end
+
+    var max_left: int = room
+    if right.len > 0 do
+        max_left = math.max(room - look.row_width(right) - 2, 6) as int
+    end
+    var left: []any = [look.dim(plain.line_cut(summary, max_left))]
+    var click: any = fun(_: int) do
+        if on_usage != nil do
+            on_usage()
+        end
+    end
+    ret hud_row(look.row_split(left, right, room), columns, click)
+end
+
+# lay out the pinned hud and its bottom divider
+# ---
+# columns: sidebar width
+# ret:     the hud rows (empty when no hud view is active)
+fun lay(columns: int) []any do
+    if not is_shown() do
+        ret []
+    end
+    var room: int = math.max(columns - HUD_PAD, 4) as int
+    var rows: []any = [hud_row([], columns)]
+    if has_view("context") do
+        rows.push(model_row_lay(columns, room))
+        rows.push(context_row_lay(columns, room))
+    end
+    var usage_row: any = usage_row_lay(columns, room)
+    if usage_row != nil do
+        rows.push(usage_row)
+    end
+    rows.push(hud_row([look.quiet(text.repeat("─", room), look.color.marked)], columns))
+    ret rows
+end

@@ -27,6 +27,41 @@ role.provide("view.bells", fun(_: any) any do
     ret nil
 end, { title: "Bells", about: "Show the bells" })
 
+fun test_row_text(row: any) str do
+    if row is str do
+        ret row
+    end
+    var out: str = ""
+    for p in row as []any do
+        if p is str do
+            out = out + p
+        end
+        or do
+            out = out + p.text
+        end
+    end
+    ret out
+end
+
+fun test_rows_have(rows: []any, needle: str) bool do
+    for row in rows do
+        if text.find(test_row_text(row), needle) != 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+fun test_rows_count(rows: []any, needle: str) int do
+    var count: int = 0
+    for row in rows do
+        if text.find(test_row_text(row), needle) != 0 do
+            count = count + 1
+        end
+    end
+    ret count
+end
+
 # all of it, once the terminal can see its own view
 role.provide("test.views", fun(_: any) any do
     event_take({ kind: "size", width: 140, height: 40 })
@@ -76,11 +111,11 @@ role.provide("test.views", fun(_: any) any do
     test_press(["escape"])
     test_expect(area.side.filter == "" and area.focus == "views", "esc ends the search first")
 
-    # a section folds, and its heading can be reached then
+    # a section folds, and its heading can be reached then; unfolding advances to its first item
     test_press(["left"])
     test_expect(test_marked() == "bells", "left folds the section: {test_marked()}")
     test_press(["enter"])
-    test_expect(area.side.entry_list().len > 5, "enter unfolds it")
+    test_expect(area.side.entry_list().len > 5 and test_marked() == "bells/d1", "enter unfolds to first item: {test_marked()}")
 
     # the actions of an item, and what the view is sent
     area.side.mark("bells")
@@ -119,6 +154,189 @@ role.provide("test.views", fun(_: any) any do
     # f3 in the sidebar hides it
     test_press(["f3", "f3"])
     test_expect(not area.is_on and area.focus == "input", "f3 hides it")
+    ret nil
+end)
+
+# redesigned sidebar: hud, tabs, group classification, dense rows, smart auto-folding, and view_focus
+role.provide("test.sidebar_redesign", fun(_: any) any do
+    event_take({ kind: "size", width: 140, height: 40 })
+
+    # verify group classification across hud, work, repo (explicit override), and services
+    test_expect(views.view_find("context").group == "hud", "context in hud")
+    test_expect(views.view_find("usage").group == "hud", "usage in hud")
+    test_expect(views.view_find("tasks").group == "work", "tasks in work")
+    test_expect(views.view_find("agents").group == "work", "agents in work")
+    test_expect(views.view_find("jobs").group == "work", "jobs in work")
+    test_expect(views.view_find("check").group == "work", "check in work")
+    test_expect(views.view_find("changes").group == "work", "changes in work")
+    test_expect(views.view_find("custom_repo").group == "repo", "custom_repo explicit group")
+    test_expect(views.view_find("artifacts").group == "services", "artifacts default services")
+    test_expect(views.view_find("bells").group == "services", "bells default services")
+
+    # context and usage are in hud list, never repeated in tabbed boards
+    test_expect(views.view_list_hud().len == 2, "two hud views")
+    test_expect(not views.view_is_beside("context") and not views.view_is_beside("usage"), "hud views excluded from beside boards")
+    var tabs: []str = views.view_tab_groups()
+    test_expect(tabs.len == 3 and tabs[1] == "work" and tabs[2] == "repo" and tabs[3] == "services", "three active tabs")
+
+    # feed model, context usage, session usage + limit warning, and work/repo items
+    entry_take({ kind: "model", data: { name: "claude-sonnet-4-6", note: "claude" } })
+    entry_take({ kind: "message", data: { role: "assistant", text: "ok", calls: [], usage: { input: 42000, output: 0, window: 272000 } } })
+    views.view_take({ name: "usage", sum: "", items: [
+        { id: "session", label: "This session", value: "1.1M tokens", about: "84% cached", has_details: true },
+        { label: "Budget", value: "85% used", part: 0.85, fg: "warn" }
+    ] })
+
+    views.view_take({ name: "tasks", sum: "1/2 done", items: [
+        { id: "1", label: "Build a very long task label that should stay on one tight row", lead: [{ text: "[~] ", fg: "accent" }], value: "doing", part: 0.5, tags: [{ text: "agent 1 " }], about: "first detail line\nsecond detail line", has_details: true },
+        { id: "2", label: "Finished setup", lead: [{ text: "[x] ", fg: "good" }], value: "done", about: "hidden unselected about", has_details: true }
+    ] })
+    views.view_take({ name: "agents", sum: "", items: [
+        { id: "a1", label: "researcher 1", value: "done", has_details: true },
+        { id: "a2", label: "researcher 2", value: "done", has_details: true },
+        { id: "a3", label: "researcher 3", value: "done", has_details: true },
+        { id: "a4", label: "researcher 4", value: "done", has_details: true }
+    ] })
+    views.view_take({ name: "check", sum: "", items: [
+        { id: "last", label: "mach test .", value: "passed", has_details: true }
+    ] })
+    views.view_take({ name: "custom_repo", sum: "1", items: [
+        { id: "r1", label: "feat/112", value: "↑1", has_details: true }
+    ] })
+    views.view_take({ name: "artifacts", sum: "", items: [
+        { id: "art1", label: "report.md", value: "2 kB", has_details: true }
+    ] })
+    screen_draw()
+
+    # verify pinned hud rows and tab strip content
+    var header: []any = area.side_rows[1..area.header_rows]
+    test_expect(test_rows_have(header, "claude-sonnet-4-6"), "hud model row")
+    test_expect(test_rows_have(header, "42k / 272k") and test_rows_have(header, "15%") and test_rows_have(header, "━"), "hud context bar row")
+    test_expect(test_rows_have(header, "1.1M tok · 84% cached") and test_rows_have(header, "85% budget"), "hud usage row + limit tag")
+    test_expect(test_rows_have(header, "───"), "hud subtle divider")
+    var tab_row: str = test_row_text(area.side_rows[area.header_rows])
+    test_expect(text.find(tab_row, "Work 1") != 0 and text.find(tab_row, "Repo") != 0 and text.find(tab_row, "Services 1") != 0, "tab strip with live badges: {tab_row}")
+    test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "claude-sonnet-4-6"), "context not repeated in board")
+    test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "1.1M tok"), "usage not repeated in board")
+
+    # smart auto-folding: idle agents & passing check auto-fold, active tasks stays unfolded
+    test_expect(area.side.is_folded("agents") == true, "idle agents auto-folded")
+    test_expect(area.side.is_folded("check") == true, "passing check auto-folded")
+    test_expect(area.side.is_folded("tasks") == false, "active tasks unfolded")
+    test_expect(test_rows_have(area.side_rows, "▸ Agents") and test_rows_have(area.side_rows, "4 done"), "folded agents 1-line summary")
+    test_expect(test_rows_have(area.side_rows, "▸ Check") and test_rows_have(area.side_rows, "passed"), "folded check 1-line summary")
+    test_expect(not test_rows_have(area.side_rows, "researcher 1"), "folded agents items hidden")
+
+    # dense single-line rows when unfocused: no about, no tags, no meters
+    test_expect(not test_rows_have(area.side_rows, "first detail line"), "unselected item suppresses about")
+    test_expect(not test_rows_have(area.side_rows, "agent 1"), "unselected item suppresses tags")
+    test_expect(not test_rows_have(area.side_rows, "hidden unselected about"), "second item suppresses about")
+    test_expect(test_rows_count(area.side_rows, "Finished setup") == 1, "item stays 1 row")
+
+    # focusing sidebar marks tasks/1 and shows at most 1 concise about line for selected item only
+    test_press(["f3"])
+    test_expect(area.focus == "views" and test_marked() == "tasks/1", "f3 marks tasks/1: {test_marked()}")
+    test_expect(test_rows_have(area.side_rows, "first detail line second detail line"), "marked item shows 1 concise about line")
+    test_expect(not test_rows_have(area.side_rows, "hidden unselected about"), "non-marked item still suppresses about")
+
+    # user fold override takes precedence over auto-folding in both directions
+    area.side.fold("agents", false)
+    screen_draw()
+    test_expect(area.side.is_folded("agents") == false and test_rows_have(area.side_rows, "researcher 1"), "user unfold overrides auto-fold")
+    area.side.fold("tasks", true)
+    screen_draw()
+    test_expect(area.side.is_folded("tasks") == true and not test_rows_have(area.side_rows, "Finished setup"), "user fold overrides active section")
+    area.side.fold("tasks", false)
+    screen_draw()
+
+    # running jobs stay unfolded, finished jobs auto-fold
+    views.view_take({ name: "jobs", sum: "", items: [{ id: "j1", label: "mach test", since: time.now(), has_details: true }] })
+    screen_draw()
+    test_expect(area.side.is_folded("jobs") == false, "running job stays unfolded")
+    views.view_take({ name: "jobs", sum: "", items: [{ id: "j1", label: "mach test", value: "done", has_details: true }] })
+    screen_draw()
+    test_expect(area.side.is_folded("jobs") == true, "finished job auto-folds")
+
+    # keyboard tab switching with alt+right and alt+left while focused, no search conflict
+    test_expect(area.side.tab == "work", "starts on work tab")
+    test_press(["down"])
+    test_expect(test_marked() == "tasks/2", "moved to second item before tab switch")
+    test_press(["alt+right"])
+    test_expect(area.side.tab == "repo" and test_marked() == "custom_repo/r1" and test_rows_have(area.side_rows, "feat/112"), "alt+right switches to repo at first item: {area.side.tab} {test_marked()}")
+    test_press(["alt+right"])
+    test_expect(area.side.tab == "services" and test_rows_have(area.side_rows, "report.md"), "alt+right switches to services: {area.side.tab}")
+    test_press(["alt+left"])
+    test_expect(area.side.tab == "repo", "alt+left switches back to repo: {area.side.tab}")
+
+    # search-as-you-type works on active tab without conflicting with alt+arrow
+    test_press(["f"])
+    test_expect(area.side.filter == "f" and test_marked() == "custom_repo/r1", "typing filters active tab")
+    test_press(["escape"])
+    test_expect(area.side.filter == "", "esc clears filter")
+
+    # mouse click on tab strip switches tab
+    var tab_y: int = area.header_rows - 1
+    var svc_pos: int = text.find(test_row_text(area.side_rows[area.header_rows]), "Services")
+    test_expect(svc_pos > 0, "found Services in tab strip")
+    area.side_click(svc_pos, tab_y, false)
+    screen_draw()
+    test_expect(area.side.tab == "services", "clicking Services tab switches tab: {area.side.tab}")
+
+    # view_focus automatically switches to the tab containing the target view
+    area.view_focus("tasks")
+    screen_draw()
+    test_expect(area.side.tab == "work" and text.starts(test_marked(), "tasks/"), "view_focus(tasks) switches to work tab: {area.side.tab} {test_marked()}")
+    area.view_focus("custom_repo")
+    screen_draw()
+    test_expect(area.side.tab == "repo" and text.starts(test_marked(), "custom_repo/"), "view_focus(custom_repo) switches to repo tab: {area.side.tab} {test_marked()}")
+
+    # persistence across session reload (area_keep / area_restore)
+    area.side.fold("agents", false)
+    var kept_area: any = area.area_keep()
+    area.side_tab_set("work")
+    area.side.fold("agents", true)
+    area.area_restore(kept_area)
+    test_expect(area.side.tab == "repo", "area_restore restores active tab: {area.side.tab}")
+    test_expect(area.side.user_folded["agents"] == false and area.side.is_folded("agents") == false, "area_restore restores user_folded")
+
+    # clicking hud rows: usage opens usage details, model/context opens /context, missing model opens /provider
+    var usage_y: int = 0
+    for idx, r in area.side_rows[1..area.header_rows] do
+        if text.find(test_row_text(r), "1.1M tok") != 0 do
+            usage_y = idx - 1
+        end
+    end
+    test_expect(usage_y > 0, "found usage hud row")
+    area.side_click(4, usage_y, false)
+    screen_draw()
+    test_expect(details.details_find() != nil and details.details_find().view == "usage" and details.details_find().id == "session", "clicking hud usage row opens usage details")
+    test_press(["escape"])
+
+    var ctx_y: int = 0
+    for idx, r in area.side_rows[1..area.header_rows] do
+        if text.find(test_row_text(r), "42k / 272k") != 0 do
+            ctx_y = idx - 1
+        end
+    end
+    test_expect(ctx_y > 0, "found context hud row")
+    area.side_click(4, ctx_y, false)
+    screen_draw()
+    test_expect(pages.is_open and pages.page_name == "context", "clicking hud context row opens /context")
+    pages.page_close()
+
+    entry_take({ kind: "model", data: { name: "", why: "no key" } })
+    screen_draw()
+    test_expect(test_rows_have(area.side_rows[1..area.header_rows], "No model"), "hud shows No model warning")
+    var model_y: int = 0
+    for idx, r in area.side_rows[1..area.header_rows] do
+        if text.find(test_row_text(r), "No model") != 0 do
+            model_y = idx - 1
+        end
+    end
+    area.side_click(4, model_y, false)
+    screen_draw()
+    test_expect(pages.is_open and pages.page_name == "provider", "clicking No model opens /provider")
+    pages.page_close()
     ret nil
 end)
 
