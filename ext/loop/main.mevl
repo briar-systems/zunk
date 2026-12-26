@@ -13,10 +13,12 @@ use std.math
 use std.text
 use std.time
 
-# the say entries no turn took yet, what goes on in the background as { id, ends }, and the id of the last entry that was looked at
+# the say entries no turn took yet, what goes on in the background as { id, ends }, the id of the
+# last entry that was looked at, and active turn budget state
 var says: []any = []
 var works: []any = []
 var last_read: int = 0
+var turn_state: any = nil
 
 # read the journal's new entries for what is to be told to the model, and for what goes on in the
 # background
@@ -154,6 +156,52 @@ fun step_call_all(turn: int, shown: any) any do
     ret shown
 end
 
+# check whether a role with an exact name is provided
+# ---
+# name: the role's exact name
+# ret:  whether an extension provides it
+fun role_has(name: str) bool do
+    for provided in role.list(name) do
+        if provided.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# read cumulative cost for the active turn from usage.status when available
+# ---
+# fallback: raw cost summed directly from assistant usage records
+# ret:      cumulative dollars for the turn
+fun turn_cost_read(fallback: num) num do
+    if not role_has("usage.status") do
+        ret fallback
+    end
+    var cost: num = fallback
+    try do
+        var usage: any = role.call("usage.status")
+        if usage != nil and usage.turn != nil and usage.turn.cost != nil do
+            cost = math.max(usage.turn.cost, fallback)
+        end
+    end
+    ret cost
+end
+
+# fail clearly when an active turn crosses any configured token, cost, or time budget cap
+# ---
+# state: active turn_state record
+fun budget_check(state: any) do
+    if state.max_tokens > 0 and state.tokens >= state.max_tokens do
+        fail "the turn exceeded the limit of {state.max_tokens} tokens"
+    end
+    if state.max_cost > 0 and state.cost >= state.max_cost do
+        fail "the turn exceeded the limit of ${state.max_cost:.2}"
+    end
+    if state.max_seconds > 0 and time.clock() - state.started >= state.max_seconds do
+        fail "the turn exceeded the limit of {state.max_seconds} seconds"
+    end
+end
+
 # ask the model and do what it calls for, until it calls for nothing and the checks pass
 # ---
 # turn:    the turn's id
@@ -161,7 +209,25 @@ end
 # ret:     the model's last text
 fun turn_run(turn: int, is_held: bool) str do
     var tries: int = 0
-    for _ in 1..(session.setting("max_steps") as int) do
+    var max_steps: int = session.setting("max_steps") as int
+    var raw_cost: num = 0
+    turn_state = {
+        turn: turn,
+        step: 0,
+        max_steps: max_steps,
+        tokens: 0,
+        max_tokens: session.setting("max_tokens") as int,
+        cost: 0,
+        max_cost: session.setting("max_cost"),
+        started: time.clock(),
+        max_seconds: session.setting("max_seconds")
+    }
+    for step in 1..max_steps do
+        if step > 1 do
+            budget_check(turn_state)
+        end
+        turn_state.step = step
+        loop_tell()
         say_take()
         var shown: any = step_call_all(turn, role.call("context"))
         var answer: any = role.call("model", shown)
@@ -175,8 +241,17 @@ fun turn_run(turn: int, is_held: bool) str do
             kept: answer.kept,
             omitted: answer.omitted
         })
+        if answer.usage != nil do
+            turn_state.tokens = turn_state.tokens + (answer.usage.input or 0) + (answer.usage.output or 0)
+            raw_cost = raw_cost + (answer.usage.cost or 0)
+            turn_state.cost = turn_cost_read(raw_cost)
+            loop_tell()
+        end
 
         var calls: []any = answer.calls as []any
+        if calls.len > 0 do
+            budget_check(turn_state)
+        end
         for call in calls do
             var result: any = tool_call(call, shown.tools as []any)
             journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, attachments: result.attachments, ok: result.ok })
@@ -202,7 +277,52 @@ fun turn_run(turn: int, is_held: bool) str do
         tries = tries + 1
         journal.append("message", { role: "user", by: "check", text: problem })
     end
-    fail "the turn exceeded the limit of {session.setting("max_steps")} steps"
+    fail "the turn exceeded the limit of {max_steps} steps"
+end
+
+# build a snapshot of the active or configured turn budget caps and spend
+# ---
+# ret: { active, step, max_steps, tokens, max_tokens, cost, max_cost, started, elapsed, max_seconds }
+fun loop_snapshot() any do
+    if turn_state == nil do
+        ret {
+            active: false,
+            step: 0,
+            max_steps: session.setting("max_steps") as int,
+            tokens: 0,
+            max_tokens: session.setting("max_tokens") as int,
+            cost: 0,
+            max_cost: session.setting("max_cost"),
+            started: 0,
+            elapsed: 0,
+            max_seconds: session.setting("max_seconds")
+        }
+    end
+    ret {
+        active: true,
+        step: turn_state.step,
+        max_steps: turn_state.max_steps,
+        tokens: turn_state.tokens,
+        max_tokens: turn_state.max_tokens,
+        cost: turn_state.cost,
+        max_cost: turn_state.max_cost,
+        started: turn_state.started,
+        elapsed: time.clock() - turn_state.started,
+        max_seconds: turn_state.max_seconds
+    }
+end
+
+# broadcast the current loop.status snapshot so observers read it without calling back into loop
+fun loop_tell() do
+    journal.tell("loop.status", loop_snapshot())
+end
+
+# report the active or configured turn budget caps and spend
+# ---
+# _:   not used
+# ret: { active, step, max_steps, tokens, max_tokens, cost, max_cost, started, elapsed, max_seconds }
+fun loop_status(_: any) any do
+    ret loop_snapshot()
 end
 
 # the loop role: take one turn
@@ -225,6 +345,8 @@ fun turn_take(request: any) any do
     var failure: err = try do
         result.text = turn_run(turn, request.hold == true)
     end
+    turn_state = nil
+    loop_tell()
     if failure != nil do
         result.ended = "failed"
         result.why = failure.message
@@ -238,3 +360,10 @@ fun turn_take(request: any) any do
 end
 
 role.provide("loop", turn_take)
+role.provide("loop.status", loop_status)
+journal.on("setting", fun(entry: any) do
+    if entry.data.extension == "loop" do
+        loop_tell()
+    end
+end)
+loop_tell()

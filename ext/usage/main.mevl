@@ -27,9 +27,11 @@ var SPAN_TITLES: any = { hour: "Last hour", day: "Last 24 hours", week: "Last 7 
 # what the last turn took
 var turn: any = count.count_make()
 
-# what this session took, and its answers of late, each { at, tokens, cost }
+# what this session took, its answers of late { at, tokens, cost }, and per-agent spend keyed
+# by agent id
 var total: any = count.count_make()
 var recent: []any = []
+var by_agent: rec = {}
 
 # the last entry that is counted
 var counted: int = 0
@@ -39,6 +41,34 @@ var limits: rec = {}
 
 # whether a turn runs, since nothing is used otherwise
 var is_running: bool = false
+
+# record per-agent token, cost, model, and latest context usage when an entry came from an agent
+# ---
+# entry: usage or message entry with data.agent set
+# one:   counted answer record
+fun agent_record(entry: any, one: any) do
+    var id: str = "{entry.data.agent}"
+    var rec_: any = by_agent[id]
+    if rec_ == nil do
+        rec_ = { count: count.count_make(), model: "", provider: "", context_tokens: 0, context_window: 0 }
+        by_agent[id] = rec_
+    end
+    count.count_add(rec_.count, one)
+    if (entry.data.model or "") != "" do
+        rec_.model = entry.data.model
+    end
+    if (entry.data.provider or "") != "" do
+        rec_.provider = entry.data.provider
+    end
+    var usage: any = entry.data.usage
+    var ctx: int = ((usage.input or 0) + (usage.output or 0)) as int
+    if ctx > 0 do
+        rec_.context_tokens = ctx
+    end
+    if usage.window != nil and usage.window > 0 do
+        rec_.context_window = usage.window as int
+    end
+end
 
 # count an entry for this session
 # ---
@@ -51,6 +81,9 @@ fun session_add(entry: any) do
     var one: any = count.answer_count(entry.data)
     count.count_add(total, one)
     count.count_add(turn, one)
+    if entry.data.agent != nil do
+        agent_record(entry, one)
+    end
     recent.push({ at: entry.at / 1000, tokens: one.input + one.output, cost: one.cost })
 end
 
@@ -120,6 +153,33 @@ fun budget_find() any do
     ret one
 end
 
+# append active limits of one provider onto found as fresh shallow copies
+# ---
+# found:    list receiving copied limit records
+# provider: provider name
+# held:     provider limit records
+fun limit_collect(found: []any, provider: str, held: []any) do
+    var title: str = provider
+    for provided in role.list("provider.{provider}") do
+        if provided.name == "provider.{provider}" do
+            title = (provided.about or {}).title or provider
+        end
+    end
+    var now: num = time.now()
+    for raw in held do
+        if raw.until != nil and raw.until < now do
+            cnt
+        end
+        var copy: rec = {}
+        for k, v in raw as rec do
+            copy[k] = v
+        end
+        copy.provider = provider
+        copy.title = "{title} {copy.name}"
+        found.push(copy)
+    end
+end
+
 # list the limits that count now
 # ---
 # ret: each as the limits entry has it, with the provider it is of, "" for the budget
@@ -132,19 +192,15 @@ fun limit_list() []any do
         found.push(budget)
     end
     for provider, held in limits do
-        var title: str = provider
-        for provided in role.list("provider.{provider}") do
-            if provided.name == "provider.{provider}" do
-                title = (provided.about or {}).title or provider
-            end
-        end
-        for one in held as []any do
-            if one.until != nil and one.until < time.now() do
-                cnt
-            end
-            one.provider = provider
-            one.title = "{title} {one.name}"
-            found.push(one)
+        limit_collect(found, provider, held as []any)
+    end
+    var shared: rec = {}
+    try do
+        shared = ledger.limits_load()
+    end
+    for provider, held in shared do
+        if limits[provider] == nil do
+            limit_collect(found, provider, held as []any)
         end
     end
     ret found
@@ -402,6 +458,9 @@ end
 # entry: a limits entry
 fun limit_take(entry: any) do
     limits[entry.data.provider] = entry.data.limits
+    try do
+        ledger.limits_save(entry.data.provider, (entry.data.limits or []) as []any)
+    end
     shown.tell()
 end
 
@@ -458,6 +517,7 @@ fun usage_status(_: any) any do
         turn: turn,
         rate: rate,
         limits: limits_out,
+        warn_at: session.setting("warn_at"),
         text: {
             session_tokens: count.count_parts_write(total),
             session_responses: count.answers_write(total.answers),
@@ -472,7 +532,34 @@ fun usage_status(_: any) any do
     }
 end
 
+# the usage.agents role: report cumulative spend and latest context size per subagent id
+# ---
+# _:   not used
+# ret: map of "<agent_id>" -> { count, model, provider, context_tokens, context_window, text }
+fun usage_agents(_: any) any do
+    session_read()
+    var out: rec = {}
+    for id, raw in by_agent do
+        var c: any = raw.count
+        out[id] = {
+            count: c,
+            model: raw.model,
+            provider: raw.provider,
+            context_tokens: raw.context_tokens,
+            context_window: raw.context_window,
+            text: {
+                summary: count.count_write(c),
+                parts: count.count_parts_write(c),
+                cost: count_cost_text(c),
+                responses: count.answers_write(c.answers)
+            }
+        }
+    end
+    ret out
+end
+
 role.provide("usage.status", usage_status)
+role.provide("usage.agents", usage_agents)
 role.provide("usage.look", fun(_: any) any do
     total_tell()
     ret nil

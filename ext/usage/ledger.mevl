@@ -85,3 +85,57 @@ fun ledger_sum(hours: int) any do
     end
     ret { sum: sum, models: models }
 end
+
+# how long stored provider limits without an explicit reset timestamp remain valid, in seconds
+var LIMITS_MAX_AGE: num = 3600
+
+# save the latest limits reported by a provider into shared store so subagents can read them
+# ---
+# provider: provider name
+# entries:  limit records reported by the provider
+fun limits_save(provider: str, entries: []any) do
+    var held: int = store.hold("limits")
+    var failure: err = try do
+        var kept: any = store.read("limits")
+        if not (kept is rec) or not (kept.providers is rec) do
+            kept = { providers: {} }
+        end
+        kept.providers[provider] = { at: time.now(), limits: entries }
+        store.write("limits", kept)
+    end
+    store.release(held)
+    if failure != nil do
+        fail failure
+    end
+end
+
+# load non-expired provider limits from shared store
+# ---
+# ret: record mapping provider name to its active limit records
+fun limits_load() rec do
+    var kept: any = store.read("limits")
+    if not (kept is rec) or not (kept.providers is rec) do
+        ret {}
+    end
+    var now: num = time.now()
+    var out: rec = {}
+    for provider, saved in kept.providers as rec do
+        if not (saved is rec) or not (saved.limits is []any) do
+            cnt
+        end
+        var active: []any = []
+        for one in saved.limits as []any do
+            if one.until != nil and one.until < now do
+                cnt
+            end
+            if one.until == nil and now - (saved.at or 0) > LIMITS_MAX_AGE do
+                cnt
+            end
+            active.push(one)
+        end
+        if active.len > 0 do
+            out[provider] = active
+        end
+    end
+    ret out
+end

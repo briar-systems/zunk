@@ -12,37 +12,53 @@ use slab.role
 use slab.session
 use slab.utf8
 use slab.view
+use std.list
+use std.math
 use std.text
 use std.time
 use talk
 
 # an agent
 # ---
-# id:       its number
-# title:    what its task is, in a few words
-# as_kind:  which kind of agent it is, a name in the setting kinds
-# work:     the id of the work.start entry of its last turn
-# started:  when that began, in unix seconds
-# took:     how many seconds it took
-# ended:    how it ended, "" while it works
-# steps:    how often its model was asked in that turn
-# doing:    what it does now, or its last message
-# stopped:  who had it end, "model", "person" or ""
-# worktree: relative worktree path when isolated, or ""
-# branch:   git branch name for the worktree, or ""
+# id:            its number
+# title:         what its task is, in a few words
+# as_kind:       which kind of agent it is, a name in the setting kinds
+# work:          the id of the work.start entry of its last turn
+# started:       when that began, in unix seconds
+# took:          how many seconds it took
+# ended:         how it ended, "" while it works
+# steps:         how often its model was asked in that turn
+# doing:         what it does now, or its last message
+# stopped:       who had it end, "model", "person" or ""
+# worktree:      relative worktree path when isolated, or ""
+# branch:        git branch name for the worktree, or ""
+# overrides:     per-call overrides persisted from tool.agent, or nil
+# model:         last seen model name reported by the agent
+# provider:      last seen provider name reported by the agent
+# last_activity: concise summary of latest step
+# raw_tokens:    cumulative input+output tokens seen directly on agent entries
+# raw_context:   latest response input+output tokens seen directly on agent entries
+# raw_window:    context window reported on agent entries
 def helper as {
-    id:       int
-    title:    str
-    as_kind:  str
-    work:     int
-    started:  num
-    took:     num
-    ended:    str
-    steps:    int
-    doing:    str
-    stopped:  str
-    worktree: str = ""
-    branch:   str = ""
+    id:            int
+    title:         str
+    as_kind:       str
+    work:          int
+    started:       num
+    took:          num
+    ended:         str
+    steps:         int
+    doing:         str
+    stopped:       str
+    worktree:      str = ""
+    branch:        str = ""
+    overrides:     any = nil
+    model:         str = ""
+    provider:      str = ""
+    last_activity: str = ""
+    raw_tokens:    int = 0
+    raw_context:   int = 0
+    raw_window:    int = 0
 }
 
 # how much of a task stands in for a title
@@ -91,11 +107,166 @@ fun state_describe(one: helper) str do
     ret "{one.ended} after {talk.duration_write(one.took)}"
 end
 
-# find what is different for a kind of agent
+# check whether an exact role name is provided
 # ---
-# name: the kind
-# ret:  the settings for slab.agent. fails when there is no such kind
-fun kind_settings(name: str) any do
+# name: the role name
+# ret:  true when provided
+fun role_has(name: str) bool do
+    for provided in role.list(name) do
+        if provided.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# format a token count compactly as 940, 34.1k, 272k, or 1.2M
+# ---
+# count: token count
+# ret:   compact text
+fun short_tokens(count: num) str do
+    if count < 1000 do
+        ret "{count as int}"
+    end
+    if count < 1000000 do
+        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+    end
+    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+end
+
+# read valid positive integer or fail clearly
+fun pos_int_check(value: any, field: str) int do
+    if value is int and value >= 1 do
+        ret value
+    end
+    if value is num and math.floor(value) == value and value >= 1 do
+        ret value as int
+    end
+    fail "{field} must be an integer >= 1"
+end
+
+# read and validate optional per-call overrides from tool.agent input
+# ---
+# input: tool.agent input record
+# ret:   normalized overrides record, or nil when none were specified
+fun overrides_read(input: any) any do
+    var out: any = {}
+    var has_any: bool = false
+    if input.model != nil do
+        if not (input.model is str) or text.trim(input.model) == "" do
+            fail "model must be a non-empty string"
+        end
+        out.model = text.trim(input.model)
+        has_any = true
+    end
+    if input.effort != nil do
+        if not (input.effort is str) or list.find(["none", "minimal", "low", "medium", "high", "xhigh", "max"], input.effort) == 0 do
+            fail "effort must be one of: none, minimal, low, medium, high, xhigh, max"
+        end
+        out.effort = input.effort
+        has_any = true
+    end
+    if input.tools != nil do
+        if not (input.tools is []any) or (input.tools as []any).len == 0 do
+            fail "tools must be a non-empty list of tool names"
+        end
+        var cleaned: []str = []
+        for one in input.tools as []any do
+            if not (one is str) or text.trim(one) == "" do
+                fail "tools entries must be non-empty strings"
+            end
+            cleaned.push(text.trim(one))
+        end
+        out.tools = cleaned
+        has_any = true
+    end
+    if input.inject_status != nil do
+        if not (input.inject_status is str) or list.find(["off", "warn", "always"], input.inject_status) == 0 do
+            fail "inject_status must be one of: off, warn, always"
+        end
+        out.inject_status = input.inject_status
+        has_any = true
+    end
+    if input.max_steps != nil do
+        out.max_steps = pos_int_check(input.max_steps, "max_steps")
+        has_any = true
+    end
+    if input.max_tokens != nil do
+        out.max_tokens = pos_int_check(input.max_tokens, "max_tokens")
+        has_any = true
+    end
+    if input.max_cost != nil do
+        if not (input.max_cost is num or input.max_cost is int) or input.max_cost <= 0 do
+            fail "max_cost must be a positive number"
+        end
+        out.max_cost = input.max_cost
+        has_any = true
+    end
+    if input.max_seconds != nil do
+        if not (input.max_seconds is num or input.max_seconds is int) or input.max_seconds <= 0 do
+            fail "max_seconds must be a positive number"
+        end
+        out.max_seconds = input.max_seconds
+        has_any = true
+    end
+    if not has_any do
+        ret nil
+    end
+    ret out
+end
+
+# resolve effective tool allowlist for a subagent, preventing privilege escalation over the parent
+# ---
+# kind_tools: tool list configured on the agent type (or empty/nil)
+# ov_tools:   per-call tools override (or nil)
+# ret:        resolved context.enabled_tools list ([] means all)
+fun effective_tools(kind_tools: any, ov_tools: any) []str do
+    var requested: []str = []
+    if ov_tools != nil do
+        for t in ov_tools as []any do
+            requested.push(t as str)
+        end
+    end
+    or kind_tools != nil do
+        for t in kind_tools as []any do
+            requested.push(t as str)
+        end
+    end
+
+    var parent: []any = []
+    if role_has("context.enabled_tools") do
+        try do
+            parent = role.call("context.enabled_tools") or []
+        end
+    end
+    if parent.len == 0 do
+        ret requested
+    end
+    if requested.len == 0 do
+        var inherited: []str = []
+        for t in parent do
+            inherited.push(t as str)
+        end
+        ret inherited
+    end
+    var allowed: []str = []
+    for t in requested do
+        if list.find(parent, t) != 0 do
+            allowed.push(t)
+        end
+    end
+    if allowed.len == 0 do
+        fail "agent type tools allow none of this agent's enabled tools"
+    end
+    ret allowed
+end
+
+# find what is different for a kind of agent, merged with per-call overrides
+# ---
+# name:      the kind
+# overrides: optional per-call overrides record or nil
+# ret:       the settings for slab.agent. fails when there is no such kind
+fun kind_settings(name: str, overrides: any = nil) any do
     var kinds: any = session.setting("types")
     if kinds[name] == nil do
         var names: []str = []
@@ -105,17 +276,45 @@ fun kind_settings(name: str) any do
         fail "unknown agent type {name}. available types: {text.join(names, ", ")}"
     end
     var kind: any = kinds[name]
+    var ov: any = overrides or {}
     var given: any = {}
     given["context.append_system_prompt"] = text.trim(session.setting("instructions") + "\n\n" + (kind.instructions or ""))
-    given["context.enabled_tools"] = kind.tools or []
+    given["context.enabled_tools"] = effective_tools(kind.tools, ov.tools)
 
-    # whoever answers for the model has its name in a setting
-    if (kind.model or "") != "" do
+    var model_name: str = ov.model or kind.model or ""
+    var effort: str = ov.effort or kind.effort or ""
+    if model_name != "" or effort != "" do
         for provided in role.list("model") do
             if provided.name == "model" do
-                given[provided.by + ".model"] = kind.model
+                if model_name != "" do
+                    given[provided.by + ".model"] = model_name
+                end
+                if effort != "" do
+                    given[provided.by + ".effort"] = effort
+                end
             end
         end
+    end
+
+    var inject: str = ov.inject_status or kind.inject_status or ""
+    if inject != "" do
+        given["context.inject_status"] = inject
+    end
+    var max_steps: any = ov.max_steps or kind.max_steps or 0
+    if max_steps > 0 do
+        given["loop.max_steps"] = max_steps
+    end
+    var max_tokens: any = ov.max_tokens or kind.max_tokens or 0
+    if max_tokens > 0 do
+        given["loop.max_tokens"] = max_tokens
+    end
+    var max_cost: any = ov.max_cost or kind.max_cost or 0
+    if max_cost > 0 do
+        given["loop.max_cost"] = max_cost
+    end
+    var max_seconds: any = ov.max_seconds or kind.max_seconds or 0
+    if max_seconds > 0 do
+        given["loop.max_seconds"] = max_seconds
     end
     ret given
 end
@@ -243,7 +442,7 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
     if helper_count_working() >= session.setting("max_agents") do
         fail "the limit of {helper_count_working()} running agents is reached. wait until one of them finishes"
     end
-    var settings: any = kind_settings(one.as_kind)
+    var settings: any = kind_settings(one.as_kind, one.overrides)
     var use_wt: bool = false
     if one.id == 0 do
         var kind: any = session.setting("types")[one.as_kind]
@@ -260,6 +459,9 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
     var begun: any = { kind: "agent", title: one.title, as: one.as_kind, started: now, ends: true }
     if one.id != 0 do
         begun.agent = one.id
+    end
+    or one.overrides != nil do
+        begun.overrides = one.overrides
     end
     one.work = journal.append("work.start", begun)
     if one.id == 0 do
@@ -328,6 +530,104 @@ fun helper_tell(one: helper, said: str) str do
     ret "agent {one.id} resumed"
 end
 
+# query usage.agents safely for parent visibility
+fun agents_usage_map() rec do
+    if not role_has("usage.agents") do
+        ret {}
+    end
+    var out: rec = {}
+    try do
+        out = role.call("usage.agents") or {}
+    end
+    ret out
+end
+
+# read an effective setting field from per-call overrides first, then agent type defaults
+# ---
+# one:   the agent
+# field: field name such as "model", "effort", "max_steps", "max_tokens", "max_cost", "max_seconds"
+# ret:   resolved value or nil
+fun effective_field(one: helper, field: str) any do
+    if one.overrides != nil and one.overrides[field] != nil do
+        ret one.overrides[field]
+    end
+    var kind: any = session.setting("types")[one.as_kind]
+    if kind != nil and kind[field] != nil do
+        ret kind[field]
+    end
+    ret nil
+end
+
+# describe the model used by an agent when known or overridden
+fun agent_model_label(one: helper, u: any) str do
+    if u != nil and (u.model or "") != "" do
+        if (u.provider or "") != "" do
+            ret "{u.provider}/{u.model}"
+        end
+        ret u.model
+    end
+    if one.model != "" do
+        if one.provider != "" do
+            ret "{one.provider}/{one.model}"
+        end
+        ret one.model
+    end
+    ret (effective_field(one, "model") or "") as str
+end
+
+# describe cumulative token/cost spend for an agent
+fun agent_spend_label(one: helper, u: any) str do
+    if u != nil and u.text != nil and (u.text.summary or "") != "" do
+        ret u.text.summary
+    end
+    if one.raw_tokens > 0 do
+        ret "{short_tokens(one.raw_tokens)} tokens"
+    end
+    ret ""
+end
+
+# describe context occupancy for an agent
+fun agent_context_label(one: helper, u: any) str do
+    var ctx: int = one.raw_context
+    var win: int = one.raw_window
+    if u != nil and (u.context_tokens or 0) > 0 do
+        ctx = u.context_tokens as int
+    end
+    if u != nil and (u.context_window or 0) > 0 do
+        win = u.context_window as int
+    end
+    if ctx <= 0 do
+        ret ""
+    end
+    if win > 0 do
+        var pct: int = math.round(ctx * 100 / win) as int
+        ret "{short_tokens(ctx)} / {short_tokens(win)} ({pct}%)"
+    end
+    ret "{short_tokens(ctx)} tokens"
+end
+
+# describe configured turn budget caps on an agent
+fun agent_budget_label(one: helper) str do
+    var parts: []str = []
+    var ms: any = effective_field(one, "max_steps") or 0
+    if ms > 0 do
+        parts.push("max_steps {ms}")
+    end
+    var mt: any = effective_field(one, "max_tokens") or 0
+    if mt > 0 do
+        parts.push("max_tokens {short_tokens(mt)}")
+    end
+    var mc: any = effective_field(one, "max_cost") or 0
+    if mc > 0 do
+        parts.push("max_cost ${mc:.2}")
+    end
+    var msecs: any = effective_field(one, "max_seconds") or 0
+    if msecs > 0 do
+        parts.push("max_seconds {msecs}s")
+    end
+    ret text.join(parts, ", ")
+end
+
 # note the end of an agent's turn, and tell the model unless it was the one to stop it
 # ---
 # one:     the agent
@@ -341,6 +641,9 @@ fun helper_end(one: helper, result: any, entries: []any) do
         said = talk.answer_find_last(entries)
     end
     if result.ended == "failed" do
+        if said == "" do
+            said = talk.answer_find_last(entries)
+        end
         said = text.trim("{result.why}\n\n{said}")
     end
     one.doing = said
@@ -358,8 +661,19 @@ fun helper_end(one: helper, result: any, entries: []any) do
         if wt_info != "" do
             told = "{told}\n\n{wt_info}"
         end
+        var all_usage: rec = agents_usage_map()
+        var u: any = all_usage["{one.id}"]
+        var meta: []str = [steps_describe(one)]
+        var spend: str = agent_spend_label(one, u)
+        if spend != "" do
+            meta.push(spend)
+        end
+        var mlabel: str = agent_model_label(one, u)
+        if mlabel != "" do
+            meta.push(mlabel)
+        end
         journal.append("say", {
-            text: "agent {one.id}, \"{one.title}\": {state}\n\n{told}",
+            text: "agent {one.id}, \"{one.title}\": {state} ({text.join(meta, ", ")})\n\n{told}",
             by: "agents", work: one.work, quiet: one.stopped != ""
         })
     end
@@ -394,7 +708,7 @@ fun turn_take_end(entry: any) do
     # something can have been said to it just as its loop was through
     if result.ended == "done" and talk.say_is_waiting(entries) do
         var failure: err = try do
-            agent.run(one.id, one.title, "", kind_settings(one.as_kind), helper_folder(one))
+            agent.run(one.id, one.title, "", kind_settings(one.as_kind, one.overrides), helper_folder(one))
         end
         if failure == nil do
             ret
@@ -413,6 +727,34 @@ fun entry_take(entry: any) do
         ret
     end
     one.steps = one.steps + 1
+    if (held.data.model or "") != "" do
+        one.model = held.data.model
+    end
+    if (held.data.provider or "") != "" do
+        one.provider = held.data.provider
+    end
+    if held.data.usage != nil do
+        var step_tok: int = ((held.data.usage.input or 0) + (held.data.usage.output or 0)) as int
+        one.raw_tokens = one.raw_tokens + step_tok
+        if step_tok > 0 do
+            one.raw_context = step_tok
+        end
+        if held.data.usage.window != nil and held.data.usage.window > 0 do
+            one.raw_window = held.data.usage.window as int
+        end
+    end
+    var calls: []any = (held.data.calls or []) as []any
+    if calls.len > 0 do
+        var names: []str = []
+        for call in calls do
+            names.push(call.name)
+        end
+        one.last_activity = "calling {text.join(names, ", ")}"
+    end
+    or do
+        var first_line: str = text.split(text.trim(held.data.text or ""), "\n")[1]
+        one.last_activity = utf8.text_cut(first_line, 60)
+    end
     one.doing = talk.message_write(held.data)
     shown.tell()
 end
@@ -421,11 +763,31 @@ end
 # ---
 # ret: a line for each agent
 fun helper_describe_all() str do
+    var all_usage: rec = agents_usage_map()
     var lines: []str = []
     for one in helpers do
-        var line: str = "{one.id}  {state_describe(one)}  {one.title}"
+        var u: any = all_usage["{one.id}"]
+        var tag: str = one.as_kind
+        var mlabel: str = agent_model_label(one, u)
+        if mlabel != "" do
+            tag = "{tag} · {mlabel}"
+        end
+        var steps_part: str = steps_describe(one)
+        var max_steps: any = effective_field(one, "max_steps") or 0
+        if max_steps > 0 do
+            steps_part = "{one.steps}/{max_steps} steps"
+        end
+        var parts: []str = ["{one.id}", "[{tag}]", state_describe(one), steps_part]
+        var spend: str = agent_spend_label(one, u)
+        if spend != "" do
+            parts.push(spend)
+        end
         if one.worktree != "" do
-            line = "{line} [{one.branch}]"
+            parts.push("[{one.branch}]")
+        end
+        var line: str = "{text.join(parts, "  ")}  {one.title}"
+        if one.ended == "" and one.last_activity != "" do
+            line = "{line} ({one.last_activity})"
         end
         lines.push(line)
     end
@@ -437,18 +799,19 @@ end
 
 # tool.agent
 # ---
-# input: { task, title, type, task_id, worktree }
+# input: { task, title, type, task_id, worktree, model, effort, tools, inject_status, max_steps, max_tokens, max_cost, max_seconds }
 # ret:   what the model is told
 fun task_give(input: any) any do
     if text.trim(input.task or "") == "" do
         fail "task is empty"
     end
+    var overrides: any = overrides_read(input)
     var title: str = text.trim(input.title or "")
     if title == "" do
         title = text.split(text.trim(input.task), "\n")[1]
     end
     title = utf8.text_cut(title, TITLE_COLUMNS)
-    var one: helper = helper{ title: title, as_kind: input.type or "general" }
+    var one: helper = helper{ title: title, as_kind: input.type or "general", overrides: overrides }
     helper_run(one, input.task, input.task_id, input.worktree)
     if one.worktree != "" do
         ret "agent {one.id} started in worktree {one.worktree} (branch {one.branch})"
@@ -456,9 +819,56 @@ fun task_give(input: any) any do
     ret "agent {one.id} started"
 end
 
+# format the inspection header for tool.agents
+# ---
+# one: the agent
+# u:   usage record from usage.agents, or nil
+# ret: header text
+fun inspect_header(one: helper, u: any) str do
+    var head: []str = ["Agent {one.id}: {one.title}"]
+    var line2: []str = ["State: {state_describe(one)}", "Type: {one.as_kind}"]
+    var mlabel: str = agent_model_label(one, u)
+    if mlabel != "" do
+        line2.push("Model: {mlabel}")
+    end
+    var effort: str = (effective_field(one, "effort") or "") as str
+    if effort != "" do
+        line2.push("Effort: {effort}")
+    end
+    head.push(text.join(line2, " | "))
+
+    var max_steps: any = effective_field(one, "max_steps") or 0
+    var steps_text: str = "Steps: {one.steps}"
+    if max_steps > 0 do
+        steps_text = "Steps: {one.steps}/{max_steps}"
+    end
+    var line3: []str = [steps_text]
+    var ctx: str = agent_context_label(one, u)
+    if ctx != "" do
+        line3.push("Context: {ctx}")
+    end
+    var spend: str = agent_spend_label(one, u)
+    if spend != "" do
+        if u != nil and u.text != nil and (u.text.parts or "") != "" do
+            spend = "{spend} ({u.text.parts})"
+        end
+        line3.push("Usage: {spend}")
+    end
+    head.push(text.join(line3, " | "))
+
+    var budget: str = agent_budget_label(one)
+    if budget != "" do
+        head.push("Budget: {budget}")
+    end
+    if one.ended == "" and one.last_activity != "" do
+        head.push("Activity: {one.last_activity}")
+    end
+    ret text.join(head, "\n")
+end
+
 # tool.agents
 # ---
-# input: { id, text, stop, cleanup }
+# input: { id, text, stop, cleanup, tail }
 # ret:   what the model is told
 fun helper_look(input: any) any do
     if input.id == nil do
@@ -482,17 +892,27 @@ fun helper_look(input: any) any do
     if text.trim(input.text or "") != "" do
         ret helper_tell(one, input.text)
     end
-    var body: str = utf8.start_keep(one.doing, session.setting("output_limit"))
-    var wt_info: str = worktree_status(one)
-    if wt_info != "" do
-        if body == "" do
-            body = wt_info
-        end
-        or do
-            body = "{body}\n\n{wt_info}"
-        end
+
+    var all_usage: rec = agents_usage_map()
+    var u: any = all_usage["{one.id}"]
+    var body: str = ""
+    if input.tail != nil do
+        var tail_n: int = pos_int_check(input.tail, "tail")
+        body = utf8.start_keep(talk.talk_tail(agent.read(one.id), tail_n), session.setting("output_limit"))
     end
-    ret "{state_describe(one)}, {steps_describe(one)}\n\n{body}"
+    or do
+        body = utf8.start_keep(one.doing, session.setting("output_limit"))
+    end
+
+    var wt_info: str = worktree_status(one)
+    var sections: []str = [inspect_header(one, u)]
+    if body != "" do
+        sections.push(body)
+    end
+    if wt_info != "" do
+        sections.push(wt_info)
+    end
+    ret text.join(sections, "\n\n")
 end
 
 # say how many steps an agent took
@@ -528,10 +948,13 @@ end
 # ---
 # ret: the items
 fun helper_list() any do
+    var all_usage: rec = agents_usage_map()
     var items: []any = []
     var ended: []any = []
     for i in 1..helpers.len do
         var one: helper = helpers[helpers.len + 1 - i]
+        var u: any = all_usage["{one.id}"]
+        var spend: str = agent_spend_label(one, u)
         var item: any = { id: "{one.id}", label: one.title, has_details: true, actions: action_list(one) }
         if one.ended == "" do
             item.since = one.started
@@ -540,6 +963,9 @@ fun helper_list() any do
         end
         or ended.len < ENDED_SHOWN do
             item.value = one.ended
+            if spend != "" do
+                item.about = spend
+            end
             if one.ended == "failed" do
                 item.fg = "bad"
             end
@@ -561,6 +987,8 @@ fun helper_details(id: str) any do
     if one == nil do
         ret nil
     end
+    var all_usage: rec = agents_usage_map()
+    var u: any = all_usage["{one.id}"]
     var state: any = { kind: "fact", label: "State", value: state_describe(one) }
     if one.ended == "" do
         state = { kind: "fact", label: "State", value: "running for", since: one.started }
@@ -570,6 +998,27 @@ fun helper_details(id: str) any do
         { kind: "fact", label: "Type", value: one.as_kind },
         { kind: "fact", label: "Steps", value: "{one.steps}" }
     ]
+    var mlabel: str = agent_model_label(one, u)
+    if mlabel != "" do
+        items.push({ kind: "fact", label: "Model", value: mlabel })
+    end
+    var ctx: str = agent_context_label(one, u)
+    if ctx != "" do
+        items.push({ kind: "fact", label: "Context", value: ctx })
+    end
+    if u != nil and u.text != nil and (u.text.parts or "") != "" do
+        items.push({ kind: "fact", label: "Tokens", value: u.text.parts })
+        if (u.text.cost or "") != "" do
+            items.push({ kind: "fact", label: "Cost", value: u.text.cost })
+        end
+    end
+    or one.raw_tokens > 0 do
+        items.push({ kind: "fact", label: "Tokens", value: "{short_tokens(one.raw_tokens)} tokens" })
+    end
+    var budget: str = agent_budget_label(one)
+    if budget != "" do
+        items.push({ kind: "fact", label: "Budget", value: budget })
+    end
     if one.worktree != "" do
         items.push({ kind: "fact", label: "Worktree", value: "{one.worktree} ({one.branch})" })
     end
@@ -609,8 +1058,11 @@ fun helper_take(entry: any) do
     if entry.kind == "work.start" and entry.data.kind == "agent" do
         var one: helper = helper_find(entry.data.agent)
         if one == nil do
-            one = helper{ id: entry.id as int, title: entry.data.title, as_kind: entry.data.as }
+            one = helper{ id: entry.id as int, title: entry.data.title, as_kind: entry.data.as, overrides: entry.data.overrides }
             helpers.push(one)
+        end
+        or entry.data.overrides != nil do
+            one.overrides = entry.data.overrides
         end
         one.work = entry.id as int
         one.started = entry.data.started
@@ -654,18 +1106,27 @@ if agent.depth() < session.setting("max_depth") do
                 title: { type: "string", description: "A short title for the task, shown to the user" },
                 type: { type: "string", description: kind_describe_all() },
                 task_id: { type: "integer", description: "Optional task ID from the tasks tool to assign to this agent" },
-                worktree: { type: "boolean", description: "Run the agent in an isolated git worktree on its own branch (defaults to the agent type's worktree setting)" }
+                worktree: { type: "boolean", description: "Run the agent in an isolated git worktree on its own branch (defaults to the agent type's worktree setting)" },
+                model: { type: "string", description: "Optional model or provider/model override for this subagent" },
+                effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning effort override" },
+                tools: { type: "array", items: { type: "string" }, description: "Optional tool allowlist override (restricted to tools enabled in this session)" },
+                inject_status: { type: "string", enum: ["off", "warn", "always"], description: "Optional ephemeral status injection mode (off, warn, always)" },
+                max_steps: { type: "integer", description: "Optional max model requests per turn" },
+                max_tokens: { type: "integer", description: "Optional max tokens (input + output) per turn" },
+                max_cost: { type: "number", description: "Optional max dollar cost per turn" },
+                max_seconds: { type: "number", description: "Optional max elapsed seconds per turn" }
             },
             required: ["task", "title"]
         }
     })
     role.provide("tool.agents", helper_look, {
-        about: "List, inspect, message, stop or clean up subagents. Without an id, lists all agents. With an id, returns its status and latest message. With text, sends it a message, which resumes a finished agent. With stop, stops it. With cleanup, removes the worktree and branch of a finished worktree agent. You are notified when an agent finishes, so do not poll.",
+        about: "List, inspect, message, stop or clean up subagents. Without an id, lists all agents with state, steps, model, spend, and live activity. With an id, returns full status, context/token spend, and its latest message (or last tail entries). With text, sends it a message, which resumes a finished agent. With stop, stops it. With cleanup, removes the worktree and branch of a finished worktree agent. You are notified when an agent finishes, so do not poll.",
         input: {
             type: "object",
             properties: {
                 id: { type: "integer", description: "Agent ID" },
                 text: { type: "string", description: "Message to send" },
+                tail: { type: "integer", description: "Number of recent transcript entries to include when inspecting an agent" },
                 stop: { type: "boolean", description: "Stop the agent" },
                 cleanup: { type: "boolean", description: "Remove the worktree and temporary branch of a finished worktree agent" }
             }
