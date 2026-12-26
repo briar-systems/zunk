@@ -2512,6 +2512,123 @@ test tasks__subagent_delegation_updates_parent_and_survives_reopen {
     if (!scenario_said(?s, "3  [x]  Subtask A (agent "))                                                                                    { ret 14; }
 }
 
+test tasks__dependencies_validation_and_ready {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil))                                                                                { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                        { ret 4; }
+
+    # add tasks with dependencies, deduplicating while preserving order
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Step 1\"}"))                      { ret 5; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Step 2\",\"depends_on\":[1,1]}")) { ret 6; }
+    if (!scenario_said(?s, "2  [ ]  Step 2 (waiting on #1)") || scenario_said(?s, "#1, #1"))                { ret 7; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Step 3\",\"depends_on\":[2,1]}")) { ret 8; }
+    if (!scenario_said(?s, "3  [ ]  Step 3 (waiting on #2, #1)"))                                           { ret 9; }
+
+    # ready action and status count only unblocked todo tasks
+    if (!scenario_call(?s, "tasks.status", "null") || !scenario_said(?s, "\"total\":3") || !scenario_said(?s, "\"todo\":3") || !scenario_said(?s, "\"ready\":1"))         { ret 10; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "1  [ ]  Step 1") || scenario_said(?s, "Step 2") || scenario_said(?s, "Step 3")) { ret 11; }
+
+    # view.tasks shows unmet dependencies in tags and details
+    if (!scenario_call(?s, "view.tasks", "{}") || !scenario_gets_entry(?s, "seen", "waiting on #1"))                                                                                                   { ret 12; }
+    if (!scenario_call(?s, "view.tasks", "{\"id\":\"2\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "\"label\":\"Depends on\"") || !scenario_gets_entry(?s, "seen", "\"label\":\"Waiting\"")) { ret 13; }
+
+    # reject missing ids, non-positive / non-integer ids, self-dependencies, and transitive cycles without mutating state
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Bad\",\"depends_on\":[99]}") || !scenario_said(?s, "unknown"))    { ret 14; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Bad\",\"depends_on\":[0]}") || !scenario_said(?s, ">= 1"))        { ret 15; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Bad\",\"depends_on\":[\"x\"]}") || !scenario_said(?s, "integer")) { ret 16; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":1,\"depends_on\":[1]}") || !scenario_said(?s, "itself"))            { ret 17; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":1,\"depends_on\":[2]}") || !scenario_said(?s, "dependency cycle"))  { ret 18; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":1,\"depends_on\":[3]}") || !scenario_said(?s, "dependency cycle"))  { ret 19; }
+    if (!scenario_call(?s, "tasks.status", "null") || !scenario_said(?s, "\"total\":3") || !scenario_said(?s, "\"ready\":1"))              { ret 20; }
+
+    # completing blockers unlocks dependent tasks in order
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":1,\"state\":\"done\"}") || !scenario_said(?s, "3  [ ]  Step 3 (waiting on #2)"))                  { ret 21; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "2  [ ]  Step 2") || scenario_said(?s, "Step 1") || scenario_said(?s, "Step 3")) { ret 22; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":2,\"state\":\"done\"}") || scenario_said(?s, "waiting on"))                                       { ret 23; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "3  [ ]  Step 3"))                                                               { ret 24; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":3,\"state\":\"done\"}"))                                                                          { ret 25; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "no ready tasks"))                                                               { ret 26; }
+
+    # set validates 1-based batch dependencies atomically before clearing existing tasks
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"set\",\"items\":[{\"title\":\"A\"},{\"title\":\"B\",\"depends_on\":[3]}]}") || !scenario_said(?s, "unknown"))                             { ret 27; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"set\",\"items\":[{\"title\":\"A\",\"depends_on\":[1]}]}") || !scenario_said(?s, "itself"))                                                { ret 28; }
+    if (scenario_call(?s, "tool.tasks", "{\"action\":\"set\",\"items\":[{\"title\":\"A\",\"depends_on\":[2]},{\"title\":\"B\",\"depends_on\":[1]}]}") || !scenario_said(?s, "dependency cycle")) { ret 29; }
+    if (!scenario_call(?s, "tool.tasks", "{}") || !scenario_said(?s, "Step 1"))                                                                                                                  { ret 30; }
+
+    # valid set with 1-based batch references maps to allocated task ids (4, 5, 6)
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"set\",\"items\":[{\"title\":\"A\"},{\"title\":\"B\",\"depends_on\":[1]},{\"title\":\"C\",\"depends_on\":[2,1]}]}")) { ret 31; }
+    if (!scenario_said(?s, "4  [ ]  A") || !scenario_said(?s, "5  [ ]  B (waiting on #4)") || !scenario_said(?s, "6  [ ]  C (waiting on #5, #4)"))                          { ret 32; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "4  [ ]  A") || scenario_said(?s, "B") || scenario_said(?s, "C"))                  { ret 33; }
+
+    # removing a task cleans its id out of remaining depends_on lists (both tool and view)
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"remove\",\"id\":4}") || scenario_said(?s, "#4") || !scenario_said(?s, "6  [ ]  C (waiting on #5)"))                                                        { ret 34; }
+    if (!scenario_call(?s, "view.tasks", "{\"id\":\"5\",\"act\":\"remove\"}") || !scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "6  [ ]  C") || scenario_said(?s, "waiting on")) { ret 35; }
+
+    # explicit empty depends_on clears existing dependencies
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"D\",\"depends_on\":[6]}") || !scenario_said(?s, "7  [ ]  D (waiting on #6)")) { ret 36; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"update\",\"id\":7,\"depends_on\":[]}") || scenario_said(?s, "waiting on"))                      { ret 37; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "7  [ ]  D"))                                                  { ret 38; }
+}
+
+test tasks__dependencies_survive_reopen_and_undo {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"tasks\",\"input\":{\"action\":\"add\",\"title\":\"Build\"}},{\"id\":\"2\",\"name\":\"tasks\",\"input\":{\"action\":\"add\",\"title\":\"Test\",\"depends_on\":[1]}},{\"id\":\"3\",\"name\":\"tasks\",\"input\":{\"action\":\"add\",\"title\":\"Deploy\",\"depends_on\":[1,2]}}]},{\"text\":\"planned\"},{\"calls\":[{\"id\":\"4\",\"name\":\"tasks\",\"input\":{\"action\":\"update\",\"id\":1,\"state\":\"done\"}},{\"id\":\"5\",\"name\":\"tasks\",\"input\":{\"action\":\"remove\",\"id\":2}}]},{\"text\":\"trimmed\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !core_start(?s.core)) { ret 2; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"plan\"}"))                                                                                                             { ret 3; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "1  [ ]  Build") || scenario_said(?s, "Test") || scenario_said(?s, "Deploy")) { ret 4; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"trim\"}"))                                                                                     { ret 5; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "3  [ ]  Deploy") || scenario_said(?s, "waiting on")) { ret 6; }
+
+    # reopen preserves done state and cleaned depends_on
+    if (!scenario_reopen(?s))                                                                                                                  { ret 7; }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !scenario_add_builtin(?s, "undo", nil, nil) || !core_start(?s.core))                   { ret 8; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "3  [ ]  Deploy") || scenario_said(?s, "waiting on")) { ret 9; }
+
+    # undoing turn 2 restores task 2 and task 3's dependency on both #1 and #2
+    if (!scenario_call(?s, "command.undo", "{}"))                                                                                                                      { ret 10; }
+    if (!scenario_call(?s, "tool.tasks", "{}") || !scenario_said(?s, "2  [ ]  Test (waiting on #1)") || !scenario_said(?s, "3  [ ]  Deploy (waiting on #1, #2)"))      { ret 11; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"ready\"}") || !scenario_said(?s, "1  [ ]  Build") || scenario_said(?s, "Test") || scenario_said(?s, "Deploy")) { ret 12; }
+
+    # reopen after undo preserves restored dependencies
+    if (!scenario_reopen(?s))                                                                                                                                     { ret 13; }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !core_start(?s.core))                                                                                     { ret 14; }
+    if (!scenario_call(?s, "tool.tasks", "{}") || !scenario_said(?s, "2  [ ]  Test (waiting on #1)") || !scenario_said(?s, "3  [ ]  Deploy (waiting on #1, #2)")) { ret 15; }
+}
+
+test tasks__subagent_dependencies_mirror_and_survive_reopen {
+    var s:           Scenario;
+    val steps:       str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"plan subtasks\",\"title\":\"planner\"}}]},{\"text\":\"waiting\"},{\"text\":\"done\"}]";
+    val agent_steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"tasks\",\"input\":{\"action\":\"update\",\"id\":2,\"depends_on\":[1]}},{\"id\":\"2\",\"name\":\"tasks\",\"input\":{\"action\":\"add\",\"title\":\"Sub A\",\"state\":\"todo\"}},{\"id\":\"3\",\"name\":\"tasks\",\"input\":{\"action\":\"add\",\"title\":\"Sub B\",\"depends_on\":[3]}}]},{\"text\":\"planned\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !scenario_add_builtin(?s, "agents", nil, nil)) { ret 2; }
+    s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", agent_steps, SETTING_FROM_RUN);
+    if (!core_start(?s.core)) { ret 3; }
+
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Parent base\"}"))          { ret 4; }
+    if (!scenario_call(?s, "tool.tasks", "{\"action\":\"add\",\"title\":\"Parent leaf\"}"))          { ret 5; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}") || !scenario_said(?s, "done")) { ret 6; }
+
+    # sub-task 2 depends on sub-task 1 (parent id 3), and parent task 2 depends on parent task 1
+    if (!scenario_call(?s, "tool.tasks", "{}"))                                                                                              { ret 7; }
+    if (!scenario_said(?s, "2  [ ]  Parent leaf (agent ") || !scenario_said(?s, "(waiting on #1)"))                                          { ret 8; }
+    if (!scenario_said(?s, "3  [ ]  Sub A (agent ") || !scenario_said(?s, "4  [ ]  Sub B (agent ") || !scenario_said(?s, "(waiting on #3)")) { ret 9; }
+
+    if (!scenario_reopen(?s))                                                                       { ret 10; }
+    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !core_start(?s.core))                       { ret 11; }
+    if (!scenario_call(?s, "tool.tasks", "{}"))                                                     { ret 12; }
+    if (!scenario_said(?s, "2  [ ]  Parent leaf (agent ") || !scenario_said(?s, "(waiting on #1)")) { ret 13; }
+    if (!scenario_said(?s, "4  [ ]  Sub B (agent ") || !scenario_said(?s, "(waiting on #3)"))       { ret 14; }
+}
+
 # local loopback http server for testing web_fetch and http.send
 #[testing]
 rec TestWebServer {

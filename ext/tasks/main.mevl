@@ -9,6 +9,7 @@ use slab.journal
 use slab.role
 use slab.view
 use std.list
+use std.math
 use std.parse
 use std.text
 
@@ -19,17 +20,19 @@ var COLORS: rec = { todo: "muted", doing: "accent", done: "good", blocked: "warn
 
 # a task in the checklist
 # ---
-# id:    its number
-# title: short summary of what to do
-# state: todo, doing, done or blocked
-# note:  progress note or blocker reason, or ""
-# agent: id of the subagent working on it, or nil
+# id:         its number
+# title:      short summary of what to do
+# state:      todo, doing, done or blocked
+# note:       progress note or blocker reason, or ""
+# agent:      id of the subagent working on it, or nil
+# depends_on: ids of tasks this task must wait for
 def task_item as {
-    id:    int
-    title: str
-    state: str = "todo"
-    note:  str = ""
-    agent: any = nil
+    id:         int
+    title:      str
+    state:      str = "todo"
+    note:       str = ""
+    agent:      any = nil
+    depends_on: []int = []
 }
 
 # every task in checklist order, and the next id to allocate
@@ -98,6 +101,243 @@ fun task_remove_local(id: int) bool do
     ret false
 end
 
+# remove a deleted task id from every remaining task's depends_on list
+# ---
+# id: the removed task id
+fun task_deps_purge(id: int) do
+    for t in tasks do
+        var kept: []int = []
+        for dep_id in t.depends_on do
+            if dep_id != id do
+                kept.push(dep_id)
+            end
+        end
+        t.depends_on = kept
+    end
+end
+
+# parse a positive integer dependency id from tool input
+# ---
+# raw: an element of a depends_on list
+# ret: the positive integer id
+fun dep_int_parse(raw: any) int do
+    var parsed: int = 0
+    if raw is int do
+        parsed = raw
+    end
+    or raw is num and math.floor(raw) == raw do
+        parsed = raw as int
+    end
+    or do
+        fail "invalid dependency task id \"{raw}\": must be an integer >= 1"
+    end
+    if parsed < 1 do
+        fail "invalid dependency task id \"{raw}\": must be >= 1"
+    end
+    ret parsed
+end
+
+# parse and deduplicate a depends_on list from tool input, preserving order
+# ---
+# raw: the depends_on value
+# ret: deduplicated positive integer ids
+fun deps_parse(raw: any) []int do
+    if not (raw is []any) do
+        fail "depends_on must be a list of integers"
+    end
+    var deps: []int = []
+    for one in raw as []any do
+        var id: int = dep_int_parse(one)
+        if list.find(deps, id) == 0 do
+            deps.push(id)
+        end
+    end
+    ret deps
+end
+
+# read positive integer dependency ids from a journal entry field
+# ---
+# raw: the journaled depends_on value, or nil
+# ret: deduplicated positive integer ids
+fun deps_from_entry(raw: any) []int do
+    var deps: []int = []
+    if not (raw is []any) do
+        ret deps
+    end
+    for one in raw as []any do
+        var id: int = 0
+        if one is int do
+            id = one
+        end
+        or one is num and math.floor(one) == one do
+            id = one as int
+        end
+        if id >= 1 and list.find(deps, id) == 0 do
+            deps.push(id)
+        end
+    end
+    ret deps
+end
+
+# traverse one node during three-color DFS cycle detection
+# ---
+# node:  current task id
+# graph: record mapping "{id}" to its []int dependencies
+# state: record mapping "{id}" to 1 (visiting) or 2 (visited)
+# ret:   reversed cycle path as []int starting and ending at the repeated node, or nil
+fun deps_dfs(node: int, graph: rec, state: rec) any do
+    var key: str = "{node}"
+    var cur: any = state[key]
+    if cur == 1 do
+        var hit: []int = [node]
+        ret hit
+    end
+    if cur == 2 do
+        ret nil
+    end
+
+    state[key] = 1
+    var deps: any = graph[key]
+    if deps != nil do
+        for dep in deps as []int do
+            var cyc: any = deps_dfs(dep, graph, state)
+            if cyc != nil do
+                var path: []int = cyc as []int
+                path.push(node)
+                ret path
+            end
+        end
+    end
+    state[key] = 2
+    ret nil
+end
+
+# format a reversed DFS cycle path into a readable cycle message
+# ---
+# reversed_path: node ids in reverse traversal order, starting at the repeated node
+# ret:           formatted cycle error text
+fun deps_cycle_format(reversed_path: []int) str do
+    var target: int = reversed_path[1]
+    var stop: int = reversed_path.len
+    for i in 2..reversed_path.len do
+        if reversed_path[i] == target do
+            stop = i
+            brk
+        end
+    end
+    var parts: []str = []
+    for step in 0..(stop - 1) do
+        parts.push("#{reversed_path[stop - step]}")
+    end
+    ret "dependency cycle: {text.join(parts, " -> ")}"
+end
+
+# check a dependency graph for cycles using three-color DFS
+# ---
+# ids:   all node ids to inspect
+# graph: record mapping "{id}" to its []int dependencies
+# ret:   cycle error message if a cycle exists, or nil
+fun deps_cycle_check(ids: []int, graph: rec) any do
+    var state: rec = {}
+    for id in ids do
+        if state["{id}"] == nil do
+            var cyc: any = deps_dfs(id, graph, state)
+            if cyc != nil do
+                ret deps_cycle_format(cyc as []int)
+            end
+        end
+    end
+    ret nil
+end
+
+# build the candidate dependency graph if owner_id were given deps
+# ---
+# owner_id: the task id being added or updated
+# deps:     its proposed dependencies
+# ret:      cycle error message if a cycle would result, or nil
+fun deps_candidate_cycle(owner_id: int, deps: []int) any do
+    var ids: []int = []
+    var graph: rec = {}
+    var seen_owner: bool = false
+    for t in tasks do
+        ids.push(t.id)
+        if t.id == owner_id do
+            graph["{t.id}"] = deps
+            seen_owner = true
+        end
+        or do
+            graph["{t.id}"] = t.depends_on
+        end
+    end
+    if not seen_owner do
+        ids.push(owner_id)
+        graph["{owner_id}"] = deps
+    end
+    ret deps_cycle_check(ids, graph)
+end
+
+# validate proposed dependencies for an added or updated task before mutating state
+# ---
+# owner_id:      the task id being added or updated
+# deps:          parsed dependency ids
+# allow_unknown: true when a subagent updates parent-owned tasks not in its local list
+fun deps_validate(owner_id: int, deps: []int, allow_unknown: bool) do
+    for dep_id in deps do
+        if dep_id == owner_id do
+            fail "task #{owner_id} cannot depend on itself"
+        end
+        if not allow_unknown and task_find(dep_id) == nil do
+            fail "unknown dependency task #{dep_id}"
+        end
+    end
+    var cycle: any = deps_candidate_cycle(owner_id, deps)
+    if cycle != nil do
+        fail cycle as str
+    end
+end
+
+# list dependencies of a task whose referenced task is not yet done
+# ---
+# t:   the task
+# ret: dependency ids in order that are not done
+fun task_unmet_deps(t: task_item) []int do
+    var unmet: []int = []
+    for dep_id in t.depends_on do
+        var dep: task_item = task_find(dep_id)
+        if dep == nil or dep.state != "done" do
+            unmet.push(dep_id)
+        end
+    end
+    ret unmet
+end
+
+# whether a task is todo and all of its dependencies are done
+# ---
+# t:   the task
+# ret: true when ready to start
+fun task_is_ready(t: task_item) bool do
+    ret t.state == "todo" and task_unmet_deps(t).len == 0
+end
+
+# format unmet dependencies as "waiting on #1, #2", or "" when none or done
+# ---
+# t:   the task
+# ret: waiting text, or ""
+fun task_waiting_text(t: task_item) str do
+    if t.state == "done" do
+        ret ""
+    end
+    var unmet: []int = task_unmet_deps(t)
+    if unmet.len == 0 do
+        ret ""
+    end
+    var refs: []str = []
+    for dep_id in unmet do
+        refs.push("#{dep_id}")
+    end
+    ret "waiting on {text.join(refs, ", ")}"
+end
+
 # apply a journaled task entry to the in-memory list
 # ---
 # kind: task.add, task.update, task.remove or task.clear
@@ -114,7 +354,8 @@ fun entry_apply(kind: str, data: any) do
             title: "{data.title or ""}",
             state: "{data.state or "todo"}",
             note: "{data.note or ""}",
-            agent: data.agent
+            agent: data.agent,
+            depends_on: deps_from_entry(data.depends_on)
         })
     end
     or kind == "task.update" do
@@ -129,7 +370,8 @@ fun entry_apply(kind: str, data: any) do
                 title: "{data.title or "Task {id}"}",
                 state: "{data.state or "todo"}",
                 note: "{data.note or ""}",
-                agent: data.agent
+                agent: data.agent,
+                depends_on: deps_from_entry(data.depends_on)
             }
             tasks.push(t)
             ret
@@ -146,9 +388,14 @@ fun entry_apply(kind: str, data: any) do
         if data.agent != nil do
             t.agent = data.agent
         end
+        if data.depends_on != nil do
+            t.depends_on = deps_from_entry(data.depends_on)
+        end
     end
     or kind == "task.remove" do
-        task_remove_local(data.id as int)
+        var id: int = data.id as int
+        task_remove_local(id)
+        task_deps_purge(id)
     end
     or kind == "task.clear" do
         tasks = []
@@ -200,10 +447,30 @@ fun task_format(t: task_item) str do
     if t.agent != nil do
         line = "{line} (agent {t.agent})"
     end
+    var waiting: str = task_waiting_text(t)
+    if waiting != "" do
+        line = "{line} ({waiting})"
+    end
     if t.note != "" do
         line = "{line} - {text.replace(t.note, "\n", " ")}"
     end
     ret line
+end
+
+# format ready tasks (todo with all dependencies done), or "no ready tasks"
+# ---
+# ret: formatted ready checklist lines, or "no ready tasks"
+fun tasks_ready_describe() str do
+    var lines: []str = []
+    for t in tasks do
+        if task_is_ready(t) do
+            lines.push(task_format(t))
+        end
+    end
+    if lines.len == 0 do
+        ret "no ready tasks"
+    end
+    ret text.join(lines, "\n")
 end
 
 # format the checklist, or "" when empty
@@ -224,12 +491,13 @@ end
 # count tasks by state
 # ---
 # _:   not used
-# ret: { total, done, doing, blocked, todo }
+# ret: { total, done, doing, blocked, todo, ready }
 fun tasks_status(_: any = nil) any do
     var done: int = 0
     var doing: int = 0
     var blocked: int = 0
     var todo: int = 0
+    var ready: int = 0
     for t in tasks do
         if t.state == "done" do
             done = done + 1
@@ -242,9 +510,12 @@ fun tasks_status(_: any = nil) any do
         end
         or do
             todo = todo + 1
+            if task_is_ready(t) do
+                ready = ready + 1
+            end
         end
     end
-    ret { total: tasks.len, done: done, doing: doing, blocked: blocked, todo: todo }
+    ret { total: tasks.len, done: done, doing: doing, blocked: blocked, todo: todo, ready: ready }
 end
 
 # assign a task to a subagent and mark it doing
@@ -269,22 +540,23 @@ end
 
 # add a new task and journal it
 # ---
-# title: task title
-# state: task state
-# note:  optional note
-# ret:   the created task
-fun task_add_one(title: str, state: str, note: str) task_item do
+# title:      task title
+# state:      task state
+# note:       optional note
+# depends_on: dependency task ids
+# ret:        the created task
+fun task_add_one(title: str, state: str, note: str, depends_on: []int) task_item do
     var id: int = next_id
     next_id = next_id + 1
-    var t: task_item = task_item{ id: id, title: title, state: state, note: note }
+    var t: task_item = task_item{ id: id, title: title, state: state, note: note, depends_on: depends_on }
     tasks.push(t)
-    journal.append("task.add", { id: t.id, title: t.title, state: t.state, note: t.note, agent: t.agent })
+    journal.append("task.add", { id: t.id, title: t.title, state: t.state, note: t.note, agent: t.agent, depends_on: t.depends_on })
     ret t
 end
 
 # tool.tasks
 # ---
-# input: { action, id, title, state, note, items }
+# input: { action, id, title, state, note, depends_on, items }
 # ret:   formatted checklist text
 fun tasks_take(input: any) any do
     var action: str = text.trim("{input.action or "list"}")
@@ -297,6 +569,9 @@ fun tasks_take(input: any) any do
         end
         ret tasks_describe()
     end
+    or action == "ready" do
+        ret tasks_ready_describe()
+    end
     or action == "add" do
         var title: str = text.trim("{input.title or ""}")
         if title == "" do
@@ -305,12 +580,22 @@ fun tasks_take(input: any) any do
         var state: str = "{input.state or "todo"}"
         state_check(state)
         var note: str = text.trim("{input.note or ""}")
-        task_add_one(title, state, note)
+        var deps: []int = []
+        if input.depends_on != nil do
+            deps = deps_parse(input.depends_on)
+            deps_validate(next_id, deps, agent.depth() > 0)
+        end
+        task_add_one(title, state, note, deps)
         shown.tell()
         ret tasks_describe()
     end
     or action == "update" do
         var id: int = id_parse(input.id)
+        var t: task_item = task_find(id)
+        if t == nil and agent.depth() == 0 do
+            fail "unknown task {input.id}"
+        end
+
         var state: any = nil
         if input.state != nil do
             state = "{input.state}"
@@ -328,18 +613,22 @@ fun tasks_take(input: any) any do
         if input.note != nil do
             note = text.trim("{input.note}")
         end
+        var deps: any = nil
+        if input.depends_on != nil do
+            var parsed_deps: []int = deps_parse(input.depends_on)
+            deps_validate(id, parsed_deps, agent.depth() > 0)
+            deps = parsed_deps
+        end
 
-        var t: task_item = task_find(id)
         if t == nil do
             # subagents can update parent-owned tasks they did not create locally
-            if agent.depth() == 0 do
-                fail "unknown task {input.id}"
-            end
+            var empty_deps: []int = []
             t = task_item{
                 id: id,
                 title: (title or "Task {id}") as str,
                 state: (state or "todo") as str,
-                note: (note or "") as str
+                note: (note or "") as str,
+                depends_on: (deps or empty_deps) as []int
             }
             tasks.push(t)
             if id >= next_id do
@@ -356,8 +645,11 @@ fun tasks_take(input: any) any do
             if note != nil do
                 t.note = note as str
             end
+            if deps != nil do
+                t.depends_on = deps as []int
+            end
         end
-        journal.append("task.update", { id: t.id, title: title, state: state, note: note })
+        journal.append("task.update", { id: t.id, title: title, state: state, note: note, depends_on: deps })
         shown.tell()
         ret tasks_describe()
     end
@@ -366,6 +658,7 @@ fun tasks_take(input: any) any do
         if not task_remove_local(id) do
             fail "unknown task {input.id}"
         end
+        task_deps_purge(id)
         journal.append("task.remove", { id: id })
         shown.tell()
         if tasks.len == 0 do
@@ -383,8 +676,11 @@ fun tasks_take(input: any) any do
         if not (input.items is []any) do
             fail "items must be a list"
         end
+        var raw_items: []any = input.items as []any
         var parsed: []any = []
-        for raw in input.items as []any do
+        var ids: []int = []
+        var graph: rec = {}
+        for idx, raw in raw_items do
             if not (raw is rec) do
                 fail "each item must be an object"
             end
@@ -395,14 +691,38 @@ fun tasks_take(input: any) any do
             var state: str = "{raw.state or "todo"}"
             state_check(state)
             var note: str = text.trim("{raw.note or ""}")
-            parsed.push({ title: title, state: state, note: note })
+            var batch_deps: []int = []
+            if raw.depends_on != nil do
+                batch_deps = deps_parse(raw.depends_on)
+                for dep_idx in batch_deps do
+                    if dep_idx == idx do
+                        fail "task #{idx} cannot depend on itself"
+                    end
+                    if dep_idx > raw_items.len do
+                        fail "unknown dependency task #{dep_idx}"
+                    end
+                end
+            end
+            ids.push(idx)
+            graph["{idx}"] = batch_deps
+            parsed.push({ title: title, state: state, note: note, batch_deps: batch_deps })
         end
+        var cycle: any = deps_cycle_check(ids, graph)
+        if cycle != nil do
+            fail cycle as str
+        end
+
+        var base_id: int = next_id
         if tasks.len > 0 do
             tasks = []
             journal.append("task.clear", {})
         end
         for one in parsed do
-            task_add_one(one.title, one.state, one.note)
+            var deps: []int = []
+            for dep_idx in one.batch_deps as []int do
+                deps.push(base_id + dep_idx - 1)
+            end
+            task_add_one(one.title, one.state, one.note, deps)
         end
         shown.tell()
         if tasks.len == 0 do
@@ -410,7 +730,7 @@ fun tasks_take(input: any) any do
         end
         ret tasks_describe()
     end
-    fail "unknown action \"{action}\". expected one of: list, add, update, remove, clear, set"
+    fail "unknown action \"{action}\". expected one of: list, add, update, remove, clear, set, ready"
 end
 
 # resolve a subagent task id to the parent checklist id
@@ -431,6 +751,33 @@ fun sub_target_id(agent_id: any, sub_id: any) any do
         ret nil
     end
     ret parsed as int
+end
+
+# resolve subagent dependency ids against the parent checklist
+# ---
+# agent_id: the subagent id
+# raw_deps: the raw depends_on list from the subagent entry
+# self_id:  the parent task id being added or updated
+# ret:      valid deduplicated parent task ids
+fun sub_deps_resolve(agent_id: any, raw_deps: any, self_id: int) []int do
+    var deps: []int = []
+    if not (raw_deps is []any) do
+        ret deps
+    end
+    for raw in raw_deps as []any do
+        var target: any = sub_target_id(agent_id, raw)
+        if target == nil do
+            cnt
+        end
+        var dep_id: int = target as int
+        if dep_id == self_id or task_find(dep_id) == nil do
+            cnt
+        end
+        if list.find(deps, dep_id) == 0 do
+            deps.push(dep_id)
+        end
+    end
+    ret deps
 end
 
 # mirror subagent task entries into the parent session journal
@@ -457,8 +804,9 @@ fun agent_entry_hear(entry: any) do
         if held.data.id != nil do
             sub_map["{agent_id}:{held.data.id}"] = pid
         end
-        tasks.push(task_item{ id: pid, title: title, state: state, note: note, agent: agent_id })
-        journal.append("task.add", { id: pid, title: title, state: state, note: note, agent: agent_id })
+        var deps: []int = sub_deps_resolve(agent_id, held.data.depends_on, pid)
+        tasks.push(task_item{ id: pid, title: title, state: state, note: note, agent: agent_id, depends_on: deps })
+        journal.append("task.add", { id: pid, title: title, state: state, note: note, agent: agent_id, depends_on: deps })
         shown.tell()
     end
     or held.kind == "task.update" do
@@ -491,6 +839,13 @@ fun agent_entry_hear(entry: any) do
             t.note = note
             payload.note = note
         end
+        if held.data.depends_on != nil do
+            var deps: []int = sub_deps_resolve(agent_id, held.data.depends_on, t.id)
+            if deps_candidate_cycle(t.id, deps) == nil do
+                t.depends_on = deps
+                payload.depends_on = deps
+            end
+        end
         journal.append("task.update", payload)
         shown.tell()
     end
@@ -500,6 +855,7 @@ fun agent_entry_hear(entry: any) do
             ret
         end
         if task_remove_local(target_id as int) do
+            task_deps_purge(target_id as int)
             sub_map["{agent_id}:{held.data.id}"] = nil
             journal.append("task.remove", { id: target_id })
             shown.tell()
@@ -547,8 +903,16 @@ fun task_list() any do
             mention: "task {t.id}",
             actions: task_actions(t)
         }
+        var tags: []any = []
         if t.agent != nil do
-            item.tags = [{ text: "agent {t.agent} ", fg: "muted" }]
+            tags.push({ text: "agent {t.agent} ", fg: "muted" })
+        end
+        var waiting: str = task_waiting_text(t)
+        if waiting != "" do
+            tags.push({ text: "{waiting} ", fg: "warn" })
+        end
+        if tags.len > 0 do
+            item.tags = tags
         end
         if t.note != "" do
             item.about = t.note
@@ -581,6 +945,23 @@ fun task_details(id: str) any do
     if t.agent != nil do
         items.push({ kind: "fact", label: "Agent", value: "agent {t.agent}" })
     end
+    if t.depends_on.len > 0 do
+        var dep_refs: []str = []
+        for dep_id in t.depends_on do
+            var dep: task_item = task_find(dep_id)
+            if dep != nil do
+                dep_refs.push("#{dep_id} ({dep.state})")
+            end
+            or do
+                dep_refs.push("#{dep_id}")
+            end
+        end
+        items.push({ kind: "fact", label: "Depends on", value: text.join(dep_refs, ", ") })
+    end
+    var waiting: str = task_waiting_text(t)
+    if waiting != "" do
+        items.push({ kind: "fact", label: "Waiting", value: waiting, fg: "warn" })
+    end
     if t.note != "" do
         items.push({ kind: "text", value: t.note })
     end
@@ -612,6 +993,7 @@ fun task_act(id: str, act: str, value: any) do
     end
     or act == "remove" do
         task_remove_local(t.id)
+        task_deps_purge(t.id)
         journal.append("task.remove", { id: t.id })
     end
 end
@@ -644,11 +1026,12 @@ role.provide("tool.tasks", tasks_take, {
     input: {
         type: "object",
         properties: {
-            action: { type: "string", enum: ["list", "add", "update", "remove", "clear", "set"], description: "Action to perform. Defaults to list" },
+            action: { type: "string", enum: ["list", "add", "update", "remove", "clear", "set", "ready"], description: "Action to perform. Defaults to list" },
             id: { type: "integer", description: "Task ID for update or remove" },
             title: { type: "string", description: "Task title for add or update" },
             state: { type: "string", enum: ["todo", "doing", "done", "blocked"], description: "Task state" },
             note: { type: "string", description: "Progress note or blocker reason" },
+            depends_on: { type: "array", items: { type: "integer" }, description: "Task IDs this task depends on (for add or update)" },
             items: {
                 type: "array",
                 description: "List of tasks for set (replaces the current checklist)",
@@ -657,7 +1040,8 @@ role.provide("tool.tasks", tasks_take, {
                     properties: {
                         title: { type: "string", description: "Task title" },
                         state: { type: "string", enum: ["todo", "doing", "done", "blocked"], description: "Task state. Defaults to todo" },
-                        note: { type: "string", description: "Optional note" }
+                        note: { type: "string", description: "Optional note" },
+                        depends_on: { type: "array", items: { type: "integer" }, description: "1-based task IDs in this batch that this task depends on" }
                     },
                     required: ["title"]
                 }

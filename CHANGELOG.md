@@ -37,7 +37,7 @@
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
 - Subagents with configurable types, instructions, models and tools.
-- Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`.
+- Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`, with `depends_on` task dependencies, cycle validation, and `ready` work filtering.
 - Messages between agents in different sessions.
 - Git extension with views for the branch, issues, pull requests with CI status, and the commit graph, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. Issues, pull requests, CI runs and commits can be opened in the browser, and their URLs and hashes copied. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
 - Tools that declare themselves as read-only run without approval, which can be changed in the settings.

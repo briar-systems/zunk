@@ -246,7 +246,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `watch.seen`, `watch.end` | `{ watch, seen }`, `{ watch }`. Its new state, and the end of the watch. Used internally by `git` |
 | `forge.change` | `{ forge }`. The account of a forge changed, so everything read from it is outdated. Transient |
 | `check` | `{ command, ok, code, output }`. Result of the project check |
-| `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent }`, `{ id }`, `{}`) |
+| `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent, depends_on }`, `{ id }`, `{}`) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
