@@ -46,7 +46,7 @@
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
 - Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search.<name>` providers, DuckDuckGo HTML fallback, Brave/Tavily/SearXNG backends, SSRF guard, and HTML-to-markdown extraction (`slab.html`).
-- `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate` decompression, and final `url` reporting.
+- `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
 - Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 
