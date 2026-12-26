@@ -1,0 +1,678 @@
+# tasks: a journal-backed checklist that survives compaction, reopen, undo and subagents
+#
+# every change is written to the journal as task.add, task.update, task.remove or task.clear, and
+# replayed from journal.read(1) on startup and after any undo. in the main session, task entries
+# from subagents are mirrored into this journal tagged with their agent id.
+
+use slab.agent
+use slab.journal
+use slab.role
+use slab.view
+use std.list
+use std.parse
+use std.text
+
+# allowed task states, and how each is shown in text and in the sidebar
+var STATES: []str = ["todo", "doing", "done", "blocked"]
+var MARKERS: rec = { todo: "[ ]", doing: "[~]", done: "[x]", blocked: "[!]" }
+var COLORS: rec = { todo: "muted", doing: "accent", done: "good", blocked: "warn" }
+
+# a task in the checklist
+# ---
+# id:    its number
+# title: short summary of what to do
+# state: todo, doing, done or blocked
+# note:  progress note or blocker reason, or ""
+# agent: id of the subagent working on it, or nil
+def task_item as {
+    id:    int
+    title: str
+    state: str = "todo"
+    note:  str = ""
+    agent: any = nil
+}
+
+# every task in checklist order, and the next id to allocate
+var tasks: []task_item = []
+var next_id: int = 1
+
+# maps "{agent_id}:{sub_id}" to the parent task id for tasks added by a subagent
+var sub_map: rec = {}
+
+# whether a state name is one of STATES
+# ---
+# state: the state name
+# ret:   whether it is valid
+fun state_is_valid(state: str) bool do
+    ret list.find(STATES, state) != 0
+end
+
+# fail unless a state name is valid
+# ---
+# state: the state name
+fun state_check(state: str) do
+    if not state_is_valid(state) do
+        fail "invalid state \"{state}\". expected one of: {text.join(STATES, ", ")}"
+    end
+end
+
+# parse a positive task id
+# ---
+# raw: the id value from a tool or view call
+# ret: the positive integer id
+fun id_parse(raw: any) int do
+    if raw == nil do
+        fail "id is required"
+    end
+    var parsed: any = parse.int("{raw}")
+    if parsed == nil or (parsed as int) <= 0 do
+        fail "invalid task id \"{raw}\""
+    end
+    ret parsed as int
+end
+
+# find a task by its id
+# ---
+# id:  the task id
+# ret: the task, or nil
+fun task_find(id: int) task_item do
+    for t in tasks do
+        if t.id == id do
+            ret t
+        end
+    end
+    ret nil
+end
+
+# remove a task from the in-memory list
+# ---
+# id:  the task id
+# ret: whether one was removed
+fun task_remove_local(id: int) bool do
+    for i, t in tasks do
+        if t.id == id do
+            list.remove(tasks, i)
+            ret true
+        end
+    end
+    ret false
+end
+
+# apply a journaled task entry to the in-memory list
+# ---
+# kind: task.add, task.update, task.remove or task.clear
+# data: the entry payload
+fun entry_apply(kind: str, data: any) do
+    if kind == "task.add" do
+        var id: int = data.id as int
+        if id >= next_id do
+            next_id = id + 1
+        end
+        task_remove_local(id)
+        tasks.push(task_item{
+            id: id,
+            title: "{data.title or ""}",
+            state: "{data.state or "todo"}",
+            note: "{data.note or ""}",
+            agent: data.agent
+        })
+    end
+    or kind == "task.update" do
+        var id: int = data.id as int
+        if id >= next_id do
+            next_id = id + 1
+        end
+        var t: task_item = task_find(id)
+        if t == nil do
+            t = task_item{
+                id: id,
+                title: "{data.title or "Task {id}"}",
+                state: "{data.state or "todo"}",
+                note: "{data.note or ""}",
+                agent: data.agent
+            }
+            tasks.push(t)
+            ret
+        end
+        if data.title != nil do
+            t.title = "{data.title}"
+        end
+        if data.state != nil do
+            t.state = "{data.state}"
+        end
+        if data.note != nil do
+            t.note = "{data.note}"
+        end
+        if data.agent != nil do
+            t.agent = data.agent
+        end
+    end
+    or kind == "task.remove" do
+        task_remove_local(data.id as int)
+    end
+    or kind == "task.clear" do
+        tasks = []
+    end
+end
+
+# rebuild the checklist from the journal, dropping entries rolled back by undo
+fun state_rebuild() do
+    var entries: []any = []
+    for entry in journal.read(1) do
+        if text.starts(entry.kind, "task.") do
+            entries.push(entry)
+        end
+        or entry.kind == "undo" do
+            var turn: int = entry.data.turn as int
+            var kept: []any = []
+            for one in entries do
+                if (one.id as int) < turn do
+                    kept.push(one)
+                end
+            end
+            entries = kept
+        end
+    end
+    tasks = []
+    next_id = 1
+    for entry in entries do
+        entry_apply(entry.kind, entry.data)
+    end
+
+    var dead: []str = []
+    for key, pid in sub_map do
+        if task_find(pid as int) == nil do
+            dead.push(key)
+        end
+    end
+    for key in dead do
+        sub_map[key] = nil
+    end
+end
+
+# format one task as a checklist line
+# ---
+# t:   the task
+# ret: its formatted line
+fun task_format(t: task_item) str do
+    var marker: str = MARKERS[t.state] or "[ ]"
+    var line: str = "{t.id}  {marker}  {t.title}"
+    if t.agent != nil do
+        line = "{line} (agent {t.agent})"
+    end
+    if t.note != "" do
+        line = "{line} - {text.replace(t.note, "\n", " ")}"
+    end
+    ret line
+end
+
+# format the checklist, or "" when empty
+# ---
+# _:   not used
+# ret: formatted checklist text, or ""
+fun tasks_describe(_: any = nil) any do
+    if tasks.len == 0 do
+        ret ""
+    end
+    var lines: []str = []
+    for t in tasks do
+        lines.push(task_format(t))
+    end
+    ret text.join(lines, "\n")
+end
+
+# count tasks by state
+# ---
+# _:   not used
+# ret: { total, done, doing, blocked, todo }
+fun tasks_status(_: any = nil) any do
+    var done: int = 0
+    var doing: int = 0
+    var blocked: int = 0
+    var todo: int = 0
+    for t in tasks do
+        if t.state == "done" do
+            done = done + 1
+        end
+        or t.state == "doing" do
+            doing = doing + 1
+        end
+        or t.state == "blocked" do
+            blocked = blocked + 1
+        end
+        or do
+            todo = todo + 1
+        end
+    end
+    ret { total: tasks.len, done: done, doing: doing, blocked: blocked, todo: todo }
+end
+
+# assign a task to a subagent and mark it doing
+# ---
+# input: { id, agent }
+# ret:   { id, title, state, note }
+fun tasks_assign(input: any) any do
+    var id: int = id_parse(input.id)
+    var t: task_item = task_find(id)
+    if t == nil do
+        fail "unknown task {input.id}"
+    end
+    if input.agent == nil do
+        fail "agent is required"
+    end
+    t.state = "doing"
+    t.agent = input.agent
+    journal.append("task.update", { id: t.id, state: t.state, agent: t.agent })
+    shown.tell()
+    ret { id: t.id, title: t.title, state: t.state, note: t.note }
+end
+
+# add a new task and journal it
+# ---
+# title: task title
+# state: task state
+# note:  optional note
+# ret:   the created task
+fun task_add_one(title: str, state: str, note: str) task_item do
+    var id: int = next_id
+    next_id = next_id + 1
+    var t: task_item = task_item{ id: id, title: title, state: state, note: note }
+    tasks.push(t)
+    journal.append("task.add", { id: t.id, title: t.title, state: t.state, note: t.note, agent: t.agent })
+    ret t
+end
+
+# tool.tasks
+# ---
+# input: { action, id, title, state, note, items }
+# ret:   formatted checklist text
+fun tasks_take(input: any) any do
+    var action: str = text.trim("{input.action or "list"}")
+    if action == "" do
+        action = "list"
+    end
+    if action == "list" do
+        if tasks.len == 0 do
+            ret "no tasks"
+        end
+        ret tasks_describe()
+    end
+    or action == "add" do
+        var title: str = text.trim("{input.title or ""}")
+        if title == "" do
+            fail "title is required"
+        end
+        var state: str = "{input.state or "todo"}"
+        state_check(state)
+        var note: str = text.trim("{input.note or ""}")
+        task_add_one(title, state, note)
+        shown.tell()
+        ret tasks_describe()
+    end
+    or action == "update" do
+        var id: int = id_parse(input.id)
+        var state: any = nil
+        if input.state != nil do
+            state = "{input.state}"
+            state_check(state as str)
+        end
+        var title: any = nil
+        if input.title != nil do
+            var trimmed: str = text.trim("{input.title}")
+            if trimmed == "" do
+                fail "title cannot be empty"
+            end
+            title = trimmed
+        end
+        var note: any = nil
+        if input.note != nil do
+            note = text.trim("{input.note}")
+        end
+
+        var t: task_item = task_find(id)
+        if t == nil do
+            # subagents can update parent-owned tasks they did not create locally
+            if agent.depth() == 0 do
+                fail "unknown task {input.id}"
+            end
+            t = task_item{
+                id: id,
+                title: (title or "Task {id}") as str,
+                state: (state or "todo") as str,
+                note: (note or "") as str
+            }
+            tasks.push(t)
+            if id >= next_id do
+                next_id = id + 1
+            end
+        end
+        or do
+            if title != nil do
+                t.title = title as str
+            end
+            if state != nil do
+                t.state = state as str
+            end
+            if note != nil do
+                t.note = note as str
+            end
+        end
+        journal.append("task.update", { id: t.id, title: title, state: state, note: note })
+        shown.tell()
+        ret tasks_describe()
+    end
+    or action == "remove" do
+        var id: int = id_parse(input.id)
+        if not task_remove_local(id) do
+            fail "unknown task {input.id}"
+        end
+        journal.append("task.remove", { id: id })
+        shown.tell()
+        if tasks.len == 0 do
+            ret "no tasks"
+        end
+        ret tasks_describe()
+    end
+    or action == "clear" do
+        tasks = []
+        journal.append("task.clear", {})
+        shown.tell()
+        ret "no tasks"
+    end
+    or action == "set" do
+        if not (input.items is []any) do
+            fail "items must be a list"
+        end
+        var parsed: []any = []
+        for raw in input.items as []any do
+            if not (raw is rec) do
+                fail "each item must be an object"
+            end
+            var title: str = text.trim("{raw.title or ""}")
+            if title == "" do
+                fail "each item requires a non-empty title"
+            end
+            var state: str = "{raw.state or "todo"}"
+            state_check(state)
+            var note: str = text.trim("{raw.note or ""}")
+            parsed.push({ title: title, state: state, note: note })
+        end
+        if tasks.len > 0 do
+            tasks = []
+            journal.append("task.clear", {})
+        end
+        for one in parsed do
+            task_add_one(one.title, one.state, one.note)
+        end
+        shown.tell()
+        if tasks.len == 0 do
+            ret "no tasks"
+        end
+        ret tasks_describe()
+    end
+    fail "unknown action \"{action}\". expected one of: list, add, update, remove, clear, set"
+end
+
+# resolve a subagent task id to the parent checklist id
+# ---
+# agent_id: the subagent id
+# sub_id:   the task id sent by the subagent
+# ret:      the parent task id, or nil if invalid
+fun sub_target_id(agent_id: any, sub_id: any) any do
+    if sub_id == nil do
+        ret nil
+    end
+    var mapped: any = sub_map["{agent_id}:{sub_id}"]
+    if mapped != nil do
+        ret mapped as int
+    end
+    var parsed: any = parse.int("{sub_id}")
+    if parsed == nil or (parsed as int) <= 0 do
+        ret nil
+    end
+    ret parsed as int
+end
+
+# mirror subagent task entries into the parent session journal
+# ---
+# entry: the agent.entry entry
+fun agent_entry_hear(entry: any) do
+    var agent_id: any = entry.data.agent
+    var held: any = entry.data.entry
+    if agent_id == nil or held == nil do
+        ret
+    end
+    if held.kind == "task.add" do
+        var title: str = text.trim("{held.data.title or ""}")
+        if title == "" do
+            ret
+        end
+        var state: str = "{held.data.state or "todo"}"
+        if not state_is_valid(state) do
+            state = "todo"
+        end
+        var note: str = text.trim("{held.data.note or ""}")
+        var pid: int = next_id
+        next_id = next_id + 1
+        if held.data.id != nil do
+            sub_map["{agent_id}:{held.data.id}"] = pid
+        end
+        tasks.push(task_item{ id: pid, title: title, state: state, note: note, agent: agent_id })
+        journal.append("task.add", { id: pid, title: title, state: state, note: note, agent: agent_id })
+        shown.tell()
+    end
+    or held.kind == "task.update" do
+        var target_id: any = sub_target_id(agent_id, held.data.id)
+        if target_id == nil do
+            ret
+        end
+        var t: task_item = task_find(target_id as int)
+        if t == nil do
+            ret
+        end
+        t.agent = agent_id
+        var payload: rec = { id: t.id, agent: agent_id }
+        if held.data.title != nil do
+            var title: str = text.trim("{held.data.title}")
+            if title != "" do
+                t.title = title
+                payload.title = title
+            end
+        end
+        if held.data.state != nil do
+            var state: str = "{held.data.state}"
+            if state_is_valid(state) do
+                t.state = state
+                payload.state = state
+            end
+        end
+        if held.data.note != nil do
+            var note: str = text.trim("{held.data.note}")
+            t.note = note
+            payload.note = note
+        end
+        journal.append("task.update", payload)
+        shown.tell()
+    end
+    or held.kind == "task.remove" do
+        var target_id: any = sub_target_id(agent_id, held.data.id)
+        if target_id == nil do
+            ret
+        end
+        if task_remove_local(target_id as int) do
+            sub_map["{agent_id}:{held.data.id}"] = nil
+            journal.append("task.remove", { id: target_id })
+            shown.tell()
+        end
+    end
+end
+
+# actions offered for a task in the sidebar and details
+# ---
+# t:   the task
+# ret: the actions
+fun task_actions(t: task_item) []any do
+    var actions: []any = []
+    if t.state != "done" do
+        actions.push({ id: "done", label: "Mark done" })
+    end
+    if t.state != "doing" do
+        actions.push({ id: "doing", label: "Mark in progress" })
+    end
+    if t.state != "todo" do
+        actions.push({ id: "todo", label: "Mark todo" })
+    end
+    if t.state != "blocked" do
+        actions.push({ id: "blocked", label: "Mark blocked" })
+    end
+    actions.push({ kind: "text", id: "note", label: "Edit note", value: t.note })
+    actions.push({ id: "remove", label: "Remove" })
+    ret actions
+end
+
+# list tasks for view.tasks
+# ---
+# ret: { sum, items }
+fun task_list() any do
+    var counts: any = tasks_status()
+    var items: []any = []
+    for t in tasks do
+        var marker: str = MARKERS[t.state] or "[ ]"
+        var fg: str = COLORS[t.state] or "muted"
+        var item: any = {
+            id: "{t.id}",
+            label: t.title,
+            lead: [{ text: "{marker} ", fg: fg }],
+            has_details: true,
+            mention: "task {t.id}",
+            actions: task_actions(t)
+        }
+        if t.agent != nil do
+            item.tags = [{ text: "agent {t.agent} ", fg: "muted" }]
+        end
+        if t.note != "" do
+            item.about = t.note
+        end
+        items.push(item)
+    end
+    if tasks.len == 0 do
+        ret { sum: "", items: items }
+    end
+    ret { sum: "{counts.done}/{counts.total} done", items: items }
+end
+
+# details of a task for view.tasks
+# ---
+# id:  the task id as text
+# ret: details record, or nil
+fun task_details(id: str) any do
+    var parsed: any = parse.int(id)
+    if parsed == nil do
+        ret nil
+    end
+    var t: task_item = task_find(parsed as int)
+    if t == nil do
+        ret nil
+    end
+    var items: []any = [
+        { kind: "fact", label: "ID", value: "{t.id}" },
+        { kind: "fact", label: "State", value: t.state, fg: COLORS[t.state] or "muted" }
+    ]
+    if t.agent != nil do
+        items.push({ kind: "fact", label: "Agent", value: "agent {t.agent}" })
+    end
+    if t.note != "" do
+        items.push({ kind: "text", value: t.note })
+    end
+    ret { title: t.title, items: items, actions: task_actions(t), mention: "task {t.id}" }
+end
+
+# apply a user action on a task from the sidebar or details
+# ---
+# id:    the task id as text
+# act:   done, doing, todo, blocked, note or remove
+# value: the edited note when act is note
+fun task_act(id: str, act: str, value: any) do
+    var parsed: any = parse.int(id)
+    if parsed == nil do
+        ret
+    end
+    var t: task_item = task_find(parsed as int)
+    if t == nil do
+        ret
+    end
+    if state_is_valid(act) do
+        t.state = act
+        journal.append("task.update", { id: t.id, state: act })
+    end
+    or act == "note" do
+        var note: str = text.trim("{value or ""}")
+        t.note = note
+        journal.append("task.update", { id: t.id, note: note })
+    end
+    or act == "remove" do
+        task_remove_local(t.id)
+        journal.append("task.remove", { id: t.id })
+    end
+end
+
+# the sidebar view
+var shown: view.view = view.view{ name: "tasks", list: task_list, details: task_details, act: task_act }
+
+# apply external task entries arriving on the journal
+# ---
+# entry: the journal entry
+fun entry_hear(entry: any) do
+    if entry.by == "tasks" do
+        ret
+    end
+    entry_apply(entry.kind, entry.data)
+    shown.tell()
+end
+
+# rebuild state from the journal when turns are undone
+# ---
+# _: the undo entry
+fun undo_hear(_: any) do
+    state_rebuild()
+    shown.tell()
+end
+
+role.provide("tool.tasks", tasks_take, {
+    is_read_only: true,
+    about: "Manage a persistent task checklist for multi-step work. Tasks survive compaction, session reopen, and subagents. States: todo, doing, done, blocked.",
+    input: {
+        type: "object",
+        properties: {
+            action: { type: "string", enum: ["list", "add", "update", "remove", "clear", "set"], description: "Action to perform. Defaults to list" },
+            id: { type: "integer", description: "Task ID for update or remove" },
+            title: { type: "string", description: "Task title for add or update" },
+            state: { type: "string", enum: ["todo", "doing", "done", "blocked"], description: "Task state" },
+            note: { type: "string", description: "Progress note or blocker reason" },
+            items: {
+                type: "array",
+                description: "List of tasks for set (replaces the current checklist)",
+                items: {
+                    type: "object",
+                    properties: {
+                        title: { type: "string", description: "Task title" },
+                        state: { type: "string", enum: ["todo", "doing", "done", "blocked"], description: "Task state. Defaults to todo" },
+                        note: { type: "string", description: "Optional note" }
+                    },
+                    required: ["title"]
+                }
+            }
+        }
+    }
+})
+role.provide("tasks.status", tasks_status)
+role.provide("tasks.describe", tasks_describe)
+role.provide("tasks.assign", tasks_assign)
+
+if agent.depth() == 0 do
+    shown.provide({ title: "Tasks", about: "Show the task checklist", empty: "No tasks" })
+    journal.on("agent.entry", agent_entry_hear)
+end
+journal.on("task", entry_hear)
+journal.on("undo", undo_hear)
+state_rebuild()

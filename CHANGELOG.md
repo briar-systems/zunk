@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 22 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
+- 23 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, files, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, and git and github, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
@@ -37,6 +37,7 @@
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
 - Subagents with configurable types, instructions, models and tools.
+- Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`.
 - Messages between agents in different sessions.
 - Git extension with views for the branch, issues, pull requests with CI status, and the commit graph, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. Issues, pull requests, CI runs and commits can be opened in the browser, and their URLs and hashes copied. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
 - Tools that declare themselves as read-only run without approval, which can be changed in the settings.

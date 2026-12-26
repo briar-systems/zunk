@@ -117,9 +117,10 @@ end
 
 # have an agent take a turn
 # ---
-# one:  the agent, whose id is 0 while it has had none
-# said: what it is told
-fun helper_run(one: helper, said: str) do
+# one:     the agent, whose id is 0 while it has had none
+# said:    what it is told
+# task_id: optional task id from tasks to assign to this agent
+fun helper_run(one: helper, said: str, task_id: any = nil) do
     if helper_count_working() >= session.setting("max_agents") do
         fail "the limit of {helper_count_working()} running agents is reached. wait until one of them finishes"
     end
@@ -142,6 +143,15 @@ fun helper_run(one: helper, said: str) do
     one.doing = ""
 
     var failure: err = try do
+        if task_id != nil and role.list("tasks.assign").len > 0 do
+            var assigned: any = role.call("tasks.assign", { id: task_id, agent: one.id })
+            var info: str = "Assigned task #{assigned.id}: {assigned.title} (state: {assigned.state})"
+            if (assigned.note or "") != "" do
+                info = "{info}\nProgress note: {assigned.note}"
+            end
+            info = "{info}\nUpdate this task with the tasks tool (id: {assigned.id}) as you work and when you finish."
+            said = "{info}\n\n{said}"
+        end
         agent.run(one.id, one.title, said, settings)
     end
     if failure != nil do
@@ -268,7 +278,7 @@ end
 
 # tool.agent
 # ---
-# input: { task, title, type }
+# input: { task, title, type, task_id }
 # ret:   what the model is told
 fun task_give(input: any) any do
     if text.trim(input.task or "") == "" do
@@ -280,7 +290,7 @@ fun task_give(input: any) any do
     end
     title = utf8.text_cut(title, TITLE_COLUMNS)
     var one: helper = helper{ title: title, as_kind: input.type or "general" }
-    helper_run(one, input.task)
+    helper_run(one, input.task, input.task_id)
     ret "agent {one.id} started"
 end
 
@@ -447,7 +457,8 @@ if agent.depth() < session.setting("max_depth") do
             properties: {
                 task: { type: "string", description: "The full task description" },
                 title: { type: "string", description: "A short title for the task, shown to the user" },
-                type: { type: "string", description: kind_describe_all() }
+                type: { type: "string", description: kind_describe_all() },
+                task_id: { type: "integer", description: "Optional task ID from the tasks tool to assign to this agent" }
             },
             required: ["task", "title"]
         }
