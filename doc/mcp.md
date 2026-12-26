@@ -1,0 +1,113 @@
+# Model Context Protocol (MCP)
+
+`slab` includes an opt-in built-in `mcp` extension that connects to external MCP servers over **stdio** (bidirectional piped processes) and **Streamable HTTP** (JSON and `text/event-stream` SSE).
+
+Because `mcp` is an optional built-in extension, it does not load until you enable it in `slab.toml` (personal `~/.config/slab/slab.toml` or project `slab.toml`).
+
+## Enabling MCP
+
+Add `mcp = true` under `[ext]` and declare one or more servers under `[setting.mcp.servers.<name>]`:
+
+```toml
+[ext]
+mcp = true
+
+[setting.mcp.servers.docs]
+transport = "http"
+url       = "https://mcp.example.com/mcp"
+headers   = { Authorization = "Bearer my-token" }
+timeout   = 30
+```
+
+## Server configuration
+
+Each entry under `[setting.mcp.servers.<name>]` supports:
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `transport` | `"stdio"` or `"http"` | inferred from `url`/`command` | Transport protocol |
+| `command` | list of strings | `[]` | Executable and arguments for `stdio` |
+| `url` | string | `""` | Endpoint URL for Streamable `http` |
+| `headers` | table of strings | `{}` | Extra HTTP headers for `http` |
+| `enabled` | boolean | `true` | Set `false` to keep config while disabled |
+| `allow_tools` | list of strings | `[]` | Allowlist of tool names (empty allows all) |
+| `deny_tools` | list of strings | `[]` | Denylist of tool names (checked after allowlist) |
+| `timeout` | number | `30` | Request timeout in seconds (`1` to `600`) |
+
+## Model tools and UI
+
+When `mcp` is enabled, the model receives four tools:
+
+- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (`is_read_only = true`).
+- `mcp_call`: calls a tool on a server (`server`, `tool`, `arguments`), enforcing `allow_tools` and `deny_tools` and gated by `approve`.
+- `mcp_resource`: reads a resource URI from a server (`server`, `uri`).
+- `mcp_prompt`: fetches a prompt template from a server (`server`, `name`, `arguments`).
+
+In the terminal interface:
+
+- The **MCP** sidebar view shows configured servers, connection status, discovered tools, resources, prompts, and stderr diagnostics.
+- `/mcp` focuses the MCP view. Subcommands `/mcp connect [server]`, `/mcp refresh [server]`, and `/mcp disconnect [server]` manage live connections.
+
+## Security and stdio approvals
+
+Starting a `stdio` MCP server executes a local command, so `slab` applies two layers of protection:
+
+1. **Project config approval**: Any project `slab.toml` must be explicitly reviewed and approved with `slab approve` before its `[ext]` or `[setting.mcp.servers]` entries take effect.
+2. **Runtime stdio command gate**: `ext/mcp` never auto-executes an unapproved `stdio` command, even when `approve.mode = "allow"` or when read-only `mcp_servers` or `view.mcp` is inspected. Before spawning a `stdio` process:
+   - Commands listed verbatim (as joined string or JSON argv array) in `setting.mcp.approved_commands` run without prompting.
+   - Otherwise, `mcp` prompts interactively via the `ask` role (`Yes, once`, `Yes, and allow this MCP command for this session`, or `No`).
+   - In non-interactive runs (`slab run`), unapproved `stdio` commands fail unless added to `[setting.mcp] approved_commands`.
+
+Keep `approved_commands` in your personal `~/.config/slab/slab.toml` rather than in shared repository configs when possible, and use `allow_tools` / `deny_tools` to limit exposed tools.
+
+## Browser automation with Playwright MCP
+
+You can drive a real browser (navigation, clicking, form input, accessibility tree inspection, and screenshots) by attaching the official Playwright MCP server (`@playwright/mcp`).
+
+### Configuration
+
+Add this to `~/.config/slab/slab.toml` or your project `slab.toml`:
+
+```toml
+[ext]
+mcp = true
+
+[setting.mcp.servers.playwright]
+transport   = "stdio"
+command     = ["npx", "-y", "@playwright/mcp@latest"]
+timeout     = 60
+allow_tools = [
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_take_screenshot",
+    "browser_console_messages",
+    "browser_close"
+]
+```
+
+If you want headless operation without prompting every session once you have reviewed the command, add to `~/.config/slab/slab.toml`:
+
+```toml
+[setting.mcp]
+approved_commands = ["npx -y @playwright/mcp@latest --headless"]
+
+[setting.mcp.servers.playwright]
+transport = "stdio"
+command   = ["npx", "-y", "@playwright/mcp@latest", "--headless"]
+timeout   = 60
+```
+
+### Example workflow
+
+1. Start `slab` and check `/mcp` (or ask the model to inspect available tools via `mcp_servers`).
+2. Approve the `npx -y @playwright/mcp@latest` launch prompt when asked.
+3. Ask the model to verify a local web app:
+   - Call `mcp_call` on `playwright` with `browser_navigate` (`{ "url": "http://127.0.0.1:3000" }`).
+   - Call `mcp_call` with `browser_snapshot` to inspect the accessibility tree (headings, landmarks, button labels, roles) without needing vision tokens.
+   - Call `mcp_call` with `browser_click` / `browser_type` using element `ref` values from the snapshot to test interactive flows.
+   - Call `mcp_call` with `browser_console_messages` to verify zero runtime console errors.
+   - Call `mcp_call` with `browser_take_screenshot` (or pass `filename` to save a PNG in the workspace and inspect it with `read` when debugging visual layout).
+
+Playwright MCP keeps the browser session alive across turns over the persistent `stdio` pipe until you disconnect via `/mcp disconnect playwright` or close `slab`.

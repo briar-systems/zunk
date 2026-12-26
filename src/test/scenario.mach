@@ -97,6 +97,7 @@ use slab.util.json.json_value_at;
 use slab.util.json.json_value_copy_text;
 use slab.util.json.json_value_count;
 use slab.util.json.json_value_get;
+use slab.util.json.json_value_int;
 use slab.util.json.json_write_string;
 #[testing]
 use slab.util.lock.LockTry;
@@ -236,6 +237,64 @@ val TERMINAL_QUESTION_TEST: [_]u8;
 #[testing]
 #[embed("../../test/terminal/feed.mevl")]
 val TERMINAL_FEED_TEST: [_]u8;
+
+# mock stdio MCP server script
+#[testing]
+#[embed("../../test/mcp/mock_server.sh")]
+val MCP_MOCK_SERVER: [_]u8;
+
+# unit tests appended to ext/mcp/main.mevl for JSON-RPC, filtering, formatting, and SSE parsing
+#[testing]
+val MCP_UNIT_TEST: [_]u8 =
+    \\fun mcp_expect(ok: bool, msg: str) do
+    \\    if not ok do
+    \\        fail msg
+    \\    end
+    \\end
+    \\
+    \\# protocol request, notification, and response helpers
+    \\var req_txt: str = protocol.request_encode(7, "tools/call", { name: "echo", arguments: { text: "hi" } })
+    \\var req_obj: any = protocol.message_parse(req_txt)
+    \\mcp_expect(req_obj != nil and req_obj.jsonrpc == "2.0" and req_obj.id == 7 and req_obj.method == "tools/call", "request_encode")
+    \\var note_txt: str = protocol.notification_encode("notifications/initialized", {})
+    \\var note_obj: any = protocol.message_parse(note_txt)
+    \\mcp_expect(note_obj != nil and note_obj.id == nil and note_obj.method == "notifications/initialized", "notification_encode")
+    \\mcp_expect(protocol.message_parse("   ") == nil and protocol.message_parse("not-json") == nil, "message_parse invalid")
+    \\mcp_expect(protocol.response_matches({ jsonrpc: "2.0", id: 7, result: {} }, 7), "response_matches")
+    \\mcp_expect(not protocol.response_matches({ jsonrpc: "2.0", id: 8, result: {} }, 7), "response_matches mismatch")
+    \\var unwrapped: any = protocol.response_unwrap({ jsonrpc: "2.0", id: 7, result: { ok: true } })
+    \\mcp_expect(unwrapped.ok == true, "response_unwrap")
+    \\var rpc_err: err = try do
+    \\    protocol.response_unwrap({ jsonrpc: "2.0", id: 7, error: { code: -32601, message: "missing" } })
+    \\end
+    \\mcp_expect(rpc_err != nil and text.find(rpc_err.message, "-32601") != 0, "response_unwrap error")
+    \\
+    \\# tool filtering
+    \\var raw_tools: []any = [{ name: "a" }, { name: "b" }, { name: "c" }]
+    \\var f1: []any = protocol.tools_filter(raw_tools, ["a", "b"], ["b"])
+    \\mcp_expect(f1.len == 1 and f1[1].name == "a", "tools_filter allow+deny")
+    \\var f2: []any = protocol.tools_filter(raw_tools, [], ["c"])
+    \\mcp_expect(f2.len == 2 and f2[1].name == "a" and f2[2].name == "b", "tools_filter deny")
+    \\
+    \\# result formatters
+    \\var tf: str = protocol.tool_result_format({ content: [{ type: "text", text: "hello" }, { type: "image", mimeType: "image/png", data: "AAAA" }, { type: "resource_link", name: "doc", uri: "file:///a" }] })
+    \\mcp_expect(text.find(tf, "hello") != 0 and text.find(tf, "image/png") != 0 and text.find(tf, "resource_link") != 0, "tool_result_format")
+    \\var rf: str = protocol.resource_result_format({ contents: [{ uri: "file:///x", mimeType: "text/plain", text: "body" }] })
+    \\mcp_expect(text.find(rf, "file:///x") != 0 and text.find(rf, "body") != 0, "resource_result_format")
+    \\var pf: str = protocol.prompt_result_format({ description: "desc", messages: [{ role: "user", content: { type: "text", text: "prompt body" } }] })
+    \\mcp_expect(text.find(pf, "desc") != 0 and text.find(pf, "[user]\nprompt body") != 0, "prompt_result_format")
+    \\
+    \\# Streamable HTTP headers, JSON body, batch JSON, and SSE parser
+    \\var hdrs: rec = mcp_http.build_headers({ Authorization: "Bearer tok" }, "sid-99")
+    \\mcp_expect(hdrs["Authorization"] == "Bearer tok" and hdrs["Accept"] == "application/json, text/event-stream" and hdrs["Mcp-Session-Id"] == "sid-99", "build_headers")
+    \\var j1: any = mcp_http.extract_response_from_json('{"jsonrpc":"2.0","id":3,"result":{"v":11}}', 3)
+    \\mcp_expect(j1.v == 11, "extract_response_from_json single")
+    \\var j2: any = mcp_http.extract_response_from_json('[{"jsonrpc":"2.0","id":2,"result":{"v":0}},{"jsonrpc":"2.0","id":3,"result":{"v":22}}]', 3)
+    \\mcp_expect(j2.v == 22, "extract_response_from_json batch")
+    \\var sse_payload: str = ": keepalive\r\nevent: message\r\ndata: \{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: \{\"jsonrpc\":\"2.0\",\"id\":5,\r\ndata: \"result\":\{\"answer\":\"from-sse\"}}\r\n\r\n"
+    \\var s1: any = mcp_http.parse_sse_text(sse_payload, 5)
+    \\mcp_expect(s1.answer == "from-sse", "parse_sse_text")
+;
 
 # mock search provider manifest for web_search scenario tests
 #[testing]
@@ -4086,4 +4145,407 @@ test terminal__sidebar_hud_tabs_dense_and_autofold {
     if (!core_start(?s.core))                                                                                                                                                    { ret 4; }
 
     if (!scenario_call(?s, "test.sidebar_redesign", "{}")) { ret 5; }
+}
+
+# local loopback MCP Streamable HTTP server for testing http.mevl end-to-end
+#[testing]
+rec TestMcpHttpServer {
+    socket: tcp.Listener;
+    port:   i64;
+    stop:   i64;
+    worker: thread.Thread;
+}
+
+# send an HTTP/1.1 response with optional Mcp-Session-Id header
+#[testing]
+fun mcp_http_send(stream: *tcp.Stream, status: str, ctype: str, session_id: str, body: str) {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    bytes_append_str(?out, "HTTP/1.1 ");
+    bytes_append_str(?out, status);
+    bytes_append_str(?out, "\r\nconnection: close\r\n");
+    if (ctype != nil) {
+        bytes_append_str(?out, "content-type: ");
+        bytes_append_str(?out, ctype);
+        bytes_append_str(?out, "\r\n");
+    }
+    if (session_id != nil) {
+        bytes_append_str(?out, "Mcp-Session-Id: ");
+        bytes_append_str(?out, session_id);
+        bytes_append_str(?out, "\r\n");
+    }
+    val blen: usize = str_len(body);
+    bytes_append_str(?out, "content-length: ");
+    bytes_append_int(?out, blen::i64);
+    bytes_append_str(?out, "\r\n\r\n");
+    bytes_append(?out, body, blen);
+
+    var i: usize = 0;
+    for (i < out.len) {
+        val put: res[usize, io_error.Error] = tcp.stream_write(stream, ?out.data[i], out.len - i);
+        if (sel put.err) { ret; }
+        i = i + put.ok;
+    }
+    val shut: err[io_error.Error] = tcp.stream_shutdown(stream, 1);
+}
+
+# handle one Streamable HTTP request on TestMcpHttpServer
+#[testing]
+fun mcp_http_handle(stream: *tcp.Stream) {
+    val t_err: err[io_error.Error] = tcp.stream_set_read_timeout(stream, 1500);
+    var req:   Bytes               = vector_make[u8]();
+    var piece: [1024]u8;
+    fin { vector_drop[u8](?req); }
+
+    var hdr_end: usize = 0;
+    for (req.len < 32768) {
+        val got: res[usize, io_error.Error] = tcp.stream_read(stream, ?piece[0], 1024);
+        if (sel got.err) { brk; }
+        if (got.ok == 0) { brk; }
+        bytes_append(?req, ?piece[0], got.ok);
+
+        var k: usize = 3;
+        for (k < req.len) {
+            if (req.data[k - 3] == '\r' && req.data[k - 2] == '\n' && req.data[k - 1] == '\r' && req.data[k] == '\n') {
+                hdr_end = k + 1;
+                brk;
+            }
+            k = k + 1;
+        }
+        if (hdr_end > 0) { brk; }
+    }
+    if (hdr_end == 0) { ret; }
+
+    val hdr_text: str = text_copy_n(req.data, hdr_end);
+    fin { text_drop(hdr_text); }
+
+    # read Content-Length body if present
+    var content_len: usize = 0;
+    var p:           usize = 0;
+    for (p < hdr_end) {
+        if ((hdr_text[p] == 'c' || hdr_text[p] == 'C') && str_starts_with(?hdr_text[p], "content-length:") || str_starts_with(?hdr_text[p], "Content-Length:")) {
+            p = p + 15;
+            for (p < hdr_end && hdr_text[p] == ' ') { p = p + 1; }
+            for (p < hdr_end && hdr_text[p] >= '0' && hdr_text[p] <= '9') {
+                content_len = content_len * 10 + (hdr_text[p] - '0')::usize;
+                p           = p + 1;
+            }
+            brk;
+        }
+        p = p + 1;
+    }
+    for (req.len < hdr_end + content_len) {
+        val got: res[usize, io_error.Error] = tcp.stream_read(stream, ?piece[0], 1024);
+        if (sel got.err) { brk; }
+        if (got.ok == 0) { brk; }
+        bytes_append(?req, ?piece[0], got.ok);
+    }
+
+    if (str_starts_with(hdr_text, "DELETE ")) {
+        mcp_http_send(stream, "200 OK", "application/json", nil, "{}");
+        ret;
+    }
+    if (!str_contains(hdr_text, "application/json, text/event-stream")) {
+        mcp_http_send(stream, "400 Bad Request", "text/plain", nil, "missing Accept header");
+        ret;
+    }
+    if (req.len <= hdr_end) {
+        mcp_http_send(stream, "400 Bad Request", "text/plain", nil, "missing body");
+        ret;
+    }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(?req.data[hdr_end], req.len - hdr_end, ?doc)) {
+        mcp_http_send(stream, "400 Bad Request", "text/plain", nil, "invalid json");
+        ret;
+    }
+    fin { json_doc_drop(?doc); }
+
+    val root:   *JsonValue = json_doc_root(?doc);
+    val method: str        = json_value_copy_text(json_value_get(root, "method"));
+    val id_val: *JsonValue = json_value_get(root, "id");
+    val id:     i64        = json_value_int(id_val);
+    fin { text_drop(method); }
+
+    if (str_equals(method, "initialize")) {
+        var body: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?body); }
+        bytes_append_str(?body, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?body, id);
+        bytes_append_str(?body, ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"mock-http\",\"version\":\"2.0.0\"}}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?body));
+        ret;
+    }
+
+    # all post-initialize calls must echo Mcp-Session-Id
+    if (!str_contains(hdr_text, "sess-42")) {
+        mcp_http_send(stream, "400 Bad Request", "text/plain", nil, "missing Mcp-Session-Id");
+        ret;
+    }
+
+    if (str_equals(method, "notifications/initialized")) {
+        mcp_http_send(stream, "202 Accepted", nil, "sess-42", "");
+        ret;
+    }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    if (str_equals(method, "tools/list")) {
+        bytes_append_str(?out, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping via SSE\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"hidden\",\"description\":\"Filtered tool\",\"inputSchema\":{\"type\":\"object\"}}]}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?out));
+        ret;
+    }
+    if (str_equals(method, "tools/call")) {
+        bytes_append_str(?out, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-sse\"}]}}\n\n");
+        mcp_http_send(stream, "200 OK", "text/event-stream", "sess-42", bytes_str(?out));
+        ret;
+    }
+    if (str_equals(method, "resources/list")) {
+        bytes_append_str(?out, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"resources\":[{\"uri\":\"mem://status\",\"name\":\"Status\",\"mimeType\":\"text/plain\"}]}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?out));
+        ret;
+    }
+    if (str_equals(method, "resources/read")) {
+        bytes_append_str(?out, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"contents\":[{\"uri\":\"mem://status\",\"mimeType\":\"text/plain\",\"text\":\"http-ok\"}]}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?out));
+        ret;
+    }
+    if (str_equals(method, "prompts/list")) {
+        bytes_append_str(?out, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"prompts\":[{\"name\":\"greet\",\"description\":\"Greet user\"}]}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?out));
+        ret;
+    }
+    if (str_equals(method, "prompts/get")) {
+        bytes_append_str(?out, "{\"jsonrpc\":\"2.0\",\"id\":");
+        bytes_append_int(?out, id);
+        bytes_append_str(?out, ",\"result\":{\"description\":\"Greeting\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"hello from http prompt\"}}]}}");
+        mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?out));
+        ret;
+    }
+
+    mcp_http_send(stream, "404 Not Found", "text/plain", nil, "unknown method");
+}
+
+#[testing]
+fun mcp_http_run(arg: *u8) {
+    val srv: *TestMcpHttpServer = arg::*TestMcpHttpServer;
+    for (atomic.load(?srv.stop) == 0) {
+        var came: res[tcp.Stream, io_error.Error] = tcp.accept(?srv.socket);
+        if (sel came.err) {
+            os.sleep(15000000);
+            cnt;
+        }
+        mcp_http_handle(?came.ok);
+        val closed: err[io_error.Error] = tcp.stream_close(?came.ok);
+    }
+}
+
+#[testing]
+fun mcp_http_open(srv: *TestMcpHttpServer) bool {
+    var options: tcp.ListenOptions = tcp.listen_options(16);
+    options.bind.flags = socket_api.async_flags();
+    var opened: res[tcp.Listener, io_error.Error] = tcp.listen_with(ip.endpoint(127, 0, 0, 1, 0), options);
+    if (sel opened.err) { ret false; }
+    val place: res[ip.Endpoint, io_error.Error] = tcp.listener_local_endpoint(?opened.ok);
+    if (sel place.err) {
+        val c: err[io_error.Error] = tcp.listener_close(?opened.ok);
+        ret false;
+    }
+    srv.socket = opened.ok;
+    srv.port   = place.ok.port::i64;
+    srv.stop   = 0;
+    val spawned: thread.Operation = thread.spawn_with(mcp_http_run, srv::*u8, ?srv.worker);
+    if (sel spawned.err) {
+        val c: err[io_error.Error] = tcp.listener_close(?srv.socket);
+        ret false;
+    }
+    ret true;
+}
+
+#[testing]
+fun mcp_http_close(srv: *TestMcpHttpServer) {
+    atomic.store(?srv.stop, 1);
+    val joined: thread.Operation    = thread.join(?srv.worker);
+    val closed: err[io_error.Error] = tcp.listener_close(?srv.socket);
+}
+
+test mcp__optional_and_unit_protocol_http_sse {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    s.core.store = scenario_make_store(?s, ?run);
+
+    # mcp is opt-in and stays off until slab.toml enables it
+    if (!scenario_state_is(?s, "mcp", "off"))                           { ret 2; }
+    if (!scenario_write(?s, "person/slab.toml", "[ext]\nmcp = true\n")) { ret 3; }
+    if (!scenario_state_is(?s, "mcp", "later"))                         { ret 4; }
+
+    var s2: Scenario;
+    if (!scenario_open(?s2)) { ret 5; }
+    fin { scenario_close(?s2); }
+    if (!scenario_add_tested(?s2, "mcp", "", ?MCP_UNIT_TEST[0], $length_of(MCP_UNIT_TEST))) { ret 6; }
+}
+
+test mcp__http_streamable_json_and_sse {
+    if (!memory_test_init()) { ret 1; }
+    var srv: TestMcpHttpServer;
+    if (!mcp_http_open(?srv)) { ret 2; }
+    fin { mcp_http_close(?srv); }
+
+    var servers_json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?servers_json); }
+    bytes_append_str(?servers_json, "{\"remote\":{\"transport\":\"http\",\"url\":\"http://127.0.0.1:");
+    bytes_append_int(?servers_json, srv.port);
+    bytes_append_str(?servers_json, "/mcp\",\"headers\":{\"X-Test\":\"1\"},\"deny_tools\":[\"hidden\"]}}");
+
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 3; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "mcp", "servers", bytes_str(?servers_json)))                                                       { ret 4; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
+
+    # list servers triggers Streamable HTTP initialize + discovery with Mcp-Session-Id
+    if (!scenario_call(?s, "tool.mcp_servers", "{}"))                                                       { ret 6; }
+    if (!scenario_said(?s, "mock-http 2.0.0") || !scenario_said(?s, "ping") || scenario_said(?s, "hidden")) { ret 7; }
+    if (!scenario_said(?s, "mem://status") || !scenario_said(?s, "greet"))                                  { ret 8; }
+
+    # tool call receives SSE stream, ignores progress notification, and extracts response
+    if (!scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"ping\",\"arguments\":{}}")) { ret 9; }
+    if (!scenario_said(?s, "pong-sse"))                                                                    { ret 10; }
+
+    # denied tool is blocked before calling server
+    if (scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"hidden\"}") || !scenario_said(?s, "not allowed")) { ret 11; }
+
+    # resources/read and prompts/get over HTTP JSON
+    if (!scenario_call(?s, "tool.mcp_resource", "{\"server\":\"remote\",\"uri\":\"mem://status\"}") || !scenario_said(?s, "http-ok"))        { ret 12; }
+    if (!scenario_call(?s, "tool.mcp_prompt", "{\"server\":\"remote\",\"name\":\"greet\"}") || !scenario_said(?s, "hello from http prompt")) { ret 13; }
+
+    # view.mcp and /mcp command
+    if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "\"sum\":\"1/1 connected\""))  { ret 14; }
+    if (!scenario_call(?s, "command.mcp", "{\"text\":\"disconnect remote\"}"))                                  { ret 15; }
+    if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"disconnected\"")) { ret 16; }
+}
+
+test mcp__stdio_mock_server_and_approval_gate {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+
+        val mock_path: str = path_resolve(s.root, "mock_server.sh");
+        fin { text_drop(mock_path); }
+        val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path, ?MCP_MOCK_SERVER[0], $length_of(MCP_MOCK_SERVER), 0o755, 0o700);
+        if (sel wrote.err) { ret 2; }
+
+        var servers_json: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?servers_json); }
+        bytes_append_str(?servers_json, "{\"mock\":{\"transport\":\"stdio\",\"command\":[");
+        json_write_string(?servers_json, mock_path);
+        bytes_append_str(?servers_json, "],\"deny_tools\":[\"secret_tool\"]}}");
+
+        # 1. Non-interactive mode without approved_commands must NEVER auto-execute stdio command
+        if (!scenario_add_builtin(?s, "mcp", "servers", bytes_str(?servers_json)))                                                                                    { ret 3; }
+        if (!core_start(?s.core))                                                                                                                                     { ret 4; }
+        if (!scenario_call(?s, "tool.mcp_servers", "{}") || !scenario_said(?s, "requires approval"))                                                                  { ret 5; }
+        if (scenario_call(?s, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hi\"}}") || !scenario_said(?s, "requires approval")) { ret 6; }
+        if (scenario_has_entry(?s, "effect.run", "mock_server.sh"))                                                                                                   { ret 7; }
+
+        # 2. Interactive ask denial blocks launch cleanly, then ask "always" launches and persists session approval
+        var s2: Scenario;
+        if (!scenario_open(?s2)) { ret 8; }
+        fin { scenario_close(?s2); }
+        val mock_path2: str             = path_resolve(s2.root, "mock_server.sh");
+        val wrote2:     err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path2, ?MCP_MOCK_SERVER[0], $length_of(MCP_MOCK_SERVER), 0o755, 0o700);
+        fin { text_drop(mock_path2); }
+        if (sel wrote2.err) { ret 9; }
+
+        var servers2: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?servers2); }
+        bytes_append_str(?servers2, "{\"mock\":{\"transport\":\"stdio\",\"command\":[");
+        json_write_string(?servers2, mock_path2);
+        bytes_append_str(?servers2, "],\"deny_tools\":[\"secret_tool\"]}}");
+
+        if (!scenario_add_builtin(?s2, "mcp", "servers", bytes_str(?servers2)))                                                                                                                            { ret 10; }
+        if (!scenario_add(?s2, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                                                                  { ret 10; }
+        if (!scenario_add(?s2, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"no\",\"text\":\"untrusted\"},{\"choice\":\"always\"}]")) { ret 11; }
+        if (!core_start(?s2.core))                                                                                                                                                                         { ret 12; }
+
+        # First call denied by user
+        if (scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"echo\",\"arguments\":{\"text\":\"blocked\"}}") || !scenario_said(?s2, "untrusted")) { ret 13; }
+        if (scenario_has_entry(?s2, "effect.run", "mock_server.sh"))                                                                                                 { ret 14; }
+
+        # Second call approved with "always": spawns mock_server.sh, initializes, discovers paginated tools, calls echo
+        if (!scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"echo\",\"arguments\":{\"text\":\"hello mcp\"}}")) { ret 15; }
+        if (!scenario_said(?s2, "echo: hello mcp"))                                                                                 { ret 16; }
+        if (!scenario_has_entry(?s2, "mcp.allow", "mock"))                                                                          { ret 17; }
+
+        # Persistent process handles subsequent calls across invocations without re-asking
+        if (!scenario_call(?s2, "tool.mcp_servers", "{}"))                                                                                                                                     { ret 18; }
+        if (!scenario_said(?s2, "mock-mcp 1.0.0") || !scenario_said(?s2, "echo") || !scenario_said(?s2, "add") || scenario_said(?s2, "secret_tool"))                                           { ret 19; }
+        if (!scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"add\",\"arguments\":{\"a\":19,\"b\":23}}") || !scenario_said(?s2, "42"))                                     { ret 20; }
+        if (scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"secret_tool\"}") || !scenario_said(?s2, "not allowed"))                                                       { ret 21; }
+        if (scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"fail_tool\"}") || !scenario_said(?s2, "simulated tool failure"))                                              { ret 22; }
+        if (!scenario_call(?s2, "tool.mcp_resource", "{\"server\":\"mock\",\"uri\":\"file:///docs/guide.md\"}") || !scenario_said(?s2, "Hello from mock MCP resource"))                        { ret 23; }
+        if (!scenario_call(?s2, "tool.mcp_prompt", "{\"server\":\"mock\",\"name\":\"summarize\",\"arguments\":{\"topic\":\"browsers\"}}") || !scenario_said(?s2, "Summarize topic: browsers")) { ret 24; }
+
+        # view.mcp list, details (including stderr separation), and /mcp command
+        if (!scenario_call(?s2, "view.mcp", "{}") || !scenario_gets_entry(?s2, "seen", "\"name\":\"mcp\""))                                  { ret 25; }
+        if (!scenario_call(?s2, "view.mcp", "{\"id\":\"mock\",\"open\":true}") || !scenario_gets_entry(?s2, "seen", "mock-mcp initialized")) { ret 26; }
+        if (!scenario_call(?s2, "command.mcp", "{}") || !scenario_gets_entry(?s2, "seen", "\"name\":\"mcp\""))                               { ret 27; }
+
+        # allow_tools filter updates on setting change, closing old process and launching with approved session command
+        var servers_allow: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?servers_allow); }
+        bytes_append_str(?servers_allow, "{\"mock\":{\"transport\":\"stdio\",\"command\":[");
+        json_write_string(?servers_allow, mock_path2);
+        bytes_append_str(?servers_allow, "],\"allow_tools\":[\"echo\"]}}");
+        if (!core_change_setting(?s2.core, "mcp", "servers", bytes_str(?servers_allow), ?s2.why))                                                                { ret 28; }
+        if (!scenario_call(?s2, "tool.mcp_servers", "{}") || !scenario_said(?s2, "echo") || scenario_said(?s2, "add -"))                                         { ret 29; }
+        if (scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"add\",\"arguments\":{\"a\":1,\"b\":2}}") || !scenario_said(?s2, "not allowed")) { ret 30; }
+        if (!scenario_call(?s2, "command.mcp", "{\"text\":\"disconnect mock\"}"))                                                                                { ret 31; }
+
+        # 3. approved_commands allows stdio launch in non-interactive mode (no ask role)
+        var s3: Scenario;
+        if (!scenario_open(?s3)) { ret 32; }
+        fin { scenario_close(?s3); }
+        val mock_path3: str             = path_resolve(s3.root, "mock_server.sh");
+        val wrote3:     err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path3, ?MCP_MOCK_SERVER[0], $length_of(MCP_MOCK_SERVER), 0o755, 0o700);
+        fin { text_drop(mock_path3); }
+        if (sel wrote3.err) { ret 33; }
+
+        var servers3:  Bytes = vector_make[u8]();
+        var approved3: Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?servers3);
+            vector_drop[u8](?approved3);
+        }
+        bytes_append_str(?servers3, "{\"mock\":{\"transport\":\"stdio\",\"command\":[");
+        json_write_string(?servers3, mock_path3);
+        bytes_append_str(?servers3, "]}}");
+        bytes_append_str(?approved3, "[");
+        json_write_string(?approved3, mock_path3);
+        bytes_append_str(?approved3, "]");
+
+        if (!scenario_add_builtin(?s3, "mcp", "servers", bytes_str(?servers3)))                                                                                                   { ret 34; }
+        if (!core_start(?s3.core))                                                                                                                                                { ret 35; }
+        if (!core_change_setting(?s3.core, "mcp", "approved_commands", bytes_str(?approved3), ?s3.why))                                                                           { ret 36; }
+        if (!scenario_call(?s3, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"echo\",\"arguments\":{\"text\":\"preapproved\"}}") || !scenario_said(?s3, "echo: preapproved")) { ret 37; }
+        if (!scenario_call(?s3, "command.mcp", "{\"text\":\"disconnect mock\"}"))                                                                                                 { ret 38; }
+        ret 0;
+    }
 }
