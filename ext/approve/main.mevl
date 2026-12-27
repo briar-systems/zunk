@@ -9,6 +9,7 @@ use allowed
 use command
 use slab.journal
 use slab.json
+use slab.page
 use slab.reads
 use slab.role
 use slab.session
@@ -23,9 +24,6 @@ var CALL_COLUMNS: int = 60
 # Only a live terminal selection overrides the configured approval policy. It is kept when slab
 # opens this session again, and known before the first tool can run.
 var terminal_mode: str = (session.kept() or {}).mode or "build"
-
-# whether somebody has seen the page, so that it is worth telling
-var is_shown: bool = false
 
 # tell one exact call from any other
 # ---
@@ -190,7 +188,7 @@ fun call_gate(call: any) any do
         end
         ret "the user denied this call"
     end
-    page_tell()
+    shown.tell()
     ret nil
 end
 
@@ -208,11 +206,10 @@ fun allowance_describe(one: allowed.allowance) any do
     ret { label: utf8.text_cut(text.replace(one.value, "\n", " "), CALL_COLUMNS), about: "This exact call" }
 end
 
-# tell what is on the page
-fun page_tell() do
-    if not is_shown do
-        ret
-    end
+# list what is on the page
+# ---
+# ret: the items
+fun page_items() any do
     var policy: str = "Build: ask before calls not covered by the settings or session allowances below."
     if terminal_mode == "plan" do
         policy = "Plan: read-only calls only. No allowance can authorize changes or delegation."
@@ -240,21 +237,19 @@ fun page_tell() do
     if allowed.all.len == 0 do
         items.push({ kind: "fact", id: "none", label: "", value: "None" })
     end
-    journal.tell("page", { name: "approve", items: items })
+    ret items
 end
 
-# page.approve
+# take back what a person chose
 # ---
-# sent: {} when the page opens, or { id } for what a person takes back
-# ret:  nil
-fun page_take(sent: any) any do
-    is_shown = true
-    if sent.id != nil and parse.int("{sent.id}") != nil do
+# sent: { id }, the id being that of an allowance
+fun page_act(sent: any) do
+    if parse.int("{sent.id}") != nil do
         allowed.allowed_remove(parse.int("{sent.id}") as int)
     end
-    page_tell()
-    ret nil
 end
+
+var shown: page.page = page.page{ name: "approve", list: page_items, act: page_act }
 
 # the choice.approve.allowed_tools role: tell which tools there are
 # ---
@@ -277,7 +272,7 @@ journal.on("terminal.mode", fun(entry: any) do
     var name: any = entry.data.name
     if name == "plan" or name == "build" or name == "autonomous" do
         terminal_mode = name
-        page_tell()
+        shown.tell()
     end
 end)
 journal.on("reopen", fun(entry: any) do
@@ -288,9 +283,9 @@ journal.on("reopen", fun(entry: any) do
 end)
 journal.on("setting", fun(entry: any) do
     if entry.data.extension == "approve" do
-        page_tell()
+        shown.tell()
     end
 end)
 role.provide("gate.approve", call_gate)
-role.provide("page.approve", page_take, { title: "Approval", about: "Manage what runs without approval" })
+shown.provide({ title: "Approval", about: "Manage what runs without approval" })
 role.provide("choice.approve.allowed_tools", free_offer)

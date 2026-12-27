@@ -6,6 +6,7 @@
 use slab.diff
 use slab.extension
 use slab.journal
+use slab.page
 use slab.role
 use slab.session
 use std.list
@@ -25,6 +26,10 @@ var sources: rec = {}
 
 # what files say, by extension, "" being the one that was looked at. read once one is opened
 var texts: any = {}
+
+# the id of the item to select the next time the page is told, nil to leave that as it is, or "" for
+# the first one that needs the person
+var mark_next: any = nil
 
 # what the last thing a person did led to, when it was refused
 var problem: str = ""
@@ -671,11 +676,12 @@ fun review_add(items: []any, all: []any) do
     end
 end
 
-# tell what is on the page
+# list what is on the page
 # ---
-# mark: the id of the item to mark, nil to leave that as it is, or "" for the first one that needs
-#       the person
-fun page_tell(mark: str = nil) do
+# ret: { items, mark }
+fun page_list() any do
+    var mark: any = mark_next
+    mark_next = nil
     var items: []any = []
     if back == "" do
         items.push({ kind: "title", label: "Extension catalog", about: "Type to filter by name or purpose" })
@@ -704,8 +710,7 @@ fun page_tell(mark: str = nil) do
         if mark == "" do
             mark = "forget"
         end
-        journal.tell("page", { name: "extensions", items: items, mark: mark })
-        ret
+        ret { items: items, mark: mark }
     end
 
     var roles: []any = role.list("")
@@ -737,7 +742,7 @@ fun page_tell(mark: str = nil) do
     if mark == "" do
         mark = nil
     end
-    journal.tell("page", { name: "extensions", items: items, mark: mark })
+    ret { items: items, mark: mark }
 end
 
 # find an extension
@@ -872,34 +877,38 @@ fun item_take(sent: any) str do
     ret nil
 end
 
-# the page.extensions role: take what a person did, and tell the page
-# ---
-# sent: {} when the page opens, or what a person did
-# ret:  nil
-fun page_take(sent: any) any do
+# forget what the last thing a person did led to, since they go on
+fun outcome_forget() do
     problem = ""
 
-    # what was done is said until a person goes on
+    # what was done is said until then
     if is_counted and is_done_shown do
         done = ""
     end
     is_done_shown = is_counted
-    var mark: str = nil
-    if sent.id == nil do
-        texts = {}
-        mark = ""
-    end
-    or do
-        var failure: err = try do
-            mark = item_take(sent)
-        end
-        if failure != nil do
-            problem = failure.message
-        end
-    end
-    page_tell(mark)
-    ret nil
 end
+
+# begin with a page that opens
+fun page_open() do
+    outcome_forget()
+    texts = {}
+    mark_next = ""
+end
+
+# do what a person did on the page, and keep why it was refused
+# ---
+# sent: { id } and what else the screen sent
+fun page_act(sent: any) do
+    outcome_forget()
+    var failure: err = try do
+        mark_next = item_take(sent)
+    end
+    if failure != nil do
+        problem = failure.message
+    end
+end
+
+var shown: page.page = page.page{ name: "extensions", list: page_list, act: page_act, opened: page_open }
 
 # take in what was found
 # ---
@@ -914,7 +923,8 @@ fun found_take(entry: any) do
         ret
     end
     found = entry.data
-    page_tell("forget")
+    mark_next = "forget"
+    shown.tell()
 end
 
 # refresh the catalog after editing the table on the page
@@ -922,7 +932,7 @@ end
 # entry: the setting entry
 fun setting_take(entry: any) do
     if entry.data.extension == "extensions" and entry.data.name == "sources" and back == "" do
-        page_tell()
+        shown.tell()
     end
 end
 
@@ -933,7 +943,7 @@ fun done_keep(_: any) do
     session.keep({ done: done })
 end
 
-role.provide("page.extensions", page_take, { title: "Extensions", about: "Browse, install and manage extensions" })
+shown.provide({ title: "Extensions", about: "Browse, install and manage extensions" })
 journal.on("extension", found_take)
 journal.on("setting", setting_take)
 journal.on("reopen", done_keep)
