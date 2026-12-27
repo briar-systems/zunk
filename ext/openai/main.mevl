@@ -19,21 +19,28 @@ use wire
 # ---
 # of:  the provider
 # api: the api
-# ret: { models, why }
+# ret: { models, why }. fails when the api answered with an error, or did not answer though it is
+#      not on this computer
 fun model_list(of: provider.provider, api: any) any do
     var listed: any = nil
+    var is_answered: bool = false
     var failure: err = try do
-        listed = provider.send(of, provider.request{ url: url_find(api) + "/models", quiet: 20 }, fun(stream: rec) any do
+        listed = provider.ask(of, provider.request{ url: url_find(api) + "/models", quiet: 20 }, fun(stream: rec) any do
+            is_answered = true
             ret json.parse(provider.stream_read(stream))
         end)
     end
 
-    # a server that is not running is no trouble unless somebody wants to use it
-    if failure != nil and api.is_local and text.find(failure.message, "answered") == 0 do
+    # a server that is not running is no trouble unless somebody wants to use it. one that answers is
+    # running, whatever its answer is, and an error is returned while no answer at all fails
+    if failure != nil and api.is_local and not is_answered and failure.message != "stopped" do
         ret { models: [], why: "Not running at {url_find(api)}" }
     end
     if failure != nil do
         fail failure
+    end
+    if listed is rec and listed.failed != nil do
+        fail listed.failed.message
     end
     var models: []any = []
     var seen: rec = vision_list(of, api)
