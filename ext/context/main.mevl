@@ -359,9 +359,9 @@ end
 # list every tool there is
 # ---
 # rule: what is different for the model, as rule_find gives it
-# ret:  the tools, each { name, by, given, about, input, is_on, is_changed }: given is what its
-#       extension says about it, about what the model is told, and is_changed whether somebody
-#       chose any of that
+# ret:  the tools, each { name, by, given, about, input, is_on, why, is_changed }: given is what its
+#       extension says about it, about what the model is told, why what it is told when it calls one
+#       that is not on, and is_changed whether somebody chose any of that
 fun tool_list(rule: any) []any do
     var tools: []any = []
     var changes: any = session.setting("tools")
@@ -378,10 +378,14 @@ fun tool_list(rule: any) []any do
             name: name, by: provided.by, given: provided.about.about,
             about: change.about or provided.about.about, input: provided.about.input, is_on: is_on, is_changed: not is_on or changes[name] != nil
         }
+        if not is_on do
+            tool.why = "{name} is turned off here. Do without it."
+        end
         if terminal_mode == "plan" and is_on do
             # the approval gate checks what is called, even if the model ignores the schema
             var reading: any = reads.offer(provided.about)
             tool.is_on = reading != nil
+            tool.why = "{name} is not available in Plan mode. Describe what you would do instead."
             if tool.is_on do
                 tool.about = reading.about or tool.about
                 tool.input = reading.input
@@ -591,7 +595,7 @@ end
 # the context role
 # ---
 # _:   not used
-# ret: { system, messages, tools, size, limit, tokens, window, is_cut }
+# ret: { system, messages, tools, withheld, size, limit, tokens, window, is_cut }
 fun context_build(_: any) any do
     var found: any = context_find()
     sent_size = found.size
@@ -606,9 +610,13 @@ fun context_build(_: any) any do
     end
 
     var tools: []any = []
+    var withheld: any = {}
     for tool in found.tools as []any do
         if tool.is_on do
             tools.push({ name: tool.name, about: tool.about, input: tool.input })
+        end
+        or do
+            withheld[tool.name] = tool.why
         end
     end
     var tokens: int = token_count(found.size)
@@ -619,7 +627,7 @@ fun context_build(_: any) any do
         end
     end
     ret {
-        system: found.system, messages: messages, tools: tools,
+        system: found.system, messages: messages, tools: tools, withheld: withheld,
         size: found.size, limit: found.limit, tokens: tokens, window: found.window, is_cut: found.is_cut
     }
 end

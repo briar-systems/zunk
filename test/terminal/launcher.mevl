@@ -215,3 +215,49 @@ role.provide("test.launcher", fun(_: any) any do
     end
     ret nil
 end)
+
+# what commands and settings are called, and what a person is told without a model
+role.provide("test.names", fun(_: any) any do
+    event_take({ kind: "size", width: 60, height: 30 })
+    area.side_switch(false)
+
+    # a page with the name of a view is what its command opens
+    launch_expect(command_find_exact("context").about == "Show and edit what is sent to the model", "/context says what it opens: {command_find_exact("context").about}")
+    command_run("context")
+    launch_expect(pages.is_open and pages.page_name == "context", "/context opens its page")
+    pages.page_close()
+
+    # without a model, what to do is there in full, and one step away
+    entry_take({ kind: "model", data: { name: "", why: "no model available. Some Provider: requires an API key. add one with /provider" } })
+    screen_draw()
+    var said: []str = []
+    for row in transcript.row_slice(1, transcript.row_count(view_columns)) do
+        said.push(text.trim(launch_row_text(row)))
+    end
+    launch_expect(text.find(text.join(said, " "), "requires an API key. add one with /provider") != 0, "the problem is not cut off: {text.join(said, "\n")}")
+    launch_expect(list.find(said, "/provider   Manage providers, sign-in and API keys") != 0, "the providers are offered: {text.join(said, "\n")}")
+    launch_expect(text.find(text.join(said, "\n"), "\n/model") == 0, "there is no model to switch to")
+    entry_take({ kind: "model", data: { name: "m1", provider: "prov", why: "" } })
+    screen_draw()
+    launch_expect(launch_rows_have(transcript.row_slice(1, transcript.row_count(view_columns)), "/model") and not launch_rows_have(transcript.row_slice(1, transcript.row_count(view_columns)), "/provider"), "with one it can be switched")
+
+    # a setting is shown by its label, and found by its name too
+    pages.page_open("settings")
+    pages.page.search("max_tokens")
+    var one: any = pages.page.find()
+    launch_expect(one.id == "compact.max_tokens" and one.label == "Compact at size", "it has a label: {one.id} {one.label}")
+
+    # less and less does not end at no limit, which is only written
+    var step: fun(num) any = fun(from: num) any do
+        ret value.value_step(one, from, -1)
+    end
+    launch_expect(step(20000) == 10000 and step(14000) == 10000 and step(10000) == nil and step(4000) == nil and step(0) == nil, "it stops above 0")
+    launch_expect(value.value_step(one, 0, 1) == 10000 and value.value_step(one, 100000, 1) == 110000, "more is as it was")
+    launch_expect(value.value_step({ kind: "number", min: 0, step: 5 }, 5, -1) == 0, "a 0 that is the least is stepped to")
+    launch_expect(write.write_describe(one) == "0 tokens or more. 0: Off", "how to turn it off is said: {write.write_describe(one)}")
+    pages.page_close()
+
+    # the fields of a table have labels as well
+    launch_expect(value.value_describe({ kind: "table", fields: { most: { kind: "number", label: "Most bells" } } }, { most: 3 }) == "Most bells 3", "a field by its label")
+    ret nil
+end)

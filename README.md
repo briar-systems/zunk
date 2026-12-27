@@ -188,7 +188,7 @@ slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/s
 
 slab compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
 
-Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. `compact.max_tokens` changes the size, and 0 turns it off:
+Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. "Compact at size" in `/summary` changes the size, and 0 turns it off. In slab.toml it is:
 
 ```toml
 [setting.compact]

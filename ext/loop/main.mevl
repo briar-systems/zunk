@@ -105,16 +105,23 @@ end
 # only calls the model was offered may be sent to a provider
 # ---
 # call:  the call, { id, name, input }
-# tools: the tools it was offered. it gets no other, so one that is turned off is off
-# ret:   empty string when allowed, or error message when invalid or unknown
-fun tool_problem(call: any, tools: []any) str do
+# shown: what context built. the model gets no other tool than those in it, so one that is turned off
+#        is off
+# ret:   empty string when allowed, or error message when invalid, withheld or unknown
+fun tool_problem(call: any, shown: any) str do
     if call.input == nil do
         ret "the tool input was not valid JSON"
     end
-    for tool in tools do
+    for tool in shown.tools as []any do
         if tool.name == call.name do
             ret ""
         end
+    end
+
+    # whoever left it out knows why, and that nobody has to look for it under another name
+    var why: any = (shown.withheld or {})[call.name]
+    if why != nil do
+        ret why
     end
     ret "unknown tool {call.name}"
 end
@@ -146,8 +153,8 @@ end
 # one serial call. publish its results before letting any later call see the journal
 # ---
 # calls: tool calls requested by the model
-# tools: the tools offered in this request
-fun tool_call_all(calls: []any, tools: []any) do
+# shown: what context built for this request
+fun tool_call_all(calls: []any, shown: any) do
     var at: int = 1
     for at <= calls.len do
         if role.stopped() do
@@ -157,7 +164,7 @@ fun tool_call_all(calls: []any, tools: []any) do
         var problem: str = ""
         for batch.len < 4 and at + batch.len <= calls.len do
             var call: any = calls[at + batch.len]
-            problem = tool_problem(call, tools)
+            problem = tool_problem(call, shown)
             if problem != "" do
                 brk
             end
@@ -316,7 +323,7 @@ fun turn_run(turn: int, is_held: bool) any do
         var calls: []any = answer.calls as []any
         if calls.len > 0 do
             budget_check(turn_state)
-            tool_call_all(calls, shown.tools as []any)
+            tool_call_all(calls, shown)
             cnt
         end
 
