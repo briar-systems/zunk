@@ -6246,6 +6246,181 @@ test terminal__asks_what_was_in_sight_after_a_reopen {
     if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"open\":\"big/1\""))                                     { ret 10; }
 }
 
+# an extension whose pages count how often they are listed
+#[testing]
+val COUNTED_PAGES_MANIFEST: [_]u8 =
+    \\name = "counted"
+    \\version = "0.1.0"
+    \\about = "counts what its pages list"
+;
+
+# count.take and count.change as in COUNTED_VIEWS_MAIN, for pages. acted has what a person did
+#[testing]
+val COUNTED_PAGES_MAIN: [_]u8 =
+    \\use slab.page
+    \\use slab.role
+    \\var counts: any = {}
+    \\var all: []page.page = []
+    \\fun page_make(name: str) do
+    \\    var one: page.page = page.page{ name: name }
+    \\    one.list = fun() any do
+    \\        counts[name] = counts[name] + 1
+    \\        ret [{ kind: "switch", id: "loud", label: name, value: false }]
+    \\    end
+    \\    one.opened = fun() do
+    \\        counts.opened = counts.opened + 1
+    \\    end
+    \\    one.act = fun(sent: any) do
+    \\        counts.acted = "{sent.id}={sent.value}"
+    \\    end
+    \\    one.provide({ title: name })
+    \\    all.push(one)
+    \\end
+    \\fun count_take() str do
+    \\    var was: any = counts
+    \\    counts = { here: 0, there: 0, opened: 0, acted: "" }
+    \\    ret "here {was.here} there {was.there} opened {was.opened} acted {was.acted}."
+    \\end
+    \\count_take()
+    \\page_make("here")
+    \\page_make("there")
+    \\role.provide("count.take", fun(_: any) any do
+    \\    ret count_take()
+    \\end)
+    \\role.provide("count.change", fun(_: any) any do
+    \\    count_take()
+    \\    for one in all do
+    \\        one.tell()
+    \\    end
+    \\    ret count_take()
+    \\end)
+;
+
+test page__tells_nothing_from_when_it_is_closed {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?COUNTED_PAGES_MANIFEST[0], $length_of(COUNTED_PAGES_MANIFEST), ?COUNTED_PAGES_MAIN[0], $length_of(COUNTED_PAGES_MAIN), nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                                                                                { ret 3; }
+
+    # nobody opened one, then an interface that never says it closed one is told of every change
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 0 there 0 opened 0"))                                        { ret 4; }
+    if (!scenario_call(?s, "page.here", "{}") || !scenario_call(?s, "count.take", "{}") || !scenario_said(?s, "here 1 there 0 opened 1")) { ret 5; }
+    if (!scenario_call(?s, "page.here", "{\"id\":\"loud\",\"value\":true}") || !scenario_call(?s, "count.take", "{}"))                    { ret 6; }
+    if (!scenario_said(?s, "here 1 there 0 opened 0 acted loud=true."))                                                                   { ret 7; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 1 there 0"))                                                 { ret 8; }
+
+    # one that says so is told nothing, not even for that
+    if (!scenario_call(?s, "page.here", "{\"shown\":false}") || !scenario_call(?s, "count.take", "{}")) { ret 9; }
+    if (!scenario_said(?s, "here 0 there 0 opened 0 acted ."))                                          { ret 10; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 0 there 0"))               { ret 11; }
+
+    # until it is opened again
+    if (!scenario_call(?s, "page.here", "{}") || !scenario_call(?s, "count.take", "{}") || !scenario_said(?s, "here 1 there 0 opened 1")) { ret 12; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 1 there 0"))                                                 { ret 13; }
+}
+
+# counts what is told of pages, and tells how often that was since the last time
+#[testing]
+val PAGE_COUNTER_MAIN: [_]u8 =
+    \\use slab.journal
+    \\use slab.role
+    \\var count: int = 0
+    \\journal.on("page", fun(_: any) do
+    \\    count = count + 1
+    \\end)
+    \\role.provide("page_count.take", fun(_: any) any do
+    \\    var was: int = count
+    \\    count = 0
+    \\    ret "told {was}."
+    \\end)
+;
+
+# whether a page is told so often after a call of its role
+# ---
+# s:    the session, with the counter
+# role: the page's role
+# sent: what is sent to it, as json text
+# told: how often, as page_count.take has it
+# ret:  whether it is
+#[testing]
+fun page_is_told(s: *Scenario, role: str, sent: str, told: str) bool {
+    ret scenario_call(s, role, sent) && scenario_call(s, "page_count.take", "{}") && scenario_said(s, told);
+}
+
+# whether a page of a built-in extension is told only while it is open
+# ---
+# name: the extension
+# role: the page's role
+# kind: an entry that says that something on the page changed
+# data: its payload, as json text
+# ret:  0, or the step that failed
+#[testing]
+fun page_check(name: str, role: str, kind: str, data: str) i64 {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+    val manifest: str = "name = \"page-counter\"\nversion = \"1\"\nabout = \"\"\n";
+    if (!scenario_add_builtin(?s, name, nil, nil))                                                                                              { ret 2; }
+    if (!scenario_add(?s, manifest, str_len(manifest), ?PAGE_COUNTER_MAIN[0], $length_of(PAGE_COUNTER_MAIN), nil, nil) || !core_start(?s.core)) { ret 3; }
+
+    # what comes in meanwhile is taken before the close, which is waited for
+    if (!page_is_told(?s, role, "{}", "told 1.")) { ret 4; }
+    core_tell(?s.core, "test", kind, data);
+    if (!page_is_told(?s, role, "{\"shown\":false}", "told 1.")) { ret 5; }
+    core_tell(?s.core, "test", kind, data);
+    if (!page_is_told(?s, role, "{\"shown\":false}", "told 0.")) { ret 6; }
+    if (!page_is_told(?s, role, "{}", "told 1."))                { ret 7; }
+    ret 0;
+}
+
+test page__of_each_builtin_is_told_only_while_it_is_open {
+    val about_sources: str = "{\"extension\":\"extensions\",\"name\":\"sources\"}";
+    if (page_check("approve", "page.approve", "setting", "{\"extension\":\"approve\"}") != 0) { ret 1; }
+    if (page_check("compact", "page.summary", "undo", "{}") != 0)                             { ret 2; }
+    if (page_check("context", "page.context", "setting", "{}") != 0)                          { ret 3; }
+    if (page_check("extensions", "page.extensions", "setting", about_sources) != 0)           { ret 4; }
+    if (page_check("provider", "page.provider", "model", "{\"name\":\"\"}") != 0)             { ret 5; }
+}
+
+test terminal__lets_go_of_pages_that_are_closed {
+    var s:    Scenario;
+    var next: bool = false;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    for {
+        if (!scenario_add(?s, ?COUNTED_PAGES_MANIFEST[0], $length_of(COUNTED_PAGES_MANIFEST), ?COUNTED_PAGES_MAIN[0], $length_of(COUNTED_PAGES_MAIN), nil, nil)) { ret 2; }
+        if (!scenario_add_terminal(?s, ?TERMINAL_SIGHT_TEST[0], $length_of(TERMINAL_SIGHT_TEST)))                                                                { ret 3; }
+        if (!core_start(?s.core))                                                                                                                                { ret 4; }
+        if (next)                                                                                                                                                { brk; }
+
+        # opened, closed, and opened again
+        if (!sight_is(?s, "{\"size\":[140,40],\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0")) { ret 5; }
+        if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "here 0 there 0 opened 0", "here 0 there 0"))                  { ret 6; }
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))                   { ret 7; }
+
+        # another page takes its place, and so does one of the terminal's own
+        if (!sight_is(?s, "{\"command\":\"there\"}", "here 0 there 1 opened 1", "here 0 there 1"))    { ret 8; }
+        if (!sight_is(?s, "{\"keys\":[\"tab\"]}", "here 0 there 0 opened 0", "here 0 there 0"))       { ret 9; }
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))     { ret 10; }
+        if (!sight_is(?s, "{\"command\":\"settings\"}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 11; }
+
+        # the key of the sidebar closes it as well
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0")) { ret 12; }
+        if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "here 0 there 0 opened 0", "here 0 there 0"))    { ret 13; }
+
+        # one that is open while slab opens the session again is open after that
+        if (!sight_is(?s, "{\"command\":\"there\"}", "here 0 there 1 opened 1", "here 0 there 1")) { ret 14; }
+        if (!scenario_reopen_kept(?s, false))                                                      { ret 15; }
+        next = true;
+    }
+    if (!sight_is(?s, "{\"size\":[140,40]}", "here 0 there 1 opened 1", "here 0 there 1"))     { ret 16; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 17; }
+}
+
 # local loopback MCP Streamable HTTP server for testing http.mevl end-to-end
 #[testing]
 rec TestMcpHttpServer {

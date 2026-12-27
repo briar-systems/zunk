@@ -8,6 +8,7 @@ use slab.date
 use read
 use slab.browser
 use slab.journal
+use slab.page
 use slab.role
 use slab.service
 use std.list
@@ -332,40 +333,42 @@ fun user_find() str do
     ret name
 end
 
-# tell what is on the page
-fun page_tell() do
+# list what is on the page
+# ---
+# ret: the items
+fun page_items() any do
     var by_gh: bool = false
     try do
         by_gh = api.gh_ask() != ""
     end
     api.hub.is_open = by_gh
-    var shown: any = service.page_items(api.hub, fun(one: any) []any do
+    var common: any = service.page_items(api.hub, fun(one: any) []any do
         if one == nil and by_gh do
             ret [{ kind: "fact", id: "gh", label: "Account", value: "{user_find()}, from the GitHub CLI", fg: "text" }, { kind: "setting", setting: "github.use_github_cli" }]
         end
         ret [{ kind: "setting", setting: "github.use_github_cli" }]
     end)
     var items: []any = [{ kind: "title", label: "GitHub", about: "Read-only access to issues, pull requests and CI" }]
-    for item in shown.items do
+    for item in common.items do
         items.push(item)
     end
-    journal.tell("page", { name: "github", items: items })
+    ret items
 end
 
-# page.github
+# do what a person chose
 # ---
-# sent: {} when the page opens, or { id, value } for what a person did
-# ret:  nil
-fun page_take(sent: any) any do
-    if sent.id != nil and sent.open == nil do
+# sent: { id, value }, or { id, open } for something to read
+fun page_act(sent: any) do
+    if sent.open == nil do
         service.notices[api.hub.name] = ""
         service.page_act(api.hub, sent.id, sent.value)
     end
-    page_tell()
-    ret nil
 end
 
-api.hub.tell = page_tell
+var shown: page.page = page.page{ name: "github", list: page_items, act: page_act }
+api.hub.tell = fun() do
+    shown.tell()
+end
 api.hub.changed = fun(_: bool) do
     api.token_forget()
     known = {}
@@ -377,7 +380,7 @@ service.listen(api.hub)
 journal.on("setting", fun(entry: any) do
     if entry.data.extension == "github" do
         api.hub.changed(false)
-        page_tell()
+        shown.tell()
     end
 end)
 
@@ -390,4 +393,4 @@ role.provide("forge.github.item", item_look)
 role.provide("forge.github.run", run_look)
 role.provide("forge.github.log", log_look)
 role.provide("forge.github.open", url_open)
-role.provide("page.github", page_take, { title: "GitHub", about: "Manage your GitHub account" })
+shown.provide({ title: "GitHub", about: "Manage your GitHub account" })

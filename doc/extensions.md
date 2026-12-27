@@ -159,6 +159,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `slab.crypto` | Random values, hashes and signed tokens |
 | `slab.view` | A list in the sidebar with details and actions |
+| `slab.page` | A page with settings, accounts or actions |
 | `slab.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
 | `slab.diff` | Compare two texts line by line |
 | `slab.date` | Read the ISO 8601 times that APIs return |
@@ -189,7 +190,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `model.choose` | `{ provider, name }` | none. Switches the model |
 | `provider.*` | `{ model, system, messages, tools }` | Same as `model`, with `{ failed: { kind, message } }` if there is no answer. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
 | `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price, inputs }`, with `price` as `{ input, output, cached }` in dollars per million tokens, and `inputs` as the attachments it accepts: `image`, `audio`, `video` and `pdf`. Omit unknown values. `why` explains an empty list. Fails if the list cannot be loaded |
-| `provider.*.page` | Same as `page.*` | none. Responds with a `provider` entry |
+| `provider.*.page` | Same as `page.*`, except that it is never told that the page was closed | none. Responds with a `provider` entry |
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
@@ -199,7 +200,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running, and `is_sessionless` if it needs no session. See [Commands](#commands) |
 | `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
-| `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
+| `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `slab.page` handles this |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 | `search`, `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search`. In `auto` mode custom providers run first, then `web.search_order`; failover across providers requires `web.failover = true` |
@@ -445,29 +446,33 @@ Users can hide the sidebar, reorder views, and move views out of it. Hidden view
 
 ### Pages
 
-Provide a role that starts with `page.`:
+`slab.page` provides the role, which starts with `page.`, and tells the items:
 
 ```
-use slab.journal
-use slab.role
+use slab.page
 
 var is_loud: bool = false
 
-fun page_tell(sent: any) any do
+fun bell_list() any do
+    ret [
+        { kind: "title", label: "Bell", about: "Ring options" },
+        { kind: "switch", id: "loud", label: "Loud", value: is_loud, about: "Ring at full volume" }
+    ]
+end
+
+fun bell_act(sent: any) do
     if sent.id == "loud" do
         is_loud = sent.value
     end
-    journal.tell("page", { name: "bell", items: [
-        { kind: "title", label: "Bell", about: "Ring options" },
-        { kind: "switch", id: "loud", label: "Loud", value: is_loud, about: "Ring at full volume" }
-    ] })
-    ret nil
 end
 
-role.provide("page.bell", page_tell, { title: "Bell", about: "Configure the bell" })
+var bell: page.page = page.page{ name: "bell", list: bell_list, act: bell_act }
+bell.provide({ title: "Bell", about: "Configure the bell" })
 ```
 
-The role receives `{}` when the page opens, `{ id, value }` when the user changes an item, `{ id, reset: true }` when they reset one that has `is_changed` set, `{ id }` for an action, and `{ id, open: true }` when they open a view with `is_loaded = false`. Respond with the updated items, and send them again whenever they change. The interface does not block on the response.
+`act` receives `{ id, value }` when the user changes an item, `{ id, reset: true }` when they reset one that has `is_changed` set, `{ id }` for an action, and `{ id, open: true }` when they open a view with `is_loaded = false`. The items are listed again after it. Call `bell.tell()` whenever they change otherwise, which does nothing while the page is closed. `opened` runs before the items are listed for a page that opens. `list` can also return `{ items, mark }`, where `mark` is the ID of the item to select. The interface does not block on the response.
+
+An extension that provides the role itself receives the same, `{}` when the page opens, and `{ shown: false }` once it was closed. It responds with a `page` entry `{ name, items, mark }`.
 
 Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 

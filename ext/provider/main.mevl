@@ -7,6 +7,7 @@
 # also opens while one of them answers, with what was known last.
 
 use slab.journal
+use slab.page
 use slab.role
 use std.math
 use std.text
@@ -22,9 +23,6 @@ var used: any = { days: 0, providers: {} }
 
 # the model that is asked, as the model entry has it
 var model: any = { name: "" }
-
-# whether somebody has seen the page, so that it is worth telling
-var is_shown: bool = false
 
 # list the providers
 # ---
@@ -190,11 +188,10 @@ fun provider_item(one: any) any do
     ret item
 end
 
-# tell what is on the page
-fun page_tell() do
-    if not is_shown do
-        ret
-    end
+# list what is on the page
+# ---
+# ret: the items
+fun page_items() any do
     var ready: []any = []
     var others: []any = []
     for one in provider_list() do
@@ -231,7 +228,7 @@ fun page_tell() do
         known[one.more] = true
         items.push({ kind: "setting", setting: one.more })
     end
-    journal.tell("page", { name: "provider", items: items })
+    ret items
 end
 
 # do what a person chose
@@ -256,17 +253,8 @@ fun page_act(sent: any) do
     role.send("provider.{name}.page", passed)
 end
 
-# the page.provider role
-# ---
-# sent: {} when the page opens, or what a person chose
-# ret:  nil
-fun page_take(sent: any) any do
-    if sent.id != nil do
-        page_act(sent)
-        ret nil
-    end
-    is_shown = true
-    page_tell()
+# have everybody tell what they know, for the page that opens
+fun page_ask() do
     for one in provider_list() do
         if one.has_page do
             role.send("provider.{one.name}.page", {})
@@ -277,30 +265,31 @@ fun page_take(sent: any) any do
             role.send(wanted, {})
         end
     end
-    ret nil
 end
+
+var shown: page.page = page.page{ name: "provider", list: page_items, act: page_act, opened: page_ask }
 
 journal.on("provider", fun(entry: any) do
     if entry.kind == "provider" do
         told[entry.data.name] = { said: entry.data.said or "", items: entry.data.items or [] }
-        page_tell()
+        shown.tell()
     end
 end)
 journal.on("models", fun(entry: any) do
     models[entry.data.provider] = entry.data
-    page_tell()
+    shown.tell()
 end)
 journal.on("limits", fun(entry: any) do
     limits[entry.data.provider] = entry.data.limits
-    page_tell()
+    shown.tell()
 end)
 journal.on("usage.total", fun(entry: any) do
     used = entry.data
-    page_tell()
+    shown.tell()
 end)
 journal.on("model", fun(entry: any) do
     model = entry.data
-    page_tell()
+    shown.tell()
 end)
 
-role.provide("page.provider", page_take, { title: "Providers", about: "Manage providers, sign-in and API keys" })
+shown.provide({ title: "Providers", about: "Manage providers, sign-in and API keys" })
