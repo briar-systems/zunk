@@ -79,6 +79,10 @@ command    = ["pyright-langserver", "--stdio"]
 extensions = [".py", ".pyi"]
 ```
 
+## Extension-Provided Servers
+
+Language extensions can also register servers without requiring users to edit `[setting.lsp.servers]` or widen `lsp` process grants by providing a `lsp.server.<name>` role supporting `describe`, `start`, `write`, `look`, `wait_output`, `close_input`, and `stop`. Any matching `[setting.lsp.servers.<name>]` table overlays that configuration, and setting a non-empty `command` switches execution to `lsp`'s direct runner.
+
 ## Coordinates
 
 All `lsp` tools use **1-based** line and character coordinates matching human editors, `read`, and `search`:

@@ -599,15 +599,76 @@ fun server_matches_ext(exts: any, ext: str) bool do
     ret false
 end
 
-# read configured servers from settings
+# copy standard language server configuration fields into a fresh record
+# ---
+# src: raw server configuration record
+# ret: normalized copy containing known server fields
+fun server_copy(src: any) rec do
+    var out: rec = {}
+    for k in ["command", "extensions", "language_ids", "root_uri", "initialization_options", "enabled", "timeout"] do
+        if src[k] != nil do
+            out[k] = src[k]
+        end
+    end
+    ret out
+end
+
+# read configured servers from lsp.server.* extensions overlaid with lsp.servers settings
 # ---
 # ret: map of server name -> config record
 fun configured_servers() rec do
+    var merged: rec = {}
+    var provided: []any = role.list("lsp.server.")
+    list.sort(provided, fun(a: any, b: any) bool do
+        ret (a.name as str) < (b.name as str)
+    end)
+    for one in provided do
+        var rname: str = one.name as str
+        if rname.len <= 11 do
+            cnt
+        end
+        var sname: str = rname[12..]
+        if sname == "" do
+            cnt
+        end
+        var desc: any = nil
+        try do
+            desc = role.call(rname, { op: "describe" })
+        end
+        if desc is rec do
+            var cfg: rec = server_copy(desc)
+            cfg._transport = rname
+            cfg._by = one.by
+            merged[sname] = cfg
+        end
+    end
+
     var raw: any = session.setting("servers")
     if raw is rec do
-        ret raw as rec
+        for sname, cfg in raw as rec do
+            if not (cfg is rec) do
+                merged[sname] = cfg
+                cnt
+            end
+            var base: any = merged[sname]
+            if base is rec do
+                var over: rec = server_copy(base)
+                over._transport = base._transport
+                over._by = base._by
+                for k, v in cfg as rec do
+                    over[k] = v
+                end
+                if cfg.command is []any and (cfg.command as []any).len > 0 do
+                    over._transport = ""
+                end
+                merged[sname] = over
+            end
+            or do
+                merged[sname] = cfg
+            end
+        end
     end
-    ret {}
+    ret merged
 end
 
 # find all enabled server names matching a file path, or a single explicitly requested server
@@ -847,6 +908,7 @@ fun ensure_server(name: str, allow_direct: bool = false) any do
 
     var cli: protocol.client = protocol.client{
         name: name,
+        transport: (cfg._transport or "") as str,
         timeout: timeout,
         on_notification: fun(method: str, params: any) do
             handle_notification(srv, method, params)
@@ -2118,9 +2180,22 @@ journal.on("effect.write", fun(entry: any) do
     end
 end)
 
-# shut down running servers if lsp.servers changes to disable, remove, or modify a command
+# shut down running servers if lsp.servers or a provider extension setting changes
 journal.on("setting", fun(entry: any) do
-    if entry.data is rec and entry.data.extension == "lsp" and entry.data.name == "servers" do
+    if not (entry.data is rec) do
+        ret
+    end
+    var is_servers: bool = entry.data.extension == "lsp" and entry.data.name == "servers"
+    var is_provider: bool = false
+    if not is_servers do
+        for _, srv in servers do
+            if srv.cfg is rec and srv.cfg._by == entry.data.extension do
+                is_provider = true
+                brk
+            end
+        end
+    end
+    if is_servers or is_provider do
         var cfg_map: rec = configured_servers()
         for name, srv in servers do
             var cfg: any = cfg_map[name]
