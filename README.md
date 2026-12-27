@@ -89,7 +89,15 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/tasks` | Show and manage the session task checklist |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
+| `/web` | Configure and test web search providers, inspect the cache and reset cooldowns |
+| `/doctor` | Run offline configuration checks, or probe a local model API with `/doctor model` |
 | `/extensions` | Browse, install and manage extensions |
+
+### Web search and diagnostics
+
+`/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
+
+`/doctor` checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
 ### Messages during a turn
 
