@@ -1,16 +1,18 @@
 # the views: lists of what extensions have to work with, wherever the screen puts them
 #
-# every role that starts with view. is one. it is sent {} once, when it is first shown, and from
-# then on it tells its list as a view entry { name, sum, items } whenever that changes. it never
-# knows where it is shown. what a person does with an item is sent to the role too: { id, open }
-# when its details are opened or closed, and { id, act, value } for one of its actions.
+# every role that starts with view. is one. it is sent {} when it comes into sight, and from then on
+# it tells its list as a view entry { name, sum, items } whenever that changes, until it is sent
+# { shown: false } since nobody can see it any more. it never knows where it is shown. what a person
+# does with an item is sent to the role too: { id, open } when its details are opened or closed, and
+# { id, act, value } for one of its actions.
 
 use menu.layer
 use slab.role
 use slab.session
 use std.list
 
-# what each view told last, and the names of those that were asked for it
+# what each view in sight told last, and the names of those that were sent anything, which tell what
+# is in them until they are let go
 var told: any = {}
 var asked: any = {}
 
@@ -169,30 +171,55 @@ fun view_is_beside(name: str) bool do
     ret false
 end
 
-# have a view tell what is in it, the first time it is wanted
+# send something to a view, which takes itself to be in sight from then on
 # ---
 # name: its name
-fun view_ask(name: str) do
-    if asked[name] do
-        ret
-    end
+# sent: what its role takes
+fun view_send(name: str, sent: any) do
     asked[name] = true
-    role.send("view." + name, {})
+    role.send("view." + name, sent)
+end
+
+# have the views in sight tell what is in them, and let go of all others. what those told is
+# forgotten, so that nothing old is shown when they are back
+# ---
+# names: the names of the views in sight, any of them more than once
+fun view_sight(names: []str) do
+    var is_seen: any = {}
+    for name in names do
+        is_seen[name] = true
+        if not asked[name] do
+            view_send(name, {})
+        end
+    end
+
+    var gone: []str = []
+    for name, is_asked in asked do
+        if is_asked and not is_seen[name] do
+            gone.push(name)
+        end
+    end
+    for name in gone do
+        asked[name] = nil
+        told[name] = nil
+        role.send("view." + name, { shown: false })
+    end
 end
 
 # ask a view again, for one that is opened by its command. what it shows can have changed without it
 # ---
 # name: its name
 fun view_ask_again(name: str) do
-    asked[name] = nil
-    view_ask(name)
+    view_send(name, {})
 end
 
-# take in what a view told
+# take in what a view told, unless it was on its way while the view was let go
 # ---
 # said: the payload of the view entry
 fun view_take(said: any) do
-    told[said.name] = said
+    if asked[said.name] do
+        told[said.name] = said
+    end
 end
 
 # get what is in a view
@@ -226,7 +253,7 @@ fun action_list(name: str, item: any, mention: fun(str)) []any do
         var made: any = { kind: "action", id: one.id, label: one.label, about: one.about, confirm: one.confirm }
         made.act = fun() do
             layer.layer_close_all()
-            role.send("view." + name, { id: item.id, act: one.id, value: one.value })
+            view_send(name, { id: item.id, act: one.id, value: one.value })
         end
 
         # the interface has the clipboard, so the view hears nothing of a copy
@@ -242,7 +269,7 @@ fun action_list(name: str, item: any, mention: fun(str)) []any do
             made = { kind: "text", id: one.id, label: one.label, about: one.about, value: one.value or "", sum: "", is_loose: true }
             made.apply = fun(said: any) do
                 layer.layer_close_all()
-                role.send("view." + name, { id: item.id, act: one.id, value: said })
+                view_send(name, { id: item.id, act: one.id, value: said })
             end
         end
         items.push(made)
