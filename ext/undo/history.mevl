@@ -80,6 +80,13 @@ fun turn_read() []turn do
             open = nil
             last = nil
         end
+        or entry.kind == "revert" and entry.by == "undo" do
+            revert_apply(turns, entry.data)
+        end
+        or entry.by == "undo" do
+            # restoration effects are not writes by a turn left open by a crash
+            cnt
+        end
         or entry.kind == "effect.write" and entry.data.agent != nil and entry.data.folder == nil and last != nil do
             last.writes.push(entry.data)
         end
@@ -115,6 +122,29 @@ fun turn_read() []turn do
     ret turns
 end
 
+# replace the writes to a reverted path up to this point with what survived
+# ---
+# turns:    the turns read so far
+# reverted: the revert entry's payload
+fun revert_apply(turns: []turn, reverted: any) do
+    for t in turns do
+        if t.is_back do
+            cnt
+        end
+        var count: int = t.writes.len
+        for i in 1..count do
+            var at: int = count + 1 - i
+            if t.writes[at].path == reverted.path do
+                list.remove(t.writes, at)
+            end
+        end
+        var kept: any = reverted.kept["{t.id}"]
+        if kept != nil do
+            t.writes.push(kept)
+        end
+    end
+end
+
 # mark the turns that were taken back
 # ---
 # turns:  the turns so far
@@ -132,7 +162,8 @@ end
 # ---
 # changes: a change for each path, receives those of the turn
 # t:       the turn
-fun change_add(changes: rec, t: turn) do
+# strict:  whether to mark outside changes between writes in the same turn
+fun change_add(changes: rec, t: turn, strict: bool = false) do
     # files that were put back are as if it never touched them
     if t.is_back do
         ret
@@ -146,7 +177,7 @@ fun change_add(changes: rec, t: turn) do
         end
 
         # within a turn it was most likely a command of its own
-        if held.first != t.id and write.after != held.before do
+        if (strict or held.first != t.id) and write.after != held.before do
             held.is_broken = true
         end
         held.before = write.before

@@ -97,7 +97,7 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 
 ### Undo and rewind
 
-`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. Changes made by shell commands cannot be reverted.
+`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of slab. Changes made by shell commands cannot be reverted.
 
 ### Background jobs
 
