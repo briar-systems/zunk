@@ -2,8 +2,9 @@
 #
 # the model is told everything it would be told otherwise, and to sum it up. what it says goes into
 # a compact entry, { to, text, was, tokens }, which context tells in the place of everything up to
-# the entry to. nothing is taken out of the journal. when it is done is up to who calls the role
-# compact, so an extension that takes the role, or wraps this one, only has the how.
+# the entry to. nothing is taken out of the journal. when it is done, how much room there is and what
+# makes it worth it is up to who calls the role compact, so an extension that takes the role, or wraps
+# this one, only has the how.
 
 use slab.journal
 use slab.role
@@ -14,9 +15,6 @@ use words_kept
 # about how many characters a token has
 var TOKEN_SIZE: num = 4
 
-# without being asked it is done only when at least one part in so many of the room is won
-var GAIN_LEAST: num = 8
-
 # about how much room a message takes
 # ---
 # message: the message
@@ -25,41 +23,31 @@ fun message_size(message: any) int do
     ret "{message.text}{message.calls}".len
 end
 
-# find how much the model can be told
-# ---
-# shown: what context built
-# ret:   about how many characters
-fun room_find(shown: any) num do
-    if shown.window != nil do
-        ret shown.window * TOKEN_SIZE
-    end
-    ret shown.limit or 0
-end
-
-# whether compacting would make enough room to be worth it. the prompt and the tools stay, however
-# little room they leave
+# whether compacting would win enough to be worth it. the prompt and the tools stay, however little
+# room they leave
 # ---
 # shown: what context built
 # to:    the last entry to compact
+# least: about how many tokens have to be won
 # ret:   whether it would
-fun gain_is_fair(shown: any, to: int) bool do
+fun gain_is_fair(shown: any, to: int, least: num) bool do
     var size: int = 0
     for message in shown.messages as []any do
         if message.id != nil and message.id <= to do
             size = size + message_size(message)
         end
     end
-    ret size * GAIN_LEAST >= room_find(shown)
+    ret size >= least * TOKEN_SIZE
 end
 
 # find the last message to compact
 # ---
 # shown:  what context built
+# room:   about how many characters of the newest are kept
 # is_all: go to the last one when there is nothing to compact otherwise
 # ret:    the id of its entry, or 0 when there is none
-fun last_find(shown: any, is_all: bool) int do
+fun last_find(shown: any, room: num, is_all: bool) int do
     var messages: []any = shown.messages
-    var room: num = room_find(shown) * session.setting("keep_recent") / 100
     var first: int = messages.len + 1
     for first > 1 do
         # results are nothing without their call, so they stay or go with it
@@ -127,11 +115,14 @@ end
 # ---
 # words:  what the person wants of it, or ""
 # is_all: compact all of it when it is short
+# room:   about how many tokens the conversation has room for
+# least:  about how many of them have to be won
 # ret:    whether there was something to compact, or { failed } as the role model has it
-fun summary_make(words: str, is_all: bool) any do
+fun summary_make(words: str, is_all: bool, room: num, least: num) any do
     var shown: any = role.call("context")
-    var to: int = last_find(shown, is_all)
-    if to == 0 or not is_all and not gain_is_fair(shown, to) do
+    var size: num = room * TOKEN_SIZE
+    var to: int = last_find(shown, size * session.setting("keep_recent") / 100, is_all)
+    if to == 0 or not gain_is_fair(shown, to, least) do
         ret false
     end
     var answer: any = summary_ask(shown, words)
@@ -153,7 +144,7 @@ fun summary_make(words: str, is_all: bool) any do
     end
 
     # a model may leave out just what mattered to the person, so their words are not left to it
-    var words_said: str = words_kept.words_write(to, room_find(shown) * session.setting("keep_user_messages") / 100)
+    var words_said: str = words_kept.words_write(to, size * session.setting("keep_user_messages") / 100)
     var prefix: str = ""
     if words_said != "" do
         prefix = "User messages, verbatim:\n\n{words_said}"
@@ -170,10 +161,10 @@ end
 
 # the compact role
 # ---
-# asked: { instructions, is_all }
+# asked: { instructions, is_all, room, least }
 # ret:   whether there was something to compact, or { failed } as the role model has it
 fun compact_take(asked: any) any do
-    ret summary_make(asked.instructions or "", asked.is_all == true)
+    ret summary_make(asked.instructions or "", asked.is_all == true, asked.room or 0, asked.least or 0)
 end
 
 role.provide("compact", compact_take)

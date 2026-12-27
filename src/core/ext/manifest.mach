@@ -1,8 +1,9 @@
 # an extension's manifest, extension.toml in its folder
 #
-#     name    = "openai"
-#     version = "0.1.0"
-#     about   = "models behind an OpenAI style api"
+#     name      = "openai"
+#     version   = "0.1.0"
+#     about     = "models behind an OpenAI style api"
+#     overrides = ["model"]
 #
 #     [setting]
 #     url = "http://localhost:11434/v1"
@@ -67,21 +68,23 @@ use toml.value;
 
 # what a manifest declares
 # ---
-# name:     the extension's name
-# version:  its version, shown to a person
-# about:    what it is, in one line
-# requires: the names of extensions it cannot do without
-# settings: every setting it has, at its default
-# asks:     what it asks for, with the scopes as they are written
-# grants:   what it asks for, with the scopes as they were written until manifest_resolve_grants
+# name:      the extension's name
+# version:   its version, shown to a person
+# about:     what it is, in one line
+# requires:  the names of extensions it cannot do without
+# overrides: the roles of built-in extensions it takes over
+# settings:  every setting it has, at its default
+# asks:      what it asks for, with the scopes as they are written
+# grants:    what it asks for, with the scopes as they were written until manifest_resolve_grants
 pub rec Manifest {
-    name:     str;
-    version:  str;
-    about:    str;
-    requires: Vector[str];
-    settings: Vector[Setting];
-    asks:     Vector[Grant];
-    grants:   Vector[Grant];
+    name:      str;
+    version:   str;
+    about:     str;
+    requires:  Vector[str];
+    overrides: Vector[str];
+    settings:  Vector[Setting];
+    asks:      Vector[Grant];
+    grants:    Vector[Grant];
 }
 
 # whether a name is one an extension can have: lowercase letters, digits and dashes
@@ -97,6 +100,20 @@ pub fun manifest_name_is_valid(s: str) bool {
         i = i + 1;
     }
     ret true;
+}
+
+# whether a manifest says that its extension takes over a role
+# ---
+# manifest: the manifest
+# role:     the role's name
+# ret:      whether it does
+pub fun manifest_overrides(manifest: *Manifest, role: str) bool {
+    var i: usize = 0;
+    for (i < manifest.overrides.len) {
+        if (str_equals(manifest.overrides.data[i], role)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
 }
 
 # copy a string of a toml table
@@ -118,13 +135,14 @@ fun manifest_copy_field(t: *value.Table, key: str) str {
 # why:  receives why it is not one
 # ret:  whether it is valid
 pub fun manifest_read(text: *u8, n: usize, out: *Manifest, why: *Bytes) bool {
-    out.name     = nil;
-    out.version  = nil;
-    out.about    = nil;
-    out.requires = vector_make[str]();
-    out.settings = vector_make[Setting]();
-    out.asks     = vector_make[Grant]();
-    out.grants   = vector_make[Grant]();
+    out.name      = nil;
+    out.version   = nil;
+    out.about     = nil;
+    out.requires  = vector_make[str]();
+    out.overrides = vector_make[str]();
+    out.settings  = vector_make[Setting]();
+    out.asks      = vector_make[Grant]();
+    out.grants    = vector_make[Grant]();
 
     var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text, n);
     if (sel parsed.err) {
@@ -145,6 +163,9 @@ pub fun manifest_read(text: *u8, n: usize, out: *Manifest, why: *Bytes) bool {
 
     val requires: opt[*value.Array] = lookup.get_array(t, "requires");
     if (sel requires.some) { manifest_take_texts(requires.some, ?out.requires); }
+
+    val overrides: opt[*value.Array] = lookup.get_array(t, "overrides");
+    if (sel overrides.some) { manifest_take_texts(overrides.some, ?out.overrides); }
 
     val settings: opt[*value.Table] = lookup.get_table(t, "setting");
     if (sel settings.some && !setting_list_declare(?out.settings, settings.some, why)) { ret false; }
@@ -167,6 +188,18 @@ fun manifest_take_texts(list: *value.Array, out: *Vector[str]) {
         val s: *value.Value = one.some;
         if (s.tag == value.TYPE_STRING) { vector_push[str](out, text_copy(s.data.string)); }
     }
+}
+
+# release a list of texts
+# ---
+# list: the list
+fun manifest_drop_texts(list: *Vector[str]) {
+    var i: usize = 0;
+    for (i < list.len) {
+        text_drop(list.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](list);
 }
 
 # read the grants a manifest asks for
@@ -288,12 +321,8 @@ pub fun manifest_drop(manifest: *Manifest) {
     text_drop(manifest.name);
     text_drop(manifest.version);
     text_drop(manifest.about);
-    var i: usize = 0;
-    for (i < manifest.requires.len) {
-        text_drop(manifest.requires.data[i]);
-        i = i + 1;
-    }
-    vector_drop[str](?manifest.requires);
+    manifest_drop_texts(?manifest.requires);
+    manifest_drop_texts(?manifest.overrides);
     setting_list_drop(?manifest.settings);
     grant_list_drop(?manifest.asks);
     grant_list_drop(?manifest.grants);

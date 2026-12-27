@@ -1,0 +1,99 @@
+# a model that works in steps of the same size and counts what it is sent, so a test can tell when
+# a conversation is compacted, and what that costs
+
+use slab.agent
+use slab.json
+use slab.role
+use slab.session
+use std.math
+use std.text
+
+# about how many characters a token has
+var TOKEN_SIZE: int = 4
+
+# what each call writes, how many calls it made, and what the last request that was no summary had
+var said: str = text.repeat("word", (session.setting("plan") as any).size as int)
+var calls: int = 0
+var last: any = nil
+
+# what it saw: requests, how many of them were for a summary, the most tokens one had, the most
+# right after a summary, and whether each summary began as the request before it did
+var seen: any = { asked: 0, summaries: 0, most: 0, left: 0, is_prefix: true }
+var is_after: bool = false
+
+# write down what a request has, in the order an api caches it
+# ---
+# shown: what the model is sent
+# ret:   its parts, each as json text
+fun part_list(shown: any) []str do
+    var parts: []str = [json.write(shown.tools), shown.system]
+    for message in shown.messages as []any do
+        parts.push(json.write([message.role, message.text, message.calls]))
+    end
+    ret parts
+end
+
+# whether a request begins with all another one had
+# ---
+# parts:  the request
+# before: the other one, or nil
+# ret:    whether it does
+fun part_begins(parts: []str, before: any) bool do
+    if before == nil or parts.len < before.len do
+        ret false
+    end
+    for i, part in before as []str do
+        if parts[i] != part do
+            ret false
+        end
+    end
+    ret true
+end
+
+# the model role
+# ---
+# shown: what context built
+# ret:   a summary when one is asked for, a call until there were enough, and then what it saw
+fun model_answer(shown: any) any do
+    var plan: any = session.setting("plan")
+    var parts: []str = part_list(shown)
+    var tokens: int = 0
+    for part in parts do
+        tokens = tokens + part.len // TOKEN_SIZE
+    end
+    var answer: any = { text: "", calls: [], model: "meter", usage: { input: tokens, output: 1, window: plan.window } }
+    seen.asked = seen.asked + 1
+    seen.most = math.max(seen.most, tokens)
+
+    if text.find(parts[parts.len], "The conversation so far is about to be replaced") != 0 do
+        seen.summaries = seen.summaries + 1
+        seen.is_prefix = seen.is_prefix and part_begins(parts, last)
+        is_after = true
+        answer.text = "the gist"
+        ret answer
+    end
+    if is_after do
+        seen.left = math.max(seen.left, tokens)
+        is_after = false
+    end
+    last = parts
+
+    calls = calls + 1
+    if plan.is_delegated and agent.depth() == 0 do
+        if calls == 1 do
+            answer.calls = [{ id: "a", name: "agent", input: { task: "work", title: "worker" } }]
+        end
+        ret answer
+    end
+    if calls > plan.count do
+        answer.text = json.write(seen)
+        ret answer
+    end
+    answer.calls = [{ id: "{calls}", name: "write", input: { path: "a.txt", text: said } }]
+    ret answer
+end
+
+role.provide("model", model_answer)
+role.provide("model.about", fun(_: any) any do
+    ret { name: "meter" }
+end)

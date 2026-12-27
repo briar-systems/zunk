@@ -35,6 +35,8 @@ A compaction summary is an ordinary entry that says which entries it replaces, a
 
 Only one slab process can have a session open at a time, enforced with a lock in `.slab/lock`.
 
+A command that needs no session, such as `slab doctor`, runs in one that is not saved: its journal is only in memory, and it has neither a lock nor a folder for file contents. File changes are refused there, since they could not be undone.
+
 ## Extensions
 
 Each extension has its own VM, thread and mailbox, and processes one message at a time. An extension with tools that keep no state, such as `files`, has three more instances that only answer calls of those tools, so several reads or searches run together. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
@@ -67,9 +69,9 @@ Extensions provide roles by name, and other extensions call them.
 | `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
 | `choice.*` | Possible values of a setting | `models`, `chatgpt`, `claude`, `context`, `summary`, `approve`, `terminal` |
 
-An installed extension overrides built-in providers of the same role. If two installed extensions provide the same role, `[role]` in slab.toml has to select one. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
+An installed extension overrides built-in providers of the same role. Its manifest has to declare this with `overrides`, so the review can show it before any code runs, and the core refuses a built-in role that is not declared. If two installed extensions provide the same role, the user has to select one on the extensions page, which saves it under `[role]` in slab.toml. Until then the second one does not load. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
 
-`role.list` returns all providers of a role and the one selected in slab.toml.
+`role.list` returns all providers of a role, those waiting for such a choice, and the one selected in slab.toml.
 
 Calls that would create a deadlock between extensions are rejected.
 

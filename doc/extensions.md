@@ -63,6 +63,8 @@ env = ["$key"]
 
 `requires = ["weather-data"]` lists extensions this one cannot work without. Enabling it also enables the built-in ones among them, unless the user disabled them. If one is missing, the extension does not load.
 
+`overrides = ["loop"]` lists the roles of built-in extensions this one takes over. Users see them before they approve it, and `role.provide` fails for a built-in role that is not listed. Roles that no built-in extension provides do not have to be declared.
+
 ### Settings
 
 Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in slab.toml or with `slab -s weather.unit=fahrenheit`. An unknown setting in slab.toml is ignored with a warning, so renaming one does not break existing setups.
@@ -179,7 +181,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`) |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
-| `compact` | `{ instructions, is_all }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation | Whether anything was compacted. The result is a `compact` entry. `{ failed }` as returned by the `model` role if the model gave no summary |
+| `compact` | `{ instructions, is_all, room, least }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation. `room` is the approximate number of tokens the conversation has room for, which the size of what is kept follows, and without it only the newest message is kept. `least` is how many tokens have to be freed for it to be worth a request. If fewer would be, do nothing | Whether anything was compacted. The result is a `compact` entry. `{ failed }` as returned by the `model` role if the model gave no summary |
 | `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values. If the provider got no answer, the result is only `{ failed: { kind, message, provider, model } }`, see [Failures](#failures). Check for it before reading the rest |
 | `model.about` | none | `{ name, note, provider }` of the current model. `note` is a short text shown next to it |
 | `model.inputs` | none | none. Responds with a `model.inputs` entry |
@@ -195,7 +197,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
-| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
+| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running, and `is_sessionless` if it needs no session. See [Commands](#commands) |
 | `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
@@ -262,6 +264,20 @@ If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A d
 
 `slab.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
 
+### Commands
+
+A command `command.name` runs as `/name` in the interface and as `slab name` on the command line, where it continues the most recent session of the project, like `slab undo`. It fails if another slab process has that session open.
+
+Set `is_sessionless: true` in the metadata if the command does not depend on a conversation, such as a check or a change of settings. `slab name` then works while slab is open and in a folder without sessions, and leaves nothing behind:
+
+- It runs in a session that is not saved. The journal starts empty and is discarded at the end, and `session.id` is `""`.
+- Its `note` entries are printed to stdout in full. For other commands they are part of the progress on stderr.
+- Without a place for backups, it cannot change files with `slab.file`, start subagents or be messaged by other sessions.
+
+`/name` runs in the open session either way.
+
+Extensions restore their state from the session while they load, but the metadata is only known once they have. `slab name` therefore loads them without a session first, and again with one if the command needs it. As with any reload, the top level of a program should not do anything that must happen only once.
+
 ### Failures
 
 A role that fails only passes on a message for the user, and nothing should depend on its wording. When a model request fails, others have to act on the reason, so it is returned as a value: `{ failed: { kind, message } }`. The provider sets both, and `models` adds the names of the `provider` and the `model`. The `model` role returns it to its caller, and `loop` puts it into its result and the `turn.end` entry. Messages of any other failure, such as a missing sign-in, still arrive as a failed call.
@@ -288,7 +304,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `work.held` | Nothing. The running tool can be moved to the background. Transient |
 | `work.detach` | Nothing. The user requested to move it to the background |
 | `mail` | `{ from, data }`. A message from another session, written by slab. `from` is `{ id, folder, about }` |
-| `message.part` | `{ text }`. Streamed response text. Transient |
+| `message.part` | `{ text }`. Streamed response text. The terminal only shows it during a turn. Transient |
 | `process.part` | `{ text }`. Streamed output of a running program. Transient |
 | `process.end` | `{ job }`. A background program exited. Sent by slab. Transient |
 | `ask`, `answer` | A question and its answer |
@@ -587,7 +603,7 @@ Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service'
 
 ### Testing a provider
 
-[example/check](../example/check/main.mevl) verifies that a provider follows the contract. Configure both in the slab.toml of an empty folder and select the model:
+[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it from the catalog in `/extensions`, or configure both in slab.toml and select the model:
 
 ```toml
 [ext]
@@ -598,7 +614,7 @@ provider-check = "./check"
 model = "weather/large"
 ```
 
-`slab run check` then sends two requests, one that triggers a tool call and one with its result, and prints what passed, what failed and what the provider does not report.
+`/provider-check` sends two requests, one that triggers a tool call and one with its result, and shows what passed, what failed and what the provider does not report. If the provider returns a [failure](#failures), its message is shown as a failed check.
 
 A provider can add items to its page with `items`, handle them with `act`, and explain with `trouble` why a signed-in account cannot be used. These are documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
 
@@ -608,7 +624,9 @@ Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabl
 
 ## Replacing built-in extensions
 
-"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role and call it, as in [example/atomic](../example/atomic/main.mevl).
+"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
+
+If two installed extensions provide the same role, the second one does not load until you choose which one to use on the extensions page. The choice is saved under `[role]` in slab.toml.
 
 `undo = false` under `[ext]` disables an extension. `clock = { path = "./clock", on = false }` disables one while keeping its path.
 

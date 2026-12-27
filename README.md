@@ -26,6 +26,7 @@ slab -c                   # continue the most recent session
 slab run "fix the tests"  # run a single prompt and print the response
 slab undo                 # undo the last turn and its file changes
 slab log                  # show the session journal
+slab doctor               # check the configuration, also while slab is open
 slab list                 # list extensions and their permissions
 ```
 
@@ -110,6 +111,8 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 
 `/doctor` checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
+`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation.
+
 ### Messages during a turn
 
 Messages sent while a turn is running are queued until it ends. Press enter again to send the queued message with the model's next step, and once more to stop the turn and send it immediately. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
@@ -185,6 +188,13 @@ slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/s
 
 slab compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
 
+Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. `compact.max_tokens` changes the size, and 0 turns it off:
+
+```toml
+[setting.compact]
+max_tokens = 150000
+```
+
 `/compact` compacts manually and accepts instructions, such as `/compact keep the API details`. `/summary` lets you view, edit or undo the summary, and has the compaction settings.
 
 ## Usage and cost
@@ -223,9 +233,9 @@ A project's `slab.toml` may come from someone else's repository, so slab does no
 
 ## Extensions
 
-`/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
+`/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`, which adds `/provider-check` to test a model provider), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
 
-To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, and individual files before confirming installation. Built-in extensions can also be ejected to edit them.
+To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Built-in extensions can also be ejected to edit them.
 
 Save frequently used folders or Git URLs under `extensions.sources` using `Edit saved sources` on the extensions page or in `slab.toml`:
 
@@ -234,7 +244,7 @@ Save frequently used folders or Git URLs under `extensions.sources` using `Edit 
 sources = { custom = "~/dev/my-ext", team = "https://github.com/org/extensions.git#review" }
 ```
 
-An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop and undoes every failed turn:
+An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop, which its `extension.toml` declares with `overrides = ["loop"]`, and undoes every failed turn:
 
 ```
 use slab.role
