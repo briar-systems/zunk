@@ -10,9 +10,11 @@ use slab.core.core.Store;
 use slab.core.core.core_add_extension;
 use slab.core.core.core_belong;
 use slab.core.core.core_close;
+use slab.core.core.core_describe_problem;
 use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
 use slab.core.core.core_resolve_agent_folder;
+use slab.core.core.core_settle_roles;
 use slab.core.core.core_start;
 use slab.core.core.core_take_kept;
 use slab.core.ext.bundle.Bundle;
@@ -32,6 +34,7 @@ use slab.project.ext.approved.approved_keep;
 use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.describe.extension_describe_role;
 use slab.project.ext.describe.extension_is_approved;
 use slab.project.ext.describe.extension_open_files;
 use slab.project.ext.describe.extension_read_config;
@@ -64,7 +67,6 @@ use slab.util.json.json_value_get;
 use slab.util.lock.Lock;
 use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
-use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
@@ -146,15 +148,14 @@ fun assembly_find_shared() str {
     ret path_resolve(dir.data, "slab");
 }
 
-# add an extension to a core, unless the config leaves it out. on the terminal one that cannot run
-# is left out too, since that is where a person puts it right
+# add an extension to a core, unless the config leaves it out. one that cannot run is noted as a
+# problem
 # ---
 # core:      the core
 # extension: what the config says about it
-# why:       receives the reason on failure, appended
-# ret:       whether slab can go on
-fun assembly_add_extension(core: *Core, extension: *ExtensionConfig, why: *Bytes) bool {
-    if (extension.off) { ret true; }
+fun assembly_add_extension(core: *Core, extension: *ExtensionConfig) {
+    if (extension.off) { ret; }
+    var fix:   str   = "Fix its files, or disable it in /extensions";
     var said:  Bytes = vector_make[u8]();
     var files: Bundle;
     fin { vector_drop[u8](?said); }
@@ -163,26 +164,22 @@ fun assembly_add_extension(core: *Core, extension: *ExtensionConfig, why: *Bytes
         bytes_append_str(?said, "requires ");
         bytes_append_str(?said, extension.lacks);
         bytes_append_str(?said, ", which is not enabled");
+        fix = "Enable both or neither in /extensions";
     }
     or (extension_open_files(extension, ?files, ?said)) {
         fin { bundle_drop(?files); }
-        if (!extension_is_approved(?files)) { bytes_append_str(?said, "new or changed since it was approved. review it on the extensions page or with slab approve"); }
+        if (!extension_is_approved(?files)) {
+            bytes_append_str(?said, "new or changed since it was approved");
+            fix = "Review it in /extensions or with slab approve";
+        }
         or {
             # without them a person only sees later that it changed, and not what
             approved_keep(?files);
-            if (core_add_extension(core, ?files, ?extension.settings, ?said)) { ret true; }
+            if (core_add_extension(core, ?files, ?extension.settings, ?said)) { ret; }
         }
     }
 
-    if (core.screen) {
-        core_note_failure(core, extension.name, bytes_str(?said));
-        ret true;
-    }
-    bytes_append_str(why, "extension ");
-    bytes_append_str(why, extension.name);
-    bytes_append_str(why, " failed to load: ");
-    bytes_append(why, said.data, said.len);
-    ret false;
+    core_note_failure(core, extension.name, bytes_str(?said), fix);
 }
 
 # claim the session the options ask for and open a core on it
@@ -235,7 +232,7 @@ fun assembly_open_session(core: *Core, workspace: *Workspace, options: *Assembly
 # is_saved: whether it has the session the options ask for, or one that is not saved
 # kept:     what extensions kept from the last time, taken by the core, or nil
 # why:      receives why it could not be, appended
-# ret:      whether every extension is loaded
+# ret:      whether slab can go on
 fun assembly_load(core: *Core, options: *AssemblyOptions, is_saved: bool, kept: *Vector[ExtensionKept], why: *Bytes) bool {
     var workspace: Workspace = workspace_find(options.dir);
     fin { workspace_drop(?workspace); }
@@ -262,7 +259,10 @@ fun assembly_load(core: *Core, options: *AssemblyOptions, is_saved: bool, kept: 
     core.shared = assembly_find_shared();
     core.screen = options.screen;
     if (kept != nil) { core_take_kept(core, kept); }
-    ret assembly_add_extensions(core, ?config, why);
+    assembly_add_extensions(core, ?config);
+
+    # the terminal goes on whatever is wrong, since that is where a person puts it right
+    ret core.screen || assembly_has_no_problem(core, why);
 }
 
 # put a slab together and start it
@@ -387,7 +387,8 @@ fun assembly_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *C
     }
     core.store = assembly_make_store(sources);
     core_belong(core, owner, start);
-    ret assembly_add_extensions(core, ?config, why) && assembly_start(core, why);
+    assembly_add_extensions(core, ?config);
+    ret assembly_has_no_problem(core, why) && assembly_start(core, why);
 }
 
 # make the id of an agent's session
@@ -437,14 +438,18 @@ fun assembly_is_enabled(config: *Config, name: str) bool {
     ret false;
 }
 
-# add the extensions the config asks for. the core is released when that fails
+# what a person does about several extensions that want the same role
+val ASSEMBLY_CHOOSE: str = "Choose one in /extensions, or name it under [role] in slab.toml";
+
+# add the extensions the config asks for and settle who answers each role. whatever is wrong with
+# them is noted as a problem
 # ---
 # core:   the core
 # config: the config
-# why:    receives why it could not be, appended
-# ret:    whether slab can go on
-pub fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
-    # one that does not run cannot answer, and must not keep another from a role either
+pub fun assembly_add_extensions(core: *Core, config: *Config) {
+    core.roles.describe = extension_describe_role;
+
+    # one that is not enabled cannot answer, and must not keep another from a role either
     var i: usize = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
@@ -458,10 +463,7 @@ pub fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool 
     i = 0;
     for (i < BUILTIN_COUNT) {
         val extension: *ExtensionConfig = config_find_extension(config, BUILTIN_NAMES[i]);
-        if (extension.dir == nil && !assembly_add_extension(core, extension, why)) {
-            core_close(core);
-            ret false;
-        }
+        if (extension.dir == nil) { assembly_add_extension(core, extension); }
         i = i + 1;
     }
 
@@ -469,13 +471,25 @@ pub fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool 
     for (i < config.all.len) {
         val extension:  *ExtensionConfig = ?config.all.data[i];
         val is_carried: bool             = extension.dir == nil && builtin_exists(extension.name);
-        if (!is_carried && !assembly_add_extension(core, extension, why)) {
-            core_close(core);
-            ret false;
-        }
+        if (!is_carried) { assembly_add_extension(core, extension); }
         i = i + 1;
     }
-    ret true;
+    core_settle_roles(core, ASSEMBLY_CHOOSE);
+}
+
+# whether nothing is wrong with the extensions of a core. the core is released when something is
+# ---
+# core: the core, its extensions added
+# why:  receives the first problem and what to do about it, appended
+# ret:  whether slab can go on
+fun assembly_has_no_problem(core: *Core, why: *Bytes) bool {
+    if (core.problems.len == 0) { ret true; }
+
+    core_describe_problem(?core.problems.data[0], why);
+    bytes_append_str(why, ". ");
+    bytes_append_str(why, core.problems.data[0].fix);
+    core_close(core);
+    ret false;
 }
 
 # start the extensions of a core. the core is released when that fails

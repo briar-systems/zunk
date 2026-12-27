@@ -53,9 +53,10 @@ use slab.core.role.role.RoleTable;
 use slab.core.role.role.role_needs_spares;
 use slab.core.role.role.role_table_bar;
 use slab.core.role.role.role_table_drop;
+use slab.core.role.role.role_table_find_contest;
 use slab.core.role.role.role_table_forget;
 use slab.core.role.role.role_table_make;
-use slab.core.role.role.role_table_settles;
+use slab.core.role.role.role_table_settle;
 use slab.util.clock.clock_now;
 use slab.util.json.JsonDoc;
 use slab.util.json.json_doc_drop;
@@ -211,13 +212,15 @@ pub rec AgentStart {
     folder:   str;
 }
 
-# an extension that cannot run
+# what keeps extensions from working as a person wants them to, and with it every tool
 # ---
-# name: its name
-# why:  the reason
-pub rec ExtensionFailure {
-    name: str;
-    why:  str;
+# names: the extension that cannot run, or those a person has to choose between
+# why:   the reason, or for several who they are and what they want, a sentence without its end
+# fix:   what a person can do about it, a sentence without its end
+pub rec ExtensionProblem {
+    names: Vector[str];
+    why:   str;
+    fix:   str;
 }
 
 # what an extension wants back when slab is opened again
@@ -237,7 +240,7 @@ pub rec ExtensionKept {
 # roles:     the role table
 # running:   the lead of every extension, in the order they were added
 # instances: every instance there is, each extension's lead before its spares
-# failures:  those that cannot run, though they should. no tool runs while there is one
+# problems:  what is wrong with the extensions. no tool runs while there is something
 # warnings:  what a person should put right, though slab goes on
 # modules:   the modules extensions can import
 # count:     how many modules there are
@@ -264,7 +267,7 @@ pub rec Core {
     roles:     RoleTable;
     running:   Vector[*Instance];
     instances: Vector[*Instance];
-    failures:  Vector[ExtensionFailure];
+    problems:  Vector[ExtensionProblem];
     warnings:  Vector[str];
     modules:   *Module;
     count:     usize;
@@ -311,7 +314,7 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.roles     = role_table_make();
     core.running   = vector_make[*Instance]();
     core.instances = vector_make[*Instance]();
-    core.failures  = vector_make[ExtensionFailure]();
+    core.problems  = vector_make[ExtensionProblem]();
     core.warnings  = vector_make[str]();
 
     core.modules = modules;
@@ -477,7 +480,7 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
 
     val first: usize     = core.instances.len;
     val lead:  *Instance = instance_make(manifest, files.dir, core_on_fault);
-    var ok:    bool      = core_load_instance(core, lead, made.image, why) && role_table_settles(?core.roles, lead, why);
+    var ok:    bool      = core_load_instance(core, lead, made.image, why);
     if (ok && role_needs_spares(?core.roles, lead)) {
         for (ok && lead.spares.len < ROLE_SPARE_COUNT) { ok = core_load_instance(core, instance_make_spare(lead), made.image, why); }
     }
@@ -521,7 +524,6 @@ fun core_discard_instances(core: *Core, first: usize) {
         i = i + 1;
     }
 
-    # whatever it got to provide goes to the one below it
     role_table_forget(?core.roles, core.instances.data[first]);
     i = first;
     for (i < core.instances.len) {
@@ -582,52 +584,132 @@ fun core_tell_warning(core: *Core, text: str) {
     core_tell(core, CORE_NAME, "warning", bytes_str(?data));
 }
 
-# go on without an extension that cannot run. it may have been there to refuse something, so no
-# tool runs until it is put right
+# go on without an extension that cannot run
 # ---
 # core: the core, not started yet
 # name: the extension
 # why:  why it cannot
-pub fun core_note_failure(core: *Core, name: str, why: str) {
-    vector_push[ExtensionFailure](?core.failures, ExtensionFailure{name: text_copy(name), why: text_copy(why)});
+# fix:  what a person can do about it
+pub fun core_note_failure(core: *Core, name: str, why: str, fix: str) {
+    var names: Vector[str] = vector_make[str]();
+    vector_push[str](?names, text_copy(name));
+    core_note_problem(core, names, why, fix);
+}
+
+# go on although something is wrong with the extensions. one that does not run may have been there to
+# refuse something, so no tool runs until it is put right
+# ---
+# core:  the core, not started yet
+# names: the extensions it is about, owned by the core from here
+# why:   the reason
+# fix:   what a person can do about it
+fun core_note_problem(core: *Core, names: Vector[str], why: str, fix: str) {
+    val problem: ExtensionProblem = ExtensionProblem{names: names, why: text_copy(why), fix: text_copy(fix)};
+    vector_push[ExtensionProblem](?core.problems, problem);
 
     var said: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?said); }
-    bytes_append_str(?said, "tools are blocked because an extension failed to load: ");
-    bytes_append_str(?said, name);
+    bytes_append_str(?said, "tools are blocked: ");
+    core_describe_problem(?problem, ?said);
     role_table_bar(?core.roles, bytes_str(?said));
 }
 
-# tell everybody of an extension that cannot run, as a fault entry. it is not stored, since it is
+# find what is wrong with an extension
+# ---
+# core: the core
+# name: the extension
+# ret:  the first problem it is a part of, valid as long as the core, or nil
+pub fun core_find_problem(core: *Core, name: str) *ExtensionProblem {
+    var i: usize = 0;
+    for (i < core.problems.len) {
+        val problem: *ExtensionProblem = ?core.problems.data[i];
+        i = i + 1;
+        var k: usize = 0;
+        for (k < problem.names.len) {
+            if (str_equals(problem.names.data[k], name)) { ret problem; }
+            k = k + 1;
+        }
+    }
+    ret nil;
+}
+
+# release a list of names
+# ---
+# names: the list
+fun core_drop_names(names: *Vector[str]) {
+    var i: usize = 0;
+    for (i < names.len) {
+        text_drop(names.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](names);
+}
+
+# say what is wrong with the extensions
+# ---
+# problem: the problem
+# out:     receives a sentence without its end, appended
+pub fun core_describe_problem(problem: *ExtensionProblem, out: *Bytes) {
+    if (problem.names.len == 1) {
+        bytes_append_str(out, problem.names.data[0]);
+        bytes_append_str(out, " failed to load: ");
+    }
+    bytes_append_str(out, problem.why);
+}
+
+# tell everybody what is wrong with the extensions, as a fault entry. it is not stored, since it is
 # told each time slab starts for as long as it is so
 # ---
 # core:    the core, started
-# failure: the failure
-fun core_tell_failure(core: *Core, failure: *ExtensionFailure) {
+# problem: the problem
+fun core_tell_problem(core: *Core, problem: *ExtensionProblem) {
     var said: Bytes = vector_make[u8]();
     var data: Bytes = vector_make[u8]();
     fin {
         vector_drop[u8](?said);
         vector_drop[u8](?data);
     }
-    bytes_append_str(?said, failure.name);
-    bytes_append_str(?said, " failed to load, tools are blocked: ");
-    bytes_append_str(?said, failure.why);
+    bytes_append_str(?said, "Tools are blocked: ");
+    core_describe_problem(problem, ?said);
+    bytes_append_str(?said, ". ");
+    bytes_append_str(?said, problem.fix);
 
+    var from: str = CORE_NAME;
+    if (problem.names.len == 1) { from = problem.names.data[0]; }
     json_write_open(?data, '{');
     json_write_key(?data, "extension");
-    json_write_string(?data, failure.name);
+    json_write_string(?data, from);
     json_write_key(?data, "why");
     json_write_string(?data, bytes_str(?said));
     json_write_close(?data, '}');
     core_tell(core, CORE_NAME, "fault", bytes_str(?data));
 }
 
+# settle who answers each role, once every extension is added, and note where a person has to choose.
+# core_start does the first by itself, and this tells before anything runs whether slab can go on
+# ---
+# core: the core, not started yet
+# fix:  how they can, a sentence without its end
+pub fun core_settle_roles(core: *Core, fix: str) {
+    role_table_settle(?core.roles, ?core.running);
+
+    var i: usize = 0;
+    for {
+        var names: Vector[str] = vector_make[str]();
+        var why:   Bytes       = vector_make[u8]();
+        fin { vector_drop[u8](?why); }
+        if (!role_table_find_contest(?core.roles, i, ?names, ?why)) { ret; }
+        if (names.len > 0)                                          { core_note_problem(core, names, bytes_str(?why), fix); }
+        i = i + 1;
+    }
+}
+
 # start the thread of every instance. roles can be called from here on
 # ---
-# core: the core
+# core: the core, every extension added
 # ret:  whether the host gave the threads
 pub fun core_start(core: *Core) bool {
+    role_table_settle(?core.roles, ?core.running);
     core.started = true;
     var i: usize = 0;
     for (i < core.instances.len) {
@@ -636,8 +718,8 @@ pub fun core_start(core: *Core) bool {
     }
 
     i = 0;
-    for (i < core.failures.len) {
-        core_tell_failure(core, ?core.failures.data[i]);
+    for (i < core.problems.len) {
+        core_tell_problem(core, ?core.problems.data[i]);
         i = i + 1;
     }
 
@@ -843,12 +925,13 @@ pub fun core_close(core: *Core) {
     vector_drop[*Instance](?core.instances);
 
     i = 0;
-    for (i < core.failures.len) {
-        text_drop(core.failures.data[i].name);
-        text_drop(core.failures.data[i].why);
+    for (i < core.problems.len) {
+        core_drop_names(?core.problems.data[i].names);
+        text_drop(core.problems.data[i].why);
+        text_drop(core.problems.data[i].fix);
         i = i + 1;
     }
-    vector_drop[ExtensionFailure](?core.failures);
+    vector_drop[ExtensionProblem](?core.problems);
 
     i = 0;
     for (i < core.warnings.len) {

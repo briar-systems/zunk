@@ -21,12 +21,14 @@ use slab.core.core.core_drop_kept;
 #[testing]
 use slab.core.core.core_end;
 use slab.core.core.core_find_instance;
+use slab.core.core.core_find_problem;
 use slab.core.core.core_note;
 use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
 #[testing]
 use slab.core.core.core_reopen;
 use slab.core.core.core_resolve_agent_folder;
+use slab.core.core.core_settle_roles;
 use slab.core.core.core_start;
 #[testing]
 use slab.core.core.core_switch;
@@ -2117,12 +2119,96 @@ test role__needs_a_choice_between_two_added_extensions {
     var said: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?said); }
     if (!scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil)) { ret 2; }
-    if (scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil))  { ret 3; }
-    if (!scenario_said(?s, "script also provides the role model. choose one in /extensions"))                                    { ret 4; }
+    val other: str = "name = \"other\"\nversion = \"1\"\nabout = \"\"\n[setting.steps]\nabout = \"\"\ndefault = []\n";
+    if (!scenario_add(?s, other, str_len(other), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil)) { ret 3; }
 
-    # every role it did not get is known, as a person chooses once and not once for each of them
+    # a person chooses once and not once for each role, so there is one problem for all of them
+    core_settle_roles(?s.core, "Choose one");
+    if (s.core.problems.len != 1 || !str_equals(s.core.problems.data[0].why, "script and other both provide model")) { ret 4; }
+    if (core_find_problem(?s.core, "script") == nil || core_find_problem(?s.core, "other") == nil)                   { ret 5; }
     role_list(?s.core.roles, "model.list", ?said);
-    if (!str_contains(bytes_str(?said), "\"lost\":[\"script\"]")) { ret 5; }
+    if (!str_contains(bytes_str(?said), "\"unused\":[\"other\"],\"is_contested\":true")) { ret 6; }
+}
+
+# start a session in which two extensions wrap the agent loop, and take a turn
+# ---
+# scenario: receives the session, released with scenario_close
+# first:    the one that loads first, which journals its name when it runs
+# second:   the one that loads after it
+# chosen:   the extension that is chosen for the loop
+# ret:      whether the turn was done
+#[testing]
+fun scenario_open_wrapped(scenario: *Scenario, first: str, second: str, chosen: str) bool {
+    if (!scenario_open_turns(scenario, "\"allow\"", "[{\"text\":\"done it\"}]")) { ret false; }
+
+    var names: [2]str = [2]str{first, second};
+    var i:     usize  = 0;
+    for (i < 2) {
+        var about: Bytes = vector_make[u8]();
+        var main:  Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?about);
+            vector_drop[u8](?main);
+        }
+        bytes_append_str(?about, "name = \"");
+        bytes_append_str(?about, names[i]);
+        bytes_append_str(?about, "\"\nversion = \"1\"\nabout = \"\"\noverrides = [\"loop\"]\n");
+        bytes_append_str(?main, "use slab.journal\nuse slab.role\nrole.provide(\"loop\", fun(asked: any) any do\n    journal.append(\"note\", { text: \"");
+        bytes_append_str(?main, names[i]);
+        bytes_append_str(?main, " ran\" })\n    ret role.call(\"loop\", asked)\nend)\n");
+        bytes_append_str(?main, "role.provide(\"gate.");
+        bytes_append_str(?main, names[i]);
+        bytes_append_str(?main, "\", fun(asked: any) any do\n    ret nil\nend)\n");
+        if (!scenario_add(scenario, about.data, about.len, main.data, main.len, nil, nil)) { ret false; }
+        i = i + 1;
+    }
+
+    vector_push[RoleChoice](?scenario.core.roles.choices, RoleChoice{role: text_copy("loop"), name: text_copy(chosen)});
+    core_settle_roles(?scenario.core, "Choose one");
+    ret core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_said(scenario, "done it");
+}
+
+test role__is_only_answered_by_the_chosen_extension_in_any_order {
+    var orders:  [2][2]str = [2][2]str{[2]str{"one", "two"}, [2]str{"two", "one"}};
+    var choices: [3]str    = [3]str{"one", "two", "loop"};
+    var i:       usize     = 0;
+    for (i < 6) {
+        val order:  [2]str = orders[i / 3];
+        val chosen: str    = choices[i % 3];
+        val code:   i32    = (i * 10)::i32;
+        i = i + 1;
+
+        var s: Scenario;
+        if (!scenario_open_wrapped(?s, order[0], order[1], chosen)) { ret code + 1; }
+        fin { scenario_close(?s); }
+        if (s.core.problems.len != 0)                                               { ret code + 2; }
+        if (scenario_has_entry(?s, "note", "one ran") != str_equals(chosen, "one")) { ret code + 3; }
+        if (scenario_has_entry(?s, "note", "two ran") != str_equals(chosen, "two")) { ret code + 4; }
+
+        # who is not used says so, and keeps what else it provides
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        role_list(?s.core.roles, "loop", ?said);
+        if (str_equals(chosen, "one") && !str_contains(bytes_str(?said), "\"all\":[\"one\",\"loop\"],\"unused\":[\"two\"]")) { ret code + 5; }
+        if (str_equals(chosen, "two") && !str_contains(bytes_str(?said), "\"all\":[\"two\",\"loop\"],\"unused\":[\"one\"]")) { ret code + 6; }
+        if (str_equals(chosen, "loop") && !str_contains(bytes_str(?said), "\"all\":[\"loop\"],\"unused\":[\""))              { ret code + 7; }
+        said.len = 0;
+        role_list(?s.core.roles, "gate.", ?said);
+        if (!str_contains(bytes_str(?said), "gate.one") || !str_contains(bytes_str(?said), "gate.two")) { ret code + 8; }
+    }
+}
+
+test role__choice_says_nothing_when_the_chosen_one_does_not_provide_the_role {
+    # script runs and has no loop, so a person has to choose again
+    var s: Scenario;
+    if (!scenario_open_wrapped(?s, "one", "two", "script") || s.core.problems.len != 1) { ret 1; }
+    scenario_close(?s);
+
+    # one that could not load is still what the person wants, and nothing else takes its place
+    var t: Scenario;
+    if (!scenario_open_wrapped(?t, "one", "two", "gone")) { ret 2; }
+    fin { scenario_close(?t); }
+    if (t.core.problems.len != 0 || scenario_has_entry(?t, "note", " ran")) { ret 3; }
 }
 
 test role__of_a_built_in_extension_is_only_taken_when_declared {
@@ -2499,10 +2585,11 @@ fun scenario_start_config(scenario: *Scenario) bool {
     fin { config_drop(?config); }
     scenario.core.screen = true;
     if (!extension_read_config(store_sources(?scenario.core.store), true, ?config, ?scenario.why)) { ret false; }
-    ret assembly_add_extensions(?scenario.core, ?config, ?scenario.why) && assembly_start(?scenario.core, ?scenario.why);
+    assembly_add_extensions(?scenario.core, ?config);
+    ret assembly_start(?scenario.core, ?scenario.why);
 }
 
-test extension__role_choice_is_offered_to_the_one_that_lost {
+test extension__role_choice_is_offered_to_each_that_provides_it {
     val wrap: str = "use slab.role\nrole.provide(\"loop\", fun(asked: any) any do\n    ret role.call(\"loop\", asked)\nend)\n";
     var s:    Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -2518,14 +2605,20 @@ test extension__role_choice_is_offered_to_the_one_that_lost {
     s.core.store = scenario_make_store(?s, ?run);
     if (!scenario_install(?s, "first", "[\"loop\"]", wrap) || !scenario_install(?s, "second", "[\"loop\"]", wrap)) { ret 2; }
     if (!scenario_install(?s, "watcher", "[]", ?WATCHER_MAIN[0]))                                                  { ret 3; }
-    if (!scenario_start_config(?s) || !scenario_state_is(?s, "second", "broken"))                                  { ret 4; }
+    if (!scenario_start_config(?s) || !scenario_state_is(?s, "second", "contested"))                               { ret 4; }
 
-    # the page leads to the one that did not load, which has the choice without an answer to it
+    # the page leads to the first of the two, and either has the choice, with itself before the others
     if (!scenario_call(?s, "page.extensions", "{}")) { ret 5; }
     val page: str = scenario_extension_page(?s, "Needs a choice");
-    if (!str_contains(page, "\"mark\":\"extension/second\""))                                                    { ret 6; }
-    if (!str_contains(page, "\"choices\":[\"first\",\"loop\",\"second\"]") || !str_contains(page, "Choose one")) { ret 7; }
-    if (!scenario_call(?s, "page.extensions", "{\"id\":\"role/loop\",\"value\":\"second\"}") || !s.core.again)   { ret 8; }
+    if (!str_contains(page, "\"mark\":\"extension/first\"") || !str_contains(page, "\"label\":\"The agent loop\"")) { ret 6; }
+    if (!str_contains(page, "Built in. The agent loop") || str_contains(page, "\"choices\":[\"first\""))            { ret 7; }
+    if (!scenario_call(?s, "page.extensions", "{\"id\":\"role/loop/second\"}") || !s.core.again)                    { ret 8; }
+
+    # a review says that others provide the role already, before anything is installed
+    if (!scenario_write(?s, "third/extension.toml", "name = \"third\"\nversion = \"1\"\nabout = \"\"\noverrides = [\"loop\"]\n") || !scenario_write(?s, "third/main.mevl", wrap)) { ret 11; }
+    if (!scenario_call(?s, "page.extensions", "{\"id\":\"look\",\"value\":\"third\"}"))                                                                                           { ret 12; }
+    val review: str = scenario_extension_page(?s, "Review third");
+    if (!str_contains(review, "The agent loop is already provided by first and second. Tools will be blocked until you choose")) { ret 13; }
 
     var config: Config;
     fin { config_drop(?config); }
@@ -2569,11 +2662,11 @@ test extension__that_cannot_run_keeps_tools_from_running {
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"done it\"}]")) { ret 1; }
     fin { scenario_close(?s); }
 
-    core_note_failure(?s.core, "guard", "it has no main.mevl");
-    if (!core_start(?s.core))                                        { ret 2; }
-    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))             { ret 3; }
-    if (!scenario_file_is(?s, "a.txt", nil))                         { ret 4; }
-    if (!scenario_has_entry(?s, "message", "failed to load: guard")) { ret 5; }
+    core_note_failure(?s.core, "guard", "it has no main.mevl", "Disable it");
+    if (!core_start(?s.core))                                                          { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                               { ret 3; }
+    if (!scenario_file_is(?s, "a.txt", nil))                                           { ret 4; }
+    if (!scenario_has_entry(?s, "message", "tools are blocked: guard failed to load")) { ret 5; }
 }
 
 # open a session with the providers of the tests, and what chooses between them
