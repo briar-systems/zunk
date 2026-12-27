@@ -24,6 +24,7 @@ use slab.role
 use slab.session
 use slab.setting
 use slab.terminal
+use slab.timer
 use std.list
 use std.math
 use std.text
@@ -506,16 +507,17 @@ fun mode_choose(wanted: str = "") do
     end
     var choices: []any = []
     for item in [
-        { id: "plan", label: "Plan", about: "Explore and propose changes. Only read tools are available." },
-        { id: "build", label: "Build", about: "Follow the rules in /approve, including your allowed tools and commands." },
+        { id: "plan", label: "Plan", about: "Explore and propose changes, without making any." },
+        { id: "build", label: "Build", about: "Make changes, and ask first as set in /approve." },
         { id: "autonomous", label: "Autonomous", about: "Skip approval prompts until you switch modes or close this session.", confirm: "Allow commands with your full user permissions?" }
     ] do
         var name: str = item.id
         var label: str = item.label
         item.kind = "action"
+        item.is_full = true
+        item.lead = [{ text: "  " }]
         if working_mode == name do
             item.lead = [{ text: "* ", fg: "accent" }]
-            item.note = "Current mode"
             item.confirm = nil
         end
         item.act = fun() do
@@ -537,7 +539,7 @@ fun mode_choose(wanted: str = "") do
         notice = "Choose /mode plan, build or autonomous"
         ret
     end
-    layer.layer_open({ kind: "menu", label: "Working mode", is_loose: true, items: choices })
+    layer.layer_open({ kind: "menu", label: "Working mode", is_loose: true, items: choices, marked: working_mode })
 end
 
 # open a launcher-selected destination without using the message box as scratch space
@@ -607,11 +609,24 @@ fun welcome_build() any do
             talk_span_clear()
             drag_clear()
             launcher.open(destination_take)
-        end },
-        { key: "/model", label: "Switch models", act: fun(_: int) do
-            model_choose()
         end }
     ]
+
+    # there is nothing to switch to before a provider has a model
+    var providers: any = nil
+    if model_problem != "" do
+        providers = command_find_exact("provider")
+    end
+    if providers != nil do
+        actions.push({ key: "/provider", label: providers.about, act: fun(_: int) do
+            page_run_command("provider")
+        end })
+    end
+    or do
+        actions.push({ key: "/model", label: "Switch models", act: fun(_: int) do
+            model_choose()
+        end })
+    end
     if modes_available do
         actions.push({ key: "/mode", label: "Choose Plan, Build or Autonomous for this session", act: fun(_: int) do
             mode_choose()
@@ -753,10 +768,6 @@ fun command_run(line: str) bool do
         ret true
     end
     if found[1].is_view do
-        if full == "context" and role.list("page.context").len > 0 do
-            page_open("context")
-            ret true
-        end
         area.view_focus(full)
         ret true
     end
@@ -1351,7 +1362,7 @@ end
 fun main_press(x: int, y: int, clicks: int) do
     var shown: str = area.main_describe()
     if shown == "views" do
-        area.views_click(y, not area.side_is_shown() and area.main == nil, false)
+        area.main_click(x, y, false)
         ret
     end
     if shown == "details" and y < details.head.len do
@@ -1528,7 +1539,7 @@ fun press_right(x: int, y: int) do
         area.side_click(side_x, y, true)
     end
     or y < view_rows and area.main_describe() == "views" do
-        area.views_click(y, area.main == nil, true)
+        area.main_click(x, y, true)
     end
 end
 
@@ -2607,6 +2618,9 @@ fun sight_update() do
     views.view_sight(names)
 end
 
+# draws again when the sidebar has waited long enough
+var side_timer: int = timer.make(screen_refresh)
+
 # draw the whole screen
 fun screen_draw() do
     if screen_width < 20 or screen_height < 8 do
@@ -2624,6 +2638,13 @@ fun screen_draw() do
         draft_below = ""
         status_lay(covered, screen_width, "")
         screen_show(covered)
+        ret
+    end
+
+    # until the sidebar can be drawn with what is in it, the screen stays as it is
+    var wait: num = area.side_wait()
+    if wait > 0 do
+        timer.set(side_timer, wait)
         ret
     end
 
