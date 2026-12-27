@@ -95,6 +95,16 @@ var show_thinking: bool = session.setting("show_thinking")
 var block_mode: str = "compact"
 var is_expanded: bool = false
 
+# provides model, mode, quick actions, and recent sessions for the empty-conversation welcome screen
+var welcome_info: fun() any = nil
+
+# invalidate the cached title block so the welcome panel reflects updated state
+fun title_refresh() do
+    if blocks.len >= 1 and blocks[1].kind == "title" do
+        blocks[1].rows = nil
+    end
+end
+
 # add a block
 # ---
 # kind:   its kind
@@ -102,6 +112,9 @@ var is_expanded: bool = false
 # detail: more text below it
 # ret:    the block
 fun block_add(kind: str, said: str, detail: str = "") block do
+    if blocks.len == 1 and blocks[1].kind == "title" do
+        blocks[1].rows = nil
+    end
     var b: block = block{ kind: kind, text: said, detail: detail, turn: turn_now }
     blocks.push(b)
     ret b
@@ -233,6 +246,9 @@ fun turn_remove(turn: int) do
         kept.push(b)
     end
     blocks = kept
+    if blocks.len == 1 and blocks[1].kind == "title" do
+        blocks[1].rows = nil
+    end
     streaming = nil
     thinking = nil
 end
@@ -501,6 +517,7 @@ end
 # fault: the fault entry's payload
 fun fault_take(fault: any) do
     if fault.extension == "loop" do
+        turn_now = 0
         block_add("bad", "The agent loop failed: {fault.why}")
         ret
     end
@@ -1114,6 +1131,74 @@ fun block_is_line(b: block) bool do
     ret b != nil and (b.kind == "call" or b.kind == "work" or b.kind == "thought") and b.rows.len == 1
 end
 
+# lay out an empty-conversation welcome panel below the header
+# ---
+# rows:    receives the rows
+# columns: how wide the screen is
+fun welcome_lay(rows: []any, columns: int) do
+    var info: any = welcome_info()
+    if info == nil do
+        ret
+    end
+    var room: int = look.well_room(columns)
+    if room < 12 do
+        ret
+    end
+    var inner: []any = []
+
+    var model_parts: []any = [look.dim("Model   ")]
+    if (info.problem or "") != "" do
+        var problem: str = plain.line_cut(info.problem, math.max(room - 8, 4) as int)
+        model_parts.push(look.part(problem, look.color.warn))
+    end
+    or (info.model or "") != "" do
+        var model_text: str = info.model
+        if (info.effort or "") != "" do
+            model_text = "{model_text} · {info.effort}"
+        end
+        if (info.note or "") != "" do
+            model_text = "{model_text} · {info.note}"
+        end
+        model_parts.push(look.part(plain.line_cut(model_text, math.max(room - 8, 4) as int)))
+    end
+    or do
+        model_parts.push(look.dim("Not selected"))
+    end
+    inner.push(look.row_act(model_parts, info.on_model))
+
+    if info.mode != nil do
+        var mode_parts: []any = [look.dim("Mode    "), look.chip(info.mode.label, info.mode.shade or "")]
+        inner.push(look.row_act(mode_parts, info.mode.act))
+    end
+
+    var actions: []any = info.actions or []
+    if actions.len > 0 do
+        inner.push("")
+        for one in actions do
+            var key_col: str = "{one.key:<10}"
+            var desc: str = plain.line_cut(one.label, math.max(room - terminal.width(key_col) - 2, 4) as int)
+            var row: []any = [look.part(key_col, look.color.accent), look.dim("  " + desc)]
+            inner.push(look.row_act(row, one.act))
+        end
+    end
+
+    var sessions: []any = info.sessions or []
+    if sessions.len > 0 do
+        inner.push("")
+        inner.push([look.dim(plain.line_cut("Recent sessions (/open)", room))])
+        for one in sessions do
+            var age: str = one.age or ""
+            var title_room: int = math.max(room - terminal.width(age) - 4, 6) as int
+            var title: str = plain.line_cut(one.label, title_room)
+            var row: []any = [look.part("  " + title), look.dim("  " + age)]
+            inner.push(look.row_act(row, one.act))
+        end
+    end
+
+    rows.push("")
+    look.well_lay(rows, inner, columns, look.color.panel)
+end
+
 # lay out what a session starts with
 # ---
 # rows:    receives the rows
@@ -1122,6 +1207,9 @@ fun title_lay(rows: []any, columns: int) do
     var folder: str = plain.line_cut(session.folder(), math.max(look.band_room(columns) - 8, 8) as int)
     rows.push("")
     rows.push([look.margin, look.chip("slab", look.color.accent), look.dim("  " + folder)])
+    if blocks.len == 1 and session.setting("welcome") == true and welcome_info != nil do
+        welcome_lay(rows, columns)
+    end
 end
 
 # lay out a block

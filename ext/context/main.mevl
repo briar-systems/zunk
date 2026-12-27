@@ -24,6 +24,9 @@ use std.math
 use std.text
 use std.time
 
+# The terminal selection lasts only until the session is closed.
+var terminal_mode: str = "build"
+
 # a turn of the conversation
 # ---
 # id:       the id of its turn.start entry
@@ -352,6 +355,28 @@ fun note_list() []any do
     ret notes
 end
 
+# Offer only the read operations of mixed tools in Plan. The approval gate
+# checks the actual arguments even if the model ignores the schema.
+# ---
+# tool: a fresh tool from tool_list, not a setting
+fun plan_restrict(tool: any) do
+    if tool.name == "tasks" do
+        tool.about = "List tasks or show those ready to start."
+        tool.input = { type: "object", properties: { action: { type: "string", enum: ["list", "ready"] } } }
+    end
+    or tool.name == "watch" do
+        tool.about = "List current watches."
+        tool.input = { type: "object", properties: {} }
+    end
+    or tool.name == "mcp_servers" do
+        var props: rec = {}
+        if tool.input is rec and tool.input.properties is rec and tool.input.properties.server != nil do
+            props = { server: tool.input.properties.server }
+        end
+        tool.input = { type: "object", properties: props }
+    end
+end
+
 # list every tool there is
 # ---
 # rule: what is different for the model, as rule_find gives it
@@ -370,10 +395,17 @@ fun tool_list(rule: any) []any do
         end
         var only: []any = session.setting("enabled_tools")
         is_on = is_on and (only.len == 0 or list.find(only, name) != 0)
-        tools.push({
+        var tool: any = {
             name: name, by: provided.by, given: provided.about.about,
             about: change.about or provided.about.about, input: provided.about.input, is_on: is_on, is_changed: not is_on or changes[name] != nil
-        })
+        }
+        if terminal_mode == "plan" and is_on do
+            tool.is_on = provided.about.is_read_only == true and provided.about.runs == nil
+            if tool.is_on do
+                plan_restrict(tool)
+            end
+        end
+        tools.push(tool)
     end
     list.sort(tools, fun(a: any, b: any) bool do
         ret (a.name as str) < (b.name as str)
@@ -515,7 +547,14 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
     if not has_placeholder and sections.len > 0 do
         said = said + "\n\n" + text.join(sections, "\n\n")
     end
-    ret text.trim(said)
+    said = text.trim(said)
+    if terminal_mode == "plan" do
+        ret text.trim(said + "\n\nPlan mode is read-only. Inspect the project and answer questions or propose a plan. Do not make changes, run commands or delegate work. Wait for the user to switch modes before implementing.")
+    end
+    if terminal_mode == "autonomous" do
+        ret text.trim(said + "\n\nAutonomous mode: tool approval prompts are skipped. Stay within the user's request and respect other safeguards.")
+    end
+    ret said
 end
 
 # work out all there is to know about what the model is told
@@ -1304,6 +1343,16 @@ role.provide("page.context", fun(_: any) any do
     ret nil
 end, { title: "Context", about: "Show and edit what is sent to the model" })
 used.shown.provide({ title: "Model", page: "context" })
+journal.on("terminal.mode", fun(entry: any) do
+    if entry.by != "terminal" or entry.id != 0 or entry.kind != "terminal.mode" or not (entry.data is rec) do
+        ret
+    end
+    var name: any = entry.data.name
+    if name == "plan" or name == "build" or name == "autonomous" do
+        terminal_mode = name
+        page.page_tell()
+    end
+end)
 journal.on("loop.status", fun(entry: any) do
     loop_state = entry.data
 end)

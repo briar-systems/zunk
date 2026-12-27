@@ -33,6 +33,7 @@ slab list                 # list extensions and their permissions
 
 | Key | Action |
 |---|---|
+| `ctrl+p` | Open the command, session, setting and extension launcher |
 | `f1` | Help, with all commands and shortcuts |
 | `f2` | Settings |
 | `f3` | Go to the sidebar. Again to hide it |
@@ -63,6 +64,8 @@ Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `
 
 Type `/` for commands or `@` for files of the project. `↑` and `↓` select a suggestion and `enter` takes it. The path of a file is inserted into the message, while images and documents the model can take are attached. `ctrl+z` and `ctrl+y` undo and redo, also after `ctrl+c` cleared the input box.
 
+Empty sessions open with a welcome panel (`terminal.welcome`) showing the active model, working mode, quick actions, and recent sessions until the first message is sent.
+
 ### Attachments
 
 A message can have images, PDFs, audio, video and text files attached. Paste a copied image with `ctrl+v`, drop a file on the window, paste its path, or use `/attach path`. A dropped or pasted text file is inserted as its path, use `/attach` to include its content. Attachments are listed above the message. Remove one with a click on its `×`, or the last one with backspace at the start of the message. On the command line, use `slab run -a chart.png "what does this show?"`.
@@ -76,6 +79,8 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | Command | Action |
 |---|---|
 | `/model` | Switch models |
+| `/mode` | Choose Plan, Build or Autonomous working mode for this session |
+| `/retry` | Restore a failed turn's prompt to the input box for review |
 | `/attach` | Attach a file to your message |
 | `/provider` | Manage providers, sign-in and API keys |
 | `/context` | Show and edit what is sent to the model |
@@ -109,9 +114,13 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 
 Messages sent while a turn is running are queued until it ends. Press enter again to send the queued message with the model's next step, and once more to stop the turn and send it immediately. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
 
-### Undo and rewind
+### Undo, retry and rewind
 
-`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of slab. Changes made by shell commands cannot be reverted.
+`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of slab. Changes made by shell commands cannot be reverted. After a failed turn, `/retry` restores your prompt and attachments to the input box so you can review or edit them before sending again.
+
+### Working modes
+
+`/mode` switches the session between **Plan** (read-only exploration and planning, blocking edits, shell commands, and subagent delegation), **Build** (the default policy configured under `/approve`), and **Autonomous** (skips approval prompts for the current session without altering your saved `/approve` settings, while other gates continue to apply). Working modes reset to Build when a session closes.
 
 ### Background jobs
 

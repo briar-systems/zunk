@@ -1,0 +1,171 @@
+# One picker for commands and destinations. Values are indices, never command lines
+# made from the displayed text (in particular, session titles are untrusted).
+
+use draw.plain
+use input.command
+use menu.layer
+use slab.role
+use slab.setting
+use slab.utf8
+use std.list
+use std.text
+use view.views
+
+# Score bases keep exact/contiguous, subsequence, and hint tiers strictly ordered regardless of offset.
+var SUBSEQUENCE_BASE: int = 1000000000000
+var HINT_BASE: int = 2000000000000
+
+# List recent sessions that can be opened from the sessions view.
+# ---
+# ret: recent openable session items
+fun recent() []any do
+    var items: []any = []
+    for one in views.view_items("sessions") do
+        for act in (one.actions or []) as []any do
+            if act.id == "open" do
+                items.push(one)
+                brk
+            end
+        end
+    end
+    ret items
+end
+
+# Rank contiguous matches ahead of abbreviations, then prefer fewer gaps.
+# ---
+# name:  lowercased entry name
+# query: lowercased search query
+# ret:   positive rank (lower is better), or 0 when no match
+fun score_match(name: str, query: str) int do
+    if query == "" or name == query do
+        ret 1
+    end
+    var at: int = text.find(name, query)
+    if at != 0 do
+        ret 1 + at
+    end
+
+    var start: int = 1
+    var pos: int = 1
+    for pos <= query.len do
+        if start > name.len do
+            ret 0
+        end
+        var size: int = utf8.code_size(query, pos)
+        var found: int = text.find(name[start..], query[pos..(pos + size - 1)])
+        if found == 0 do
+            ret 0
+        end
+        start = start + found - 1 + size
+        pos = pos + size
+    end
+    ret SUBSEQUENCE_BASE + start - query.len
+end
+
+# Append command launcher entries.
+# ---
+# items: target list
+fun entries_commands(items: []any) do
+    for one in command.command_list() do
+        items.push({ name: one.name, label: "/{one.name}   {one.about}", command: one.name, about: one.about })
+    end
+end
+
+# Append recent session launcher entries.
+# ---
+# items: target list
+fun entries_sessions(items: []any) do
+    for one in recent() do
+        var title: str = text.replace(plain.hidden_reveal(one.label), "\n", " ")
+        items.push({ name: title, label: "Session   {title}", command: "open {one.id}" })
+    end
+end
+
+# Append extension and setting launcher entries.
+# ---
+# items: target list
+fun entries_extensions(items: []any) do
+    var extensions: bool = role.list("page.extensions").len > 0
+    for ext in setting.list() do
+        if extensions do
+            items.push({ name: ext.name, label: "Extension   {ext.name}   {ext.about}", page: "extensions", mark: "extension/{ext.name}", about: ext.about })
+        end
+        for option in ext.settings as []any do
+            var id: str = "{ext.name}.{option.name}"
+            items.push({ name: id, label: "Setting   {id}   {option.about}", page: "settings", mark: id, about: option.about })
+        end
+    end
+end
+
+# Build all launcher entries with normalized search and hint fields.
+# ---
+# ret: launcher entries
+fun entries_build() []any do
+    var items: []any = []
+    entries_commands(items)
+    entries_sessions(items)
+    entries_extensions(items)
+    for one in items do
+        one.search = text.lower(one.name)
+        one.hint = text.lower(one.about or "")
+    end
+    ret items
+end
+
+# Filter and rank launcher entries for a query.
+# ---
+# items:  built launcher entries
+# sought: user query string
+# ret:    sorted picker options { label, value, rank }
+fun matches(items: []any, sought: str) []any do
+    var query: str = text.lower(text.trim(sought))
+    if text.starts(query, "/") do
+        query = query[2..]
+    end
+    var found: []any = []
+    for i, one in items do
+        var rank: int = 1
+        if query != "" do
+            rank = score_match(one.search, query)
+            if rank == 0 do
+                var hint_at: int = text.find(one.hint, query)
+                if hint_at != 0 do
+                    rank = HINT_BASE + hint_at
+                end
+            end
+        end
+        if rank > 0 do
+            found.push({ label: one.label, value: i, rank: rank })
+        end
+    end
+    if query != "" do
+        list.sort(found, fun(a: any, b: any) bool do
+            if a.rank == b.rank do
+                ret a.value < b.value
+            end
+            ret a.rank < b.rank
+        end)
+    end
+    ret found
+end
+
+# Open the command and destination launcher modal.
+# ---
+# take: callback invoked with the chosen entry record
+fun open(take: fun(any)) do
+    if views.view_find("sessions") != nil and role.list("command.open").len > 0 do
+        views.view_ask_again("sessions")
+    end
+    var items: []any = entries_build()
+    layer.layer_open({
+        kind: "choice", id: "launcher", label: "Go to", is_loose: true,
+        placeholder: "Commands, sessions, settings and extensions",
+        options: fun(query: str) []any do
+            items = entries_build()
+            ret matches(items, query)
+        end,
+        apply: fun(index: any) do
+            take(items[index as int])
+        end
+    })
+end

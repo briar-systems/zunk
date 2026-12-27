@@ -10,6 +10,7 @@ use draw.select
 use input.attach
 use input.command
 use input.key
+use input.launcher
 use input.suggest
 use menu.layer
 use menu.menu
@@ -159,6 +160,7 @@ end
 var DRAW_COALESCE_SECONDS: num = 0.016
 
 # something to say in the status until the next key, and monotonic timestamp of last draw
+var retry_message: transcript.block = nil
 var notice: str = ""
 var last_draw: num = 0
 
@@ -467,6 +469,194 @@ fun effort_change(said: str) do
     end
 end
 
+# A working mode only lasts until this session is closed. Do not turn the
+# persistent approval policy off to skip prompts for one conversation.
+var working_mode: str = "build"
+var modes_available: bool = false
+var configured_allow: bool = false
+
+# whether no turn, background work, question, or compaction is active
+fun mode_idle() bool do
+    ret not turn_is_running and work.works.len == 0 and question.asked == nil and not transcript.is_compacting
+end
+
+# apply a working mode selection and notify backend listeners
+# ---
+# name:  mode id ("plan", "build", or "autonomous")
+# label: display label
+fun mode_apply(name: str, label: str) do
+    journal.tell("terminal.mode", { name: name })
+    working_mode = name
+    transcript.title_refresh()
+    notice = "Mode: {label}"
+end
+
+# switch working modes directly or open the working mode selector
+# ---
+# wanted: requested mode id, or "" to open the picker
+fun mode_choose(wanted: str = "") do
+    if not mode_idle() do
+        notice = "Finish or stop active work before switching modes"
+        ret
+    end
+    var choices: []any = []
+    for item in [
+        { id: "plan", label: "Plan", about: "Explore and propose changes. Only read tools are available." },
+        { id: "build", label: "Build", about: "Follow the rules in /approve, including your allowed tools and commands." },
+        { id: "autonomous", label: "Autonomous", about: "Skip approval prompts until you switch modes or close this session.", confirm: "Allow commands with your full user permissions?" }
+    ] do
+        var name: str = item.id
+        var label: str = item.label
+        item.kind = "action"
+        if working_mode == name do
+            item.lead = [{ text: "* ", fg: "accent" }]
+            item.note = "Current mode"
+            item.confirm = nil
+        end
+        item.act = fun() do
+            if not mode_idle() do
+                fail "Finish or stop active work before switching modes"
+            end
+            mode_apply(name, label)
+            layer.layer_close()
+        end
+        if wanted == name and item.confirm == nil do
+            mode_apply(name, label)
+            ret
+        end
+        if wanted == "" or wanted == name do
+            choices.push(item)
+        end
+    end
+    if choices.len == 0 do
+        notice = "Choose /mode plan, build or autonomous"
+        ret
+    end
+    layer.layer_open({ kind: "menu", label: "Working mode", is_loose: true, items: choices })
+end
+
+# open a launcher-selected destination without using the message box as scratch space
+# ---
+# one: selected launcher entry
+fun destination_take(one: any) do
+    if one.page != nil do
+        page_open(one.page, one.mark)
+        ret
+    end
+    if one.command == "quit" do
+        key_take_quit()
+        ret
+    end
+    page_run_command(one.command)
+end
+
+# return the command entry if a command with this exact name exists, or nil
+# ---
+# name: command name without leading slash
+# ret:  command record or nil
+fun command_find_exact(name: str) any do
+    for one in command.command_list() do
+        if one.name == name do
+            ret one
+        end
+    end
+    ret nil
+end
+
+# describe the active working mode for status chips and the welcome panel
+# ---
+# ret: { label, shade }
+fun mode_describe() any do
+    var name: str = working_mode
+    var shade: str = ""
+    if working_mode == "plan" do
+        shade = look.color.accent
+    end
+    if working_mode == "autonomous" or (working_mode == "build" and configured_allow) do
+        shade = look.color.warn
+        if working_mode == "build" do
+            name = "build: allow all"
+        end
+    end
+    ret { label: name, shade: shade }
+end
+
+# build the data and click actions shown on the empty-conversation welcome screen
+# ---
+# ret: welcome state record
+fun welcome_build() any do
+    var mode: any = nil
+    if modes_available do
+        var described: any = mode_describe()
+        mode = {
+            label: described.label,
+            shade: described.shade,
+            act: fun(_: int) do
+                mode_choose()
+            end
+        }
+    end
+
+    var actions: []any = [
+        { key: key.key_show(key.keys.launcher), label: "Find commands, sessions, settings and extensions", act: fun(_: int) do
+            talk_span_clear()
+            drag_clear()
+            launcher.open(destination_take)
+        end },
+        { key: "/model", label: "Switch models", act: fun(_: int) do
+            model_choose()
+        end }
+    ]
+    if modes_available do
+        actions.push({ key: "/mode", label: "Choose Plan, Build or Autonomous for this session", act: fun(_: int) do
+            mode_choose()
+        end })
+    end
+    actions.push({ key: "/settings", label: "Open settings", act: fun(_: int) do
+        page_run_command("settings")
+    end })
+    for optional in ["doctor", "skills"] do
+        var found: any = command_find_exact(optional)
+        if found != nil do
+            var cmd_name: str = found.name
+            actions.push({ key: "/" + cmd_name, label: found.about or "Run /{cmd_name}", act: fun(_: int) do
+                page_run_command(cmd_name)
+            end })
+        end
+    end
+
+    var sessions: []any = []
+    for i, one in launcher.recent() do
+        if i > 4 do
+            brk
+        end
+        var id: str = one.id
+        var title: str = text.replace(plain.hidden_reveal(one.label), "\n", " ")
+        sessions.push({
+            id: id,
+            label: title,
+            age: one.value or "",
+            act: fun(_: int) do
+                page_run_command("open " + id)
+            end
+        })
+    end
+
+    ret {
+        model: model_name,
+        provider: model_provider,
+        effort: model_effort,
+        note: model_note,
+        problem: model_problem,
+        on_model: fun(_: int) do
+            model_choose()
+        end,
+        mode: mode,
+        actions: actions,
+        sessions: sessions
+    }
+end
+
 # open a full-screen page, clearing any conversation selection underneath it
 # ---
 # name: the page's name
@@ -517,6 +707,30 @@ fun command_run(line: str) bool do
 
     var full: str = found[1].name
     var rest: str = text.trim(line[(name.len + 1)..])
+    if full == "mode" do
+        mode_choose(text.lower(rest))
+        ret true
+    end
+    if full == "retry" do
+        if turn_is_running do
+            notice = "Finish or stop the active turn before running /retry"
+            ret false
+        end
+        if retry_message == nil do
+            notice = "No failed turn to retry"
+            ret false
+        end
+        # Restoring rather than re-running makes any partial side effects visible first.
+        if text.trim(editor.draft.said) == "/" + line do
+            editor.draft.set("")
+        end
+        editor.draft_give(retry_message)
+        retry_message = nil
+        command.can_retry = false
+        area.area_leave()
+        notice = "Review before sending. Earlier changes remain."
+        ret false
+    end
     if full == "rename" do
         name_change(rest)
         ret true
@@ -554,6 +768,10 @@ fun command_run(line: str) bool do
         ret false
     end
     if found[1].is_leaving and work.works.len > 0 and leave_asked != line do
+        if text.trim(editor.draft.said) != "/" + line do
+            notice = "Stop active jobs and agents before switching sessions"
+            ret false
+        end
         leave_asked = line
         notice = "Press enter again to stop {work.work_describe()} and continue"
         editor.draft.set("/" + line)
@@ -861,6 +1079,14 @@ fun key_take(event: any) do
         modal.modal_key_take(event)
         ret
     end
+    if key.key_does(event, "launcher") and layer.layers.len == 0 do
+        talk_span_clear()
+        drag_clear()
+        rewind_is_asked = false
+        quit_is_asked = false
+        launcher.open(destination_take)
+        ret
+    end
     if pages.is_open and not is_way_out and pages.page_key_take(event) do
         quit_is_asked = false
         if not pages.is_open do
@@ -1103,6 +1329,11 @@ fun talk_click(row: int, column: int) do
             look.row_click(one, column)
         end
         ret
+    end
+    for one in transcript.row_slice(row, row) do
+        if look.row_click(one, column) do
+            ret
+        end
     end
     transcript.block_toggle_at(row)
 end
@@ -1502,10 +1733,18 @@ fun event_take(event: any) do
         # nothing can be called before the first event
         if not is_begun do
             is_begun = true
+            modes_available = command.has_modes()
+            if modes_available do
+                configured_allow = setting_str("approve", "mode") == "allow"
+            end
+            if views.view_find("sessions") != nil and role_has("command.open") do
+                views.view_ask("sessions")
+            end
             area.side_switch(session.setting("sidebar"))
             screen_restore()
             model_ask()
             effort_refresh()
+            transcript.title_refresh()
         end
     end
     or event.kind == "key" do
@@ -1542,6 +1781,10 @@ end
 # ---
 # data: the setting entry's payload, { extension, name, value }
 fun setting_take(data: any) do
+    if data.extension == "approve" and data.name == "mode" do
+        configured_allow = data.value == "allow"
+        transcript.title_refresh()
+    end
     if data.extension == "terminal" do
         if data.name == "tool_feed" do
             transcript.feed_set(data.value)
@@ -1572,11 +1815,13 @@ fun session_take(entry: any) do
     end
     if entry.kind == "provider.change" do
         model_ask()
+        transcript.title_refresh()
         ret
     end
     if entry.kind == "model.inputs" do
         attach.inputs = entry.data.inputs
         attach.model = entry.data.name
+        transcript.title_refresh()
         ret
     end
     if entry.kind == "model" do
@@ -1587,6 +1832,7 @@ fun session_take(entry: any) do
         model_problem = entry.data.why or ""
         model_effort = effort_current()
         hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
+        transcript.title_refresh()
         ret
     end
     if entry.kind == "compact" do
@@ -1631,6 +1877,42 @@ fun undo_take(turn: int) do
     end
 end
 
+# track whether the most recent failed turn can be restored with /retry, and annotate its error block
+# ---
+# entry:       journal entry just processed by transcript.entry_take
+# active_turn: transcript.turn_now captured before transcript.entry_take ran
+fun retry_take(entry: any, active_turn: int) do
+    if entry.kind == "turn.start" or entry.kind == "undo" do
+        retry_message = nil
+        command.can_retry = false
+        ret
+    end
+    var failed_turn: int = 0
+    if entry.kind == "turn.end" and entry.data.ended == "failed" do
+        failed_turn = active_turn
+        if entry.data.turn != nil do
+            failed_turn = entry.data.turn as int
+        end
+    end
+    or entry.kind == "fault" and entry.data.extension == "loop" do
+        failed_turn = active_turn
+    end
+    or do
+        ret
+    end
+    if failed_turn > 0 do
+        retry_message = transcript.message_find(failed_turn)
+    end
+    command.can_retry = retry_message != nil
+    if retry_message != nil and transcript.blocks.len > 0 do
+        var last: transcript.block = transcript.blocks[transcript.blocks.len]
+        if last.kind == "bad" and last.detail == "" do
+            last.detail = "Use /retry to restore your prompt to the draft"
+            last.rows = nil
+        end
+    end
+end
+
 # take a journal entry
 # ---
 # entry: the entry
@@ -1638,7 +1920,9 @@ fun entry_take(entry: any) do
     if entry.kind == "undo" do
         undo_take(entry.data.turn as int)
     end
+    var active_turn: int = transcript.turn_now
     transcript.entry_take(entry)
+    retry_take(entry, active_turn)
     session_take(entry)
     queue.entry_take(entry)
     work.entry_take(entry)
@@ -1672,6 +1956,13 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "view" do
         views.view_take(entry.data)
+        if entry.data.name == "sessions" do
+            transcript.title_refresh()
+            if layer.layers.len > 0 and layer.layers[layer.layers.len].item.id == "launcher" do
+                var top: layer.layer = layer.layers[layer.layers.len]
+                top.item.changes = (top.item.changes or 0) + 1
+            end
+        end
     end
     or entry.kind == "view.show" and views.view_find(entry.data.name) != nil do
         area.view_focus(entry.data.name)
@@ -1879,19 +2170,23 @@ fun able_find() any do
         ret area.able_find()
     end
     var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.is_compacting, choice: question.marked > 0, reason: question.question_is_written() }
+    able.queued = editor.draft_is_empty() and queue.queue_find_last() != nil
     if not turn_is_running do
         able.send = "send"
     end
 
     # with nothing written it is about what waits
     or editor.draft_is_empty() and queue.queue_can_say() do
-        able.send = "send now"
+        able.send = "steer next step"
     end
     or editor.draft_is_empty() and queue.queue_is_said() and not turn_is_pressed do
-        able.send = "stop and send"
+        able.send = "interrupt and send"
     end
     or editor.draft_is_empty() do
         able.send = false
+    end
+    or session.setting("queue_mode") == "steer" do
+        able.send = "steer next step"
     end
     ret able
 end
@@ -1980,7 +2275,24 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     or scroll_back > 0 do
         right = [look.dim("Scrolled up")]
     end
-    look.band_lay(rows, [look.row_split(look.row_join(state_describe(), work_show()), right, look.band_room(columns))], columns, look.color.panel)
+    var left: []any = look.row_join(state_describe(), work_show())
+    if modes_available and not quit_is_asked do
+        var described: any = mode_describe()
+        var mode: any = look.chip(described.label, described.shade)
+        mode.act = fun(_: int) do
+            mode_choose()
+        end
+        left = look.row_join([mode, " "], left)
+    end
+    var room: int = look.band_room(columns)
+    if notice != "" do
+        var space: int = room - look.row_width(left) - 2
+        if space < terminal.width(notice) do
+            left = [look.part(plain.line_cut(notice, room), look.color.accent)]
+            right = []
+        end
+    end
+    look.band_lay(rows, [look.row_split(left, right, room)], columns, look.color.panel)
     status_row = rows[rows.len]
 end
 
@@ -2073,9 +2385,12 @@ fun notice_lay(rows: []any, columns: int) do
     var waiting: []queue.waiting = queue.queue_list()
     for i, one in waiting do
         if i <= QUEUED_SHOWN do
-            var when: str = "next  "
+            var when: str = "Queued     "
             if one.say != 0 and turn_is_running do
-                when = "now   "
+                when = "Next step  "
+                if turn_is_pressed do
+                    when = "Restarting "
+                end
             end
             var said: str = text.replace(one.text, "\n", " ")
             for file in (one.attachments or []) as []any do
@@ -2084,7 +2399,7 @@ fun notice_lay(rows: []any, columns: int) do
             if one.from != nil do
                 said = "{transcript.from_describe(one.from)}: {said}"
             end
-            rows.push([look.part(look.margin + when, look.color.accent), look.dim(plain.line_cut(said, columns - 10))])
+            rows.push([look.part(look.margin + when, look.color.accent), look.dim(plain.line_cut(said, look.band_room(columns) - when.len))])
         end
     end
     if waiting.len > QUEUED_SHOWN do
@@ -2339,13 +2654,16 @@ end
 details.mention = mention_give
 views.copy = text_copy
 question.redraw = screen_refresh
+transcript.welcome_info = welcome_build
 screen_load()
 kept = session.kept()
 terminal.open(screen_on_event)
 
 # a session that is continued is shown from its start
 for entry in journal.read(1) do
+    var active_turn: int = transcript.turn_now
     transcript.entry_take(entry)
+    retry_take(entry, active_turn)
     session_take(entry)
     queue.entry_take(entry)
     work.entry_take(entry)
