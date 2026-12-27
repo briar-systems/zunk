@@ -1,0 +1,813 @@
+# local SKILL.md discovery, explicit project opt-in, and on-demand loading
+#
+# discovers */SKILL.md under project (.slab/skills, .agents/skills) and user
+# (~/.config/slab/skills, ~/.agents/skills) roots. project skills never auto-enable
+# and require explicit confirmation stored with the SKILL.md sha256 hash.
+
+use frontmatter
+use slab.file
+use slab.journal
+use slab.role
+use slab.session
+use slab.utf8
+use slab.view
+use std.list
+use std.text
+use store
+
+# bounds on sibling file traversal per skill folder
+var MAX_SIBLING_DEPTH: int = 4
+var MAX_SIBLING_FILES: int = 100
+
+# discovered skill descriptor
+# ---
+# id:          unique view item id ("{source}:{root_tag}:{folder}")
+# name:        parsed skill name (or folder name)
+# description: parsed YAML description
+# source:      "project" or "user"
+# root_tag:    "slab" or "agents"
+# folder:      immediate skill directory name
+# dir:         skill directory path
+# path:        SKILL.md path
+# sha256:      SKILL.md sha256 hex digest
+# raw:         full SKILL.md contents
+# body:        markdown body after frontmatter
+# siblings:    sorted relative paths of sibling files in dir
+# status:      "enabled", "disabled", or "changed"
+# is_enabled:  whether this entry is currently enabled
+# is_active:   whether this entry is the winning active entry for name
+# shadowed_by: description of higher-precedence enabled skill, or ""
+def skill_entry as {
+    id:          str
+    name:        str
+    description: str
+    source:      str
+    root_tag:    str
+    folder:      str
+    dir:         str
+    path:        str
+    sha256:      str
+    raw:         str
+    body:        str
+    siblings:    []str = []
+    status:      str = "disabled"
+    is_enabled:  bool = false
+    is_active:   bool = false
+    shadowed_by: str = ""
+}
+
+# active filter query set by /skills [query]
+var filter_query: str = ""
+
+# truncate text strictly within budget, including any truncation notice
+# ---
+# said:   text to fit
+# budget: maximum byte length allowed
+# ret:    text guaranteed to have len <= budget
+fun fit_within(said: str, budget: int) str do
+    if budget <= 0 do
+        ret ""
+    end
+    if said.len <= budget do
+        ret said
+    end
+
+    var cut: int = budget
+    for _ in 1..4 do
+        var omitted: int = said.len - cut
+        if omitted < 1 do
+            omitted = 1
+        end
+        var marker: str = "\n[{omitted} characters truncated]"
+        if marker.len > budget do
+            var prefix_cut: int = utf8.cut_find(said, budget)
+            if prefix_cut <= 0 do
+                ret ""
+            end
+            ret said[..prefix_cut]
+        end
+        var next_cut: int = utf8.cut_find(said, budget - marker.len)
+        if next_cut == cut do
+            ret "{said[..cut]}{marker}"
+        end
+        cut = next_cut
+    end
+
+    var safe: int = utf8.cut_find(said, budget)
+    var marker: str = "\n[{said.len - safe} characters truncated]"
+    for safe > 0 and safe + marker.len > budget do
+        safe = utf8.cut_find(said, safe - 1)
+        marker = "\n[{said.len - safe} characters truncated]"
+    end
+    if safe + marker.len > budget do
+        var raw_cut: int = utf8.cut_find(said, budget)
+        if raw_cut <= 0 do
+            ret ""
+        end
+        ret said[..raw_cut]
+    end
+    ret "{said[..safe]}{marker}"
+end
+
+# recursively list sibling files inside a skill folder without executing or reading them
+# ---
+# cur_dir:    current directory path
+# rel_prefix: relative prefix from the skill root
+# depth:      current depth (0 at skill root)
+# out:        accumulated relative paths
+fun walk_siblings(cur_dir: str, rel_prefix: str, depth: int, out: []str) do
+    if depth > MAX_SIBLING_DEPTH or out.len >= MAX_SIBLING_FILES do
+        ret
+    end
+    var listed: any = nil
+    try do
+        listed = file.list(cur_dir)
+    end
+    if not (listed is []any) do
+        ret
+    end
+
+    var entries: []any = listed as []any
+    list.sort(entries, fun(a: any, b: any) bool do
+        ret "{a.name or ""}" < "{b.name or ""}"
+    end)
+
+    for entry in entries do
+        if out.len >= MAX_SIBLING_FILES do
+            brk
+        end
+        var ename: str = "{entry.name or ""}"
+        if ename == "" or text.starts(ename, ".") do
+            cnt
+        end
+        if rel_prefix == "" and ename == "SKILL.md" do
+            cnt
+        end
+        var rel: str = ename
+        if rel_prefix != "" do
+            rel = "{rel_prefix}/{ename}"
+        end
+        var child: str = "{cur_dir}/{ename}"
+        if entry.folder == true do
+            walk_siblings(child, rel, depth + 1, out)
+        end
+        or do
+            out.push(rel)
+        end
+    end
+end
+
+# list sorted sibling files inside a skill directory
+# ---
+# skill_dir: skill directory path
+# ret:       sorted relative sibling file paths
+fun list_siblings(skill_dir: str) []str do
+    var out: []str = []
+    walk_siblings(skill_dir, "", 0, out)
+    ret out
+end
+
+# determine status ("enabled", "disabled", or "changed") for a discovered skill
+# ---
+# source:    "project" or "user"
+# name:      skill name
+# sha256:    current SKILL.md sha256 hex digest
+# path:      SKILL.md path
+# state:     persisted state from store.state_read
+# auto_user: skills.auto_enable_user setting value
+# workspace: current workspace path
+# ret:       status string
+fun resolve_status(source: str, name: str, sha256: str, path: str, state: rec, auto_user: bool, workspace: str) str do
+    if source == "project" do
+        var saved: any = store.project_record(state, workspace, name)
+        if not (saved is rec) or saved.enabled != true do
+            ret "disabled"
+        end
+        if saved.sha256 != sha256 or sha256 == "" do
+            ret "changed"
+        end
+        if saved.path != nil and saved.path != "" and saved.path != path do
+            ret "changed"
+        end
+        ret "enabled"
+    end
+
+    var urec: any = store.user_record(state, name)
+    if urec is rec do
+        if urec.enabled == true do
+            ret "enabled"
+        end
+        ret "disabled"
+    end
+    if auto_user do
+        ret "enabled"
+    end
+    ret "disabled"
+end
+
+# scan one root folder for */SKILL.md entries
+# ---
+# root:      root skills folder path
+# source:    "project" or "user"
+# root_tag:  "slab" or "agents"
+# state:     persisted state from store.state_read
+# auto_user: skills.auto_enable_user setting
+# workspace: workspace path
+# out:       discovered skill_entry list
+fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool, workspace: str, out: []skill_entry) do
+    var listed: any = nil
+    try do
+        listed = file.list(root)
+    end
+    if not (listed is []any) do
+        ret
+    end
+
+    var entries: []any = listed as []any
+    list.sort(entries, fun(a: any, b: any) bool do
+        ret "{a.name or ""}" < "{b.name or ""}"
+    end)
+
+    for entry in entries do
+        if entry.folder != true do
+            cnt
+        end
+        var folder: str = "{entry.name or ""}"
+        if folder == "" or text.starts(folder, ".") do
+            cnt
+        end
+
+        var skill_dir: str = "{root}/{folder}"
+        var skill_path: str = "{skill_dir}/SKILL.md"
+        var raw: any = nil
+        try do
+            raw = file.read(skill_path)
+        end
+        if not (raw is str) do
+            cnt
+        end
+
+        var digest: any = nil
+        try do
+            digest = file.hash(skill_path)
+        end
+        var sha: str = ""
+        if digest is str do
+            sha = digest as str
+        end
+
+        var parsed: rec = frontmatter.parse(raw as str, folder)
+        var sname: str = parsed.name as str
+        var status: str = resolve_status(source, sname, sha, skill_path, state, auto_user, workspace)
+
+        out.push(skill_entry{
+            id: "{source}:{root_tag}:{folder}",
+            name: sname,
+            description: parsed.description as str,
+            source: source,
+            root_tag: root_tag,
+            folder: folder,
+            dir: skill_dir,
+            path: skill_path,
+            sha256: sha,
+            raw: raw as str,
+            body: parsed.body as str,
+            siblings: list_siblings(skill_dir),
+            status: status,
+            is_enabled: status == "enabled"
+        })
+    end
+end
+
+# default discovery roots in precedence order
+var DEFAULT_ROOTS: []rec = [
+    { dir: ".slab/skills", source: "project", tag: "slab" },
+    { dir: ".agents/skills", source: "project", tag: "agents" },
+    { dir: "~/.config/slab/skills", source: "user", tag: "slab" },
+    { dir: "~/.agents/skills", source: "user", tag: "agents" }
+]
+
+# discover skills from the given roots, settling active precedence per skill name
+# ---
+# roots: list of { dir, source, tag } root descriptors
+# ret:   discovered skill_entry records in precedence order
+fun discover_roots(roots: []rec) []skill_entry do
+    var state: rec = store.state_read()
+    var auto_user: bool = session.setting("auto_enable_user") == true
+    var workspace: str = session.folder()
+
+    var all: []skill_entry = []
+    for r in roots do
+        scan_root(r.dir as str, r.source as str, r.tag as str, state, auto_user, workspace, all)
+    end
+
+    # settle active winner per name: first enabled entry in precedence order wins
+    var winners: rec = {}
+    for s in all do
+        if s.is_enabled and winners[s.name] == nil do
+            s.is_active = true
+            winners[s.name] = s
+        end
+    end
+    for s in all do
+        var w: any = winners[s.name]
+        if s.is_enabled and w != nil and (w as skill_entry).id != s.id do
+            var win: skill_entry = w as skill_entry
+            s.shadowed_by = "{win.source} ({win.path})"
+        end
+    end
+    ret all
+end
+
+# discover all skills from standard project and user locations, settling active precedence
+# ---
+# ret: all discovered skill_entry records in precedence order
+fun discover_all() []skill_entry do
+    ret discover_roots(DEFAULT_ROOTS)
+end
+
+# find the active enabled skill by name, or explain why it cannot be loaded
+# ---
+# all:  discovered skill_entry list
+# name: requested skill name
+# ret:  active enabled skill_entry (fails with clear message if unavailable)
+fun require_enabled(all: []skill_entry, name: str) skill_entry do
+    var changed_match: skill_entry = nil
+    var proj_disabled: skill_entry = nil
+    var user_disabled: skill_entry = nil
+
+    for s in all do
+        if s.name != name do
+            cnt
+        end
+        if s.is_active do
+            ret s
+        end
+        if s.source == "project" and s.status == "changed" and changed_match == nil do
+            changed_match = s
+        end
+        or s.source == "project" and s.status == "disabled" and proj_disabled == nil do
+            proj_disabled = s
+        end
+        or s.source == "user" and s.status == "disabled" and user_disabled == nil do
+            user_disabled = s
+        end
+    end
+
+    if changed_match != nil do
+        fail "project skill \"{name}\" ({changed_match.path}) changed on disk since approval and is disabled. Review and re-enable it in /skills"
+    end
+    if proj_disabled != nil do
+        fail "project skill \"{name}\" ({proj_disabled.path}) is disabled and requires explicit opt-in in /skills"
+    end
+    if user_disabled != nil do
+        fail "user skill \"{name}\" is disabled. Enable it in /skills or set skills.auto_enable_user = true"
+    end
+    fail "unknown skill \"{name}\""
+end
+
+# format the loaded instructions and sibling files for an enabled skill
+# ---
+# s:         enabled skill_entry
+# max_chars: maximum character budget
+# note:      optional user note appended after skill instructions
+# ret:       bounded formatted text
+fun format_skill_output(s: skill_entry, max_chars: int, note: str = "") str do
+    var lines: []str = [
+        "Skill: {s.name} ({s.source})",
+        "Location: {s.dir}"
+    ]
+    if s.description != "" do
+        lines.push("Description: {text.replace(s.description, "\n", " ")}")
+    end
+    if s.siblings.len > 0 do
+        lines.push("Sibling files:")
+        for rel in s.siblings do
+            lines.push("- {rel}")
+        end
+    end
+    or do
+        lines.push("Sibling files: (none)")
+    end
+
+    var content: str = s.body
+    if content == "" do
+        content = text.trim(s.raw)
+    end
+    lines.push("")
+    lines.push(content)
+
+    var assembled: str = text.join(lines, "\n")
+    var trimmed_note: str = text.trim(note)
+    if trimmed_note == "" do
+        ret fit_within(assembled, max_chars)
+    end
+
+    var suffix: str = "\n\nUser note: {trimmed_note}"
+    if suffix.len >= max_chars do
+        ret fit_within(assembled + suffix, max_chars)
+    end
+    ret fit_within(assembled, max_chars - suffix.len) + suffix
+end
+
+# context.section.skills: emit concise sorted listing of enabled skills, or nil when none
+# ---
+# _:   { folder, model, tools }
+# ret: markdown section record, or nil when zero skills are enabled
+fun section_build(_: any) any do
+    var all: []skill_entry = discover_all()
+    var active: []skill_entry = []
+    for s in all do
+        if s.is_active do
+            active.push(s)
+        end
+    end
+    if active.len == 0 do
+        ret nil
+    end
+
+    list.sort(active, fun(a: any, b: any) bool do
+        ret (a as skill_entry).name < (b as skill_entry).name
+    end)
+
+    var lines: []str = [
+        "The following skills are enabled. When a task matches a skill's description, call `skill` with its `name` to load full instructions before proceeding.",
+        ""
+    ]
+    for s in active do
+        var desc: str = text.trim(text.replace(s.description, "\n", " "))
+        if desc != "" do
+            lines.push("- {s.name}: {desc}")
+        end
+        or do
+            lines.push("- {s.name}")
+        end
+    end
+    ret { heading: "## Skills", text: text.join(lines, "\n") }
+end
+
+# tool.skill: load an enabled skill on demand within max_chars
+# ---
+# input: { name }
+# ret:   bounded skill instructions and sibling file listing
+fun skill_tool(input: any) any do
+    var name: str = text.trim("{((input or {}).name) or ""}")
+    if name == "" do
+        fail "name is required"
+    end
+    var all: []skill_entry = discover_all()
+    var found: skill_entry = require_enabled(all, name)
+    var max_chars: int = (session.setting("max_chars") or 16000) as int
+    ret format_skill_output(found, max_chars)
+end
+
+# command.skill: /skill <name> [note]
+# ---
+# sent: { text }
+# ret:  nil
+fun skill_command(sent: any) any do
+    var arg: str = text.trim("{((sent or {}).text) or ""}")
+    if arg == "" do
+        fail "usage: /skill <name> [note]"
+    end
+
+    var name: str = arg
+    var note: str = ""
+    var sp: int = text.find(arg, " ")
+    var tab: int = text.find(arg, "\t")
+    var sep: int = sp
+    if tab != 0 and (sep == 0 or tab < sep) do
+        sep = tab
+    end
+    if sep != 0 do
+        name = text.trim(arg[..(sep - 1)])
+        if sep < arg.len do
+            note = text.trim(arg[(sep + 1)..])
+        end
+    end
+    if name == "" do
+        fail "usage: /skill <name> [note]"
+    end
+
+    var all: []skill_entry = discover_all()
+    var found: skill_entry = require_enabled(all, name)
+    var max_chars: int = (session.setting("max_chars") or 16000) as int
+    var payload: str = format_skill_output(found, max_chars, note)
+
+    journal.append("say", { text: payload, by: "skills", quiet: note == "" })
+    if note == "" do
+        journal.append("note", { text: "Loaded skill \"{found.name}\" for the next message" })
+    end
+    ret nil
+end
+
+# --- View and /skills browser ---
+
+# color name for a skill status
+# ---
+# status: "enabled", "disabled", or "changed"
+# ret:    terminal color key
+fun status_fg(status: str) str do
+    if status == "enabled" do
+        ret "good"
+    end
+    if status == "changed" do
+        ret "warn"
+    end
+    ret "muted"
+end
+
+# shortened sha256 preview for confirmations and descriptions
+# ---
+# sha: full sha256 hex digest
+# ret: first 12 characters or "(none)"
+fun short_sha(sha: str) str do
+    if sha == "" do
+        ret "(none)"
+    end
+    if sha.len <= 12 do
+        ret sha
+    end
+    ret sha[..12]
+end
+
+# actions offered for one skill in view.skills
+# ---
+# s:   skill_entry
+# ret: list of view action records
+fun skill_actions(s: skill_entry) []any do
+    var actions: []any = []
+    if s.status != "enabled" do
+        if s.source == "project" do
+            var confirm_text: str = "Enable project skill \"{s.name}\" from {s.dir}? Only enable skills from repositories you trust."
+            var about_text: str = "Approve SKILL.md (sha256 {short_sha(s.sha256)}) and enable this project skill"
+            if s.status == "changed" do
+                confirm_text = "Re-enable modified project skill \"{s.name}\" from {s.dir}? Its SKILL.md changed since last approval."
+                about_text = "Approve updated SKILL.md (sha256 {short_sha(s.sha256)}) and re-enable"
+            end
+            actions.push({
+                id: "enable",
+                label: "Enable",
+                about: about_text,
+                confirm: confirm_text
+            })
+        end
+        or do
+            actions.push({
+                id: "enable",
+                label: "Enable",
+                about: "Enable this user skill"
+            })
+        end
+    end
+    if s.status == "enabled" or s.status == "changed" do
+        actions.push({
+            id: "disable",
+            label: "Disable",
+            about: "Disable this skill so it is not offered to the model"
+        })
+    end
+    ret actions
+end
+
+# check whether a skill matches the current filter_query
+# ---
+# s:     skill_entry
+# query: trimmed query string
+# ret:   true when empty query or case-insensitive match
+fun matches_filter(s: skill_entry, query: str) bool do
+    var q: str = text.lower(text.trim(query))
+    if q == "" do
+        ret true
+    end
+    for hay in [s.name, s.description, s.source, s.status, s.dir] do
+        if text.find(text.lower(hay), q) != 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+# view.skills list callback
+# ---
+# ret: { sum, items }
+fun skills_list() any do
+    var all: []skill_entry = discover_all()
+    if all.len == 0 do
+        ret { sum: "", items: [] }
+    end
+
+    list.sort(all, fun(a: any, b: any) bool do
+        var sa: skill_entry = a as skill_entry
+        var sb: skill_entry = b as skill_entry
+        if sa.name != sb.name do
+            ret sa.name < sb.name
+        end
+        ret sa.id < sb.id
+    end)
+
+    var enabled_count: int = 0
+    var items: []any = []
+    for s in all do
+        if s.is_enabled do
+            enabled_count = enabled_count + 1
+        end
+        if not matches_filter(s, filter_query) do
+            cnt
+        end
+
+        var about_parts: []str = []
+        if s.description != "" do
+            about_parts.push(text.replace(s.description, "\n", " "))
+        end
+        if s.siblings.len > 0 do
+            about_parts.push("{s.siblings.len} sibling file(s)")
+        end
+        if s.shadowed_by != "" do
+            about_parts.push("shadowed by {s.shadowed_by}")
+        end
+
+        var tags: []any = [{ text: "[{s.source}]", fg: "muted" }]
+        if s.shadowed_by != "" do
+            tags.push({ text: "shadowed", fg: "warn" })
+        end
+
+        var mention: any = nil
+        if s.is_enabled do
+            mention = "/skill {s.name}"
+        end
+
+        items.push({
+            id: s.id,
+            label: s.name,
+            value: s.status,
+            fg: status_fg(s.status),
+            tags: tags,
+            about: text.join(about_parts, " - "),
+            has_details: true,
+            mention: mention,
+            actions: skill_actions(s)
+        })
+    end
+
+    var sum: str = "{enabled_count}/{all.len} enabled"
+    if text.trim(filter_query) != "" do
+        sum = "{items.len}/{all.len} matching \"{text.trim(filter_query)}\""
+    end
+    ret { sum: sum, items: items }
+end
+
+# view.skills details callback
+# ---
+# id:  skill_entry.id
+# ret: details record, or nil
+fun skills_details(id: str) any do
+    var all: []skill_entry = discover_all()
+    var found: skill_entry = nil
+    for s in all do
+        if s.id == id do
+            found = s
+            brk
+        end
+    end
+    if found == nil do
+        ret nil
+    end
+
+    var items: []any = [
+        { kind: "fact", label: "Source", value: found.source },
+        { kind: "fact", label: "Status", value: found.status, fg: status_fg(found.status) },
+        { kind: "fact", label: "Path", value: found.path },
+        { kind: "fact", label: "SHA-256", value: found.sha256 or "(unavailable)" }
+    ]
+    if found.description != "" do
+        items.push({ kind: "fact", label: "Description", value: text.replace(found.description, "\n", " ") })
+    end
+    if found.status == "changed" do
+        items.push({ kind: "fact", label: "Notice", value: "SKILL.md changed on disk since last approval. Review below and re-enable to approve.", fg: "warn" })
+    end
+    if found.shadowed_by != "" do
+        items.push({ kind: "fact", label: "Precedence", value: "Shadowed by {found.shadowed_by}", fg: "warn" })
+    end
+
+    items.push({ kind: "title", label: "Sibling files", about: "{found.siblings.len} file(s)" })
+    if found.siblings.len == 0 do
+        items.push({ kind: "fact", label: "", value: "None" })
+    end
+    or do
+        items.push({ kind: "text", value: text.join(found.siblings, "\n") })
+    end
+
+    items.push({ kind: "title", label: "SKILL.md" })
+    items.push({ kind: "text", value: found.raw })
+
+    var mention: any = nil
+    if found.is_enabled do
+        mention = "/skill {found.name}"
+    end
+    ret {
+        title: "Skill: {found.name}",
+        items: items,
+        actions: skill_actions(found),
+        mention: mention
+    }
+end
+
+# view.skills action callback
+# ---
+# id:  skill_entry.id
+# act: "enable" or "disable"
+# _:   unused action value
+fun skills_act(id: str, act: str, _: any) do
+    var all: []skill_entry = discover_all()
+    var found: skill_entry = nil
+    for s in all do
+        if s.id == id do
+            found = s
+            brk
+        end
+    end
+    if found == nil do
+        fail "unknown skill \"{id}\""
+    end
+
+    if act == "enable" do
+        if found.source == "project" do
+            store.project_enable(session.folder(), found.name, found.sha256, found.path)
+        end
+        or do
+            store.user_set(found.name, true)
+        end
+    end
+    or act == "disable" do
+        if found.source == "project" do
+            store.project_disable(session.folder(), found.name)
+        end
+        or do
+            store.user_set(found.name, false)
+        end
+    end
+end
+
+var shown: view.view = view.view{
+    name: "skills",
+    list: skills_list,
+    details: skills_details,
+    act: skills_act
+}
+
+# command.skills: /skills [query]
+# ---
+# sent: { text }
+# ret:  nil
+fun skills_command(sent: any) any do
+    filter_query = text.trim("{((sent or {}).text) or ""}")
+    shown.tell()
+    journal.tell("view.show", { name: "skills" })
+    ret nil
+end
+
+store.replay_journal()
+
+role.provide("context.section.skills", section_build)
+role.provide("tool.skill", skill_tool, {
+    is_read_only: true,
+    is_parallel: true,
+    about: "Load the full instructions and sibling file list for an enabled local skill on demand.",
+    input: {
+        type: "object",
+        properties: {
+            name: { type: "string", description: "Skill name from the enabled Skills section" }
+        },
+        required: ["name"]
+    }
+})
+role.provide("command.skill", skill_command, {
+    about: "Load an enabled skill into the conversation: /skill <name> [note]"
+})
+role.provide("command.skills", skills_command, {
+    about: "Browse, filter, inspect, and enable or disable local skills: /skills [query]"
+})
+shown.provide({
+    title: "Skills",
+    about: "Browse local skills and manage project skill opt-in",
+    empty: "No local skills found",
+    group: "work"
+})
+
+journal.on("setting", fun(entry: any) do
+    if entry.data is rec and entry.data.extension == "skills" do
+        shown.tell()
+    end
+end)
+journal.on("effect.write", fun(entry: any) do
+    if entry.data is rec and entry.data.path is str do
+        var p: str = entry.data.path as str
+        if text.find(p, "SKILL.md") != 0 or text.find(p, "/skills/") != 0 or text.starts(p, ".agents/skills") or text.starts(p, ".slab/skills") do
+            shown.tell()
+        end
+    end
+end)
+journal.on("undo", fun(_: any) do
+    shown.tell()
+end)
