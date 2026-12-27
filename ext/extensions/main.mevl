@@ -36,15 +36,16 @@ var is_done_shown: bool = false
 
 # how each state is shown: its name, its color and the title it is under
 var STATES: any = {
-    new:     { said: "Needs approval", fg: "warn", group: "Needs attention" },
-    broken:  { said: "Failed to load", fg: "bad", group: "Needs attention" },
-    later:   { said: "Starting", fg: "text", group: "" },
-    running: { said: "Enabled", fg: "", group: "" },
-    off:     { said: "Disabled", fg: "", group: "Disabled" }
+    new:       { said: "Needs approval", fg: "warn", group: "Needs attention" },
+    broken:    { said: "Failed to load", fg: "bad", group: "Needs attention" },
+    contested: { said: "Needs a choice", fg: "warn", group: "Needs attention" },
+    later:     { said: "Starting", fg: "text", group: "" },
+    running:   { said: "Enabled", fg: "", group: "" },
+    off:       { said: "Disabled", fg: "", group: "Disabled" }
 }
 
-# how one that is broken is shown when all it takes is a choice
-var CONTESTED: any = { said: "Needs a choice", fg: "warn" }
+# how one that runs is shown when others are chosen for all it provides
+var UNUSED: any = { said: "Not used", fg: "" }
 
 # the titles of the page, with what each is about
 var GROUPS: []any = [
@@ -177,36 +178,22 @@ fun change_items(name: str) []any do
     ret items
 end
 
-# list the extensions that can answer a role
+# list the extensions that provide a role
 # ---
 # one: the role, as role.list gives it
-# ret: their names, with those that wait until somebody chooses
+# ret: their names, with those that are not used for it
 fun role_providers(one: any) []any do
     var names: []any = []
     for name in one.all do
         names.push(name)
     end
-    for name in one.lost do
+    for name in one.unused do
         names.push(name)
     end
     ret names
 end
 
-# whether an extension waits until somebody chooses who answers a role
-# ---
-# name:  the extension
-# roles: every role
-# ret:   whether it does
-fun role_is_lost(name: str, roles: []any) bool do
-    for one in roles do
-        if list.find(one.lost, name) != 0 do
-            ret true
-        end
-    end
-    ret false
-end
-
-# list the roles an extension answers, or would without another one above it
+# list the roles an extension provides, whether it is used for them or not
 # ---
 # name:  the extension
 # roles: every role, as role.list gives them
@@ -253,48 +240,191 @@ fun role_parts(base: str, by: any, roles: []any) []str do
     ret names
 end
 
-# list what an extension answers to
+# whether a role is a part of another one an extension provides, which is chosen with it
+# ---
+# one:  the role
+# mine: the roles of the extension
+# ret:  whether it is
+fun role_is_part(one: any, mine: []any) bool do
+    var base: str = text.split(one.name, ".")[1]
+    for other in mine do
+        if other.name == base and one.name != base and role_providers(other).len > 1 do
+            ret true
+        end
+    end
+    ret false
+end
+
+# write words with a capital, for the start of a sentence
+# ---
+# said: the words
+# ret:  the words
+fun capital_write(said: str) str do
+    ret text.upper(said[..1]) + said[2..]
+end
+
+# list the extensions a person can choose between for a role, each to be chosen with enter
+# ---
+# one:   the role
+# first: the extension that is looked at, which goes first
+# all:   every extension there is
+# ret:   an action for each. built-in ones go last
+fun choice_items(one: any, first: str, all: []any) []any do
+    var added: []any = []
+    var carried: []any = []
+    for name in role_providers(one) do
+        var said: str = ""
+        var is_carried: bool = false
+        for other in all do
+            if other.name == name do
+                said = other.about or ""
+                is_carried = other.carried and other.folder == nil
+            end
+        end
+        if is_carried do
+            said = "Built in. " + said
+        end
+        if name == one.by and not one.is_contested do
+            said = "In use. " + said
+        end
+
+        var item: any = { kind: "action", id: "role/{one.name}/{name}", label: name, about: text.trim(said) }
+        if is_carried do
+            carried.push(item)
+        end
+        or name == first do
+            list.insert(added, 1, item)
+        end
+        or do
+            added.push(item)
+        end
+    end
+    for item in carried do
+        added.push(item)
+    end
+    ret added
+end
+
+# list what an extension provides
 # ---
 # name:  the extension
 # roles: every role
-# ret:   a fact for each role, and a choice where there are several to choose from, without a value
-#        when somebody has to
-fun role_items(name: str, roles: []any) []any do
+# all:   every extension there is
+# ret:   a fact for each role, and a menu to choose from where several provide one
+fun role_items(name: str, roles: []any, all: []any) []any do
     var mine: []any = role_filter(name, roles)
-    if mine.len == 0 do
-        ret []
-    end
-    var items: []any = [{ kind: "title", label: "Roles", about: "Functions it provides to other extensions" }]
+    var items: []any = []
     for one in mine do
-        var known: []any = role_providers(one)
-        if known.len == 1 do
+        if role_providers(one).len == 1 do
             items.push({ kind: "fact", label: "", value: one.name })
             cnt
         end
 
-        # who answers model answers model.about too, so they are chosen together
-        var base: str = text.split(one.name, ".")[1]
-        var is_part: bool = false
-        for other in mine do
-            is_part = is_part or (other.name == base and one.name != base and role_providers(other).len > 1)
-        end
-        if is_part do
+        # what has to be chosen is asked for above
+        if one.is_contested or role_is_part(one, mine) do
             cnt
         end
-        var about: str = "Provider of this role. It can call the ones it overrides."
-        var parts: []str = role_parts(one.name, nil, mine)
-        if parts.len > 0 do
-            about = "Provider of this role and {text.join(parts, ", ")}. It can call the ones it overrides."
+        var about: str = "Provided by {one.by}. You can choose another extension"
+        var inside: []any = choice_items(one, name, all)
+        if one.chosen != nil do
+            inside.push({ kind: "action", id: "role/" + one.name, label: "Reset", about: "Forget this choice" })
         end
-        var item: any = { kind: "choice", id: "role/{one.name}", label: one.name, value: one.by, choices: known, is_changed: one.chosen != nil, about: about }
-        if (one.lost as []any).len > 0 do
-            item.value = ""
-            item.sum = "Choose one"
-            item.fg = "warn"
-        end
-        items.push(item)
+        items.push({ kind: "menu", id: "role/" + one.name, label: capital_write(one.words), value: one.by, is_changed: one.chosen != nil, about: about, items: inside })
+    end
+    if items.len > 0 do
+        list.insert(items, 1, { kind: "title", label: "Roles", about: "Functions it provides to other extensions" })
     end
     ret items
+end
+
+# list what a person has to choose before tools run again
+# ---
+# name:  an extension that waits for it
+# roles: every role
+# all:   every extension there is
+# ret:   a title for each role, with the extensions to choose between
+fun contest_items(name: str, roles: []any, all: []any) []any do
+    var mine: []any = role_filter(name, roles)
+    var items: []any = []
+    for one in mine do
+        if not one.is_contested or role_is_part(one, mine) do
+            cnt
+        end
+        items.push({ kind: "title", label: capital_write(one.words), about: "Only one extension can provide it. Choose which one to use" })
+        for item in choice_items(one, name, all) do
+            items.push(item)
+        end
+    end
+    if items.len > 0 do
+        items.push({ kind: "title", label: "About" })
+    end
+    ret items
+end
+
+# list the roles an extension provides and is not used for, as a person chose another one
+# ---
+# name:  the extension
+# roles: every role
+# ret:   a fact for each
+fun unused_items(name: str, roles: []any) []any do
+    var mine: []any = role_filter(name, roles)
+    var items: []any = []
+    for one in mine do
+        if not one.is_contested and list.find(one.unused, name) != 0 and not role_is_part(one, mine) do
+            items.push({ kind: "fact", label: "Not used", value: "for {one.words}. {one.by} is chosen for it", fg: "warn" })
+        end
+    end
+    ret items
+end
+
+# whether an extension provides roles and is not used for any of them
+# ---
+# name:  the extension
+# roles: every role
+# ret:   whether that is so
+fun extension_is_unused(name: str, roles: []any) bool do
+    var mine: []any = role_filter(name, roles)
+    for one in mine do
+        if one.is_contested or list.find(one.unused, name) == 0 do
+            ret false
+        end
+    end
+    ret mine.len > 0
+end
+
+# say with which other extension one competes for what it takes over
+# ---
+# one:   the extension, which may not be installed yet
+# roles: every role
+# all:   every extension there is
+# ret:   a sentence or more, or "" when it does not
+fun contest_describe(one: any, roles: []any, all: []any) str do
+    var said: str = ""
+    var known: []any = []
+    for provided in roles do
+        if list.find(one.overrides or [], provided.name) != 0 do
+            known.push(provided)
+        end
+    end
+    for wanted in known do
+        if role_is_part(wanted, known) or wanted.chosen == one.name do
+            cnt
+        end
+        if wanted.chosen != nil and list.find(role_providers(wanted), wanted.chosen) != 0 do
+            said = said + "{wanted.chosen} is chosen for {wanted.words}, so {one.name} is not used for it until you choose it. "
+            cnt
+        end
+        var names: []str = []
+        for other in all do
+            if other.name != one.name and other.folder != nil and other.state != "off" and list.find(other.overrides or [], wanted.name) != 0 do
+                names.push(other.name)
+            end
+        end
+        if names.len > 0 do
+            said = said + "{capital_write(wanted.words)} is already provided by {text.join(names, " and ")}. Tools will be blocked until you choose which one to use. "
+        end
+    end
+    ret text.trim(said)
 end
 
 # say what is lost when an extension does not run
@@ -357,14 +487,20 @@ end
 fun action_items(one: any, roles: []any, all: []any, is_changed: bool) []any do
     var items: []any = []
     var id: str = "/" + one.name
+
+    # one that competes with another blocks tools once it runs
+    var contest: str = nil
+    if (one.state == "new" or one.state == "off") and contest_describe(one, roles, all) != "" do
+        contest = contest_describe(one, roles, all)
+    end
     if one.state == "new" do
-        items.push({ kind: "action", id: "approve" + id + "/" + one.hash, label: "Approve", about: "Allow it to run with the files and permissions below" })
+        items.push({ kind: "action", id: "approve" + id + "/" + one.hash, label: "Approve", about: "Allow it to run with the files and permissions below", confirm: contest })
     end
     if is_changed do
         items.push({ kind: "action", id: "restore" + id, label: "Restore", about: "Put back the files that were approved. A backup of the current ones is kept in {one.folder}.old" })
     end
     if one.state == "off" do
-        items.push({ kind: "action", id: "on" + id, label: "Enable", about: requires_describe(one, all) })
+        items.push({ kind: "action", id: "on" + id, label: "Enable", about: requires_describe(one, all), confirm: contest })
     end
     or one.carried or one.folder != nil do
         items.push({ kind: "action", id: "off" + id, label: "Disable", about: "Keep it installed but do not load it", confirm: loss_describe(one, roles, all) })
@@ -387,11 +523,17 @@ end
 
 # tell what an extension takes over, which a person has to know before they approve it
 # ---
-# items: receives a fact, unless it takes over nothing
+# items: receives the facts, none when it takes over nothing
 # one:   the extension, as slab.extension gives it
-fun takes_add(items: []any, one: any) do
+# roles: every role
+# all:   every extension there is
+fun takes_add(items: []any, one: any, roles: []any, all: []any) do
     if (one.takes or "") != "" do
         items.push({ kind: "fact", label: "Takes over", value: one.takes, fg: "warn" })
+    end
+    var said: str = contest_describe(one, roles, all)
+    if said != "" do
+        items.push({ kind: "fact", label: "Conflict", value: said, fg: "warn" })
     end
 end
 
@@ -406,16 +548,9 @@ fun extension_item(one: any, roles: []any, all: []any) any do
     var items: []any = []
     var changes: []any = []
 
-    # what keeps it from running is settled right here
-    var is_lost: bool = one.state == "broken" and role_is_lost(one.name, roles)
-    if is_lost do
-        state = CONTESTED
-        items.push({ kind: "fact", label: "Status", value: "Another extension provides the same role. Choose which one to use" })
-        for item in role_items(one.name, roles) do
-            if item.kind == "choice" do
-                items.push(item)
-            end
-        end
+    # what blocks tools is settled right here
+    if one.state == "contested" do
+        items = contest_items(one.name, roles, all)
     end
     or one.state == "new" do
         changes = change_items(one.name)
@@ -427,10 +562,16 @@ fun extension_item(one: any, roles: []any, all: []any) any do
         if (one.problem or "") != "" do
             items.push({ kind: "fact", label: "Problem", value: "{one.problem}", fg: "bad" })
         end
-        takes_add(items, one)
+        takes_add(items, one, roles, all)
     end
     or one.why != "" do
         items.push({ kind: "fact", label: "Status", value: one.why })
+    end
+    or one.state == "running" do
+        items = unused_items(one.name, roles)
+        if extension_is_unused(one.name, roles) do
+            state = UNUSED
+        end
     end
     if one.version != nil do
         items.push({ kind: "fact", label: "Version", value: one.version })
@@ -460,10 +601,8 @@ fun extension_item(one: any, roles: []any, all: []any) any do
             items.push(item)
         end
     end
-    if not is_lost do
-        for item in role_items(one.name, roles) do
-            items.push(item)
-        end
+    for item in role_items(one.name, roles, all) do
+        items.push(item)
     end
     if one.running and (one.settings or []).len > 0 do
         items.push({ kind: "title", label: "Settings" })
@@ -597,8 +736,9 @@ end
 # show just the review, keeping the catalog and unrelated actions out of the way
 # ---
 # items: destination list of menu items
+# roles: every role
 # all:   every extension currently known
-fun review_add(items: []any, all: []any) do
+fun review_add(items: []any, roles: []any, all: []any) do
     if looking != "" do
         items.push({ kind: "title", label: "Loading extension" })
         items.push({ kind: "fact", label: "From", value: looking })
@@ -650,7 +790,7 @@ fun review_add(items: []any, all: []any) do
     if (found.problem or "") != "" do
         items.push({ kind: "fact", label: "Problem", value: found.problem, fg: "bad" })
     end
-    takes_add(items, found)
+    takes_add(items, found, roles, all)
     items.push({ kind: "title", label: "Permissions" })
     for item in grant_items(found.grants as []any) do
         items.push(item)
@@ -662,7 +802,7 @@ fun review_add(items: []any, all: []any) do
     if action != "" do
         var confirm: str = "Approve these files and permissions and enable {found.name}?"
         if (found.takes or "") != "" do
-            confirm = confirm + " It takes over {found.takes}."
+            confirm = text.trim("{confirm} It takes over {found.takes}. {contest_describe(found, roles, all)}")
         end
         if (found.problem or "") != "" do
             confirm = "This extension fails to load and will block tools. Approve anyway?"
@@ -699,8 +839,9 @@ fun page_tell(mark: str = nil) do
     if failure != nil do
         items.push({ kind: "fact", label: "", value: failure.message })
     end
+    var roles: []any = role.list("")
     if back != "" do
-        review_add(items, all)
+        review_add(items, roles, all)
         if mark == "" do
             mark = "forget"
         end
@@ -708,7 +849,6 @@ fun page_tell(mark: str = nil) do
         ret
     end
 
-    var roles: []any = role.list("")
     for group in GROUPS do
         if group.name == "Optional" do
             sources_add(items, all)
@@ -799,7 +939,7 @@ end
 
 # do what a person did on the page
 # ---
-# sent: what the screen sent, { id, value, reset, open }
+# sent: what the screen sent, { id, value, open }
 # ret:  the id of the item to mark next, or nil to leave that as it is
 fun item_take(sent: any) str do
     var parts: []str = text.split(sent.id, "/")
@@ -852,15 +992,27 @@ fun item_take(sent: any) str do
         change_apply("{parts[2]} approved")
     end
     or parts[1] == "role" do
-        extension.choose(parts[2], sent.value)
-        for name in role_parts(parts[2], sent.value, role.list("")) do
-            extension.choose(name, sent.value)
+        # an id without an extension forgets the choice
+        var name: any = nil
+        if parts.len > 2 do
+            name = parts[3]
         end
-        if sent.value == nil do
-            change_apply("{parts[2]} uses its default provider")
+        var roles: []any = role.list("")
+        var words: str = parts[2]
+        extension.choose(parts[2], name)
+        for part in role_parts(parts[2], name, roles) do
+            extension.choose(part, name)
+        end
+        for one in roles do
+            if one.name == parts[2] do
+                words = one.words
+            end
+        end
+        if name == nil do
+            change_apply("Choice for {words} forgotten")
         end
         or do
-            change_apply("{parts[2]} is now provided by {sent.value}")
+            change_apply("{name} is used for {words} now")
         end
     end
     or ACTIONS[parts[1]] != nil do

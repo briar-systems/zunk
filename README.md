@@ -235,7 +235,7 @@ A project's `slab.toml` may come from someone else's repository, so slab does no
 
 `/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`, which adds `/provider-check` to test a model provider), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
 
-To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Built-in extensions can also be ejected to edit them.
+To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Tools are blocked until you do, and only the chosen one is used for that part. Built-in extensions can also be ejected to edit them.
 
 Save frequently used folders or Git URLs under `extensions.sources` using `Edit saved sources` on the extensions page or in `slab.toml`:
 
