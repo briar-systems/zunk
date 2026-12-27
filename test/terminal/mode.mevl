@@ -161,3 +161,19 @@ end)
 role.provide("test.retry_state", fun(_: any) any do
     ret { can_retry: command.can_retry, text: (retry_message or {}).text or "" }
 end)
+
+# what comes in from the background starts no turn while the quota is used up
+role.provide("test.exhausted", fun(_: any) any do
+    entry_take({ kind: "turn.start", id: 40, data: {} })
+    entry_take({ kind: "turn.end", data: { turn: 40, ended: "failed", why: "all gone", failed: { kind: "quota", message: "all gone", provider: "one" } } })
+    entry_take({ kind: "say", id: 41, data: { text: "job 1 ended", by: "jobs" } })
+    mode_expect(not turn_is_running and queue.queue_is_wanted(), "the end of a job waits")
+    entry_take({ kind: "say.back", id: 42, data: { say: 41 } })
+
+    # only that kind of failure holds it back, and only until the person changes something
+    entry_take({ kind: "provider.change", data: { name: "one" } })
+    mode_expect(not is_exhausted, "another account may have quota left")
+    entry_take({ kind: "turn.end", data: { turn: 40, ended: "failed", why: "too fast", failed: { kind: "rate", message: "too fast", provider: "one" } } })
+    mode_expect(not is_exhausted, "a brief limit passes")
+    ret nil
+end)
