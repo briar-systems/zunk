@@ -39,20 +39,23 @@ var ERRORS: rec = {
     chatpass_v2_invalid_authorization_context: "slab is not authorized to use your ChatGPT plan. authorize it with /provider"
 }
 
-# derive a deterministic prompt cache key for this session so reloads and resumed subagents
-# hit the same prefix cache, falling back to random when no session id exists
+# derive a deterministic UUIDv4 prompt cache key for this session so reloads and resumed
+# subagents hit the same prefix cache, falling back to a random UUIDv4 when no session id exists
 # ---
-# ret: the cache key
+# ret: the UUIDv4 cache key
 fun cache_key() str do
     var id: str = session.id() or ""
     if id == "" do
-        ret crypto.random(16)
+        ret signin.uuid_from(crypto.random(24))
     end
-    ret crypto.sha256("slab:chatgpt:cache:" + id)[1..32]
+    ret signin.uuid_from(crypto.sha256("slab:chatgpt:cache:" + id))
 end
 
 # tells this conversation from others, and says nothing about it
 var cache: str = cache_key()
+
+# opaque per-turn sticky-routing token returned by OpenAI on /responses, cleared between turns
+var turn_state: str = ""
 
 # the provider
 var chatgpt: provider.provider = provider.provider{
@@ -68,6 +71,40 @@ var chatgpt: provider.provider = provider.provider{
     welcome: "Using your ChatGPT plan. Switch models with /model, manage accounts with /provider"
 }
 
+# build HTTP request headers for a ChatGPT API path
+# ---
+# path: api path (e.g. "/models" or "/responses")
+# ret:  headers record
+fun request_headers(path: str) rec do
+    var headers: rec = {}
+    headers["content-type"] = "application/json"
+    if path == "/responses" do
+        headers["session_id"] = cache
+        if turn_state != "" do
+            headers["x-codex-turn-state"] = turn_state
+        end
+    end
+    ret headers
+end
+
+# capture the per-turn sticky-routing token from /responses headers
+# ---
+# headers: lowercased HTTP response headers
+fun turn_state_take(headers: rec) do
+    if headers == nil do
+        ret
+    end
+    var next: str = headers["x-codex-turn-state"] or ""
+    if next != "" do
+        turn_state = next
+    end
+end
+
+# clear the active per-turn sticky-routing token
+fun turn_state_clear() do
+    turn_state = ""
+end
+
 # send a request to the api
 # ---
 # method: the method
@@ -76,12 +113,18 @@ var chatgpt: provider.provider = provider.provider{
 # read:   reads the stream of an accepted answer
 # ret:    what read returned
 fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
-    var headers: rec = {}
-    headers["content-type"] = "application/json"
+    var headers: rec = request_headers(path)
+    var on_read: fun(rec) any = read
+    if path == "/responses" do
+        on_read = fun(stream: rec) any do
+            turn_state_take(stream.headers)
+            ret read(stream)
+        end
+    end
     var got: any = provider.send(chatgpt, provider.request{
         method: method, url: API + path, headers: headers, body: body,
         quiet: session.setting("timeout"), tries: session.setting("retries") as int
-    }, read, fun(failed: any) str do
+    }, on_read, fun(failed: any) str do
         # OpenAI tells nothing of a limit but that it is reached
         if text.ends(failed.code, "usage_limit_exceeded") do
             provider.limit_tell(chatgpt, [{ name: LIMIT, used: 1, about: "Reset time not reported by OpenAI" }])
@@ -236,3 +279,20 @@ chatgpt.items = page_items
 chatgpt.act = page_act
 provider.add(chatgpt)
 role.provide("choice.chatgpt.effort", effort_offer)
+journal.on("turn.start", fun(_: any) do
+    turn_state_clear()
+end)
+journal.on("turn.end", fun(_: any) do
+    turn_state_clear()
+end)
+journal.on("compact", fun(_: any) do
+    turn_state_clear()
+end)
+journal.on("undo", fun(_: any) do
+    turn_state_clear()
+end)
+journal.on("provider.change", fun(entry: any) do
+    if entry.data.name == chatgpt.name do
+        turn_state_clear()
+    end
+end)
