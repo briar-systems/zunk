@@ -2,6 +2,12 @@
 
 use slab.cli.failure.failure_print;
 use slab.cli.options.CliOptions;
+use slab.core.core.Core;
+use slab.core.core.ExtensionProblem;
+use slab.core.core.core_append_reason;
+use slab.core.core.core_close;
+use slab.core.core.core_describe_problem;
+use slab.core.core.core_problem_is_about;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
 #[testing]
@@ -17,7 +23,9 @@ use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
 use slab.core.grant.Grant;
 use slab.core.journal.blob.blob_hash;
+use slab.core.role.role.role_table_find_unused;
 use slab.project.assembly.assembly_find_sources;
+use slab.project.assembly.assembly_look;
 use slab.project.config.config.Config;
 use slab.project.config.config.ConfigSources;
 use slab.project.config.config.ExtensionConfig;
@@ -92,10 +100,11 @@ fun ext_config_find(options: *CliOptions, workspace: *Workspace, config: *Config
 # files:     the extension's files
 # extension: what the config says about it
 # root:      the workspace's folder
+# state:     lines about whether it works, or nil
 # out:       receives the description, appended
 # why:       receives what is wrong with its manifest
 # ret:       whether its manifest is valid
-fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
+fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, state: str, out: *Bytes, why: *Bytes) bool {
     var manifest: Manifest;
     fin { manifest_drop(?manifest); }
     if (!extension_read_manifest(files, extension, root, ?manifest, why)) { ret false; }
@@ -106,6 +115,7 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
     bytes_append_str(out, "  ");
     hidden_reveal_str(out, manifest.about);
     bytes_append_byte(out, '\n');
+    if (state != nil) { bytes_append_str(out, state); }
 
     if (files.dir != nil) {
         bytes_append_str(out, "    from ");
@@ -174,6 +184,93 @@ fun ext_describe_file(file: str, text: *u8, n: usize, out: *Bytes) {
     hidden_reveal(out, ?text[from], n - from);
 }
 
+# describe a problem and what to do about it, on a line
+# ---
+# problem: the problem
+# out:     receives the line without its start, appended
+fun ext_describe_problem(problem: *ExtensionProblem, out: *Bytes) {
+    var what: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?what); }
+    core_describe_problem(problem, ?what);
+    hidden_reveal_line(out, what.data, what.len);
+    bytes_append_str(out, ". ");
+    hidden_reveal_str(out, problem.fix);
+    bytes_append_byte(out, '\n');
+}
+
+# say how an extension is a part of a problem, on a line below its name
+# ---
+# problem: the problem
+# out:     receives the line, appended
+fun ext_describe_part(problem: *ExtensionProblem, out: *Bytes) {
+    if (problem.names.len == 1) { bytes_append_str(out, "    Failed to load: "); }
+    or                          { bytes_append_str(out, "    Needs a choice: "); }
+
+    var why: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    core_append_reason(problem, ?why);
+    hidden_reveal_line(out, why.data, why.len);
+    bytes_append_str(out, ". ");
+    hidden_reveal_str(out, problem.fix);
+    bytes_append_byte(out, '\n');
+}
+
+# say what an extension does not do as a person would think
+# ---
+# core: the core, its extensions loaded
+# name: the extension
+# out:  receives a line for each problem and each role it is not used for, appended
+pub fun ext_describe_state(core: *Core, name: str, out: *Bytes) {
+    var i: usize = 0;
+    for (i < core.problems.len) {
+        if (core_problem_is_about(?core.problems.data[i], name)) {
+            ext_describe_part(?core.problems.data[i], out);
+        }
+        i = i + 1;
+    }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    i = 0;
+    for (role_table_find_unused(?core.roles, i, name, ?said)) {
+        if (said.len > 0) {
+            bytes_append_str(out, "    ");
+            hidden_reveal_line(out, said.data, said.len);
+            bytes_append_byte(out, '\n');
+        }
+        said.len = 0;
+        i        = i + 1;
+    }
+}
+
+# print what is wrong with the extensions, or why that is not known
+# ---
+# options: the parsed command line
+fun ext_print_problems(options: *CliOptions) {
+    var why: Bytes = vector_make[u8]();
+    var out: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?why);
+        vector_drop[u8](?out);
+    }
+    var core: Core;
+    if (!assembly_look(?core, ?options.slab, ?why)) {
+        failure_print("", bytes_str(?why));
+        ret;
+    }
+    fin { core_close(?core); }
+    if (core.problems.len == 0) { ret; }
+
+    bytes_append_str(?out, "Tools are blocked:\n");
+    var i: usize = 0;
+    for (i < core.problems.len) {
+        bytes_append_str(?out, "    ");
+        ext_describe_problem(?core.problems.data[i], ?out);
+        i = i + 1;
+    }
+    print.print(bytes_str(?out));
+}
+
 # slab list: describe every extension of this workspace
 # ---
 # options: the parsed command line
@@ -188,6 +285,15 @@ pub fun ext_list_main(options: *CliOptions) i64 {
     fin { config_drop(?config); }
     if (!ext_config_find(options, ?workspace, ?config, ?why)) { ret ext_fail(?why); }
 
+    # only slab put together tells which of them work. without one what they are is still worth listing
+    var unknown:  Bytes = vector_make[u8]();
+    var core:     Core;
+    val is_known: bool  = assembly_look(?core, ?options.slab, ?unknown);
+    fin {
+        vector_drop[u8](?unknown);
+        if (is_known) { core_close(?core); }
+    }
+
     var out: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?out); }
     var i: usize = 0;
@@ -201,11 +307,15 @@ pub fun ext_list_main(options: *CliOptions) i64 {
             cnt;
         }
 
-        # one that cannot run is listed with the reason
+        var state: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?state); }
+        if (is_known) { ext_describe_state(?core, extension.name, ?state); }
+
+        # one whose files say nothing is listed with the reason
         var files: Bundle;
         why.len = 0;
         if (extension_open_files(extension, ?files, ?why)) {
-            ext_describe(?files, extension, workspace.root, ?out, ?why);
+            ext_describe(?files, extension, workspace.root, bytes_str(?state), ?out, ?why);
             bundle_drop(?files);
         }
 
@@ -217,7 +327,10 @@ pub fun ext_list_main(options: *CliOptions) i64 {
         }
     }
 
+    # the end of a long list is what a person sees
+    if (is_known && core.problems.len > 0) { bytes_append_str(?out, "\nTools are blocked. slab doctor lists the problems\n"); }
     print.print(bytes_str(?out));
+    if (!is_known) { failure_print("", bytes_str(?unknown)); }
     ret 0;
 }
 
@@ -293,7 +406,7 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
 
         var out: Bytes = vector_make[u8]();
         fin { vector_drop[u8](?out); }
-        if (!ext_describe(?files, extension, workspace.root, ?out, ?why)) { ret ext_fail(?why); }
+        if (!ext_describe(?files, extension, workspace.root, nil, ?out, ?why)) { ret ext_fail(?why); }
         print.print(bytes_str(?out));
 
         if (!ext_ask_approval("Approve this extension?")) { cnt; }
@@ -301,6 +414,7 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
     }
 
     if (asked == 0) { print.println("nothing to approve"); }
+    ext_print_problems(options);
     ret 0;
 }
 
@@ -363,7 +477,7 @@ test ext_describe__says_what_is_taken_over_before_the_permissions {
         vector_drop[u8](?out);
         vector_drop[u8](?why);
     }
-    if (!ext_describe(?files, nil, "/work", ?out, ?why))                                                                                                        { ret 2; }
+    if (!ext_describe(?files, nil, "/work", nil, ?out, ?why))                                                                                                   { ret 2; }
     if (!str_contains(bytes_str(?out), "    Takes over every request to the model, tool, the tool shell, the approval of tool calls, /undo\n    Run programs")) { ret 3; }
 }
 
@@ -389,7 +503,7 @@ test ext_describe__shows_what_would_hide_a_permission {
         vector_drop[u8](?out);
         vector_drop[u8](?why);
     }
-    if (!ext_describe(?files, nil, "/work", ?out, ?why)) { ret 2; }
+    if (!ext_describe(?files, nil, "/work", nil, ?out, ?why)) { ret 2; }
     val want: str =
         \\x 1\u001b[2K  y\u000d\n    No permissions
         \\    from /ext\n/x

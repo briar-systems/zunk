@@ -75,6 +75,8 @@ If several installed extensions provide the same role, the user has to select on
 
 Who answers is settled once all extensions are loaded, so it does not depend on their order in slab.toml. A choice is ignored if the selected extension is not enabled or does not provide the role. If the selected one fails to load, no other installed extension takes its place.
 
+The core keeps everything that blocks tools in one list: extensions that did not load, and roles for which the user has to choose. Each problem has the names of its extensions, the reason and the next step. `extension.problems()` returns the list. `/doctor` and `slab doctor`, the footer, `slab list` and `slab approve` all read it from there. `slab list` and `slab approve` load the extensions for this without starting them. Without a terminal, extensions that need one are not loaded, so these commands only check that they compile.
+
 `role.list` returns the providers of a role that are used, those that are not, whether the user has to choose between them, and the one selected in slab.toml.
 
 Calls that would create a deadlock between extensions are rejected.
