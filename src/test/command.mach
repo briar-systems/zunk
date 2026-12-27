@@ -1,0 +1,220 @@
+# tests of the commands extensions provide, as slab undo and slab doctor run them: which session
+# one gets, and what it leaves behind
+
+#[testing]
+use slab.api.module.API_MODULES;
+#[testing]
+use slab.api.module.API_MODULE_COUNT;
+#[testing]
+use slab.core.core.Core;
+#[testing]
+use slab.core.core.core_close;
+#[testing]
+use slab.core.journal.journal.journal_append;
+#[testing]
+use slab.core.journal.journal.journal_get;
+#[testing]
+use slab.core.journal.journal.journal_is_saved;
+#[testing]
+use slab.core.journal.journal.journal_last_id;
+#[testing]
+use slab.core.role.role.role_call;
+#[testing]
+use slab.project.assembly.AssemblyOptions;
+#[testing]
+use slab.project.assembly.assembly_open;
+#[testing]
+use slab.project.assembly.assembly_open_command;
+#[testing]
+use slab.project.assembly.assembly_test_keep;
+#[testing]
+use slab.util.memory.Bytes;
+#[testing]
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
+#[testing]
+use slab.util.memory.text_copy;
+#[testing]
+use slab.util.memory.text_drop;
+#[testing]
+use slab.util.memory.vector_drop;
+#[testing]
+use slab.util.memory.vector_make;
+#[testing]
+use slab.util.path.path_resolve;
+#[testing]
+use fs:       std.filesystem;
+#[testing]
+use io_error: std.io.error;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+#[testing]
+use std.types.error.err;
+#[testing]
+use std.types.result.res;
+#[testing]
+use std.types.string.str;
+#[testing]
+use std.types.string.str_contains;
+#[testing]
+use std.types.string.str_equals;
+
+# a project folder that never had a session, and a person without settings
+# ---
+# root:    the temporary folder of all of it
+# files:   the folder slab keeps sessions in, which is not there yet
+# person:  the path of the person's slab.toml, which is not there
+# shared:  the folder every slab of the person shares
+# options: how slab is started in the project
+# why:     why the last thing failed
+#[testing]
+rec Project {
+    root:    str;
+    files:   str;
+    person:  str;
+    shared:  str;
+    options: AssemblyOptions;
+    why:     Bytes;
+}
+
+# make a project
+# ---
+# project: receives the project, released with project_drop
+# ret:     whether it is there
+#[testing]
+fun project_make(project: *Project) bool {
+    if (!memory_test_init()) { ret false; }
+
+    # a temporary file has a name nobody else uses, so a folder can take it over
+    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "slab-command");
+    if (sel file.err) { ret false; }
+    val gone: err[io_error.Error] = fs.temp_close_and_remove(?file.ok);
+    project.root = text_copy(file.ok.path);
+    val dir: str = path_resolve(project.root, "project");
+
+    # the folder of a repository is a project without a slab.toml
+    val git:  str             = path_resolve(dir, ".git");
+    val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, git, 0o700);
+    text_drop(git);
+
+    project.files   = path_resolve(dir, ".slab");
+    project.person  = path_resolve(project.root, "person/slab.toml");
+    project.shared  = path_resolve(project.root, "shared");
+    project.options = AssemblyOptions{dir: dir, settings: vector_make[str](), modules: ?API_MODULES[0], count: API_MODULE_COUNT};
+    project.why     = vector_make[u8]();
+    assembly_test_keep(project.person, project.shared);
+    ret !sel made.err;
+}
+
+# remove a project
+# ---
+# project: the project
+#[testing]
+fun project_drop(project: *Project) {
+    val gone: err[fs.FsError] = fs.remove_all(memory_allocator, project.root);
+    assembly_test_keep(nil, nil);
+    text_drop(project.root);
+    text_drop(project.files);
+    text_drop(project.person);
+    text_drop(project.shared);
+    text_drop(project.options.dir);
+    vector_drop[str](?project.options.settings);
+    vector_drop[u8](?project.why);
+}
+
+# whether slab ever kept anything in a project
+# ---
+# project: the project
+# ret:     whether it did
+#[testing]
+fun project_has_files(project: *Project) bool {
+    val there: res[bool, io_error.Error] = fs.exists(project.files);
+    if (sel there.err) { ret true; }
+    ret there.ok;
+}
+
+test command__without_a_session_leaves_no_trace {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+
+    var core: Core;
+    if (!assembly_open_command(?core, ?project.options, "command.doctor", ?project.why)) { ret 2; }
+    val is_saved: bool = journal_is_saved(?core.journal) || core.claim != nil || !str_equals(core.session, "");
+    val is_done:  bool = role_call(?core.roles, nil, "command.doctor", "{\"text\":\"\"}", ?project.why);
+
+    # the report is there to be printed
+    val last:    i64  = journal_last_id(?core.journal);
+    val is_told: bool = last > 0 && str_equals(journal_get(?core.journal, last).kind, "note") && str_contains(journal_get(?core.journal, last).data, "Doctor (offline)");
+    core_close(?core);
+
+    if (is_saved)                    { ret 3; }
+    if (!is_done)                    { ret 4; }
+    if (!is_told)                    { ret 5; }
+    if (project_has_files(?project)) { ret 6; }
+}
+
+test command__without_a_session_runs_while_one_is_open {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+
+    var open: Core;
+    if (!assembly_open(?open, ?project.options, nil, ?project.why)) { ret 2; }
+    fin { core_close(?open); }
+    val last: i64 = journal_append(?open.journal, "test", "name", "{\"text\":\"mine\"}");
+    if (last == 0) { ret 3; }
+
+    var core: Core;
+    if (!assembly_open_command(?core, ?project.options, "command.doctor", ?project.why)) { ret 4; }
+    val is_done:  bool = role_call(?core.roles, nil, "command.doctor", "{\"text\":\"\"}", ?project.why);
+    val is_empty: bool = !str_contains(journal_get(?core.journal, 1).data, "mine");
+    core_close(?core);
+    if (!is_done)                               { ret 5; }
+    if (!is_empty)                              { ret 6; }
+    if (journal_last_id(?open.journal) != last) { ret 7; }
+
+    # one that works on the session is still kept out of it
+    project.why.len = 0;
+    if (assembly_open_command(?core, ?project.options, "command.undo", ?project.why))      { ret 8; }
+    if (!str_contains(bytes_str(?project.why), "is already open in another slab process")) { ret 9; }
+}
+
+test command__with_a_session_gets_the_newest {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+
+    var core: Core;
+    if (!assembly_open(?core, ?project.options, nil, ?project.why)) { ret 2; }
+    val id: str = text_copy(core.session);
+    fin { text_drop(id); }
+    val said: i64 = journal_append(?core.journal, "test", "name", "{\"text\":\"mine\"}");
+    core_close(?core);
+    if (said == 0) { ret 3; }
+
+    if (!assembly_open_command(?core, ?project.options, "command.undo", ?project.why)) { ret 4; }
+    fin { core_close(?core); }
+    if (!journal_is_saved(?core.journal) || core.claim == nil || !str_equals(core.session, id)) { ret 5; }
+    if (!str_contains(journal_get(?core.journal, said).data, "mine"))                           { ret 6; }
+}
+
+test command__nobody_provides_leaves_no_trace {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+
+    var core: Core;
+    if (!assembly_open_command(?core, ?project.options, "command.nothing", ?project.why)) { ret 2; }
+    val is_done: bool = role_call(?core.roles, nil, "command.nothing", "{}", ?project.why);
+    core_close(?core);
+    if (is_done || !str_contains(bytes_str(?project.why), "no extension provides role command.nothing")) { ret 3; }
+    if (project_has_files(?project))                                                                     { ret 4; }
+}

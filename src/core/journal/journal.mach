@@ -6,6 +6,8 @@
 #
 # a session is a file with one line of json per entry. an entry is on disk before anyone is
 # told of it, so nothing acts on an entry a crash could lose.
+#
+# a session that is not saved has no file, and its entries go with the journal.
 
 use slab.util.clock.clock_after;
 use slab.util.clock.clock_now;
@@ -77,8 +79,8 @@ pub def JournalListener: fun(ptr, *JournalEntry);
 # lock:     guards entries
 # grown:    broadcast on each new entry
 # entries:  every entry, the one with id n at index n - 1. an entry never moves or changes
-# file:     the path of the session's file
-# blobs:    the folder file contents are stored in
+# file:     the path of the session's file, nil when the session is not saved
+# blobs:    the folder file contents are stored in, nil when the session is not saved
 # listener: called with each new entry, or nil
 # context:  the listener's first argument
 pub rec Journal {
@@ -97,17 +99,21 @@ val JOURNAL_WAIT_SLICE_MS: i64 = 50;
 # open a session and read the entries it has. a last line cut short by a crash is dropped
 # ---
 # journal: receives the journal, which must not move until journal_close
-# file:    the path of the session's file, which need not exist
-# blobs:   the folder file contents are stored in
+# file:    the path of the session's file, which need not exist, or nil for one that is not saved
+# blobs:   the folder file contents are stored in, or nil for one that is not saved
 # ret:     whether the file could be read and repaired
 pub fun journal_open(journal: *Journal, file: str, blobs: str) bool {
     journal.lock     = mutex.make();
     journal.grown    = condition.make();
     journal.entries  = vector_make[*JournalEntry]();
-    journal.file     = text_copy(file);
-    journal.blobs    = text_copy(blobs);
+    journal.file     = nil;
+    journal.blobs    = nil;
     journal.listener = nil;
     journal.context  = nil;
+
+    if (blobs != nil) { journal.blobs = text_copy(blobs); }
+    if (file == nil)  { ret true; }
+    journal.file = text_copy(file);
 
     # a session without a file is new
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
@@ -202,7 +208,15 @@ pub fun journal_entry_write(entry: *JournalEntry, out: *Bytes) {
     json_write_close(out, '}');
 }
 
-# append an entry, on disk before anyone is told of it
+# whether what comes into a journal is there after the session
+# ---
+# journal: the journal
+# ret:     whether it has a file
+pub fun journal_is_saved(journal: *Journal) bool {
+    ret journal.file != nil;
+}
+
+# append an entry, on disk before anyone is told of it when the session is saved
 # ---
 # journal: the journal
 # by:      who adds it, copied
@@ -220,15 +234,8 @@ pub fun journal_append(journal: *Journal, by: str, kind: str, data: str) i64 {
     fin { mutex.unlock(?journal.lock); }
     entry.id = journal.entries.len::i64 + 1;
 
-    # write it to the file first
-    var line: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?line); }
-    journal_entry_write(entry, ?line);
-    bytes_append_byte(?line, '\n');
-    val wrote: err[fs.FsError] = fs.append_bytes(journal.file, line.data, line.len, 0o600);
-
-    # nobody has seen the entry yet, so it can go
-    if (sel wrote.err) {
+    # write it to the file first. nobody has seen the entry yet, so it can go when that fails
+    if (journal_is_saved(journal) && !journal_write_entry(journal, entry)) {
         text_drop(entry.by);
         text_drop(entry.kind);
         text_drop(entry.data);
@@ -241,6 +248,20 @@ pub fun journal_append(journal: *Journal, by: str, kind: str, data: str) i64 {
     if (journal.listener != nil) { journal.listener(journal.context, entry); }
     condition.broadcast(?journal.grown);
     ret entry.id;
+}
+
+# write an entry at the end of the session's file
+# ---
+# journal: the journal, saved
+# entry:   the journal entry
+# ret:     whether it is on disk
+fun journal_write_entry(journal: *Journal, entry: *JournalEntry) bool {
+    var line: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?line); }
+    journal_entry_write(entry, ?line);
+    bytes_append_byte(?line, '\n');
+    val wrote: err[fs.FsError] = fs.append_bytes(journal.file, line.data, line.len, 0o600);
+    ret !sel wrote.err;
 }
 
 # the id of the last entry
@@ -389,6 +410,16 @@ test journal_kind_matches__takes_whole_words {
     if (journal_kind_matches("toolbox", "tool"))             { ret 3; }
     if (!journal_kind_matches("anything", ""))               { ret 4; }
     if (journal_kind_matches("tool", "tool.result"))         { ret 5; }
+}
+
+test journal_open__keeps_what_is_not_saved_in_memory {
+    if (!memory_test_init()) { ret 1; }
+    var journal: Journal;
+    if (!journal_open(?journal, nil, nil) || journal_is_saved(?journal)) { ret 2; }
+    fin { journal_close(?journal); }
+
+    if (journal_append(?journal, "a", "note", "1") != 1 || journal_append(?journal, "a", "note", "2") != 2) { ret 3; }
+    if (journal_last_id(?journal) != 2 || journal_get(?journal, 2).data[0] != '2')                          { ret 4; }
 }
 
 test journal_find_line__finds_the_first_and_the_last {
