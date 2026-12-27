@@ -304,6 +304,10 @@ val TERMINAL_QUESTION_TEST: [_]u8;
 #[testing]
 #[embed("../../test/terminal/feed.mevl")]
 val TERMINAL_FEED_TEST: [_]u8;
+# tests of the /effort command and pickers, appended to it
+#[testing]
+#[embed("../../test/terminal/effort.mevl")]
+val TERMINAL_EFFORT_TEST: [_]u8;
 
 # mock stdio MCP server script
 #[testing]
@@ -2400,6 +2404,19 @@ test terminal__tool_feed_modes_cycle_and_toggle {
     if (!core_change_setting(?s.core, "terminal", "tool_feed", "\"verbose\"", ?s.why)) { ret 9; }
     if (!scenario_call(?s, "test.feed", "{}"))                                         { ret 10; }
     if (!scenario_said(?s, "\"mode\":\"verbose\""))                                    { ret 11; }
+}
+
+test terminal__changes_effort_with_command {
+    val fake_manifest: str = "name = \"fakeprov\"\nversion = \"0.1.0\"\nabout = \"fake provider with effort setting\"\n[setting.effort]\nabout = \"Reasoning effort.\"\ndefault = \"\"\nempty = \"Model default\"\n[grant]\n";
+    val fake_main:     str = "use slab.journal\nuse slab.role\nrole.provide(\"provider.fakeprov\", fun(a: any) any do\n    ret { text: \"ok\", calls: [] }\nend)\nrole.provide(\"provider.fakeprov.models\", fun(_: any) any do\n    ret { models: [{ name: \"m1\" }], why: \"\" }\nend)\nrole.provide(\"choice.fakeprov.effort\", fun(_: any) any do\n    journal.tell(\"choice\", { setting: \"fakeprov.effort\", choices: [\"\", \"low\", \"medium\", \"high\", \"ultra\", \"persistent\"] })\n    ret nil\nend)\n";
+    var s:             Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "models", nil, nil))                                                     { ret 2; }
+    if (!scenario_add(?s, fake_manifest, str_len(fake_manifest), fake_main, str_len(fake_main), nil, nil)) { ret 3; }
+    if (!scenario_add_terminal(?s, ?TERMINAL_EFFORT_TEST[0], $length_of(TERMINAL_EFFORT_TEST)))            { ret 4; }
+    if (!core_start(?s.core))                                                                              { ret 5; }
+    if (!scenario_call(?s, "test.effort", "{}"))                                                           { ret 6; }
 }
 
 test status__reports_model_context_usage_and_compaction {
@@ -4851,8 +4868,9 @@ test models__resolves_effort_override {
     if (!core_change_setting(?s.core, "models", "effort", "\"high\"", ?s.why))                                                                             { ret 5; }
     if (!scenario_call(?s, "model", "{\"system\":\"\",\"messages\":[],\"tools\":[]}") || !scenario_said(?s, "\"text\":\"alpha effort=high got back []\"")) { ret 6; }
 
-    # shown.effort overrides models.effort per call
+    # shown.effort overrides models.effort per call, while empty shown.effort falls back to models.effort
     if (!scenario_call(?s, "model", "{\"effort\":\"low\",\"system\":\"\",\"messages\":[],\"tools\":[]}") || !scenario_said(?s, "\"text\":\"alpha effort=low got back []\"")) { ret 7; }
+    if (!scenario_call(?s, "model", "{\"effort\":\"\",\"system\":\"\",\"messages\":[],\"tools\":[]}") || !scenario_said(?s, "\"text\":\"alpha effort=high got back []\""))   { ret 8; }
 }
 
 test loop__enforces_token_cost_and_time_budgets {
