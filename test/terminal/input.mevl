@@ -27,6 +27,21 @@ fun test_item(id: str) any do
     fail "no item {id}"
 end
 
+fun test_block_row(target: transcript.block) int do
+    var at: int = 0
+    for b in transcript.blocks do
+        if b.rows == nil or b.rows.len == 0 do
+            cnt
+        end
+        at = at + b.space
+        if b == target do
+            ret at + 1
+        end
+        at = at + b.rows.len
+    end
+    ret 0
+end
+
 # where the sign that closes the box is
 fun test_close_press() do
     for y, row in modal.box_rows do
@@ -366,6 +381,49 @@ role.provide("test.shortcuts", fun(_: any) any do
     for b in transcript.blocks do
         test_expect(b.kind != "bad", "no terminal error block after drag tests: {b.text}")
     end
+
+    # screen_draw between mouse_press and move/release preserves pending talk_span and drag
+    var answer_block: transcript.block = nil
+    for b in transcript.blocks do
+        if b.kind == "answer" do
+            answer_block = b
+        end
+    end
+    test_expect(answer_block != nil, "answer block exists for draw-interleaved drag test")
+    screen_draw()
+    var press_x: int = view_from + look.margin.len
+    var drag_y: int = test_block_row(answer_block) - view_first
+    screen_on_event({ kind: "mouse", act: "press", button: "left", clicks: 1, x: press_x, y: drag_y })
+    screen_draw()
+    test_expect(talk_span != nil and drag_kind == "talk", "screen_draw after press preserves pending talk_span")
+    screen_on_event({ kind: "mouse", act: "move", button: "left", x: press_x + 8, y: drag_y })
+    test_expect(selection_read() != "", "drag selection succeeds after intermediate draw")
+    screen_on_event({ kind: "mouse", act: "release", button: "left", x: press_x + 8, y: drag_y })
+    talk_span_clear()
+
+    # clicking a collapsible tool block still toggles even when screen_draw runs before release
+    transcript.entry_take({
+        kind: "message",
+        data: { role: "assistant", text: "", calls: [{ id: "click_draw_1", name: "shell", input: { command: "seq 1 4" } }] }
+    })
+    transcript.entry_take({
+        kind: "message",
+        data: { role: "tool", call: "click_draw_1", ok: true, text: "line 1\nline 2\nline 3\nline 4" }
+    })
+    var call_block: transcript.block = transcript.blocks[transcript.blocks.len]
+    screen_draw()
+    var click_y: int = test_block_row(call_block) - view_first
+    test_expect(call_block.override_mode == "", "tool block starts collapsed before draw-interleaved click")
+    screen_on_event({ kind: "mouse", act: "press", button: "left", clicks: 1, x: press_x, y: click_y })
+    screen_draw()
+    screen_on_event({ kind: "mouse", act: "release", button: "left", x: press_x, y: click_y })
+    test_expect(call_block.override_mode == "verbose", "press then screen_draw then release expands tool block")
+    screen_draw()
+    click_y = test_block_row(call_block) - view_first
+    screen_on_event({ kind: "mouse", act: "press", button: "left", clicks: 1, x: press_x, y: click_y })
+    screen_draw()
+    screen_on_event({ kind: "mouse", act: "release", button: "left", x: press_x, y: click_y })
+    test_expect(call_block.override_mode == "", "press then screen_draw then release collapses tool block")
 
     entry_take({ kind: "turn.end", data: { ended: "done" } })
     pages.page_close()
