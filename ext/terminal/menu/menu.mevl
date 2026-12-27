@@ -14,6 +14,9 @@
 # is_changed when somebody chose it, is_own when they made it, so reset takes it away, apply(wanted)
 # and reset() to change it, and offer, the setting whose choice role knows its values. a shortcut
 # that is one of a table of them has table, the item of that table, and name, its name in it.
+#
+# what an item says can come from anywhere, such as the manifest of an extension that is to be
+# approved, so all of it is laid out with hidden characters spelled out.
 
 use draw.look
 use draw.plain
@@ -403,7 +406,7 @@ fun text_add(rows: []any, said: str, columns: int, shade: str, act: any = nil, f
     if fg == "" do
         fg = look.color.muted
     end
-    for line in terminal.wrap(said, look.band_room(columns)) do
+    for line in terminal.wrap(plain.hidden_reveal(said), look.band_room(columns)) do
         row_add(rows, [look.part(line, fg)], columns, shade, act)
     end
 end
@@ -415,15 +418,16 @@ end
 # columns: how wide the menu is
 # shade:   its shade
 fun title_lay(rows: []any, one: any, columns: int, shade: str) do
-    var about: str = one.about or ""
+    var label: str = plain.line_reveal(one.label)
+    var about: str = plain.hidden_reveal(one.about or "")
     if rows.len > 0 do
         row_add(rows, "", columns, shade)
     end
-    if terminal.width(one.label) + terminal.width(about) + 2 <= look.band_room(columns) do
-        row_add(rows, [look.part(one.label, "", true), look.dim("  " + about)], columns, shade)
+    if text.find(about, "\n") == 0 and terminal.width(label) + terminal.width(about) + 2 <= look.band_room(columns) do
+        row_add(rows, [look.part(label, "", true), look.dim("  " + about)], columns, shade)
         ret
     end
-    row_add(rows, [look.part(one.label, "", true)], columns, shade)
+    row_add(rows, [look.part(label, "", true)], columns, shade)
     text_add(rows, about, columns, shade)
 end
 
@@ -440,11 +444,12 @@ fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str, fg: s
         fg = look.color.muted
     end
     var wide: int = 0
+    label = plain.line_reveal(label)
     if label != "" do
         wide = math.max(terminal.width(label) + 2, LABEL_COLUMNS) as int
         label = label + text.repeat(" ", wide - terminal.width(label))
     end
-    for i, line in terminal.wrap(said, math.max(look.band_room(columns) - wide, 8) as int) do
+    for i, line in terminal.wrap(plain.hidden_reveal(said), math.max(look.band_room(columns) - wide, 8) as int) do
         if i > 1 do
             label = text.repeat(" ", wide)
         end
@@ -472,6 +477,7 @@ fun menu.value_lay(one: any, columns: int, is_marked: bool) []any do
     if one.sum != nil do
         said = one.sum
     end
+    said = plain.line_reveal(said)
 
     # what somebody chose stands out from what came with slab
     var fg: str = look.color.muted
@@ -511,9 +517,10 @@ end
 fun menu.choices_lay(one: any, columns: int) any do
     var row: []any = []
     for choice in one.choices as []any do
-        var chip: any = look.part(" {choice} ", "", false, look.color.panel)
+        var said: str = plain.line_reveal("{choice}")
+        var chip: any = look.part(" {said} ", "", false, look.color.panel)
         if choice == one.value do
-            chip = look.chip("{choice}", look.color.accent)
+            chip = look.chip(said, look.color.accent)
         end
         chip.act = fun(_: int) do
             this.apply(choice)
@@ -553,25 +560,22 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
         this.click(at)
     end
 
+    var label: str = plain.line_reveal(one.label)
+    var name: []any = []
+    for part in one.lead or [] do
+        name.push(look.part(plain.line_reveal(part.text), look.color[part.fg or ""] or ""))
+    end
+
     # an action says what it does right away, as it has no value to show
     if one.kind == "action" and not is_marked and (one.about or "") != "" do
-        var lead: []any = []
-        for part in one.lead or [] do
-            lead.push(look.part(part.text, look.color[part.fg or ""] or ""))
-        end
-        var pad: int = math.max(LABEL_COLUMNS - look.row_width(lead) - terminal.width(one.label), 2) as int
-        var name: str = one.label + text.repeat(" ", pad)
-        lead.push(look.part(name))
-        lead.push(look.dim(plain.line_cut(one.about, room - look.row_width(lead))))
-        row_add(rows, lead, columns, shade, act)
+        var pad: int = math.max(LABEL_COLUMNS - look.row_width(name) - terminal.width(label), 2) as int
+        name.push(look.part(label + text.repeat(" ", pad)))
+        name.push(look.dim(plain.line_cut(plain.line_reveal(one.about), room - look.row_width(name))))
+        row_add(rows, name, columns, shade, act)
         ret
     end
 
     # values keep to the right, so a long one does not look like the text beside a title
-    var name: []any = []
-    for part in one.lead or [] do
-        name.push(look.part(part.text, look.color[part.fg or ""] or ""))
-    end
     var left: int = room - look.row_width(name)
     var sum: any = one.sum
     if one.kind == "menu" and sum == nil do
@@ -579,9 +583,9 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
     end
     if (one.kind == "menu" or one.kind == "view") and sum is str do
         # it can be named by anything, and what sums it up is worth more than the end of that
-        left = math.max(left - terminal.width(sum) - 5, left // 2) as int
+        left = math.max(left - terminal.width(plain.line_reveal(sum)) - 5, left // 2) as int
     end
-    name.push(look.part(plain.line_cut(one.label, left), "", is_marked))
+    name.push(look.part(plain.line_cut(label, left), "", is_marked))
     if one.is_changed do
         name.push(look.part(" •", look.color.accent))
     end
@@ -606,7 +610,7 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
     if this.asked == "reset" do
         var said: str = "to reset to the default"
         if one.is_own do
-            said = "to remove {one.label}"
+            said = "to remove {label}"
         end
         text_add(rows, "Press {key.key_show(key.keys.reset)} again {said}", columns, shade, act, look.color.warn)
     end
