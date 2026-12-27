@@ -16,11 +16,13 @@ use slab.core.ext.value.value_write;
 use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Message;
 use slab.core.role.mailbox.Request;
+use slab.core.role.mailbox.mailbox_cancel;
 use slab.core.role.mailbox.mailbox_close;
 use slab.core.role.mailbox.mailbox_finish;
 use slab.core.role.mailbox.mailbox_make;
 use slab.core.role.mailbox.mailbox_stop;
 use slab.core.role.mailbox.mailbox_take;
+use slab.core.role.mailbox.mailbox_target;
 use slab.core.role.mailbox.request_answer;
 use slab.core.role.mailbox.request_refuse;
 use slab.util.memory.Bytes;
@@ -84,6 +86,15 @@ pub rec Resource {
     drop:  fun(ptr);
 }
 
+# one outstanding call, guarded by the role lock. the caller owns the request until it joins
+# ---
+# to:      the extension instance answering the call
+# request: the request being waited on
+pub rec RoleWait {
+    to:      *Instance;
+    request: *Request;
+}
+
 # a running extension
 # ---
 # about:         its manifest, with the settings and grants that apply here
@@ -95,8 +106,7 @@ pub rec Resource {
 # subscriptions: the journal entries it wants to be told of
 # mailbox:       the messages waiting for it
 # resources:     what was opened for the message being handled
-# waiting:       the extension it waits for, guarded by the lock of the roles
-# asked:         the request that one is to answer, guarded the same way
+# waiting:       outstanding calls, guarded by the lock of the roles
 # worker:        its thread
 # started:       its thread is running
 # fault:         called when a message nobody waits on fails
@@ -111,8 +121,7 @@ pub rec Instance {
     subscriptions: Vector[Subscription];
     mailbox:       Mailbox;
     resources:     Vector[Resource];
-    waiting:       *Instance;
-    asked:         *Request;
+    waiting:       Vector[RoleWait];
     worker:        thread.Thread;
     started:       bool;
     fault:         FaultListener;
@@ -213,6 +222,7 @@ pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance
     instance.subscriptions = vector_make[Subscription]();
     instance.mailbox       = mailbox_make();
     instance.resources     = vector_make[Resource]();
+    instance.waiting       = vector_make[RoleWait]();
     instance.fault         = fault;
     ret instance;
 }
@@ -425,7 +435,29 @@ fun instance_handle(instance: *Instance, message: *Message) {
 # ---
 # instance: the extension instance
 pub fun instance_stop(instance: *Instance) {
+    mutex.lock(?instance.mailbox.lock);
+    fin { mutex.unlock(?instance.mailbox.lock); }
     if (mailbox_stop(?instance.mailbox)) { vm.interrupt(?instance.program); }
+}
+
+# stop only the named hook (root) or the exact request (descendant). do not let the mailbox
+# advance to unrelated work between checking identity and signalling the handler
+# ---
+# instance: the extension instance
+# hook:     the root role hook when request is nil
+# request:  the descendant request, or nil when targeting a root hook
+# why:      refusal message for queued requests
+# ret:      whether the targeted call is active and its own waits should also be stopped
+pub fun instance_stop_call(instance: *Instance, hook: usize, request: *Request, why: str) bool {
+    val box: *Mailbox = ?instance.mailbox;
+    mutex.lock(?box.lock);
+    fin { mutex.unlock(?box.lock); }
+    if (request == nil) {
+        if (!mailbox_target(box, hook)) { ret false; }
+    }
+    or (!mailbox_cancel(box, request, why)) { ret false; }
+    if (mailbox_stop(box))                  { vm.interrupt(?instance.program); }
+    ret true;
 }
 
 # let an extension handle the messages it has, then end its thread
@@ -444,6 +476,7 @@ pub fun instance_finish(instance: *Instance) {
 pub fun instance_drop(instance: *Instance) {
     instance_drop_resources(instance);
     vector_drop[Resource](?instance.resources);
+    vector_drop[RoleWait](?instance.waiting);
 
     if (instance.loaded) { vm.dnit(?instance.program); }
     var i: usize = 0;

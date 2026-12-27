@@ -1,0 +1,46 @@
+# One instance per mailbox. Use journal signals rather than racing a stopwatch.
+use slab.journal
+use slab.role
+use slab.session
+
+var name: str = session.setting("tool")
+
+fun probe(input: any) any do
+    journal.append("started.{name}", input)
+    if input.wait != nil do
+        var caught: err = try do
+            if journal.wait(input.wait, 0, 10) == nil do
+                fail "timed out"
+            end
+        end
+        if caught != nil do
+            journal.append("caught.{name}", caught.message)
+            ret "swallowed stop"
+        end
+    end
+    if input.nested != nil do
+        ret role.call(input.nested, { wait: "never" })
+    end
+    if input.cycle == true do
+        ret role.call("loop.status")
+    end
+    if input.error == true do
+        fail "probe failed"
+    end
+    journal.append("finished.{name}", input)
+    ret { text: "answer {name}", attachments: [] }
+end
+
+role.provide("probe.{name}", probe)
+role.provide("tool.{name}", probe, { about: name, input: {}, is_read_only: true, is_parallel: true })
+if name == "gamma" do
+    role.provide("tool.serial", probe, { about: name, input: {}, is_read_only: true })
+    role.provide("tool.change", probe, { about: name, input: {}, is_parallel: true })
+    role.provide("gate.probe", fun(call: any) any do
+        journal.append("asked", call)
+        if call.value.deny == true do
+            ret "probe denied"
+        end
+        ret nil
+    end)
+end

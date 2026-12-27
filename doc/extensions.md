@@ -137,7 +137,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 
 | Module | Description |
 |---|---|
-| `slab.role` | Provide and call roles |
+| `slab.role` | Provide and call roles, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
 | `slab.journal` | Read, append and listen to journal entries |
 | `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
 | `slab.peer` | List and message other open sessions on this machine |
@@ -190,7 +190,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. Setting both `is_read_only` and `is_parallel` allows `slab.role.call_tools` to run up to four tools from distinct providers together, while `slab.role.stopped` lets handlers poll for cancellation between blocking steps. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
