@@ -7,6 +7,8 @@ use slab.core.core.AgentStart;
 use slab.core.core.Core;
 use slab.core.core.ExtensionApproval;
 use slab.core.core.ExtensionChange;
+#[testing]
+use slab.core.core.ExtensionKept;
 use slab.core.core.ExtensionSwitch;
 use slab.core.core.Store;
 use slab.core.core.core_add_extension;
@@ -14,12 +16,22 @@ use slab.core.core.core_belong;
 use slab.core.core.core_change_extension;
 use slab.core.core.core_change_setting;
 use slab.core.core.core_close;
+#[testing]
+use slab.core.core.core_drop_kept;
+#[testing]
+use slab.core.core.core_end;
 use slab.core.core.core_find_instance;
 use slab.core.core.core_note;
 use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
+#[testing]
+use slab.core.core.core_reopen;
 use slab.core.core.core_resolve_agent_folder;
 use slab.core.core.core_start;
+#[testing]
+use slab.core.core.core_switch;
+#[testing]
+use slab.core.core.core_take_kept;
 use slab.core.core.core_tell;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
@@ -3070,6 +3082,42 @@ test terminal__modes_and_retry_end_to_end {
     if (scenario_call(?s, "tool.shell", "{\"command\":\"echo hi\"}") || !scenario_said(?s, "denied"))            { ret 16; }
 }
 
+# add what the working mode concerns, with every tool allowed in Build, and start
+# ---
+# s:   the session, open
+# ret: whether it started
+#[testing]
+fun scenario_start_modes(s: *Scenario) bool {
+    if (!scenario_add_builtin(s, "context", nil, nil) || !scenario_add_builtin(s, "files", nil, nil)) { ret false; }
+    if (!scenario_add_builtin(s, "approve", "mode", "\"allow\""))                                     { ret false; }
+    if (!scenario_add_terminal(s, ?TERMINAL_MODE_TEST[0], $length_of(TERMINAL_MODE_TEST)))            { ret false; }
+    ret core_start(?s.core);
+}
+
+test terminal__mode_survives_a_reopen_and_not_another_session {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_start_modes(?s))                                                                             { ret 2; }
+    if (!scenario_call(?s, "test.mode_run", "{\"name\":\"plan\"}") || !scenario_said(?s, "\"mode\":\"plan\"")) { ret 3; }
+
+    # nothing has reached the terminal yet, so the gate has to know by itself
+    if (!scenario_reopen_kept(?s, false) || !scenario_start_modes(?s))                                             { ret 4; }
+    if (scenario_call(?s, "tool.write", "{\"path\":\"p.txt\",\"text\":\"x\"}") || !scenario_said(?s, "read-only")) { ret 5; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "Plan mode is read-only"))                       { ret 6; }
+    if (!scenario_call(?s, "test.mode_shown", "{}") || !scenario_said(?s, "\"mode\":\"plan\""))                    { ret 7; }
+
+    # what is kept goes on to the next reopen as well
+    if (!scenario_reopen_kept(?s, false) || !scenario_start_modes(?s))                                             { ret 8; }
+    if (scenario_call(?s, "tool.write", "{\"path\":\"p.txt\",\"text\":\"x\"}") || !scenario_said(?s, "read-only")) { ret 9; }
+
+    # another session starts in Build
+    if (!scenario_reopen_kept(?s, true) || !scenario_start_modes(?s))                            { ret 10; }
+    if (!scenario_call(?s, "tool.write", "{\"path\":\"p.txt\",\"text\":\"x\"}"))                 { ret 11; }
+    if (!scenario_call(?s, "context", "{}") || scenario_said(?s, "Plan mode"))                   { ret 12; }
+    if (!scenario_call(?s, "test.mode_shown", "{}") || !scenario_said(?s, "\"mode\":\"build\"")) { ret 13; }
+}
+
 test terminal__retry_populates_during_session_replay {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -3367,6 +3415,31 @@ fun scenario_reopen(scenario: *Scenario) bool {
         text_drop(blobs);
     }
     ret core_open(?scenario.core, scenario.root, "test", session, blobs, ?API_MODULES[0], API_MODULE_COUNT);
+}
+
+# reopen a session as slab does once extensions change, or as another one that takes its place
+# ---
+# scenario: the session, on a screen
+# is_other: whether it is another one, which nothing kept so far goes along to
+# ret:      whether it reopened, with what extensions kept
+#[testing]
+fun scenario_reopen_kept(scenario: *Scenario, is_other: bool) bool {
+    if (is_other) {
+        if (!core_switch(?scenario.core, "", ?scenario.why)) { ret false; }
+        core_tell(?scenario.core, "slab", "reopen", "{\"is_other\":true}");
+    }
+    or {
+        core_reopen(?scenario.core);
+        core_tell(?scenario.core, "slab", "reopen", "{\"is_other\":false}");
+    }
+    core_end(?scenario.core);
+
+    var kept: Vector[ExtensionKept] = vector_make[ExtensionKept]();
+    fin { core_drop_kept(?kept); }
+    core_take_kept(?scenario.core, ?kept);
+    if (!scenario_reopen(scenario)) { ret false; }
+    core_take_kept(?scenario.core, ?kept);
+    ret true;
 }
 
 test tasks__crud_and_validation {
