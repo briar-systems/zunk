@@ -76,9 +76,10 @@ The more a setting declares about its values, the better its editor and validati
 | Key | Applies to | Description |
 |---|---|---|
 | `kind` | any | Type of the value, if the default does not determine it |
+| `label` | settings, `fields` | Name shown to users, if the one from the key, such as "Max tokens" for `max_tokens`, does not say enough. Refer to a setting by it in texts |
 | `choices` | any | Allowed values |
 | `min`, `max`, `step`, `unit` | `number` | Range, increment and unit |
-| `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited" |
+| `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited". If `min` is 0, decreasing the number stops above 0, which has to be entered |
 | `item` | `list`, `table` | Definition of each list item, or of each table value with an arbitrary key |
 | `fields` | `table` | Definitions of known keys |
 | `key` | `table` | What arbitrary keys stand for, such as `"city"` |
@@ -178,7 +179,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | Role | Input | Result |
 |---|---|---|
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
-| `context` | none | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. Unknown values are omitted |
+| `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode, each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`) |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |

@@ -12,8 +12,10 @@
 # besides { id, label, about, value } an item can have note, more about its value, sum, what its
 # row says in the place of it, lead, the parts of its row before the label, each { text, fg },
 # is_changed when somebody chose it, is_own when they made it, so reset takes it away, apply(wanted)
-# and reset() to change it, and offer, the setting whose choice role knows its values. a shortcut
-# that is one of a table of them has table, the item of that table, and name, its name in it.
+# and reset() to change it, offer, the setting whose choice role knows its values, and search, its
+# name in slab.toml, which it is found by too. a shortcut that is one of a table of them has table,
+# the item of that table, and name, its name in it. an action that is_full has all of its about in
+# sight, also while it is not marked, and marked is the id of the item a menu starts on.
 #
 # what an item says can come from anywhere, such as the manifest of an extension that is to be
 # approved, so all of it is laid out with hidden characters spelled out.
@@ -65,13 +67,19 @@ def menu as {
     starts:       []int = []
 }
 
-# make a menu with its first item marked
+# make a menu
 # ---
-# items: the items
-# ret:   the menu
-fun menu_make(items: []any) menu do
+# items:  the items
+# marked: the id of the item to start on, or nil for the first
+# ret:    the menu
+fun menu_make(items: []any, marked: any = nil) menu do
     var made: menu = menu{ items: items }
     made.move(1)
+    for i, one in items do
+        if marked != nil and one.id == marked do
+            made.marked = i
+        end
+    end
     ret made
 end
 
@@ -138,8 +146,9 @@ fun menu.shows(at: int) bool do
         ret false
     end
 
-    # a setting is found by its name in slab.toml too, which has _ where the label has spaces
-    ret text.find(text.lower("{one.group or ""} {one.label or ""} {one.about or one.value or ""}"), text.lower(text.replace(this.filter, "_", " "))) != 0
+    # a name in slab.toml has _ where a label has spaces
+    var said: str = "{one.group or ""} {one.label or ""} {one.about or one.value or ""} {one.search or ""}"
+    ret text.find(text.lower(text.replace(said, "_", " ")), text.lower(text.replace(this.filter, "_", " "))) != 0
 end
 
 # mark another item, or scroll when there is none further on
@@ -566,6 +575,20 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
         name.push(look.part(plain.line_reveal(part.text), look.color[part.fg or ""] or ""))
     end
 
+    # some have to be read before one is chosen, and do not move when they are marked
+    if one.is_full do
+        var wide: int = look.row_width(name) + LABEL_COLUMNS
+        name.push(look.part(label + text.repeat(" ", math.max(LABEL_COLUMNS - terminal.width(label), 2) as int), "", is_marked))
+        for line in terminal.wrap(plain.hidden_reveal(one.about), math.max(room - wide, 8) as int) do
+            row_add(rows, look.row_join(name, [look.dim(line)]), columns, shade, act)
+            name = [look.quiet(text.repeat(" ", wide))]
+        end
+        if is_marked do
+            this.asked_lay(rows, one, columns, shade, act)
+        end
+        ret
+    end
+
     # an action says what it does right away, as it has no value to show
     if one.kind == "action" and not is_marked and (one.about or "") != "" do
         var pad: int = math.max(LABEL_COLUMNS - look.row_width(name) - terminal.width(label), 2) as int
@@ -607,10 +630,21 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
     if (one.note or "") != "" do
         text_add(rows, one.note, columns, shade, act)
     end
+    this.asked_lay(rows, one, columns, shade, act)
+end
+
+# lay out what has to be confirmed about the marked item, and why its last change was refused
+# ---
+# rows:    receives the rows
+# one:     the item
+# columns: how wide the menu is
+# shade:   its shade
+# act:     what a click on it calls
+fun menu.asked_lay(rows: []any, one: any, columns: int, shade: str, act: any) do
     if this.asked == "reset" do
         var said: str = "to reset to the default"
         if one.is_own do
-            said = "to remove {label}"
+            said = "to remove {plain.line_reveal(one.label)}"
         end
         text_add(rows, "Press {key.key_show(key.keys.reset)} again {said}", columns, shade, act, look.color.warn)
     end
