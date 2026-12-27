@@ -157,6 +157,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `slab.crypto` | Random values, hashes and signed tokens |
 | `slab.view` | A list in the sidebar with details and actions |
+| `slab.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
 | `slab.diff` | Compare two texts line by line |
 | `slab.date` | Read the ISO 8601 times that APIs return |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
@@ -190,12 +191,12 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. Setting both `is_read_only` and `is_parallel` allows `slab.role.call_tools` to run up to four tools from distinct providers together, while `slab.role.stopped` lets handlers poll for cancellation between blocking steps. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). Setting both `is_read_only` and `is_parallel` allows `slab.role.call_tools` to run up to four tools from distinct providers together, while `slab.role.stopped` lets handlers poll for cancellation between blocking steps. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
-| `view.*` | `{}` when first shown and when opened by its command, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
+| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
@@ -208,6 +209,42 @@ When a tool fails, its error message is returned to the model. A message is `{ r
 `attachments` is a list of what `slab.attachment.add` returns for a file: `{ hash, name, path, type, size, width, height }`. The content is stored under `hash`, and the journal only contains this record. A provider only receives attachments the model accepts, and gets their content with `attachment.url` or `attachment.encode`. The others, and text files, are part of the text by then.
 
 You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
+
+### Tools that sometimes only read
+
+Plan mode offers and runs only what changes nothing, and by default a call that changes nothing needs no approval in Build either. The metadata of a tool tells which calls those are:
+
+| Metadata | Plan | Build, with `approve.allow_read_only` |
+|---|---|---|
+| none of these | Not offered | Asks for approval |
+| `is_read_only: true` | Every call | Every call runs without approval |
+| `reads` | Calls that fit it | Calls that fit it run without approval |
+| `is_harmless: true` | Not offered, unless it also has `reads` | Every call runs without approval |
+
+`is_harmless` is for a tool that does change something, but nothing the user would want to be asked about, such as a checklist of the session. `reads` describes the calls that change nothing:
+
+```
+role.provide("tool.bells", bells_take, {
+    about: "List, ring or remove bells.",
+    input: {
+        type: "object",
+        properties: {
+            action: { type: "string", enum: ["list", "ring", "remove"] },
+            tower: { type: "string" },
+            force: { type: "boolean" }
+        }
+    },
+    reads: { about: "List bells.", input: { action: [nil, "list"], tower: true } }
+})
+```
+
+`reads.input` names every input a call may have when it only reads. Its value is a list of accepted values, or `true` for any value or none. In a list, `nil` means that the input can be left out, so leave it out of the list if the tool changes something by default. Any other input, here `force`, has to be left out. An input that is `null` counts as left out.
+
+In Plan mode the model sees the tool with `reads.about`, if there is one, and with its own schema narrowed to these inputs and values. If an input can be left out, `""` and `false` are accepted but not offered. `approve` checks every call against the declaration, whatever the model was offered.
+
+If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A declaration that is malformed, names an input the schema does not have, or has a key other than `about` and `input` allows nothing. A tool with `runs` never runs in Plan.
+
+`slab.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
 
 ## Journal entries
 
@@ -318,7 +355,9 @@ var clock: view.view = view.view{ name: "clock", list: clock_list, details: cloc
 clock.provide({ title: "Clock", about: "Show how long the session has been open" })
 ```
 
-Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody is looking. `details`, `act` and `shown`, which is called when the view is first shown, are optional.
+Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
+
+What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
 The metadata passed to `provide` can have:
 
