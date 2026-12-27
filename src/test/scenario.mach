@@ -56,6 +56,7 @@ use slab.core.journal.journal.journal_last_id;
 use slab.core.role.role.RoleChoice;
 use slab.core.role.role.role_call;
 use slab.core.role.role.role_send;
+use slab.core.role.role.role_stop;
 use slab.project.config.config.ConfigSources;
 #[testing]
 use slab.project.ext.approved.approved_find;
@@ -4760,6 +4761,31 @@ test agent__worktree_rolls_back_on_start_failure {
     if (!scenario_call(?s, "tool.shell", "{\"command\":\"git branch --list 'agent/*'\"}") || scenario_said(?s, "agent/")) { ret 8; }
 }
 
+test agent__quota_failure_sets_quiet_on_parent_say {
+    var s1: Scenario;
+    if (!scenario_open_agents(?s1, "\"allow\"", "[{\"text\":\"ok\"}]", "[{\"fail\":\"Your ChatGPT plan has reached its Usage Limit\"}]")) { ret 1; }
+    fin { scenario_close(?s1); }
+    if (!scenario_call(?s1, "tool.agent", "{\"task\":\"check\",\"title\":\"quota-usage\"}")) { ret 2; }
+    if (!scenario_gets_end(?s1, scenario_find_last(?s1, "work.start")))                      { ret 3; }
+    if (!scenario_has_entry(?s1, "work.end", "\"ok\":false"))                                { ret 4; }
+    if (!scenario_has_entry(?s1, "say", "\"quiet\":true"))                                   { ret 5; }
+    if (!scenario_has_entry(?s1, "say", "Usage Limit"))                                      { ret 6; }
+
+    var s2: Scenario;
+    if (!scenario_open_agents(?s2, "\"allow\"", "[{\"text\":\"ok\"}]", "[{\"fail\":\"API Rate Limit exceeded\"}]")) { ret 7; }
+    fin { scenario_close(?s2); }
+    if (!scenario_call(?s2, "tool.agent", "{\"task\":\"check\",\"title\":\"quota-rate\"}")) { ret 8; }
+    if (!scenario_gets_end(?s2, scenario_find_last(?s2, "work.start")))                     { ret 9; }
+    if (!scenario_has_entry(?s2, "say", "\"quiet\":true"))                                  { ret 10; }
+
+    var s3: Scenario;
+    if (!scenario_open_agents(?s3, "\"allow\"", "[{\"text\":\"ok\"}]", "[{\"fail\":\"unexpected failure\"}]")) { ret 11; }
+    fin { scenario_close(?s3); }
+    if (!scenario_call(?s3, "tool.agent", "{\"task\":\"check\",\"title\":\"other-fail\"}")) { ret 12; }
+    if (!scenario_gets_end(?s3, scenario_find_last(?s3, "work.start")))                     { ret 13; }
+    if (!scenario_has_entry(?s3, "say", "\"quiet\":false"))                                 { ret 14; }
+}
+
 # extension providing custom repo and services views for sidebar group tests
 #[testing]
 val SIDEBAR_VIEWS_TEST_MANIFEST: [_]u8 =
@@ -5345,6 +5371,155 @@ test models__resolves_effort_override {
     # shown.effort overrides models.effort per call, while empty shown.effort falls back to models.effort
     if (!scenario_call(?s, "model", "{\"effort\":\"low\",\"system\":\"\",\"messages\":[],\"tools\":[]}") || !scenario_said(?s, "\"text\":\"alpha effort=low got back []\"")) { ret 7; }
     if (!scenario_call(?s, "model", "{\"effort\":\"\",\"system\":\"\",\"messages\":[],\"tools\":[]}") || !scenario_said(?s, "\"text\":\"alpha effort=high got back []\""))   { ret 8; }
+}
+
+#[testing]
+#[embed("../../test/loop/probe.mevl")]
+val LOOP_PROBE: [_]u8;
+
+#[testing]
+fun scenario_open_probes(s: *Scenario, steps: str) bool {
+    if (!scenario_open_turns(s, "\"allow\"", steps)) { ret false; }
+    val names: [5]str = [5]str{"alpha", "beta", "gamma", "delta", "omega"};
+    var i:     usize  = 0;
+    for (i < $length_of(names)) {
+        var manifest: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?manifest); }
+        bytes_append_str(?manifest, "name = \"");
+        bytes_append_str(?manifest, names[i]);
+        bytes_append_str(?manifest, "\"\nversion = \"0.1.0\"\nabout = \"probe\"\n[setting.tool]\nabout = \"tool\"\ndefault = \"");
+        bytes_append_str(?manifest, names[i]);
+        bytes_append_str(?manifest, "\"\n");
+        if (!scenario_add(s, manifest.data, manifest.len, ?LOOP_PROBE[0], $length_of(LOOP_PROBE), nil, nil)) { ret false; }
+        i = i + 1;
+    }
+    ret core_start(?s.core);
+}
+
+#[testing]
+val CALL_TOOLS_AUDIT_MANIFEST: [_]u8 =
+    \\name = "calltoolsaudit"
+    \\version = "0.1.0"
+    \\about = "audit test"
+;
+
+#[testing]
+val CALL_TOOLS_AUDIT_MAIN: [_]u8 =
+    \\use slab.role
+    \\use std.text
+    \\role.provide("test.call_tools_audit", fun(_: any) any do
+    \\    var e1: err = try do role.call_tools(nil) end
+    \\    if e1 == nil do fail "expected nil calls to fail" end
+    \\    var e2: err = try do role.call_tools(["not-a-record"]) end
+    \\    if e2 == nil do fail "expected non-record item to fail" end
+    \\    var e3: err = try do role.call_tools([{ name: "", input: {} }]) end
+    \\    if e3 == nil do fail "expected empty name to fail" end
+    \\    var nul_name: str = "al" + text.char(0) + "pha"
+    \\    var e4: err = try do role.call_tools([{ name: nul_name, input: {} }]) end
+    \\    if e4 == nil do fail "expected NUL byte in name to fail" end
+    \\    var unserializable: any = fun() any do ret nil end
+    \\    var res: []any = role.call_tools([{ name: "serial", input: {} }, { name: "alpha", input: unserializable }])
+    \\    if res.len != 1 or res[1].ok != true or res[1].value.text != "answer gamma" do
+    \\        fail "serial prefix item did not run cleanly"
+    \\    end
+    \\    var e5: err = try do role.call_tools([{ name: "alpha", input: unserializable }]) end
+    \\    if e5 == nil do fail "expected unserializable first item to fail" end
+    \\    ret "ok"
+    \\end)
+;
+
+test role__call_tools_validates_inputs_and_preserves_serial_prefix {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    val names: [2]str = [2]str{"alpha", "gamma"};
+    var i:     usize  = 0;
+    for (i < $length_of(names)) {
+        var manifest: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?manifest); }
+        bytes_append_str(?manifest, "name = \"");
+        bytes_append_str(?manifest, names[i]);
+        bytes_append_str(?manifest, "\"\nversion = \"0.1.0\"\nabout = \"probe\"\n[setting.tool]\nabout = \"tool\"\ndefault = \"");
+        bytes_append_str(?manifest, names[i]);
+        bytes_append_str(?manifest, "\"\n");
+        if (!scenario_add(?s, manifest.data, manifest.len, ?LOOP_PROBE[0], $length_of(LOOP_PROBE), nil, nil)) { ret 2; }
+        i = i + 1;
+    }
+    if (!scenario_add(?s, ?CALL_TOOLS_AUDIT_MANIFEST[0], $length_of(CALL_TOOLS_AUDIT_MANIFEST), ?CALL_TOOLS_AUDIT_MAIN[0], $length_of(CALL_TOOLS_AUDIT_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                                                            { ret 4; }
+    if (!scenario_call(?s, "test.call_tools_audit", "{}") || !scenario_said(?s, "ok"))                                                                                   { ret 5; }
+}
+
+test loop__parallel_prefix_is_bounded_and_results_keep_model_order {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"alpha","input":{"wait":"finished.delta"}},
+        \\{"id":"b","name":"beta","input":{"error":true}},
+        \\{"id":"c","name":"gamma","input":{"deny":true}},
+        \\{"id":"d","name":"delta","input":{}},
+        \\{"id":"e","name":"omega","input":{}}]}, {"text":"all done"}]
+    ;
+    if (!scenario_open_probes(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done")) { ret 2; }
+    val a: i64 = scenario_find_entry(?s, "message", "answer alpha");
+    val b: i64 = scenario_find_entry(?s, "message", "probe failed");
+    val c: i64 = scenario_find_entry(?s, "message", "probe denied");
+    val d: i64 = scenario_find_entry(?s, "message", "answer delta");
+    if (a == 0 || a >= b || b >= c || c >= d)                                                               { ret 3; }
+    if (!str_contains(journal_get(?s.core.journal, a).data, "\"attachments\":[]"))                          { ret 4; }
+    if (!str_contains(journal_get(?s.core.journal, b).data, "\"ok\":false"))                                { ret 5; }
+    if (scenario_has_entry(?s, "started.gamma", "") || !scenario_has_entry(?s, "asked", "\"by\":\"loop\"")) { ret 6; }
+    if (scenario_find_entry(?s, "asked", "tool.omega") <= d)                                                { ret 7; }
+}
+
+test loop__parallel_calls_respect_barriers_and_detect_nested_cycles {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"alpha","input":{"wait":"finished.beta","cycle":true}},
+        \\{"id":"b","name":"beta","input":{}},
+        \\{"id":"c","name":"serial","input":{}},
+        \\{"id":"d","name":"delta","input":{}},
+        \\{"id":"e","name":"change","input":{}},
+        \\{"id":"f","name":"omega","input":{}},
+        \\{"id":"g","name":"omega","input":{"second":true}},
+        \\{"id":"h","name":"alpha","input":null},
+        \\{"id":"i","name":"missing","input":{}}]}]
+    ;
+    if (!scenario_open_probes(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "would deadlock")) { ret 2; }
+    # No gate may be asked across a serial boundary or a repeated mailbox.
+    if (scenario_find_entry(?s, "asked", "tool.serial") <= scenario_find_entry(?s, "message", "answer beta"))               { ret 3; }
+    if (scenario_find_entry(?s, "asked", "tool.delta") <= scenario_find_entry(?s, "message", "\"call\":\"c\""))             { ret 4; }
+    if (scenario_find_entry(?s, "asked", "tool.change") <= scenario_find_entry(?s, "message", "answer delta"))              { ret 5; }
+    if (scenario_find_entry(?s, "asked", "tool.omega") <= scenario_find_entry(?s, "message", "\"call\":\"e\""))             { ret 6; }
+    if (scenario_find_entry(?s, "asked", "second") <= scenario_find_entry(?s, "message", "answer omega"))                   { ret 7; }
+    if (!scenario_has_entry(?s, "message", "not valid JSON") || !scenario_has_entry(?s, "message", "unknown tool missing")) { ret 8; }
+}
+
+test loop__stop_reaches_parallel_and_nested_calls_but_not_unrelated_work {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"delta","input":{"queued":true}},
+        \\{"id":"b","name":"alpha","input":{"nested":"probe.omega"}},
+        \\{"id":"c","name":"beta","input":{"wait":"never"}},
+        \\{"id":"d","name":"change","input":{}}]}, {"text":"next turn"}]
+    ;
+    if (!scenario_open_probes(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!role_send(?s.core.roles, "probe.delta", "{\"wait\":\"release\"}", ?s.why) || !scenario_gets_entry(?s, "started.delta", "release")) { ret 2; }
+    if (!role_send(?s.core.roles, "loop", "{\"text\":\"go\"}", ?s.why))                                                                     { ret 3; }
+    if (!scenario_gets_entry(?s, "started.omega", "") || !scenario_gets_entry(?s, "started.beta", ""))                                      { ret 4; }
+    role_stop(?s.core.roles, "loop");
+    if (!scenario_gets_entry(?s, "turn.end", "\"ended\":\"stopped\"")) { ret 5; }
+    val stop_end: i64 = scenario_find_last(?s, "turn.end");
+    if (stop_end == 0 || !str_contains(journal_get(?s.core.journal, stop_end).data, "\"text\":\"\""))             { ret 10; }
+    if (!scenario_has_entry(?s, "caught.omega", "stopped") || !scenario_has_entry(?s, "caught.beta", "stopped"))  { ret 6; }
+    if (scenario_has_entry(?s, "message", "\"role\":\"tool\"") || scenario_has_entry(?s, "asked", "tool.change")) { ret 7; }
+    journal_append(?s.core.journal, "test", "release", "null");
+    if (!scenario_gets_entry(?s, "finished.delta", "release") || scenario_has_entry(?s, "started.delta", "queued")) { ret 8; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"again\"}") || !scenario_said(?s, "next turn"))                      { ret 9; }
 }
 
 test loop__enforces_token_cost_and_time_budgets {

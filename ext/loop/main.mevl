@@ -87,39 +87,77 @@ fun work_wait() bool do
     ret says.len > 0
 end
 
-# do one call the model asked for
+# only calls the model was offered may be sent to a provider
 # ---
 # call:  the call, { id, name, input }
 # tools: the tools it was offered. it gets no other, so one that is turned off is off
-# ret:   { ok, text, attachments }, what the model is told of it
-fun tool_call(call: any, tools: []any) any do
+# ret:   empty string when allowed, or error message when invalid or unknown
+fun tool_problem(call: any, tools: []any) str do
     if call.input == nil do
-        ret { ok: false, text: "the tool input was not valid JSON" }
+        ret "the tool input was not valid JSON"
     end
-    var is_offered: bool = false
     for tool in tools do
-        is_offered = is_offered or tool.name == call.name
+        if tool.name == call.name do
+            ret ""
+        end
     end
-    if not is_offered do
-        ret { ok: false, text: "unknown tool {call.name}" }
-    end
+    ret "unknown tool {call.name}"
+end
 
-    var result: any = nil
-    var failure: err = try do
-        result = role.call("tool." + call.name, call.input)
+# only the loop writes tool messages, in model order, regardless of completion order
+# ---
+# call:   the call, { id, name, input }
+# result: { ok, value } or { ok, why } from role.call_tools
+fun tool_tell(call: any, result: any) do
+    if role.stopped() or not result.ok and result.why == "stopped" do
+        fail "stopped"
     end
-    if failure == nil and result is rec and result.attachments is []any do
-        ret { ok: true, text: "{result.text or ""}", attachments: result.attachments }
+    var said: str = result.why or ""
+    var attachments: any = nil
+    if result.ok do
+        var value: any = result.value
+        if value is rec and value.attachments is []any do
+            said = "{value.text or ""}"
+            attachments = value.attachments
+        end
+        or do
+            said = "{value}"
+        end
     end
-    if failure == nil do
-        ret { ok: true, text: "{result}" }
-    end
+    journal.append("message", { role: "tool", call: call.id, name: call.name, text: said, attachments: attachments, ok: result.ok })
+end
 
-    # a stop ends the turn, so the model is not asked to respond to it
-    if failure.message == "stopped" do
-        fail failure
+# offer a short run of valid calls. the runtime takes only the independent prefix, or
+# one serial call. publish its results before letting any later call see the journal
+# ---
+# calls: tool calls requested by the model
+# tools: the tools offered in this request
+fun tool_call_all(calls: []any, tools: []any) do
+    var at: int = 1
+    for at <= calls.len do
+        if role.stopped() do
+            fail "stopped"
+        end
+        var batch: []any = []
+        var problem: str = ""
+        for batch.len < 4 and at + batch.len <= calls.len do
+            var call: any = calls[at + batch.len]
+            problem = tool_problem(call, tools)
+            if problem != "" do
+                brk
+            end
+            batch.push(call)
+        end
+        if batch.len == 0 do
+            tool_tell(calls[at], { ok: false, why: problem })
+            at = at + 1
+            cnt
+        end
+        for result in role.call_tools(batch) do
+            tool_tell(calls[at], result)
+            at = at + 1
+        end
     end
-    ret { ok: false, text: failure.message }
 end
 
 # ask every check role about the turn so far
@@ -252,12 +290,7 @@ fun turn_run(turn: int, is_held: bool) str do
         var calls: []any = answer.calls as []any
         if calls.len > 0 do
             budget_check(turn_state)
-        end
-        for call in calls do
-            var result: any = tool_call(call, shown.tools as []any)
-            journal.append("message", { role: "tool", call: call.id, name: call.name, text: result.text, attachments: result.attachments, ok: result.ok })
-        end
-        if calls.len > 0 do
+            tool_call_all(calls, shown.tools as []any)
             cnt
         end
 
@@ -351,9 +384,11 @@ fun turn_take(request: any) any do
     if failure != nil do
         result.ended = "failed"
         result.why = failure.message
-        if failure.message == "stopped" do
-            result.ended = "stopped"
-        end
+    end
+    if role.stopped() or result.why == "stopped" do
+        result.ended = "stopped"
+        result.why = "stopped"
+        result.text = ""
     end
 
     journal.append("turn.end", result)

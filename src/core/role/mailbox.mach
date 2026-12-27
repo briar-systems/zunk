@@ -42,10 +42,12 @@ pub rec Request {
 # hook:    the index of the function to call
 # data:    its argument as json text, owned by the message
 # request: who waits for the answer, or nil
+# stopped: a stop arrived before this message was taken
 pub rec Message {
     hook:    usize;
     data:    str;
     request: *Request;
+    stopped: bool;
 }
 
 # the messages of one extension
@@ -55,6 +57,7 @@ pub rec Message {
 # queue:  the messages waiting, oldest first
 # closed: no more messages are accepted
 # busy:   nonzero while a message is handled
+# hook:   the function being called while busy
 # asked:  who waits for the answer to that message, or nil
 # stop:   nonzero once the message being handled should end
 pub rec Mailbox {
@@ -63,6 +66,7 @@ pub rec Mailbox {
     queue:  Vector[Message];
     closed: bool;
     busy:   i64;
+    hook:   usize;
     asked:  *Request;
     stop:   i64;
 }
@@ -145,7 +149,9 @@ pub fun mailbox_take(mailbox: *Mailbox, out: *Message) bool {
 
     @out = mailbox.queue.data[0];
     vector_remove[Message](?mailbox.queue, 0, 1);
+    mailbox.hook  = out.hook;
     mailbox.asked = out.request;
+    if (out.stopped) { atomic.store(?mailbox.stop, 1); }
     atomic.store(?mailbox.busy, 1);
     ret true;
 }
@@ -173,27 +179,42 @@ pub fun mailbox_has_pending(mailbox: *Mailbox) bool {
     ret has;
 }
 
-# ask the message being handled, or the next one waiting, to end
+# find a role call to stop. a queued turn must still run its cleanup, even if a subscription
+# or status query is ahead of it. the caller holds the mailbox lock through setting stop
+# ---
+# mailbox: the mailbox
+# hook:    the role's hook
+# ret:     whether it is the active message
+pub fun mailbox_target(mailbox: *Mailbox, hook: usize) bool {
+    if (atomic.load(?mailbox.busy) != 0 && mailbox.hook == hook) { ret true; }
+    var i: usize = 0;
+    for (i < mailbox.queue.len) {
+        if (mailbox.queue.data[i].hook == hook) {
+            mailbox.queue.data[i].stopped = true;
+            brk;
+        }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# ask the message being handled, or the next one waiting, to end. the caller holds the lock
 # ---
 # mailbox: the mailbox
 # ret:     whether it had been asked before
 pub fun mailbox_stop(mailbox: *Mailbox) bool {
-    mutex.lock(?mailbox.lock);
-    fin { mutex.unlock(?mailbox.lock); }
     if (atomic.load(?mailbox.busy) == 0 && mailbox.queue.len == 0) { ret false; }
     ret atomic.exchange(?mailbox.stop, 1) != 0;
 }
 
 # give up a request. one that still waits in the mailbox is refused right away, since what is
-# handled before it is somebody else's
+# handled before it is somebody else's. the caller holds the lock through setting stop
 # ---
 # mailbox: the mailbox
 # request: the request
 # why:     what it is refused with
 # ret:     whether it is being handled now, so it is up to the handler to end
 pub fun mailbox_cancel(mailbox: *Mailbox, request: *Request, why: str) bool {
-    mutex.lock(?mailbox.lock);
-    fin { mutex.unlock(?mailbox.lock); }
     if (atomic.load(?mailbox.busy) != 0 && mailbox.asked == request) { ret true; }
 
     var i: usize = 0;
@@ -227,9 +248,11 @@ test mailbox_cancel__refuses_only_what_waits {
     var taken:   Message;
     if (!mailbox_post(?mailbox, 1, "1", ?first) || !mailbox_post(?mailbox, 2, "2", ?second)) { ret 2; }
     if (!mailbox_take(?mailbox, ?taken) || taken.request != ?first)                          { ret 3; }
-    if (!mailbox_cancel(?mailbox, ?first, "no") || first.done)                               { ret 4; }
-    if (mailbox_cancel(?mailbox, ?second, "no") || !second.done || second.ok)                { ret 5; }
-    if (mailbox.queue.len != 0)                                                              { ret 6; }
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+    if (!mailbox_cancel(?mailbox, ?first, "no") || first.done)                { ret 4; }
+    if (mailbox_cancel(?mailbox, ?second, "no") || !second.done || second.ok) { ret 5; }
+    if (mailbox.queue.len != 0)                                               { ret 6; }
 }
 
 test mailbox_take__gives_messages_in_order_then_ends {

@@ -19,10 +19,10 @@
 # called, and each of them can refuse.
 
 use slab.core.ext.instance.Instance;
-use slab.core.ext.instance.instance_stop;
+use slab.core.ext.instance.RoleWait;
+use slab.core.ext.instance.instance_stop_call;
 use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Request;
-use slab.core.role.mailbox.mailbox_cancel;
 use slab.core.role.mailbox.mailbox_post;
 use slab.core.role.mailbox.request_make;
 use slab.core.role.mailbox.request_wait;
@@ -31,6 +31,8 @@ use slab.util.json.json_doc_drop;
 use slab.util.json.json_doc_parse;
 use slab.util.json.json_doc_root;
 use slab.util.json.json_value_append_text;
+use slab.util.json.json_value_bool;
+use slab.util.json.json_value_get;
 use slab.util.json.json_write_close;
 use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
@@ -55,6 +57,7 @@ use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 use std.types.string.str_starts_with;
 
 # an extension that provides a role
@@ -87,7 +90,7 @@ pub rec RoleChoice {
     name: str;
 }
 
-# guards every table, and every instance's waiting and asked. there is one lock for all, since a
+# guards every table, and every instance's waits. there is one lock for all, since a
 # call can cross from the table of an agent into that of its owner
 var role_lock: mutex.Mutex;
 
@@ -297,11 +300,31 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
 # to:   the extension that would answer
 # ret:  whether it would
 fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
-    if (from == nil) { ret false; }
-    var at: *Instance = to;
-    for (at != nil) {
+    if (from == nil)         { ret false; }
+    if (to.waiting.len == 0) { ret from == to; }
+
+    # walk every branch, visiting a shared dependency only once. a later call in a batch
+    # may already have answered while the caller is joining an earlier one
+    var seen: Vector[*Instance] = vector_make[*Instance]();
+    fin { vector_drop[*Instance](?seen); }
+    vector_push[*Instance](?seen, to);
+    var i: usize = 0;
+    for (i < seen.len) {
+        val at: *Instance = seen.data[i];
         if (at == from) { ret true; }
-        at = at.waiting;
+        i = i + 1;
+        var j: usize = 0;
+        for (j < at.waiting.len) {
+            val edge: RoleWait = at.waiting.data[j];
+            j = j + 1;
+            mutex.lock(?edge.request.lock);
+            val done: bool = edge.request.done;
+            mutex.unlock(?edge.request.lock);
+            if (done) { cnt; }
+            var k: usize = 0;
+            for (k < seen.len && seen.data[k] != edge.to) { k = k + 1; }
+            if (k == seen.len) { vector_push[*Instance](?seen, edge.to); }
+        }
     }
     ret false;
 }
@@ -318,6 +341,11 @@ fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
 fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
+    # check under the same lock as publishing the wait, so stop cannot miss a new child
+    if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
+        bytes_append_str(why, ROLE_STOPPED);
+        ret false;
+    }
     val role: *Role = role_table_find(table, name);
     if (role == nil) {
         bytes_append_str(why, "no extension provides role ");
@@ -353,8 +381,7 @@ fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request:
         ret false;
     }
     if (request != nil && from != nil) {
-        from.waiting = to.owner;
-        from.asked   = request;
+        vector_push[RoleWait](?from.waiting, RoleWait{to: to.owner, request: request});
     }
     ret true;
 }
@@ -433,14 +460,25 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
 # out:   receives the result as json text, or the reason it failed, appended
 # ret:   whether it succeeded
 pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
-    if (str_starts_with(name, ROLE_TOOL_PREFIX)) {
-        if (table.barred != nil) {
-            bytes_append_str(out, table.barred);
-            ret false;
-        }
-        if (!role_ask_gates(table, from, name, data, out)) { ret false; }
-    }
+    if (!role_allowed(table, from, name, data, out)) { ret false; }
     ret role_deliver(table, from, name, data, out);
+}
+
+# single and grouped calls share the same tool bar and gates
+# ---
+# table: the role table
+# from:  the extension that calls, or nil for slab itself
+# name:  the role's name
+# data:  the argument as json text
+# out:   receives the refusal reason when barred or denied, appended
+# ret:   whether the call is permitted
+fun role_allowed(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
+    if (!str_starts_with(name, ROLE_TOOL_PREFIX)) { ret true; }
+    if (table.barred != nil) {
+        bytes_append_str(out, table.barred);
+        ret false;
+    }
+    ret role_ask_gates(table, from, name, data, out);
 }
 
 # call a role's provider and wait, without asking the gates
@@ -452,26 +490,119 @@ pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out:
 # out:   receives the result as json text, or the reason it failed, appended
 # ret:   whether it succeeded
 fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
-    if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
-        bytes_append_str(out, ROLE_STOPPED);
-        ret false;
-    }
-
     var request: Request = request_make();
     if (!role_post(table, from, name, data, ?request, out)) { ret false; }
-    request_wait(?request);
-
-    # the caller waits for nobody now
-    if (from != nil) {
-        mutex.lock(?role_lock);
-        from.waiting = nil;
-        from.asked   = nil;
-        mutex.unlock(?role_lock);
-    }
-
+    role_join(from, ?request);
     bytes_append(out, request.reply.data, request.reply.len);
     vector_drop[u8](?request.reply);
     ret request.ok;
+}
+
+# remove only this wait. stop takes precedence even if the provider swallowed cancellation
+# ---
+# from:    the calling extension instance, or nil
+# request: the request to wait on and remove
+fun role_join(from: *Instance, request: *Request) {
+    request_wait(request);
+    if (from == nil) { ret; }
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    var i: usize = 0;
+    for (i < from.waiting.len && from.waiting.data[i].request != request) { i = i + 1; }
+    if (i < from.waiting.len) { vector_remove[RoleWait](?from.waiting, i, 1); }
+    if (atomic.load(?from.mailbox.stop) != 0) {
+        request.ok        = false;
+        request.reply.len = 0;
+        bytes_append_str(?request.reply, ROLE_STOPPED);
+    }
+}
+
+# one bounded group uses existing mailbox workers, never a second thread in a vm
+pub val ROLE_TOOL_LIMIT: usize = 4;
+
+# one tool call entry prepared for role_call_tools
+# ---
+# name:    full tool role name including the tool. prefix
+# input:   serialized JSON input for the tool
+# request: request state filled with the tool's response
+pub rec RoleTool {
+    name:    Bytes;
+    input:   Bytes;
+    request: Request;
+}
+
+# check whether a tool declares both is_read_only and is_parallel at top provider
+# ---
+# table: the role table
+# from:  the calling extension instance, or nil
+# name:  the tool role name
+# ret:   owning instance when safe to run in parallel, or nil
+fun role_parallel_owner(table: *RoleTable, from: *Instance, name: str) *Instance {
+    # approval's read-only flag alone is not enough (e.g. tasks or watch). require an explicit
+    # promise from the actual provider. wrappers calling through to a lower provider stay serial
+    val role: *Role = role_table_find(table, name);
+    if (role == nil || role_provider_index(role, from) < role.providers.len) { ret nil; }
+    val by:  *RoleProvider = role_top_provider(role);
+    var doc: JsonDoc;
+    if (!json_doc_parse(by.about, str_len(by.about), ?doc)) { ret nil; }
+    fin { json_doc_drop(?doc); }
+    if (!json_value_bool(json_value_get(json_doc_root(?doc), "is_read_only"))) { ret nil; }
+    if (!json_value_bool(json_value_get(json_doc_root(?doc), "is_parallel")))  { ret nil; }
+    ret by.owner;
+}
+
+# run a contiguous prefix, stopping at a serial tool or repeated mailbox. the table is fixed
+# once started. ask gates in order before posting, and always join every accepted request
+# before returning its storage to the caller, including on stop or partial failure
+# ---
+# table: the role table
+# from:  the calling extension instance, or nil
+# tools: tool calls in caller order
+# count: number of entries in tools
+# ret:   number of tools executed from the front of tools
+pub fun role_call_tools(table: *RoleTable, from: *Instance, tools: *RoleTool, count: usize) usize {
+    var owners: [ROLE_TOOL_LIMIT]*Instance;
+    var n:      usize = 0;
+    for (n < count && n < ROLE_TOOL_LIMIT) {
+        val owner: *Instance = role_parallel_owner(table, from, bytes_str(?tools[n].name));
+        if (owner == nil) { brk; }
+        var i: usize = 0;
+        for (i < n && owners[i] != owner) { i = i + 1; }
+        if (i < n) { brk; }
+        owners[n] = owner;
+        n         = n + 1;
+    }
+    if (n == 0 && count > 0) { n = 1; }
+
+    var pending: [ROLE_TOOL_LIMIT]bool;
+    var i:       usize = 0;
+    for (i < n) {
+        val tool: *RoleTool = ?tools[i];
+        if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
+            bytes_append_str(?tool.request.reply, ROLE_STOPPED);
+            pending[i] = false;
+        }
+        or {
+            pending[i] = role_allowed(table, from, bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request.reply);
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < n) {
+        val tool: *RoleTool = ?tools[i];
+        if (pending[i]) {
+            pending[i] = role_post(table, from, bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request, ?tool.request.reply);
+        }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < n) {
+        if (pending[i]) { role_join(from, ?tools[i].request); }
+        i = i + 1;
+    }
+    ret n;
 }
 
 # call a role without waiting for its answer. tools are refused here, since a gate has to be
@@ -518,11 +649,20 @@ pub fun role_stop(table: *RoleTable, name: str) {
     val role: *Role = role_table_find(table, name);
     if (role == nil) { ret; }
 
-    var at: *Instance = role_top_provider(role).owner;
-    instance_stop(at);
-    for (at.waiting != nil && mailbox_cancel(?at.waiting.mailbox, at.asked, ROLE_STOPPED)) {
-        at = at.waiting;
-        instance_stop(at);
+    val by: *RoleProvider = role_top_provider(role);
+    if (instance_stop_call(by.owner, by.hook, nil, ROLE_STOPPED)) { role_stop_waits(by.owner); }
+}
+
+# only the branch that owns a mailbox's active request may descend through it. queued
+# requests are refused directly and completed ones are left alone
+# ---
+# at: the instance whose outstanding waits should be stopped
+fun role_stop_waits(at: *Instance) {
+    var i: usize = 0;
+    for (i < at.waiting.len) {
+        val edge: RoleWait = at.waiting.data[i];
+        if (instance_stop_call(edge.to, 0, edge.request, ROLE_STOPPED)) { role_stop_waits(edge.to); }
+        i = i + 1;
     }
 }
 
