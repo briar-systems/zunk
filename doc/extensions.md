@@ -401,7 +401,7 @@ clock.provide({ title: "Clock", about: "Show how long the session has been open"
 
 Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
 
-What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
+What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. The sidebar is shown once all of its views have answered `{}`, or after 0.2 seconds. Answer with what is known and send the rest with `tell()`. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
 The metadata passed to `provide` can have:
 
@@ -421,6 +421,7 @@ The metadata passed to `provide` can have:
 | `label`, `value` | Text on the left and on the right |
 | `about` | Details below, at most two lines |
 | `since` | Start time as a Unix timestamp, shown as a running timer |
+| `is_running` | Set it if the item is running and has no `since`, such as a connected server. The number on a tab counts what runs, and items whose `fg` is `warn` or `bad` |
 | `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
 | `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |

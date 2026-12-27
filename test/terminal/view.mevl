@@ -7,10 +7,21 @@ fun test_expect(is_ok: bool, what: str) do
     end
 end
 
+# draw as when every view has answered, those with nothing to tell that they are empty
+fun test_draw() do
+    screen_draw()
+    for name, is_asked in views.asked do
+        if is_asked and views.told[name] == nil do
+            views.view_take({ name: name, items: [] })
+        end
+    end
+    screen_draw()
+end
+
 fun test_press(names: []str) do
     for name in names do
         key_take(key.key_make(name))
-        screen_draw()
+        test_draw()
     end
 end
 
@@ -65,7 +76,7 @@ end
 # all of it, once the terminal can see its own view
 role.provide("test.views", fun(_: any) any do
     event_take({ kind: "size", width: 140, height: 40 })
-    screen_draw()
+    test_draw()
     var items: []any = [{ kind: "title", label: "Doors" }]
     for i in 1..8 do
         items.push({ id: "d{i}", label: "door {i}", has_details: true, mention: "@d{i}", actions: [{ id: "ring", label: "Ring" }] })
@@ -169,7 +180,7 @@ end)
 # redesigned sidebar: hud, tabs, group classification, dense rows, smart auto-folding, and view_focus
 role.provide("test.sidebar_redesign", fun(_: any) any do
     event_take({ kind: "size", width: 140, height: 40 })
-    screen_draw()
+    test_draw()
 
     # verify group classification across hud, work, repo (explicit override), and services
     test_expect(views.view_find("context").group == "hud", "context in hud")
@@ -247,6 +258,7 @@ role.provide("test.sidebar_redesign", fun(_: any) any do
     views.view_take({ name: "artifacts", sum: "", items: [
         { id: "art1", label: "report.md", value: "2 kB", has_details: true }
     ] })
+    views.view_take({ name: "changes", sum: "+1", items: [{ id: "a.txt", label: "a.txt", value: "new +1", has_details: true }] })
     screen_draw()
 
     # verify pinned hud rows and tab strip content
@@ -256,7 +268,15 @@ role.provide("test.sidebar_redesign", fun(_: any) any do
     test_expect(test_rows_have(header, "Last 5h 412k tokens") and test_rows_have(header, "85% budget"), "hud usage row + limit tag")
     test_expect(test_rows_have(header, "───"), "hud subtle divider")
     var tab_row: str = test_row_text(area.side_rows[area.header_rows])
-    test_expect(text.find(tab_row, "Work 1") != 0 and text.find(tab_row, "Repo") != 0 and text.find(tab_row, "Services 1") != 0, "tab strip with live badges: {tab_row}")
+    test_expect(text.trim(tab_row) == "Work 1   Repo   Services", "only what is active is counted: {tab_row}")
+    views.view_take({ name: "artifacts", sum: "", items: [
+        { id: "art1", label: "report.md", value: "2 kB", has_details: true },
+        { id: "art2", label: "upload", value: "connected", is_running: true, has_details: true },
+        { id: "art3", label: "copy", value: "failed", fg: "bad", has_details: true }
+    ] })
+    screen_draw()
+    tab_row = test_row_text(area.side_rows[area.header_rows])
+    test_expect(text.trim(tab_row) == "Work 1   Repo   Services 2", "what runs and what failed is counted: {tab_row}")
     test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "claude-sonnet-4-6"), "context not repeated in board")
     test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "Last 5h"), "usage not repeated in board")
 
@@ -385,6 +405,70 @@ role.provide("test.sidebar_redesign", fun(_: any) any do
     screen_draw()
     test_expect(pages.is_open and pages.page_name == "provider", "clicking No model opens /provider")
     pages.page_close()
+    ret nil
+end)
+
+# a window without room for the sidebar beside the conversation has its tabs all the same
+role.provide("test.sidebar_narrow", fun(_: any) any do
+    event_take({ kind: "size", width: 100, height: 30 })
+    test_press(["f3"])
+    views.view_take({ name: "tasks", items: [{ id: "1", label: "Build", has_details: true }, { id: "2", label: "Test", has_details: true }] })
+    views.view_take({ name: "custom_repo", items: [{ id: "r1", label: "main", has_details: true }] })
+    screen_draw()
+    test_expect(area.main_describe() == "views" and not view_has_side(), "the views are in place of the conversation")
+
+    # the tabs are above the list, and switch with the same key
+    test_expect(text.trim(test_row_text(area.side_rows[area.header_rows])) == "Work   Repo   Services", "it has the tabs: {test_row_text(area.side_rows[area.header_rows])}")
+    test_expect(text.find(test_row_text(bar_row), "tab next tab") != 0, "and says how to switch them")
+    test_press(["tab"])
+    test_expect(area.side.tab == "repo" and test_rows_have(area.side_rows, "main") and not test_rows_have(area.side_rows, "Build"), "tab goes to the next: {area.side.tab}")
+
+    # a click counts from below them, and on them switches
+    mouse_press(text.find(test_row_text(area.side_rows[area.header_rows]), "Work"), area.header_rows - 1, 1)
+    screen_draw()
+    test_expect(area.side.tab == "work", "a click on a tab goes there: {area.side.tab}")
+    for i, row in area.side_rows do
+        if text.find(test_row_text(row), "Test") != 0 do
+            press_right(10, i - 1)
+        end
+    end
+    test_expect(test_marked() == "tasks/2" and layer.layers.len == 0, "a click marks the row it is on: {test_marked()}")
+    ret nil
+end)
+
+# tell what the screen has now, without drawing it
+role.provide("test.shown", fun(_: any) any do
+    var rows: []str = []
+    for row in area.side_rows do
+        rows.push(test_row_text(row))
+    end
+    ret { sidebar: screen_width - view_columns, rows: text.join(rows, "\n") }
+end)
+
+# the sidebar comes into sight with what is in it, not before
+role.provide("test.sidebar_waits", fun(_: any) any do
+    event_take({ kind: "size", width: 140, height: 40 })
+    test_draw()
+    test_press(["f3", "f3"])
+    test_expect(view_columns == 140, "it is hidden: {view_columns}")
+    key_take(key.key_make("f3"))
+    screen_draw()
+    views.view_take({ name: "tasks", items: [{ id: "1", label: "Build", has_details: true }] })
+    screen_draw()
+    test_expect(view_columns == 140 and test_marked() == "tasks/1", "nothing changes before all views answered: {view_columns}")
+    test_draw()
+    test_expect(view_columns < 140 and test_rows_have(area.side_rows, "Build"), "then it has what they told: {view_columns}")
+
+    # what is asked while it is in sight does not take it away
+    views.told["tasks"] = nil
+    screen_draw()
+    test_expect(view_columns < 140, "it stays: {view_columns}")
+
+    # left to itself it waits for views that do not answer, but not for long
+    test_press(["f3"])
+    key_take(key.key_make("f3"))
+    screen_draw()
+    test_expect(view_columns == 140, "it waits again: {view_columns}")
     ret nil
 end)
 
