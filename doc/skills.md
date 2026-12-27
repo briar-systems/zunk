@@ -43,7 +43,7 @@ Frontmatter scanning is bounded and never executes code.
 Project repositories can contain untrusted `SKILL.md` instructions, so `skills` enforces explicit user approval:
 
 1. **Project skills never auto-enable**: Every project skill starts `disabled` and is excluded from the model's context, `tool.skill`, and `/skill` until you enable it in `/skills` with confirmation.
-2. **Hash-pinned approvals**: Project skill opt-ins are stored in `slab.store` keyed by `(workspace, name)` together with the `SKILL.md` SHA-256 hash. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review the diff and re-enable it.
+2. **Hash-pinned approvals**: Project skill opt-ins are stored in `slab.store` keyed by `(workspace, name)` together with the `SKILL.md` SHA-256 hash. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review it and re-enable it. Enabling approves the version you were shown, and is refused when the file has changed since.
 3. **User skills**: Skills under `~/.agents/skills` and `~/.config/slab/skills` are enabled automatically when `skills.auto_enable_user` is `true`, and can be toggled individually in `/skills`.
 4. **Minimal grants**: `skills` holds only `read` permission on `.`, `~/.agents/skills`, and `~/.config/slab/skills`. It has no `run`, `write`, `net`, or `setting` grants.
 
