@@ -197,7 +197,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
-| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
+| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running, and `is_sessionless` if it needs no session. See [Commands](#commands) |
 | `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
@@ -247,6 +247,20 @@ In Plan mode the model sees the tool with `reads.about`, if there is one, and wi
 If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A declaration that is malformed, names an input the schema does not have, or has a key other than `about` and `input` allows nothing. A tool with `runs` never runs in Plan.
 
 `slab.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
+
+### Commands
+
+A command `command.name` runs as `/name` in the interface and as `slab name` on the command line, where it continues the most recent session of the project, like `slab undo`. It fails if another slab process has that session open.
+
+Set `is_sessionless: true` in the metadata if the command does not depend on a conversation, such as a check or a change of settings. `slab name` then works while slab is open and in a folder without sessions, and leaves nothing behind:
+
+- It runs in a session that is not saved. The journal starts empty and is discarded at the end, and `session.id` is `""`.
+- Its `note` entries are printed to stdout in full. For other commands they are part of the progress on stderr.
+- Without a place for backups, it cannot change files with `slab.file`, start subagents or be messaged by other sessions.
+
+`/name` runs in the open session either way.
+
+Extensions restore their state from the session while they load, but the metadata is only known once they have. `slab name` therefore loads them without a session first, and again with one if the command needs it. As with any reload, the top level of a program should not do anything that must happen only once.
 
 ### Failures
 

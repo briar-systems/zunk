@@ -1,8 +1,14 @@
 # calling a role from the command line, with its progress on stderr
+#
+# a note is progress in a session, where a person finds it again. without one it is all they get
+# from the call, so it goes to stdout.
 
+use slab.cli.line.line_append_note;
 use slab.cli.line.line_append_progress;
 use slab.core.core.Core;
+use slab.core.journal.journal.JournalEntry;
 use slab.core.journal.journal.journal_get;
+use slab.core.journal.journal.journal_is_saved;
 use slab.core.journal.journal.journal_last_id;
 use slab.core.role.role.role_call;
 use slab.core.role.role.role_stop;
@@ -28,6 +34,7 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.string.str;
+use std.types.string.str_equals;
 
 # a call that runs on its own thread
 # ---
@@ -109,22 +116,29 @@ pub fun follow_call(core: *Core, role: str, text: str, files: str, out: *Bytes) 
     ret c.ok;
 }
 
-# print the progress of new journal entries
+# print the progress of new journal entries, and the notes when the session is not saved
 # ---
 # core: the core
 # from: the id of the last entry printed
 # ret:  the id of the last entry printed now
 fun follow_print_entries(core: *Core, from: i64) i64 {
-    val last: i64   = journal_last_id(?core.journal);
-    var at:   i64   = from;
-    var out:  Bytes = vector_make[u8]();
+    val last:  i64   = journal_last_id(?core.journal);
+    var at:    i64   = from;
+    var out:   Bytes = vector_make[u8]();
+    var notes: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?out);
+        vector_drop[u8](?notes);
+    }
     for (at < last) {
         at = at + 1;
-        line_append_progress(journal_get(?core.journal, at), ?out);
+        val entry: *JournalEntry = journal_get(?core.journal, at);
+        if (!journal_is_saved(?core.journal) && str_equals(entry.kind, "note")) { line_append_note(entry, ?notes); }
+        or                                                                      { line_append_progress(entry, ?out); }
     }
 
-    if (out.len > 0) { print.eprint(bytes_str(?out)); }
-    vector_drop[u8](?out);
+    if (out.len > 0)   { print.eprint(bytes_str(?out)); }
+    if (notes.len > 0) { print.print(bytes_str(?notes)); }
     ret at;
 }
 
