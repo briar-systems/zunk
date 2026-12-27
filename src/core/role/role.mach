@@ -3,7 +3,7 @@
 # a role is a name with a function behind it, such as loop, model or tool.read. callers name
 # the role, and which extension answers is settled as slab starts:
 #
-# - an extension the person added takes a role from a built-in one
+# - an extension the person added takes a role from a built-in one, if its manifest says so
 # - two extensions the person added cannot share a role unless slab.toml names one
 #
 # an extension that takes a role keeps the previous provider below it. calling a role it
@@ -21,6 +21,7 @@
 use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.RoleWait;
 use slab.core.ext.instance.instance_stop_call;
+use slab.core.ext.manifest.manifest_overrides;
 use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Request;
 use slab.core.role.mailbox.mailbox_post;
@@ -98,6 +99,8 @@ var role_lock: mutex.Mutex;
 # ---
 # all:     the roles, in the order they were first provided
 # choices: the providers slab.toml names
+# lost:    the extensions that did not get a role, as another one the person added has it and
+#          slab.toml names neither
 # barred:  why no tool may be called, or nil
 # owner:   the table of the session an agent belongs to, whose gates are asked and not its own, or
 #          nil
@@ -105,6 +108,7 @@ var role_lock: mutex.Mutex;
 pub rec RoleTable {
     all:     Vector[Role];
     choices: Vector[RoleChoice];
+    lost:    Vector[RoleChoice];
     barred:  str;
     owner:   *RoleTable;
     agent:   str;
@@ -117,7 +121,7 @@ pub val ROLE_STOPPED: str = "stopped";
 # ---
 # ret: the table, released with role_table_drop
 pub fun role_table_make() RoleTable {
-    ret RoleTable{all: vector_make[Role](), choices: vector_make[RoleChoice](), barred: nil};
+    ret RoleTable{all: vector_make[Role](), choices: vector_make[RoleChoice](), lost: vector_make[RoleChoice](), barred: nil};
 }
 
 # release a table
@@ -140,14 +144,22 @@ pub fun role_table_drop(table: *RoleTable) {
     }
     vector_drop[Role](?table.all);
 
-    i = 0;
-    for (i < table.choices.len) {
-        text_drop(table.choices.data[i].role);
-        text_drop(table.choices.data[i].name);
+    role_choices_drop(?table.choices);
+    role_choices_drop(?table.lost);
+    text_drop(table.barred);
+}
+
+# release a list of roles with an extension for each
+# ---
+# choices: the list
+fun role_choices_drop(choices: *Vector[RoleChoice]) {
+    var i: usize = 0;
+    for (i < choices.len) {
+        text_drop(choices.data[i].role);
+        text_drop(choices.data[i].name);
         i = i + 1;
     }
-    vector_drop[RoleChoice](?table.choices);
-    text_drop(table.barred);
+    vector_drop[RoleChoice](choices);
 }
 
 # let no tool be called from here on. only while extensions load
@@ -158,7 +170,8 @@ pub fun role_table_bar(table: *RoleTable, why: str) {
     if (table.barred == nil) { table.barred = text_copy(why); }
 }
 
-# take an extension out of every role. only while extensions load
+# take an extension out of every role. what it lost stays known, so a person can still choose it.
+# only while extensions load
 # ---
 # table:    the role table
 # instance: the extension
@@ -232,7 +245,59 @@ fun role_table_choice(table: *RoleTable, role: str) str {
     ret nil;
 }
 
-# register an extension as a role's provider
+# whether a built-in extension provides a role
+# ---
+# role: the role
+# ret:  whether one does
+fun role_is_carried(role: *Role) bool {
+    var i: usize = 0;
+    for (i < role.providers.len) {
+        if (role.providers.data[i].owner.dir == nil) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# note that an extension did not get a role
+# ---
+# table: the role table
+# role:  the role's name, copied
+# name:  the extension's name, copied
+fun role_table_lose(table: *RoleTable, role: str, name: str) {
+    var i: usize = 0;
+    for (i < table.lost.len) {
+        if (str_equals(table.lost.data[i].role, role) && str_equals(table.lost.data[i].name, name)) { ret; }
+        i = i + 1;
+    }
+    vector_push[RoleChoice](?table.lost, RoleChoice{role: text_copy(role), name: text_copy(name)});
+}
+
+# whether an extension got every role it provides. only while extensions load
+# ---
+# table:    the role table
+# instance: the extension, loaded
+# why:      receives which role it did not get, appended
+# ret:      whether it did
+pub fun role_table_settles(table: *RoleTable, instance: *Instance, why: *Bytes) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    var i: usize = 0;
+    for (i < table.lost.len) {
+        val lost: *RoleChoice = ?table.lost.data[i];
+        i = i + 1;
+        if (!str_equals(lost.name, instance.about.name)) { cnt; }
+
+        bytes_append_str(why, role_top_provider(role_table_find(table, lost.role)).owner.about.name);
+        bytes_append_str(why, " also provides the role ");
+        bytes_append_str(why, lost.role);
+        bytes_append_str(why, ". choose one in /extensions");
+        ret false;
+    }
+    ret true;
+}
+
+# register an extension as a role's provider. one that needs the person to choose is only noted,
+# so all of its roles are known by the time role_table_settles tells
 # ---
 # table:    the role table
 # instance: the extension instance
@@ -240,14 +305,24 @@ fun role_table_choice(table: *RoleTable, role: str) str {
 # hook:     the index of the function behind it
 # about:    what the extension says about it, as json text, copied
 # why:      receives why it may not
-# ret:      false when another extension the person added has the role and slab.toml names
-#           neither
+# ret:      false when it is a role of a built-in extension and the manifest does not say that it
+#           is overridden
 pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: usize, about: str, why: *Bytes) bool {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
-    val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
-
     val had: *Role = role_table_find(table, name);
+
+    # a person has to be told what an extension takes over before any of it runs
+    if (had != nil && instance.dir != nil && role_is_carried(had) && !manifest_overrides(?instance.about, name)) {
+        bytes_append_str(why, "it overrides the built-in role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, " without declaring it. extension.toml needs overrides = [\"");
+        bytes_append_str(why, name);
+        bytes_append_str(why, "\"]");
+        ret false;
+    }
+
+    val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
     if (had == nil) {
         var role: Role = Role{name: text_copy(name), providers: vector_make[RoleProvider]()};
         vector_push[RoleProvider](?role.providers, one);
@@ -263,21 +338,13 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
         ret true;
     }
 
-    # two extensions the person added need slab.toml to choose
+    # between two extensions the person added only they can choose
     val over: *Instance = role_top_provider(had).owner;
     val said: str       = role_table_choice(table, name);
     if (said == nil && over.dir != nil && instance.dir != nil) {
-        bytes_append_str(why, "the role ");
-        bytes_append_str(why, name);
-        bytes_append_str(why, " is provided by multiple extensions, ");
-        bytes_append_str(why, over.about.name);
-        bytes_append_str(why, " and ");
-        bytes_append_str(why, instance.about.name);
-        bytes_append_str(why, ". choose one in slab.toml with [role] \"");
-        bytes_append_str(why, name);
-        bytes_append_str(why, "\" = \"name\"");
+        role_table_lose(table, name, instance.about.name);
         text_drop(one.about);
-        ret false;
+        ret true;
     }
 
     # it goes on top, or just below the top when the current provider stays
@@ -679,8 +746,9 @@ fun role_stop_waits(at: *Instance) {
     }
 }
 
-# write the roles below a prefix as a json array of { name, by, about, all, chosen }: all is
-# every extension that provides it, the one that answers first, and chosen the one slab.toml names
+# write the roles below a prefix as a json array of { name, by, about, all, lost, chosen }: all is
+# every extension that provides it, the one that answers first, lost each one that does not run as
+# nobody chose between it and another, and chosen the one slab.toml names
 # ---
 # table:  the role table
 # prefix: what their names start with
@@ -711,6 +779,16 @@ pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
             json_write_string(out, role.providers.data[k].owner.about.name);
         }
         json_write_close(out, ']');
+
+        json_write_key(out, "lost");
+        json_write_open(out, '[');
+        k = 0;
+        for (k < table.lost.len) {
+            if (str_equals(table.lost.data[k].role, role.name)) { json_write_string(out, table.lost.data[k].name); }
+            k = k + 1;
+        }
+        json_write_close(out, ']');
+
         val said: str = role_table_choice(table, role.name);
         json_write_key(out, "chosen");
         if (said == nil) { json_write_raw(out, "null"); }

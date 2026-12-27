@@ -1,6 +1,7 @@
-# checks a provider, for whoever writes one. it takes the place of the loop, so "slab run check"
-# asks the model that is set and says what it found. it asks twice, so it costs that much
+# checks a provider, for whoever writes one. /provider-check asks the model that is set and says
+# what it found. it asks twice, so it costs that much
 
+use slab.journal
 use slab.role
 use std.text
 
@@ -41,12 +42,20 @@ fun fact_add(value: any, name: str) do
     lines.push("info     {name}: {value}")
 end
 
-# ask the model. what breaks the contract fails there already
+# ask the model, which is no turn, so its usage is kept here. what breaks the contract fails there
+# already, and so does what is no answer here
 # ---
 # messages: the messages
 # ret:      the answer
 fun model_ask(messages: []any) any do
-    ret role.call("model", { system: "Follow the instructions exactly.", messages: messages, tools: [TOOL] })
+    var answer: any = role.call("model", { system: "Follow the instructions exactly.", messages: messages, tools: [TOOL] })
+    if answer.failed != nil do
+        fail answer.failed.message
+    end
+    if answer.usage != nil do
+        journal.append("usage", { provider: answer.provider, model: answer.model, usage: answer.usage })
+    end
+    ret answer
 end
 
 # check the models of the provider
@@ -100,16 +109,17 @@ fun word_is_in(said: str, word: str) bool do
     ret text.find(text.lower(said), word) > 0
 end
 
-# the loop role
+# the command.provider-check role
 # ---
 # _:   not used
-# ret: { ended, text, why }
+# ret: what was found. fails when the provider breaks the contract
 fun check_run(_: any) any do
     lines = []
     failures = 0
     var failure: err = try do
         var model: any = role.call("model.about")
         lines.push("{model.provider}/{model.name}")
+        journal.append("note", { text: "Checking {lines[1]} with two requests" })
         models_check(model)
         answer_check()
     end
@@ -117,10 +127,11 @@ fun check_run(_: any) any do
         result_add(false, "responds", failure.message)
     end
     var said: str = text.join(lines, "\n")
+    journal.append("note", { text: said })
     if failures > 0 do
-        ret { turn: 0, ended: "failed", text: said, why: said }
+        fail "the provider failed {failures} of its checks"
     end
-    ret { turn: 0, ended: "done", text: said }
+    ret said
 end
 
-role.provide("loop", check_run)
+role.provide("command.provider-check", check_run, { about: "Check that the current model's provider works. Sends two requests", is_sessionless: true })

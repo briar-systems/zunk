@@ -85,6 +85,7 @@ use std.types.size.usize;
 use std.types.string.OwnedString;
 use std.types.string.owned_dnit;
 use std.types.string.str;
+use std.types.string.str_equals;
 use std.types.string.str_len;
 
 # how to put a slab together
@@ -422,24 +423,42 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
     ret workspace_agent_path(?workspace, session);
 }
 
+# whether an extension is there and not left out
+# ---
+# config: the config, with every extension there is
+# name:   the extension
+# ret:    whether it is
+fun assembly_is_enabled(config: *Config, name: str) bool {
+    var i: usize = 0;
+    for (i < config.all.len) {
+        if (str_equals(config.all.data[i].name, name)) { ret !config.all.data[i].off; }
+        i = i + 1;
+    }
+    ret false;
+}
+
 # add the extensions the config asks for. the core is released when that fails
 # ---
 # core:   the core
 # config: the config
 # why:    receives why it could not be, appended
 # ret:    whether slab can go on
-fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
+pub fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
+    # one that does not run cannot answer, and must not keep another from a role either
     var i: usize = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
-        vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name)});
         i = i + 1;
+        if (!assembly_is_enabled(config, one.name)) { cnt; }
+        vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name)});
     }
 
-    # built-in extensions load first, so any other can take a role from them
+    # built-in extensions load first, so any other finds the roles it takes from them. one that
+    # replaces a built-in one is as any other
     i = 0;
     for (i < BUILTIN_COUNT) {
-        if (!assembly_add_extension(core, config_find_extension(config, BUILTIN_NAMES[i]), why)) {
+        val extension: *ExtensionConfig = config_find_extension(config, BUILTIN_NAMES[i]);
+        if (extension.dir == nil && !assembly_add_extension(core, extension, why)) {
             core_close(core);
             ret false;
         }
@@ -448,8 +467,9 @@ fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
 
     i = 0;
     for (i < config.all.len) {
-        val extension: *ExtensionConfig = ?config.all.data[i];
-        if (!builtin_exists(extension.name) && !assembly_add_extension(core, extension, why)) {
+        val extension:  *ExtensionConfig = ?config.all.data[i];
+        val is_carried: bool             = extension.dir == nil && builtin_exists(extension.name);
+        if (!is_carried && !assembly_add_extension(core, extension, why)) {
             core_close(core);
             ret false;
         }
@@ -463,7 +483,7 @@ fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
 # core: the core, its extensions added
 # why:  receives why it could not be, appended
 # ret:  whether it runs
-fun assembly_start(core: *Core, why: *Bytes) bool {
+pub fun assembly_start(core: *Core, why: *Bytes) bool {
     if (core_start(core)) { ret true; }
     bytes_append_str(why, "could not create threads");
     core_close(core);

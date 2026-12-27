@@ -1,6 +1,7 @@
 # a model with its answers written ahead, so a test needs no server
 
 use slab.agent
+use slab.journal
 use slab.role
 use slab.session
 
@@ -10,7 +11,9 @@ var step_count: int = 0
 # the model role
 # ---
 # shown: what context built, not looked at
-# ret:   the next step of the steps setting, or of agent_steps in an agent, as an answer
+# ret:   the next step of the steps setting, or of agent_steps in an agent, as an answer. one with fail
+#        fails with that, one with failed is what a provider got in place of an answer, and what is
+#        in hush is said quietly in the background while it answers
 fun model_answer(shown: any) any do
     var steps: []any = session.setting("steps") as []any
     if agent.depth() > 0 do
@@ -29,16 +32,22 @@ fun model_answer(shown: any) any do
     if step.fail != nil do
         fail "{step.fail}"
     end
+    if step.hush != nil do
+        journal.append("say", { text: step.hush, by: "script", quiet: true })
+    end
+    if step.failed != nil do
+        ret { failed: step.failed }
+    end
     var reply: str = step.text or ""
     if step.echo == "meta" do
         reply = "model={model_name} effort={session.setting("effort")} msgs={(shown.messages as []any).len}"
     end
-    ret { text: reply, calls: step.calls or [], usage: step.usage, model: model_name }
+    ret { text: reply, calls: step.calls or [], usage: step.usage, model: model_name, provider: step.provider }
 end
 
 role.provide("model", model_answer)
 role.provide("model.about", fun(_: any) any do
-    ret { name: "script" }
+    ret { name: "script", provider: session.setting("provider") }
 end)
 role.provide("model.list", fun(_: any) any do
     ret ["script", "script-large"]
