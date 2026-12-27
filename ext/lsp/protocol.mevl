@@ -6,6 +6,7 @@
 
 use slab.json
 use slab.process
+use slab.role
 use std.math
 use std.parse
 use std.text
@@ -119,6 +120,7 @@ end
 # on_request:      callback fun(method: str, params: any) any
 def client as {
     name:            str = ""
+    transport:       str = ""
     job:             int = 0
     offset:          int = 0
     next_id:         int = 1
@@ -137,8 +139,14 @@ def client as {
 # ---
 # command: argv list starting with the executable
 fun client.start(command: []str) do
-    this.job = process.start_pipe(command, 0)
-    process.keep(this.job)
+    if this.transport != "" do
+        var started: any = role.call(this.transport, { op: "start", command: command })
+        this.job = started.job as int
+    end
+    or do
+        this.job = process.start_pipe(command, 0)
+        process.keep(this.job)
+    end
     this.offset = 0
     this.next_id = 1
     this.alive = true
@@ -156,7 +164,12 @@ fun client.send_raw_json(body: str) do
     if this.job == 0 or not this.alive do
         fail "LSP server \"{this.name}\" is not running"
     end
-    process.write(this.job, encode_json(body))
+    var wire: str = encode_json(body)
+    if this.transport != "" do
+        role.call(this.transport, { op: "write", job: this.job, data: wire })
+        ret
+    end
+    process.write(this.job, wire)
 end
 
 # send a JSON-RPC value
@@ -242,7 +255,13 @@ fun client.drain_once() bool do
         ret false
     end
 
-    var looked: rec = process.look(this.job, this.offset)
+    var looked: rec = nil
+    if this.transport != "" do
+        looked = role.call(this.transport, { op: "look", job: this.job, offset: this.offset }) as rec
+    end
+    or do
+        looked = process.look(this.job, this.offset)
+    end
     this.offset = looked.offset as int
     this.stderr_tail = looked.stderr or ""
 
@@ -276,7 +295,12 @@ fun client.pump(wait_ms: int = 0) bool do
     if not running or wait_ms <= 0 do
         ret running
     end
-    process.wait_output(this.job, wait_ms, 5)
+    if this.transport != "" do
+        role.call(this.transport, { op: "wait_output", job: this.job, wait_ms: wait_ms, poll_ms: 5 })
+    end
+    or do
+        process.wait_output(this.job, wait_ms, 5)
+    end
     ret this.drain_once()
 end
 
@@ -357,8 +381,15 @@ fun client.shutdown() do
         try do
             this.notify("exit", nil)
         end
-        try do
-            process.close_input(this.job)
+        if this.transport != "" do
+            try do
+                role.call(this.transport, { op: "close_input", job: this.job })
+            end
+        end
+        or do
+            try do
+                process.close_input(this.job)
+            end
         end
         var deadline: num = time.clock() + 0.5
         for this.alive and time.clock() < deadline do
@@ -366,11 +397,18 @@ fun client.shutdown() do
         end
     end
     if this.alive do
-        try do
-            process.stop(this.job)
+        if this.transport != "" do
+            try do
+                role.call(this.transport, { op: "stop", job: this.job })
+            end
         end
-        try do
-            process.wait(this.job)
+        or do
+            try do
+                process.stop(this.job)
+            end
+            try do
+                process.wait(this.job)
+            end
         end
     end
     this.job = 0

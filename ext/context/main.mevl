@@ -420,6 +420,59 @@ fun token_count(size: num) int do
     ret (counted.tokens + more // TOKEN_SIZE) as int
 end
 
+# collect optional system prompt sections from extensions in alphabetical role order
+# ---
+# name:  active model name
+# tools: discovered tools list from tool_list
+# ret:   trimmed non-empty formatted sections
+fun section_list(name: str, tools: []any) []str do
+    var tool_names: []str = []
+    for tool in tools do
+        if tool.is_on do
+            tool_names.push(tool.name as str)
+        end
+    end
+    var provided: []any = role.list("context.section.")
+    list.sort(provided, fun(a: any, b: any) bool do
+        ret (a.name as str) < (b.name as str)
+    end)
+
+    var asked: rec = { folder: session.folder(), model: name, tools: tool_names }
+    var out: []str = []
+    for one in provided do
+        var got: any = nil
+        var failure: err = try do
+            got = role.call(one.name as str, asked)
+        end
+        if failure != nil or got == nil do
+            cnt
+        end
+        var items: []any = [got]
+        if got is []any do
+            items = got as []any
+        end
+        for item in items do
+            if item is str do
+                var s: str = text.trim(item as str)
+                if s != "" do
+                    out.push(s)
+                end
+            end
+            or item is rec do
+                var body: str = text.trim((item.text or "") as str)
+                var head: str = text.trim((item.heading or "") as str)
+                if body != "" and head != "" do
+                    out.push("{head}\n\n{body}")
+                end
+                or body != "" do
+                    out.push(body)
+                end
+            end
+        end
+    end
+    ret out
+end
+
 # fill in the system prompt
 # ---
 # rule:  what is different for the model
@@ -441,6 +494,10 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
             told.push(text.replace(session.setting("instruction_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
         end
     end
+    var sections: []str = section_list(name, tools)
+    for sec in sections do
+        told.push(sec)
+    end
     var names: []str = []
     for tool in tools do
         if tool.is_on do
@@ -449,11 +506,16 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
     end
 
     # the files come last, so nothing in them is taken for a name to fill in
+    var has_placeholder: bool = text.find(said, "\{instructions}") != 0
     said = text.replace(said, "\{folder}", session.folder())
     said = text.replace(said, "\{model}", name)
     said = text.replace(said, "\{tools}", text.join(names, ", "))
     said = text.replace(said, "\{date}", date_show(time.now()))
-    ret text.trim(text.replace(said, "\{instructions}", text.join(told, "\n\n")))
+    said = text.replace(said, "\{instructions}", text.join(told, "\n\n"))
+    if not has_placeholder and sections.len > 0 do
+        said = said + "\n\n" + text.join(sections, "\n\n")
+    end
+    ret text.trim(said)
 end
 
 # work out all there is to know about what the model is told
