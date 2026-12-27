@@ -52,8 +52,8 @@ use slab.core.role.role.RoleChoice;
 use slab.core.role.role.RoleTable;
 use slab.core.role.role.role_needs_spares;
 use slab.core.role.role.role_table_bar;
-use slab.core.role.role.role_table_describe_contest;
 use slab.core.role.role.role_table_drop;
+use slab.core.role.role.role_table_find_contest;
 use slab.core.role.role.role_table_forget;
 use slab.core.role.role.role_table_make;
 use slab.core.role.role.role_table_settle;
@@ -214,13 +214,13 @@ pub rec AgentStart {
 
 # what keeps extensions from working as a person wants them to, and with it every tool
 # ---
-# name: the extension that cannot run, or nil when several want the same role
-# why:  the reason, or for several who they are and what they want, a sentence without its end
-# fix:  what a person can do about it, a sentence without its end
+# names: the extension that cannot run, or those a person has to choose between
+# why:   the reason, or for several who they are and what they want, a sentence without its end
+# fix:   what a person can do about it, a sentence without its end
 pub rec ExtensionProblem {
-    name: str;
-    why:  str;
-    fix:  str;
+    names: Vector[str];
+    why:   str;
+    fix:   str;
 }
 
 # what an extension wants back when slab is opened again
@@ -584,16 +584,27 @@ fun core_tell_warning(core: *Core, text: str) {
     core_tell(core, CORE_NAME, "warning", bytes_str(?data));
 }
 
-# go on although something is wrong with the extensions. one that cannot run may have been there to
-# refuse something, so no tool runs until it is put right
+# go on without an extension that cannot run
 # ---
 # core: the core, not started yet
-# name: the extension that cannot run, or nil when several want the same role
-# why:  the reason, or who they are and what they want
+# name: the extension
+# why:  why it cannot
 # fix:  what a person can do about it
-pub fun core_note_problem(core: *Core, name: str, why: str, fix: str) {
-    var problem: ExtensionProblem = ExtensionProblem{why: text_copy(why), fix: text_copy(fix)};
-    if (name != nil) { problem.name = text_copy(name); }
+pub fun core_note_failure(core: *Core, name: str, why: str, fix: str) {
+    var names: Vector[str] = vector_make[str]();
+    vector_push[str](?names, text_copy(name));
+    core_note_problem(core, names, why, fix);
+}
+
+# go on although something is wrong with the extensions. one that does not run may have been there to
+# refuse something, so no tool runs until it is put right
+# ---
+# core:  the core, not started yet
+# names: the extensions it is about, owned by the core from here
+# why:   the reason
+# fix:   what a person can do about it
+fun core_note_problem(core: *Core, names: Vector[str], why: str, fix: str) {
+    val problem: ExtensionProblem = ExtensionProblem{names: names, why: text_copy(why), fix: text_copy(fix)};
     vector_push[ExtensionProblem](?core.problems, problem);
 
     var said: Bytes = vector_make[u8]();
@@ -603,13 +614,44 @@ pub fun core_note_problem(core: *Core, name: str, why: str, fix: str) {
     role_table_bar(?core.roles, bytes_str(?said));
 }
 
+# find what is wrong with an extension
+# ---
+# core: the core
+# name: the extension
+# ret:  the first problem it is a part of, valid as long as the core, or nil
+pub fun core_find_problem(core: *Core, name: str) *ExtensionProblem {
+    var i: usize = 0;
+    for (i < core.problems.len) {
+        val problem: *ExtensionProblem = ?core.problems.data[i];
+        i = i + 1;
+        var k: usize = 0;
+        for (k < problem.names.len) {
+            if (str_equals(problem.names.data[k], name)) { ret problem; }
+            k = k + 1;
+        }
+    }
+    ret nil;
+}
+
+# release a list of names
+# ---
+# names: the list
+fun core_drop_names(names: *Vector[str]) {
+    var i: usize = 0;
+    for (i < names.len) {
+        text_drop(names.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](names);
+}
+
 # say what is wrong with the extensions
 # ---
 # problem: the problem
 # out:     receives a sentence without its end, appended
 pub fun core_describe_problem(problem: *ExtensionProblem, out: *Bytes) {
-    if (problem.name != nil) {
-        bytes_append_str(out, problem.name);
+    if (problem.names.len == 1) {
+        bytes_append_str(out, problem.names.data[0]);
         bytes_append_str(out, " failed to load: ");
     }
     bytes_append_str(out, problem.why);
@@ -632,8 +674,8 @@ fun core_tell_problem(core: *Core, problem: *ExtensionProblem) {
     bytes_append_str(?said, ". ");
     bytes_append_str(?said, problem.fix);
 
-    var from: str = problem.name;
-    if (from == nil) { from = CORE_NAME; }
+    var from: str = CORE_NAME;
+    if (problem.names.len == 1) { from = problem.names.data[0]; }
     json_write_open(?data, '{');
     json_write_key(?data, "extension");
     json_write_string(?data, from);
@@ -651,13 +693,14 @@ fun core_tell_problem(core: *Core, problem: *ExtensionProblem) {
 pub fun core_settle_roles(core: *Core, fix: str) {
     role_table_settle(?core.roles, ?core.running);
 
-    var said: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?said); }
     var i: usize = 0;
-    for (role_table_describe_contest(?core.roles, i, ?said)) {
-        if (said.len > 0) { core_note_problem(core, nil, bytes_str(?said), fix); }
-        said.len = 0;
-        i        = i + 1;
+    for {
+        var names: Vector[str] = vector_make[str]();
+        var why:   Bytes       = vector_make[u8]();
+        fin { vector_drop[u8](?why); }
+        if (!role_table_find_contest(?core.roles, i, ?names, ?why)) { ret; }
+        if (names.len > 0)                                          { core_note_problem(core, names, bytes_str(?why), fix); }
+        i = i + 1;
     }
 }
 
@@ -883,7 +926,7 @@ pub fun core_close(core: *Core) {
 
     i = 0;
     for (i < core.problems.len) {
-        text_drop(core.problems.data[i].name);
+        core_drop_names(?core.problems.data[i].names);
         text_drop(core.problems.data[i].why);
         text_drop(core.problems.data[i].fix);
         i = i + 1;
