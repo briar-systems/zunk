@@ -91,6 +91,8 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/fork` | Branch the conversation through the latest finished turn or a turn number |
 | `/rename` | Rename the session |
 | `/tasks` | Show and manage the session task checklist |
+| `/skills [query]` | Browse discovered local `SKILL.md` skills and manage opt-in |
+| `/skill <name> [note]` | Load an enabled skill into the conversation |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
 | `/web` | Configure and test web search providers, inspect the cache and reset cooldowns |
@@ -165,6 +167,10 @@ When Claude declines a request, the API retries it on the model Anthropic recomm
 `/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
 
 Personal instructions go into `~/.config/slab/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
+
+### Skills
+
+slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/skills`) and user (`~/.config/slab/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. See [doc/skills.md](doc/skills.md).
 
 ### Compaction
 

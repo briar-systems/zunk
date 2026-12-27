@@ -1,0 +1,174 @@
+# persistent skill state backed by slab.store with journal replay fallback
+#
+# project skill opt-in approvals are keyed by (workspace, name) and store the
+# approved SKILL.md sha256 hash so any modification invalidates approval.
+# user skill explicit enable/disable overrides are keyed by skill name.
+
+use slab.crypto
+use slab.journal
+use slab.store
+
+# store key for persisted skill decisions
+var STORE_KEY: str = "skills"
+
+# in-memory fallback when slab.store has no shared storage directory
+var mem_state: rec = { project: {}, user: {} }
+
+# build the JSON-safe store key for a project skill
+# ---
+# workspace: project workspace folder
+# name:      skill name
+# ret:       url-safe sha256 digest of (workspace, name)
+fun project_key(workspace: str, name: str) str do
+    ret crypto.sha256("{workspace}\n{name}")
+end
+
+# normalize raw state loaded from store into { project, user }
+# ---
+# raw: raw value from store.read or nil
+# ret: normalized state record
+fun state_normalize(raw: any) rec do
+    var proj: rec = {}
+    var usr: rec = {}
+    if raw is rec do
+        if raw.project is rec do
+            for k, v in raw.project as rec do
+                if v is rec do
+                    proj[k] = v
+                end
+            end
+        end
+        if raw.user is rec do
+            for k, v in raw.user as rec do
+                if v is rec do
+                    usr[k] = v
+                end
+            end
+        end
+    end
+    ret { project: proj, user: usr }
+end
+
+# apply one journaled skills.state payload to a state record
+# ---
+# state: target state record
+# data:  journal entry payload
+fun apply_entry(state: rec, data: any) do
+    if not (data is rec) do
+        ret
+    end
+    if data.scope == "project" and data.workspace is str and data.name is str do
+        var pk: str = project_key(data.workspace as str, data.name as str)
+        if data.enabled == true do
+            state.project[pk] = {
+                workspace: data.workspace,
+                name: data.name,
+                sha256: "{data.sha256 or ""}",
+                path: "{data.path or ""}",
+                enabled: true
+            }
+        end
+        or do
+            state.project[pk] = nil
+        end
+    end
+    or data.scope == "user" and data.name is str do
+        if data.enabled == true or data.enabled == false do
+            state.user[data.name as str] = { enabled: data.enabled == true }
+        end
+        or do
+            state.user[data.name as str] = nil
+        end
+    end
+end
+
+# replay prior skills.state journal entries into mem_state
+fun replay_journal() do
+    mem_state = { project: {}, user: {} }
+    for entry in journal.read(1) do
+        if entry.by == "skills" and entry.kind == "skills.state" do
+            apply_entry(mem_state, entry.data)
+        end
+    end
+end
+
+# read current persisted state, falling back to journal-backed memory when shared storage is nil
+# ---
+# ret: normalized { project, user } state
+fun state_read() rec do
+    var saved: any = nil
+    var store_ok: bool = true
+    var failure: err = try do
+        saved = store.read(STORE_KEY)
+    end
+    if failure != nil do
+        store_ok = false
+    end
+    if store_ok do
+        ret state_normalize(saved)
+    end
+    ret mem_state
+end
+
+# update state via store.hold/read/write/release when available, plus mem_state and journal
+# ---
+# payload: skills.state record
+fun state_mutate(payload: rec) do
+    apply_entry(mem_state, payload)
+    journal.append("skills.state", payload)
+
+    try do
+        var held: int = store.hold(STORE_KEY)
+        try do
+            var cur: rec = state_normalize(store.read(STORE_KEY))
+            apply_entry(cur, payload)
+            store.write(STORE_KEY, cur)
+        end
+        store.release(held)
+    end
+end
+
+# read stored approval record for a project skill, or nil
+# ---
+# state:     normalized state from state_read
+# workspace: workspace folder
+# name:      skill name
+# ret:       approval record or nil
+fun project_record(state: rec, workspace: str, name: str) any do
+    ret (state.project as rec)[project_key(workspace, name)]
+end
+
+# read stored override record for a user skill, or nil
+# ---
+# state: normalized state from state_read
+# name:  skill name
+# ret:   override record or nil
+fun user_record(state: rec, name: str) any do
+    ret (state.user as rec)[name]
+end
+
+# approve and enable a project skill for the given workspace and SKILL.md hash
+# ---
+# workspace: workspace folder
+# name:      skill name
+# sha256:    SKILL.md sha256 hex digest
+# path:      SKILL.md path
+fun project_enable(workspace: str, name: str, sha256: str, path: str) do
+    state_mutate({ scope: "project", workspace: workspace, name: name, sha256: sha256, path: path, enabled: true })
+end
+
+# disable a project skill and clear its stored approval
+# ---
+# workspace: workspace folder
+# name:      skill name
+fun project_disable(workspace: str, name: str) do
+    state_mutate({ scope: "project", workspace: workspace, name: name, enabled: false })
+end
+
+# explicitly enable or disable a user skill
+# ---
+# name:    skill name
+# enabled: true to enable, false to disable
+fun user_set(name: str, enabled: bool) do
+    state_mutate({ scope: "user", name: name, enabled: enabled })
+end

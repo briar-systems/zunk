@@ -1,0 +1,271 @@
+# safe bounded YAML frontmatter parser for SKILL.md files
+#
+# extracts name and description without executing anything or letting malformed
+# headers scan arbitrarily far into large files.
+
+use std.text
+
+# bounds on frontmatter scanning
+var MAX_FRONTMATTER_LINES: int = 128
+var MAX_FRONTMATTER_BYTES: int = 8192
+
+# strip a leading UTF-8 BOM and normalize CRLF line endings to LF
+# ---
+# raw: raw file text
+# ret: normalized text
+fun normalize_text(raw: str) str do
+    var s: str = raw or ""
+    if s.len >= 3 and text.byte(s, 1) == 239 and text.byte(s, 2) == 187 and text.byte(s, 3) == 191 do
+        if s.len == 3 do
+            ret ""
+        end
+        s = s[4..]
+    end
+    ret text.replace(s, "\r\n", "\n")
+end
+
+# trim matching single or double quotes around a scalar value
+# ---
+# raw: trimmed scalar value
+# ret: unquoted text
+fun trim_quotes(raw: str) str do
+    var s: str = text.trim(raw)
+    if s.len < 2 do
+        ret s
+    end
+    var first: str = s[1]
+    var last: str = s[s.len]
+    if (first == "\"" and last == "\"") or (first == "'" and last == "'") do
+        if s.len == 2 do
+            ret ""
+        end
+        var inner: str = s[2..(s.len - 1)]
+        if first == "\"" do
+            inner = text.replace(inner, "\\\"", "\"")
+            inner = text.replace(inner, "\\\\", "\\")
+        end
+        or do
+            inner = text.replace(inner, "''", "'")
+        end
+        ret inner
+    end
+    ret s
+end
+
+# verify a parsed skill name is safe and non-empty
+# ---
+# candidate: parsed frontmatter name
+# fallback:  folder name default
+# ret:       safe skill name
+fun clean_name(candidate: str, fallback: str) str do
+    var s: str = text.trim(candidate)
+    if s == "" or s == "." or s == ".." do
+        ret fallback
+    end
+    if text.find(s, "/") != 0 or text.find(s, "\\") != 0 or text.find(s, "\n") != 0 or text.find(s, "\r") != 0 do
+        ret fallback
+    end
+    ret s
+end
+
+# count leading indentation spaces/tabs on a line
+# ---
+# line: source line
+# ret:  number of leading whitespace characters
+fun indent_len(line: str) int do
+    var n: int = 0
+    for i in 1..line.len do
+        var ch: str = line[i]
+        if ch == " " or ch == "\t" do
+            n = n + 1
+        end
+        or do
+            brk
+        end
+    end
+    ret n
+end
+
+# collect a YAML block scalar (| or >) from indented lines
+# ---
+# lines:   frontmatter lines
+# start:   index of first line after the key line
+# folded:  true for > (folded), false for | (literal)
+# ret:     { value, next_idx }
+fun read_block_scalar(lines: []str, start: int, folded: bool) rec do
+    var block: []str = []
+    var base_indent: int = 0
+    var idx: int = start
+
+    for idx <= lines.len do
+        var line: str = lines[idx]
+        var trimmed: str = text.trim(line)
+        if trimmed == "" do
+            block.push("")
+            idx = idx + 1
+            cnt
+        end
+        var ind: int = indent_len(line)
+        if ind == 0 do
+            brk
+        end
+        if base_indent == 0 do
+            base_indent = ind
+        end
+        var cut: int = ind
+        if base_indent < cut do
+            cut = base_indent
+        end
+        if cut < line.len do
+            block.push(line[(cut + 1)..])
+        end
+        or do
+            block.push("")
+        end
+        idx = idx + 1
+    end
+
+    for block.len > 0 and block[block.len] == "" do
+        block.pop()
+    end
+
+    var out: str = ""
+    if folded do
+        var parts: []str = []
+        for b in block do
+            var tb: str = text.trim(b)
+            if tb != "" do
+                parts.push(tb)
+            end
+        end
+        out = text.join(parts, " ")
+    end
+    or do
+        out = text.join(block, "\n")
+    end
+    ret { value: text.trim(out), next_idx: idx }
+end
+
+# parse key: value fields from collected frontmatter lines
+# ---
+# lines:    lines between opening and closing delimiters
+# fallback: folder name default
+# ret:      { name, description }
+fun parse_fields(lines: []str, fallback: str) rec do
+    var name: str = fallback
+    var desc: str = ""
+    var i: int = 1
+
+    for i <= lines.len do
+        var line: str = lines[i]
+        var trimmed: str = text.trim(line)
+        if trimmed == "" or text.starts(trimmed, "#") do
+            i = i + 1
+            cnt
+        end
+        if indent_len(line) > 0 do
+            i = i + 1
+            cnt
+        end
+
+        var colon: int = text.find(line, ":")
+        if colon <= 1 do
+            i = i + 1
+            cnt
+        end
+
+        var key: str = text.lower(text.trim(line[..(colon - 1)]))
+        var raw_val: str = ""
+        if colon < line.len do
+            raw_val = text.trim(line[(colon + 1)..])
+        end
+
+        var value: str = ""
+        if raw_val == "|" or raw_val == "|-" or raw_val == ">" or raw_val == ">-" do
+            var folded: bool = text.starts(raw_val, ">")
+            var got: rec = read_block_scalar(lines, i + 1, folded)
+            value = got.value as str
+            i = got.next_idx as int
+        end
+        or do
+            value = trim_quotes(raw_val)
+            i = i + 1
+        end
+
+        if key == "name" do
+            name = clean_name(value, fallback)
+        end
+        or key == "description" do
+            desc = value
+        end
+    end
+
+    ret { name: name, description: desc }
+end
+
+# parse a SKILL.md document into { name, description, body, has_frontmatter }
+# ---
+# raw:           raw contents of SKILL.md
+# folder_name:   containing skill folder name
+# ret:           parsed metadata and markdown body
+fun parse(raw: str, folder_name: str) rec do
+    var fallback: str = clean_name(folder_name, "skill")
+    var norm: str = normalize_text(raw)
+    var first_nl: int = text.find(norm, "\n")
+    if first_nl == 0 do
+        ret { name: fallback, description: "", body: text.trim(norm), has_frontmatter: false }
+    end
+
+    var first_line: str = ""
+    if first_nl > 1 do
+        first_line = text.trim(norm[..(first_nl - 1)])
+    end
+    if first_line != "---" do
+        ret { name: fallback, description: "", body: text.trim(norm), has_frontmatter: false }
+    end
+
+    var pos: int = first_nl + 1
+    var fm_lines: []str = []
+    var closed_at: int = 0
+    var scanned_lines: int = 0
+
+    for pos <= norm.len and scanned_lines < MAX_FRONTMATTER_LINES and pos <= MAX_FRONTMATTER_BYTES do
+        var nl: int = text.find(norm, "\n", pos)
+        var line_end: int = norm.len
+        var next_pos: int = norm.len + 1
+        if nl != 0 do
+            line_end = nl - 1
+            next_pos = nl + 1
+        end
+
+        var line: str = ""
+        if line_end >= pos do
+            line = norm[pos..line_end]
+        end
+        var trimmed: str = text.trim(line)
+        if trimmed == "---" or trimmed == "..." do
+            closed_at = next_pos
+            brk
+        end
+
+        fm_lines.push(line)
+        scanned_lines = scanned_lines + 1
+        pos = next_pos
+    end
+
+    if closed_at == 0 do
+        ret { name: fallback, description: "", body: text.trim(norm), has_frontmatter: false }
+    end
+
+    var fields: rec = parse_fields(fm_lines, fallback)
+    var body: str = ""
+    if closed_at <= norm.len do
+        body = text.trim(norm[closed_at..])
+    end
+    ret {
+        name: fields.name,
+        description: fields.description,
+        body: body,
+        has_frontmatter: true
+    }
+end
