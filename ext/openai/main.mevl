@@ -19,8 +19,8 @@ use wire
 # ---
 # of:  the provider
 # api: the api
-# ret: { models, why }. fails when the api answered with an error, or did not answer though it is
-#      not on this computer
+# ret: { models, why }. fails when the api does not list them, unless it is on this computer, where
+#      nobody may have asked for it
 fun model_list(of: provider.provider, api: any) any do
     var listed: any = nil
     var is_answered: bool = false
@@ -31,16 +31,27 @@ fun model_list(of: provider.provider, api: any) any do
         end)
     end
 
-    # a server that is not running is no trouble unless somebody wants to use it. one that answers is
-    # running, whatever its answer is, and an error is returned while no answer at all fails
-    if failure != nil and api.is_local and not is_answered and failure.message != "stopped" do
-        ret { models: [], why: "Not running at {url_find(api)}" }
-    end
-    if failure != nil do
+    if failure != nil and (failure.message == "stopped" or not api.is_local) do
         fail failure
     end
-    if listed is rec and listed.failed != nil do
-        fail listed.failed.message
+    var why: str = ""
+    if failure != nil and is_answered do
+        why = failure.message
+    end
+    or failure != nil do
+        why = "Not running at {url_find(api)}"
+    end
+    or listed is rec and listed.failed != nil do
+        why = listed.failed.message
+    end
+
+    # what is at the port of a local server is no trouble unless somebody wants to use it, be it nothing,
+    # a server with an error or another program. so it is told why, and the next provider is tried
+    if why != "" and api.is_local do
+        ret { models: [], why: why }
+    end
+    if why != "" do
+        fail why
     end
     var models: []any = []
     var seen: rec = vision_list(of, api)
