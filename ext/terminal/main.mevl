@@ -20,6 +20,7 @@ use slab.attachment
 use slab.journal
 use slab.role
 use slab.session
+use slab.setting
 use slab.terminal
 use std.list
 use std.math
@@ -91,6 +92,8 @@ var turn_is_pressed: bool = false
 var model_name: str = ""
 var model_note: str = ""
 var model_problem: str = ""
+var model_provider: str = ""
+var model_effort: str = ""
 
 # how many tokens the model was shown last
 var model_tokens: num = nil
@@ -245,6 +248,204 @@ fun model_change(said: str) do
     item.apply(said)
 end
 
+# find the extension that provides the model role
+# ---
+# ret: its extension name, or "" when none is loaded
+fun models_ext_name() str do
+    for provided in role.list("model") do
+        if provided.name == "model" do
+            ret provided.by
+        end
+    end
+    ret ""
+end
+
+# check whether an exact role name is provided
+# ---
+# name: exact role name
+# ret:  whether any loaded extension provides it
+fun role_has(name: str) bool do
+    for provided in role.list(name) do
+        if provided.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+# read a string setting value for an extension
+# ---
+# ext:  extension name
+# name: setting name
+# ret:  setting value as string, or "" when absent
+fun setting_str(ext: str, name: str) str do
+    if ext == "" do
+        ret ""
+    end
+    for extension in setting.list() do
+        if extension.name == ext do
+            for one in extension.settings as []any do
+                if one.name == name do
+                    ret (one.value or "") as str
+                end
+            end
+        end
+    end
+    ret ""
+end
+
+# find a setting item for an extension
+# ---
+# ext:  extension name
+# name: setting name
+# ret:  the setting item, or nil when absent
+fun setting_item_find(ext: str, name: str) any do
+    if ext == "" do
+        ret nil
+    end
+    for item in settings.setting_items(ext) do
+        if item.id == ext + "." + name do
+            ret item
+        end
+    end
+    ret nil
+end
+
+# find the active model provider extension
+# ---
+# ret: provider extension name, or "" when unknown
+fun provider_active() str do
+    if model_provider != "" do
+        ret model_provider
+    end
+    var wanted: str = setting_str(models_ext_name(), "model")
+    var at: int = text.find(wanted, "/")
+    if at > 1 do
+        var prefix: str = wanted[1..(at - 1)]
+        if role_has("provider." + prefix) do
+            ret prefix
+        end
+    end
+    ret ""
+end
+
+# find the active non-default reasoning effort
+# ---
+# ret: effort name, or "" when using default
+fun effort_current() str do
+    var override: str = setting_str(models_ext_name(), "effort")
+    if override != "" do
+        ret override
+    end
+    ret setting_str(provider_active(), "effort")
+end
+
+# refresh the mirrored reasoning effort and HUD
+fun effort_refresh() do
+    model_effort = effort_current()
+    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
+end
+
+# apply or reset an effort setting and clear any shadowing models override
+# ---
+# ext:       extension whose effort setting is updated
+# clear_ext: optional models extension whose shadowing override should be reset
+# wanted:    new effort level, or "" to reset to default
+fun effort_apply(ext: str, clear_ext: str, wanted: any) do
+    if clear_ext != "" do
+        setting.reset(clear_ext, "effort")
+    end
+    if wanted == "" do
+        setting.reset(ext, "effort")
+        notice = "Effort: default"
+    end
+    or do
+        setting.change(ext, "effort", wanted)
+        notice = "Effort: {wanted}"
+    end
+    effort_refresh()
+end
+
+# find the setting item that controls reasoning effort for the active model
+# ---
+# ret: its item, or nil when no effort setting is loaded
+fun effort_setting() any do
+    var ext_models: str = models_ext_name()
+    var models_item: any = setting_item_find(ext_models, "effort")
+    var prov: str = provider_active()
+    var prov_item: any = setting_item_find(prov, "effort")
+    if prov_item != nil do
+        prov_item.label = "effort"
+        prov_item.is_loose = true
+        var clear_ext: str = ""
+        if models_item != nil and (models_item.value or "") != "" do
+            clear_ext = ext_models
+            prov_item.value = models_item.value
+            prov_item.note = "Overridden by {models_item.id} ({models_item.value}). Choosing here clears it"
+        end
+        prov_item.apply = fun(wanted: any) do
+            effort_apply(prov, clear_ext, wanted)
+        end
+        prov_item.reset = fun() do
+            effort_apply(prov, clear_ext, "")
+        end
+        ret prov_item
+    end
+    if models_item != nil do
+        models_item.label = "effort"
+        models_item.is_loose = true
+        models_item.apply = fun(wanted: any) do
+            effort_apply(ext_models, "", wanted)
+        end
+        models_item.reset = fun() do
+            effort_apply(ext_models, "", "")
+        end
+        ret models_item
+    end
+    ret nil
+end
+
+# change reasoning effort from now on, or open a picker for it
+# ---
+# said: the requested level ("low", "default", ...), or "" to choose interactively
+fun effort_change(said: str) do
+    var item: any = effort_setting()
+    if item == nil do
+        transcript.block_add("warn", "No reasoning effort setting is available")
+        ret
+    end
+    var wanted: str = text.lower(text.trim(said))
+    if wanted == "" do
+        layer.layer_open(item)
+        ret
+    end
+    if wanted == "default" or wanted == "reset" do
+        item.apply("")
+        ret
+    end
+    if item.choices != nil and list.find(item.choices as []any, wanted) == 0 do
+        var valid: []str = []
+        for one in item.choices as []any do
+            if one != "" do
+                valid.push("{one}")
+            end
+        end
+        valid.push("default")
+        transcript.block_add("warn", "Unknown effort \"{said}\". Use one of: {text.join(valid, ", ")}")
+        ret
+    end
+    if item.choices == nil and text.find(wanted, " ") != 0 do
+        transcript.block_add("warn", "Invalid effort \"{said}\". Pass a single effort name or default")
+        ret
+    end
+    var failure: err = try do
+        item.apply(wanted)
+    end
+    if failure != nil do
+        transcript.block_add("warn", failure.message)
+    end
+end
+
 # choose a model after a click on its name. without one that can be asked, the providers are
 # where one comes from
 fun model_choose() do
@@ -291,6 +492,10 @@ fun command_run(line: str) bool do
     end
     if full == "model" do
         model_change(rest)
+        ret true
+    end
+    if full == "effort" do
+        effort_change(rest)
         ret true
     end
     if full == "attach" do
@@ -1258,6 +1463,7 @@ fun event_take(event: any) do
             area.side_switch(session.setting("sidebar"))
             screen_restore()
             model_ask()
+            effort_refresh()
         end
     end
     or event.kind == "key" do
@@ -1305,6 +1511,7 @@ fun setting_take(data: any) do
     or do
         # any other can change which model that is
         model_ask()
+        effort_refresh()
     end
     if pages.is_open do
         pages.page_load()
@@ -1331,14 +1538,16 @@ fun session_take(entry: any) do
     if entry.kind == "model" do
         attach.inputs_ask()
         model_name = entry.data.name
+        model_provider = entry.data.provider or ""
         model_note = entry.data.note or ""
         model_problem = entry.data.why or ""
-        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window)
+        model_effort = effort_current()
+        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
         ret
     end
     if entry.kind == "compact" do
         model_tokens = nil
-        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window)
+        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
     end
     if entry.kind != "message" or entry.data.role != "assistant" do
         ret
@@ -1347,11 +1556,15 @@ fun session_take(entry: any) do
         model_name = entry.data.model
         model_problem = ""
     end
+    if entry.data.provider != nil do
+        model_provider = entry.data.provider
+        model_effort = effort_current()
+    end
     if entry.data.usage != nil do
         model_tokens = entry.data.usage.input + (entry.data.usage.output or 0)
         model_window = entry.data.usage.window
     end
-    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window)
+    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
 end
 
 # take in that turns were undone, before they go from the conversation. the message is handed
@@ -1362,7 +1575,7 @@ fun undo_take(turn: int) do
     talk_span = nil
     scroll_back = 0
     model_tokens = nil
-    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window)
+    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
     var message: transcript.block = transcript.message_find(turn)
     if editor.draft_is_empty() and message != nil do
         editor.draft_give(message)
@@ -1664,8 +1877,11 @@ fun model_show(columns: int) any do
         ret ""
     end
     var said: str = model_name
-    if model_note != "" and model_name.len + model_note.len + 3 <= columns do
-        said = "{model_name} · {model_note}"
+    if model_effort != "" and said.len + model_effort.len + 3 <= columns do
+        said = "{said} · {model_effort}"
+    end
+    if model_note != "" and said.len + model_note.len + 3 <= columns do
+        said = "{said} · {model_note}"
     end
     var shown: any = look.dim(plain.line_cut(said, columns))
     if model_problem != "" do

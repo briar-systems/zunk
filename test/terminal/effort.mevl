@@ -1,0 +1,108 @@
+# tests for the /effort command, option picker default labels, and HUD/input visibility
+
+fun effort_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+fun effort_box_text() str do
+    var lines: []str = []
+    for row in modal.box_rows do
+        var parts: []str = []
+        for part in row as []any do
+            if part is str do
+                parts.push(part)
+            end
+            or do
+                parts.push(part.text or "")
+            end
+        end
+        lines.push(text.join(parts))
+    end
+    ret text.join(lines, "\n")
+end
+
+fun effort_has_command(name: str) bool do
+    for one in command.command_list() do
+        if one.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+role.provide("test.effort", fun(_: any) any do
+    event_take({ kind: "size", width: 120, height: 32 })
+
+    # command discovery and completion
+    effort_expect(effort_has_command("effort"), "command_list includes effort")
+    var found: []any = command.command_find("ef")
+    effort_expect(found.len == 1 and found[1].name == "effort", "command_find ef resolves to effort")
+
+    # active provider with <provider>.effort (fakeprov)
+    entry_take({ kind: "model", data: { name: "m1", provider: "fakeprov", note: "Fake", why: "" } })
+    effort_expect(model_provider == "fakeprov" and model_effort == "", "initial fakeprov state")
+
+    # opening /effort opens fakeprov.effort picker and displays empty choice label
+    effort_expect(command_run("effort"), "open /effort picker")
+    effort_expect(layer.layers.len == 1 and layer.layers[1].item.id == "fakeprov.effort", "picker targets fakeprov.effort")
+    layer.layer_take_offer({ setting: "fakeprov.effort", choices: ["", "low", "medium", "high", "ultra", "persistent"] })
+    screen_draw()
+    var box_txt: str = effort_box_text()
+    effort_expect(text.find(box_txt, "Model default") != 0 and text.find(box_txt, "ultra") != 0, "picker renders Model default and dynamic levels: {box_txt}")
+    layer.layer_close_all()
+
+    # inline /effort sets fakeprov.effort, updates HUD, and tolerates dynamic levels like ultra
+    effort_expect(command_run("effort ultra"), "set /effort ultra")
+    effort_expect(setting_str("fakeprov", "effort") == "ultra", "fakeprov.effort updated")
+    effort_expect(model_effort == "ultra" and notice == "Effort: ultra", "mirrored effort and notice updated")
+    effort_expect(hud.model_effort == "ultra", "hud mirrors effort")
+
+    # shadowing override in models.effort surfaces in picker and is cleared when setting via /effort
+    setting.change("models", "effort", "low")
+    effort_refresh()
+    effort_expect(model_effort == "low", "models.effort shadows provider effort")
+    var shadowed_item: any = effort_setting()
+    effort_expect(shadowed_item.value == "low" and text.find(shadowed_item.note, "models.effort") != 0, "shadowed note shown")
+    effort_expect(command_run("effort high"), "override cleared by /effort high")
+    effort_expect(setting_str("fakeprov", "effort") == "high", "fakeprov.effort set to high")
+    effort_expect(setting_str("models", "effort") == "", "models.effort shadow reset")
+    effort_expect(model_effort == "high", "model_effort updated to high")
+
+    # /effort default resets to default
+    effort_expect(command_run("effort default"), "reset via /effort default")
+    effort_expect(setting_str("fakeprov", "effort") == "" and model_effort == "" and notice == "Effort: default", "reset cleared effort")
+
+    # invalid multi-word effort warns without mutating state
+    var blocks_before: int = transcript.blocks.len
+    effort_expect(command_run("effort too many"), "invalid multi-word call returns true")
+    effort_expect(model_effort == "" and transcript.blocks.len > blocks_before, "warn block added on invalid dynamic effort")
+
+    # /effort works even while a turn is running
+    turn_is_running = true
+    effort_expect(command_run("effort low"), "/effort runs while turn is active")
+    effort_expect(model_effort == "low", "effort applied while turn running")
+    turn_is_running = false
+    command_run("effort default")
+
+    # provider without <provider>.effort falls back to models.effort
+    entry_take({ kind: "model", data: { name: "m2", provider: "otherprov", note: "", why: "" } })
+    effort_expect(command_run("effort"), "open fallback picker")
+    effort_expect(layer.layers.len == 1 and layer.layers[1].item.id == "models.effort", "fallback targets models.effort")
+    screen_draw()
+    var fallback_txt: str = effort_box_text()
+    effort_expect(text.find(fallback_txt, "Provider default") != 0, "fallback picker renders Provider default: {fallback_txt}")
+    layer.layer_close_all()
+
+    effort_expect(command_run("effort xhigh"), "set fallback effort xhigh")
+    effort_expect(setting_str("models", "effort") == "xhigh" and model_effort == "xhigh", "models.effort updated")
+
+    var warn_before: int = transcript.blocks.len
+    command_run("effort banana")
+    effort_expect(setting_str("models", "effort") == "xhigh" and transcript.blocks.len > warn_before, "invalid static choice warns and preserves value")
+
+    effort_expect(command_run("effort reset"), "reset fallback via /effort reset")
+    effort_expect(setting_str("models", "effort") == "" and model_effort == "", "fallback effort reset")
+    ret nil
+end)
