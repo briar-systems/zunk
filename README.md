@@ -120,7 +120,7 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 
 ### Working modes
 
-`/mode` switches the session between **Plan** (read-only exploration and planning, blocking edits, shell commands, and subagent delegation), **Build** (the default policy configured under `/approve`), and **Autonomous** (skips approval prompts for the current session without altering your saved `/approve` settings, while other gates continue to apply). Working modes reset to Build when a session closes.
+`/mode` switches the session between **Plan** (read-only exploration and planning, blocking edits, shell commands, and subagent delegation), **Build** (the default policy configured under `/approve`), and **Autonomous** (skips approval prompts for the current session without altering your saved `/approve` settings, while other gates continue to apply). The mode is kept when slab reloads its extensions, and resets to Build when the session closes or another one is opened.
 
 ### Background jobs
 
