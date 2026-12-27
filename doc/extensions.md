@@ -76,9 +76,10 @@ The more a setting declares about its values, the better its editor and validati
 | Key | Applies to | Description |
 |---|---|---|
 | `kind` | any | Type of the value, if the default does not determine it |
+| `label` | settings, `fields` | Name shown to users, if the one from the key, such as "Max tokens" for `max_tokens`, does not say enough. Refer to a setting by it in texts |
 | `choices` | any | Allowed values |
 | `min`, `max`, `step`, `unit` | `number` | Range, increment and unit |
-| `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited" |
+| `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited". If `min` is 0, decreasing the number stops above 0, which has to be entered |
 | `item` | `list`, `table` | Definition of each list item, or of each table value with an arbitrary key |
 | `fields` | `table` | Definitions of known keys |
 | `key` | `table` | What arbitrary keys stand for, such as `"city"` |
@@ -178,7 +179,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | Role | Input | Result |
 |---|---|---|
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
-| `context` | none | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. Unknown values are omitted |
+| `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode, each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`) |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
@@ -401,7 +402,7 @@ clock.provide({ title: "Clock", about: "Show how long the session has been open"
 
 Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
 
-What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
+What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. The sidebar is shown once all of its views have answered `{}`, or after 0.2 seconds. Answer with what is known and send the rest with `tell()`. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
 The metadata passed to `provide` can have:
 
@@ -421,6 +422,7 @@ The metadata passed to `provide` can have:
 | `label`, `value` | Text on the left and on the right |
 | `about` | Details below, at most two lines |
 | `since` | Start time as a Unix timestamp, shown as a running timer |
+| `is_running` | Set it if the item is running and has no `since`, such as a connected server. The number on a tab counts what runs, and items whose `fg` is `warn` or `bad` |
 | `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
 | `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |

@@ -11,6 +11,7 @@ use slab.terminal
 use std.list
 use std.math
 use std.text
+use std.time
 use view.board
 use view.details
 use view.hud
@@ -18,6 +19,9 @@ use view.views
 
 # how much of the height one key scrolls
 var PAGE_PART: int = 2
+
+# how long the sidebar waits for its views, so that one that is busy does not keep it from being shown
+var WAIT_SECONDS: num = 0.2
 
 # whether the sidebar is switched on
 var is_on: bool = false
@@ -34,6 +38,9 @@ var main: board.board = nil
 
 # whether the window has room for the sidebar, which the screen sets before it asks for anything
 var has_room: bool = true
+
+# until when the sidebar waits for its views, nil while it has no place, and 0 once it was drawn there
+var waits_until: num = nil
 
 # the sidebar's last laid out rows and how many belong to the pinned header (hud + tabs)
 var side_rows: []any = []
@@ -149,6 +156,40 @@ fun side_is_open() bool do
     ret main == nil and (focus == "views" or focus == "details" and focus_before == "views")
 end
 
+# list the views that are in the sidebar while it has a place: those of all tabs, and of the hud above
+# them when it is beside the conversation
+# ---
+# ret: the views as views.view_list gives them
+fun side_view_list() []any do
+    var listed: []any = views.view_list_beside()
+    if is_on and has_room do
+        for one in views.view_list_hud() do
+            listed.push(one)
+        end
+    end
+    ret listed
+end
+
+# find how long the sidebar still waits for its views. what they told the last time is gone, since
+# it could be acted on, so when it gets a place it is drawn once they told what is in them now
+# ---
+# ret: the seconds, 0 when nothing has to wait for it
+fun side_wait() num do
+    if not side_is_open() do
+        waits_until = nil
+        ret 0
+    end
+    if waits_until == nil do
+        waits_until = time.clock() + WAIT_SECONDS
+    end
+    var left: num = waits_until - time.clock()
+    if left <= 0 or views.view_has_told(side_view_list()) do
+        waits_until = 0
+        ret 0
+    end
+    ret left
+end
+
 # list the views somebody can see, or gets back to by closing what covers them. the sidebar needs all
 # of its own: a folded one has a summary, one of another tab counts for the number on that tab, and
 # an empty one is there as soon as something is in it
@@ -157,12 +198,7 @@ end
 fun sight_list() []str do
     var names: []str = []
     if side_is_open() do
-        for one in views.view_list_beside() do
-            names.push(one.name)
-        end
-    end
-    if is_on and has_room do
-        for one in views.view_list_hud() do
+        for one in side_view_list() do
             names.push(one.name)
         end
     end
@@ -487,13 +523,25 @@ fun side_click(x: int, y: int, is_right: bool = false) do
     views_click(y - header_rows, true, is_right)
 end
 
-# compute live activity badge count and color for a tab group
+# take a click on the views that are in place of the conversation
+# ---
+# x:        the column, from 0
+# y:        the row, from 0
+# is_right: whether it was the right mouse button
+fun main_click(x: int, y: int, is_right: bool) do
+    if main == nil do
+        side_click(x, y, is_right)
+        ret
+    end
+    views_click(y, false, is_right)
+end
+
+# count what is active in a tab group: what runs, and what needs attention
 # ---
 # group: "work", "repo", or "services"
 # ret:   { count, fg }
 fun tab_activity(group: str) any do
     var active: int = 0
-    var fallback: int = 0
     var has_bad: bool = false
     var has_warn: bool = false
     for one in views.view_list_beside(group) do
@@ -505,7 +553,7 @@ fun tab_activity(group: str) any do
                 has_bad = true
                 active = active + 1
             end
-            or item.since != nil do
+            or item.since != nil or item.is_running == true do
                 active = active + 1
             end
             or one.name == "tasks" and item.lead != nil and (item.lead as []any).len > 0 do
@@ -522,12 +570,6 @@ fun tab_activity(group: str) any do
                 has_warn = true
                 active = active + 1
             end
-            or one.name == "changes" do
-                fallback = fallback + 1
-            end
-            or group == "services" do
-                fallback = fallback + 1
-            end
         end
     end
     var fg: str = ""
@@ -540,10 +582,7 @@ fun tab_activity(group: str) any do
     or active > 0 do
         fg = look.color.accent
     end
-    if active > 0 do
-        ret { count: active, fg: fg }
-    end
-    ret { count: fallback, fg: "" }
+    ret { count: active, fg: fg }
 end
 
 # lay out the compact clickable tab strip row
@@ -566,14 +605,7 @@ fun tabs_lay(columns: int) []any do
             parts.push(look.dim(title))
         end
         if badge.count > 0 do
-            var count_fg: str = badge.fg
-            if count_fg == "" do
-                count_fg = look.color.muted
-                if is_active do
-                    count_fg = look.color.accent
-                end
-            end
-            parts.push(look.part(" {badge.count}", count_fg, is_active or badge.fg != ""))
+            parts.push(look.part(" {badge.count}", badge.fg, true))
         end
         var target: str = g
         parts = look.row_act(parts, fun(_: int) do
@@ -621,10 +653,14 @@ end
 # ---
 # columns: how wide it is
 # height:  how many rows it has
+# has_hud: whether the hud is above the tabs
 # ret:     exactly that many rows
-fun side_lay(columns: int, height: int) []any do
+fun side_lay(columns: int, height: int, has_hud: bool = true) []any do
     side_tab_ensure()
-    var header: []any = hud.lay(columns)
+    var header: []any = []
+    if has_hud do
+        header = hud.lay(columns)
+    end
     var tabs: []str = views.view_tab_groups()
     if tabs.len > 0 do
         if header.len == 0 do
@@ -652,7 +688,11 @@ end
 # height:  how many rows there are
 # ret:     exactly that many rows
 fun main_lay(columns: int, height: int) []any do
-    ret board_find().lay(columns, height, focus == "views")
+    if main == nil do
+        # the row below the message box has what the hud says
+        ret side_lay(columns, height, false)
+    end
+    ret main.lay(columns, height, focus == "views")
 end
 
 # say what the keys do with what is marked, for the bar

@@ -755,7 +755,7 @@ fun scenario_add_tested(scenario: *Scenario, name: str, uses: str, test_: *u8, n
 #[testing]
 fun scenario_add_terminal(scenario: *Scenario, test_: *u8, n: usize) bool {
     scenario.core.screen = true;
-    ret scenario_add_tested(scenario, "terminal", "use input.box\nuse slab.utf8\nuse talk.inline\nuse talk.markdown\n", test_, n);
+    ret scenario_add_tested(scenario, "terminal", "use input.box\nuse menu.value\nuse menu.write\nuse slab.utf8\nuse talk.inline\nuse talk.markdown\n", test_, n);
 }
 
 # add a built-in extension
@@ -1601,6 +1601,7 @@ test sessions__empty_bookmark_and_details_live_open_state {
     if (!scenario_sessions(?s) || !core_start(?s.core))                                                                       { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"hello\"}") || !scenario_call(?s, "command.bookmark", "{\"text\":\"\"}"))      { ret 3; }
     if (!scenario_call(?s, "view.history", "{}") || !scenario_gets_entry(?s, "seen", "#1 ★\""))                               { ret 4; }
+    if (!scenario_has_entry(?s, "seen", "\"value\":\"\"") || scenario_has_entry(?s, "seen", "\"value\":\"current\""))         { ret 14; }
     if (!scenario_call(?s, "view.history", "{\"id\":\"test:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "hello")) { ret 5; }
     if (scenario_has_entry(?s, "seen", "\"kind\":\"fact\",\"label\":\"Bookmark\""))                                           { ret 6; }
     if (!scenario_call(?s, "command.history", "{\"text\":\"HELLO\"}") || !scenario_call(?s, "view.history", "{}"))            { ret 7; }
@@ -1622,6 +1623,7 @@ test sessions__empty_bookmark_and_details_live_open_state {
     }
     lock_release(held.taken);
     if (!scenario_call(?s, "view.history", "{\"id\":\"77:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "Open session")) { ret 13; }
+    if (!scenario_call(?s, "view.history", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"this session\""))                { ret 15; }
 }
 
 test sessions__searches_saved_turns_without_repairing_or_replaying_them {
@@ -2249,7 +2251,7 @@ test context__follows_its_template_and_the_model {
     if (!scenario_call(?s, "context", "null"))                                                                                          { ret 14; }
     if (scenario_said(?s, "\"name\":\"shell\"") || !scenario_said(?s, "\"about\":\"look\"") || !scenario_said(?s, "\"name\":\"read\"")) { ret 15; }
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                                                { ret 16; }
-    if (scenario_has_entry(?s, "effect.run", "") || !scenario_has_entry(?s, "message", "unknown tool shell"))                           { ret 17; }
+    if (scenario_has_entry(?s, "effect.run", "") || !scenario_has_entry(?s, "message", "shell is turned off here"))                     { ret 17; }
 }
 
 test builtin__every_extension_loads {
@@ -3845,6 +3847,29 @@ test terminal__launcher_and_welcome_screen {
     if (!scenario_add_terminal(?s, ?TERMINAL_LAUNCHER_TEST[0], $length_of(TERMINAL_LAUNCHER_TEST)))           { ret 5; }
     if (!core_start(?s.core))                                                                                 { ret 6; }
     if (!scenario_call(?s, "test.launcher", "{}"))                                                            { ret 7; }
+}
+
+test terminal__calls_things_by_names_that_say_what_they_are {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "provider", nil, nil) || !scenario_add_builtin(?s, "context", nil, nil)) { ret 2; }
+    if (!scenario_add_builtin(?s, "summary", nil, nil) || !scenario_add_builtin(?s, "compact", nil, nil))  { ret 3; }
+    if (!scenario_add_terminal(?s, ?TERMINAL_LAUNCHER_TEST[0], $length_of(TERMINAL_LAUNCHER_TEST)))        { ret 4; }
+    if (!core_start(?s.core))                                                                              { ret 5; }
+    if (!scenario_call(?s, "test.names", "{}"))                                                            { ret 6; }
+}
+
+test loop__tells_a_withheld_tool_from_one_that_does_not_exist {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}},{\"id\":\"2\",\"name\":\"missing\",\"input\":{}}]},{\"text\":\"done\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 2; }
+    core_tell(?s.core, "terminal", "terminal.mode", "{\"name\":\"plan\"}");
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                                       { ret 3; }
+    if (!scenario_has_entry(?s, "message", "write is not available in Plan mode. Describe what you would do instead."))        { ret 4; }
+    if (!scenario_has_entry(?s, "message", "unknown tool missing") || scenario_has_entry(?s, "message", "unknown tool write")) { ret 5; }
+    if (scenario_file_is(?s, "a.txt", "one"))                                                                                  { ret 6; }
 }
 
 test terminal__modes_and_retry_end_to_end {
@@ -6331,20 +6356,53 @@ val SIDEBAR_VIEWS_TEST_MAIN: [_]u8 =
     \\art_view.provide({ title: "Artifacts" })
 ;
 
+# open a session with every view of the sidebar and the terminal, which has the tests of views
+# ---
+# s:   receives the session, released with scenario_close
+# ret: whether it is open
+#[testing]
+fun scenario_open_sidebar(s: *Scenario) bool {
+    if (!scenario_open(s))                                                                                                                                                      { ret false; }
+    if (!scenario_add_builtin(s, "models", nil, nil) || !scenario_add_builtin(s, "provider", nil, nil))                                                                         { ret false; }
+    if (!scenario_add_builtin(s, "context", nil, nil) || !scenario_add_builtin(s, "usage", nil, nil))                                                                           { ret false; }
+    if (!scenario_add_builtin(s, "tasks", nil, nil) || !scenario_add_builtin(s, "agents", nil, nil))                                                                            { ret false; }
+    if (!scenario_add_builtin(s, "jobs", nil, nil) || !scenario_add_builtin(s, "check", nil, nil))                                                                              { ret false; }
+    if (!scenario_add_builtin(s, "undo", nil, nil))                                                                                                                             { ret false; }
+    if (!scenario_add(s, ?SIDEBAR_VIEWS_TEST_MANIFEST[0], $length_of(SIDEBAR_VIEWS_TEST_MANIFEST), ?SIDEBAR_VIEWS_TEST_MAIN[0], $length_of(SIDEBAR_VIEWS_TEST_MAIN), nil, nil)) { ret false; }
+    if (!scenario_add_terminal(s, ?TERMINAL_VIEW_TEST[0], $length_of(TERMINAL_VIEW_TEST)))                                                                                      { ret false; }
+    ret core_start(?s.core);
+}
+
 test terminal__sidebar_hud_tabs_dense_and_autofold {
     var s: Scenario;
-    if (!scenario_open(?s)) { ret 1; }
+    if (!scenario_open_sidebar(?s)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_add_builtin(?s, "models", nil, nil) || !scenario_add_builtin(?s, "provider", nil, nil))                                                                        { ret 2; }
-    if (!scenario_add_builtin(?s, "context", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil))                                                                          { ret 2; }
-    if (!scenario_add_builtin(?s, "tasks", nil, nil) || !scenario_add_builtin(?s, "agents", nil, nil))                                                                           { ret 2; }
-    if (!scenario_add_builtin(?s, "jobs", nil, nil) || !scenario_add_builtin(?s, "check", nil, nil))                                                                             { ret 2; }
-    if (!scenario_add_builtin(?s, "undo", nil, nil))                                                                                                                             { ret 2; }
-    if (!scenario_add(?s, ?SIDEBAR_VIEWS_TEST_MANIFEST[0], $length_of(SIDEBAR_VIEWS_TEST_MANIFEST), ?SIDEBAR_VIEWS_TEST_MAIN[0], $length_of(SIDEBAR_VIEWS_TEST_MAIN), nil, nil)) { ret 2; }
-    if (!scenario_add_terminal(?s, ?TERMINAL_VIEW_TEST[0], $length_of(TERMINAL_VIEW_TEST)))                                                                                      { ret 3; }
-    if (!core_start(?s.core))                                                                                                                                                    { ret 4; }
+    if (!scenario_call(?s, "test.sidebar_redesign", "{}")) { ret 2; }
+}
 
-    if (!scenario_call(?s, "test.sidebar_redesign", "{}")) { ret 5; }
+test terminal__sidebar_has_tabs_in_a_narrow_window {
+    var s: Scenario;
+    if (!scenario_open_sidebar(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "test.sidebar_narrow", "{}")) { ret 2; }
+}
+
+test terminal__shows_the_sidebar_with_what_is_in_it {
+    var s: Scenario;
+    if (!scenario_open_sidebar(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "test.sidebar_waits", "{}")) { ret 2; }
+
+    # the view bells never answers, so it is the timer that has it drawn
+    var tries: usize = 0;
+    for (tries < 100) {
+        if (!scenario_call(?s, "test.shown", "{}")) { ret 3; }
+        if (!scenario_said(?s, "\"sidebar\":0"))    { brk; }
+        os.sleep(20000000);
+        tries = tries + 1;
+    }
+    if (tries == 100)               { ret 4; }
+    if (!scenario_said(?s, "Work")) { ret 5; }
 }
 
 # extension whose views count how often they are listed: near and far are on two tabs of the sidebar,
@@ -7747,11 +7805,11 @@ test agent__overrides_status_tool_and_parent_visibility {
     if (!scenario_said(?s, "Budget: max_steps 4, max_tokens 50k, max_cost $2.50, max_seconds 120s"))                               { ret 11; }
 
     # tail mode shows subagent transcript entries, including status output (shared limit, turn budget, model/effort, blocked write)
-    if (!scenario_call(?s, "tool.agents", bytes_str(?tail6_arg)))                                        { ret 12; }
-    if (!scenario_said(?s, "Turn budget: step 1/4"))                                                     { ret 13; }
-    if (!scenario_said(?s, "Limit (claude 5h): 60% used"))                                               { ret 20; }
-    if (!scenario_said(?s, "unknown tool write") || !scenario_said(?s, "model=script-fast effort=high")) { ret 14; }
-    if (!scenario_call(?s, "tool.agents", bytes_str(?tail_arg)) || !scenario_said(?s, "explore done"))   { ret 15; }
+    if (!scenario_call(?s, "tool.agents", bytes_str(?tail6_arg)))                                              { ret 12; }
+    if (!scenario_said(?s, "Turn budget: step 1/4"))                                                           { ret 13; }
+    if (!scenario_said(?s, "Limit (claude 5h): 60% used"))                                                     { ret 20; }
+    if (!scenario_said(?s, "write is turned off here") || !scenario_said(?s, "model=script-fast effort=high")) { ret 14; }
+    if (!scenario_call(?s, "tool.agents", bytes_str(?tail_arg)) || !scenario_said(?s, "explore done"))         { ret 15; }
 
     # resuming agent retains persisted per-call overrides
     var resume_arg: Bytes = vector_make[u8]();
