@@ -11,6 +11,7 @@ use slab.core.journal.journal.journal_find_line;
 use slab.core.journal.journal.journal_open;
 use slab.project.workspace.SESSION_FILE_SUFFIX;
 use slab.project.workspace.Workspace;
+use slab.project.workspace.workspace_claim_new_session;
 use slab.project.workspace.workspace_claim_session;
 use slab.project.workspace.workspace_drop;
 use slab.project.workspace.workspace_find;
@@ -32,6 +33,7 @@ use slab.util.memory.memory_allocator;
 use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
+use slab.util.memory.vector_make;
 use slab.util.path.path_resolve;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
@@ -166,17 +168,15 @@ pub fun history_list(context: ptr, core: *Core, out: *Bytes, why: *Bytes) bool {
     ret true;
 }
 
-# find an entry in a session, for Store.session_find
+# read a session without repairing it: it can be open elsewhere
 # ---
 # context: not used
 # core:    a core on the project
 # id:      the session's id
-# kind:    the entry's kind, or one above it
-# is_last: whether to find the last one, and not the first
-# out:     receives it as json text, appended, or nothing when there is none
+# out:     an empty buffer, receives the journal file
 # why:     receives the reason on failure, appended
 # ret:     whether the session could be read
-pub fun history_find(context: ptr, core: *Core, id: str, kind: str, is_last: bool, out: *Bytes, why: *Bytes) bool {
+pub fun history_read(context: ptr, core: *Core, id: str, out: *Bytes, why: *Bytes) bool {
     var workspace: Workspace = workspace_find(core.workspace);
     fin { workspace_drop(?workspace); }
     if (!history_has(?workspace, id, why)) { ret false; }
@@ -188,11 +188,56 @@ pub fun history_find(context: ptr, core: *Core, id: str, kind: str, is_last: boo
         bytes_append_str(why, "could not read the session");
         ret false;
     }
-    fin { vector_drop[u8](?got.ok); }
-
-    var line: View;
-    if (journal_find_line(View{data: got.ok.data, len: got.ok.len}, kind, is_last, ?line)) { bytes_append(out, line.data, line.len); }
+    vector_drop[u8](out);
+    @out = got.ok;
     ret true;
+}
+
+# find an entry in a session, for Store.session_find
+# ---
+# context: not used
+# core:    a core on the project
+# id:      the session's id
+# kind:    the entry's kind, or one above it
+# is_last: whether to find the last one, and not the first
+# out:     receives it as json text, appended, or nothing when there is none
+# why:     receives the reason on failure, appended
+# ret:     whether the session could be read
+pub fun history_find(context: ptr, core: *Core, id: str, kind: str, is_last: bool, out: *Bytes, why: *Bytes) bool {
+    var file: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?file); }
+    if (!history_read(context, core, id, ?file, why)) { ret false; }
+    var line: View;
+    if (journal_find_line(View{data: file.data, len: file.len}, kind, is_last, ?line)) { bytes_append(out, line.data, line.len); }
+    ret true;
+}
+
+# publish a new journal in one write. nobody can open a partial session, even after a crash
+# ---
+# context: not used
+# core:    a core on the project
+# entries: the journal as complete lines of json
+# why:     receives the reason on failure, appended
+# ret:     the new id, released with text_drop, or nil
+pub fun history_create(context: ptr, core: *Core, entries: *Bytes, why: *Bytes) str {
+    var workspace: Workspace = workspace_find(core.workspace);
+    fin { workspace_drop(?workspace); }
+    var id:    str;
+    val claim: *Lock = workspace_claim_new_session(?workspace, ?id);
+    if (claim == nil) {
+        bytes_append_str(why, HISTORY_UNLOCKED);
+        ret nil;
+    }
+    fin { lock_release(claim); }
+    val file: str = workspace_session_path(?workspace, id);
+    fin { text_drop(file); }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, entries.data, entries.len, 0o600, 0o700);
+    if (sel wrote.err) {
+        text_drop(id);
+        bytes_append_str(why, "could not save the new session");
+        ret nil;
+    }
+    ret id;
 }
 
 # append an entry to a session that is not open, for Store.session_append

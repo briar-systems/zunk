@@ -85,6 +85,10 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/undo`, `/rewind` | Undo the last turn, or go back to any earlier message |
 | `/clear` | Start a new session |
 | `/sessions` | Show the sessions of this project, to open, rename, delete or search them |
+| `/history` | Browse turns in this session, or search turns across this project |
+| `/bookmark` | Bookmark the latest finished turn with an optional label |
+| `/bookmarks` | Show bookmarked turns in this project |
+| `/fork` | Branch the conversation through the latest finished turn or a turn number |
 | `/rename` | Rename the session |
 | `/tasks` | Show and manage the session task checklist |
 | `/agents`, `/jobs` | Show subagents and background jobs |
