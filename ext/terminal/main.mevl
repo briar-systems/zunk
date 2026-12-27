@@ -133,10 +133,27 @@ var talk_span: select.span = nil
 # what a move of the mouse calls while its button is held, with the column and the row, and
 # whether it was moved since it was pressed
 var drag: fun(int, int) = nil
+var drag_kind: str = ""
 var drag_is_moved: bool = false
 
 # the column that is the first one for it
 var drag_from: int = 0
+
+# stop any active mouse drag
+fun drag_clear() do
+    drag = nil
+    drag_kind = ""
+    drag_is_moved = false
+    drag_from = 0
+end
+
+# clear the conversation selection and stop its drag if one is active
+fun talk_span_clear() do
+    talk_span = nil
+    if drag_kind == "talk" do
+        drag_clear()
+    end
+end
 
 # minimum seconds between intermediate redraws while more messages wait in the mailbox
 var DRAW_COALESCE_SECONDS: num = 0.016
@@ -455,7 +472,8 @@ end
 # name: the page's name
 # mark: the id of the item to mark, or nil
 fun page_open(name: str, mark: any = nil) do
-    talk_span = nil
+    talk_span_clear()
+    drag_clear()
     pages.page_open(name, mark)
 end
 
@@ -731,7 +749,7 @@ fun key_take_global(event: any) bool do
         key_take_interrupt(is_leaving)
     end
     or key.key_does(event, "expand") do
-        talk_span = nil
+        talk_span_clear()
         notice = "Tool feed: " + transcript.feed_cycle()
     end
     or key.key_does(event, "settings") do
@@ -994,6 +1012,7 @@ fun click_take_under(x: int, y: int, clicks: int) do
         question.is_focused = false
         area.input_focus()
         editor.draft.press(y - view_draft + view_draft_above + 1, x - look.margin.len, clicks)
+        drag_kind = "draft"
         drag = fun(to_x: int, to_y: int) do
             editor.draft.drag(to_y - view_rows - view_draft + view_draft_above + 1, to_x - look.margin.len)
         end
@@ -1049,6 +1068,7 @@ fun talk_press(x: int, y: int, clicks: int) do
     end
 
     # moved out of the conversation, it scrolls
+    drag_kind = "talk"
     drag = fun(to_x: int, to_y: int) do
         if to_y <= 0 do
             screen_scroll(-1)
@@ -1056,7 +1076,7 @@ fun talk_press(x: int, y: int, clicks: int) do
         or to_y >= view_rows do
             screen_scroll(1)
         end
-        talk_span.to_row = view_first + (math.clamp(to_y, 0, view_rows - 1) as int)
+        talk_span.to_row = view_first + (math.clamp(to_y, 0, math.max(view_rows - 1, 0)) as int)
         talk_span.to_column = math.clamp(to_x, 0, view_columns) as int
     end
 end
@@ -1113,12 +1133,11 @@ end
 fun mouse_release() do
     var was_moved: bool = drag_is_moved
     var was_held: bool = drag != nil
-    drag = nil
-    drag_is_moved = false
+    drag_clear()
     if talk_span != nil and talk_span.is_empty() do
         var row: int = talk_span.row
         var drag_column: int = talk_span.column as int
-        talk_span = nil
+        talk_span_clear()
         if not was_moved do
             talk_click(row, drag_column)
         end
@@ -1127,7 +1146,7 @@ fun mouse_release() do
         selection_copy()
     end
     if talk_span != nil and selection_read() == "" do
-        talk_span = nil
+        talk_span_clear()
     end
 end
 
@@ -1154,6 +1173,7 @@ fun side_edge_press(clicks: int) do
         width.width_reset()
         ret
     end
+    drag_kind = "side"
     drag = fun(to_x: int, _: int) do
         side_edge_set(to_x)
     end
@@ -1202,7 +1222,7 @@ end
 # clicks: how often it was clicked
 fun mouse_press(x: int, y: int, clicks: int) do
     notice = ""
-    talk_span = nil
+    talk_span_clear()
     if y >= view_height() do
         look.row_click(bar_row, x)
         ret
@@ -1220,6 +1240,7 @@ fun mouse_press(x: int, y: int, clicks: int) do
     if layer.layers.len > 0 do
         is_menu_pressed = modal.modal_place() == "menu"
         if modal.modal_press(x, y, clicks) do
+            drag_kind = "modal"
             drag = modal.modal_drag
         end
         ret
@@ -1282,12 +1303,11 @@ fun mouse_take(event: any) do
     var x: int = event.x as int
     var y: int = event.y as int
     if event.act == "press" and event.button == "left" do
-        drag_is_moved = false
-        drag = nil
-        drag_from = 0
+        drag_clear()
         mouse_press(x, y, event.clicks as int)
     end
     or event.act == "press" and event.button == "right" and layer.layers.len == 0 and not pages.is_open do
+        drag_clear()
         press_right(x, y)
     end
     or event.act == "move" and drag != nil do
@@ -1326,7 +1346,7 @@ end
 # ret: whether it is
 fun selection_is_held() bool do
     if selection_read() == "" do
-        talk_span = nil
+        talk_span_clear()
         ret false
     end
     ret layer.layers.len == 0 or modal.modal_place() == "view" or modal.modal_place() == "prose"
@@ -1344,7 +1364,7 @@ fun selection_drop(is_cut: bool) do
         editor.draft.selection_remove()
     end
     editor.draft.anchor = -1
-    talk_span = nil
+    talk_span_clear()
 end
 
 # put a text on the clipboard, and say so
@@ -1374,7 +1394,7 @@ fun key_take_clipboard(event: any) bool do
         ret true
     end
     if selection_read() == "" do
-        talk_span = nil
+        talk_span_clear()
         ret false
     end
     if key.key_does(event, "copy") do
@@ -1390,7 +1410,7 @@ fun key_take_clipboard(event: any) bool do
     end
     or do
         # anything else is not about the conversation
-        talk_span = nil
+        talk_span_clear()
         ret false
     end
     ret true
@@ -1476,7 +1496,8 @@ end
 fun event_take(event: any) do
     if event.kind == "size" do
         # the rows are others after it
-        talk_span = nil
+        talk_span_clear()
+        drag_clear()
         screen_width = event.width as int
         screen_height = event.height as int
         # nothing can be called before the first event
@@ -1526,7 +1547,8 @@ fun setting_take(data: any) do
         if data.name == "tool_feed" do
             transcript.feed_set(data.value)
         end
-        talk_span = nil
+        talk_span_clear()
+        drag_clear()
         screen_load()
         transcript.block_refresh()
         details.details_refresh()
@@ -1595,7 +1617,8 @@ end
 # ---
 # turn: the first of them
 fun undo_take(turn: int) do
-    talk_span = nil
+    talk_span_clear()
+    drag_clear()
     scroll_back = 0
     model_tokens = nil
     hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
@@ -1655,7 +1678,7 @@ fun entry_take(entry: any) do
         area.view_focus(entry.data.name)
     end
     or entry.kind == "details" do
-        talk_span = nil
+        talk_span_clear()
         details.details_take(entry.data)
     end
 end
