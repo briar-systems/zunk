@@ -5,7 +5,7 @@
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
-- 27 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
+- 29 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, skills, doctor, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
 - Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
@@ -25,35 +25,47 @@
 - When the files of an approved extension change, the extensions page shows a diff of each and can put the approved ones back.
 - `ctrl+b` right as a command starts is no longer missed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
-- Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers.
+- Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. It has a searchable catalog with examples and your own sources (`extensions.sources`), of which nothing is fetched until you select it.
+- An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `slab approve` and `slab list`.
+- What an extension says about itself is shown with hidden characters spelled out, so it cannot hide permissions in `slab approve`, `slab list` or on the extensions page.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.
 - Providers page with ChatGPT, Ollama, LM Studio, OpenRouter, OpenAI, Gemini, Groq, Mistral, DeepSeek and custom OpenAI-compatible APIs. Supports sign-in with a browser, device code or API key, and multiple accounts.
 - Context page with the complete system prompt, instruction files and tools. Prompts, limits and tools can be overridden per model.
-- Automatic and manual compaction with `/compact`, including in the middle of a turn. User messages are kept verbatim, and `/summary` allows viewing, editing and undoing it.
+- Automatic and manual compaction with `/compact`, including in the middle of a turn. User messages are kept verbatim, and `/summary` allows viewing, editing and undoing it. A conversation is also compacted at 100,000 tokens in a larger context window, since every request sends all of it again. `compact.max_tokens` changes that.
 - The context window is read from Ollama and LM Studio, which often use a smaller one than the model supports.
-- Usage view with tokens, cache hits, cost, rate, provider limits and an optional budget, per session and across all sessions.
-- Undo and `/rewind` with file restoration.
-- `/clear` and `/open` to start and resume sessions, `/rename` to name them, and `/model` to switch models. A session can only be open in one process at a time.
+- Usage view with tokens, cost, rate, provider limits and an optional budget, per session and across all sessions. The sidebar shows what all sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Cached tokens are listed next to the others and not added to them.
+- When a plan or an API has reached its limit, the turn ends at once, no more subagents are started on that provider, and messages from background work wait until you write again.
+- Limits per turn on requests, tokens, cost and time: `loop.max_steps`, `loop.max_tokens`, `loop.max_cost` and `loop.max_seconds`.
+- Undo and `/rewind` with file restoration. `/changes` can revert a whole file or a single hunk without rewinding the conversation.
+- `/retry` puts the message of a failed turn and its attachments back in the input box.
+- `/fork` to branch a conversation, `/bookmark` and `/bookmarks` to mark turns and find them again, and `/history` to search the turns of a project.
+- Working modes with `/mode`: Plan only reads, Build follows your approval settings, and Autonomous skips approval prompts for the session.
+- Launcher with `ctrl+p` for commands, sessions, settings and extensions, and a welcome panel in an empty session with the model, the mode, quick actions and recent sessions.
+- `/clear` and `/open` to start and resume sessions, `/rename` to name them, `/model` to switch models, and `/effort` to change how much they reason. A session can only be open in one process at a time.
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
+- The reasoning of a model is shown in the conversation as it arrives, for providers that report it. `terminal.show_thinking` hides it.
 - Subagents with configurable types, instructions, models and tools, plus optional git worktree isolation (`worktree` on `agent` / agent types, `cleanup` on `agents`, and `folder` on `slab.agent.run`).
 - Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`, with `depends_on` task dependencies, cycle validation, and `ready` work filtering.
 - Stored artifacts (`journal.store`, `artifacts.put` / `artifacts.get` roles, `artifacts` / `artifact_read` / `artifact_search` tools, and `/artifacts` sidebar view) with `/undo` rollback and automatic spilling of oversized `shell` and `job` outputs.
 - Messages between agents in different sessions.
 - Git extension with views for the branch, issues, pull requests with CI status, and the commit graph, and tools for the model to read and watch them. It is notified about comments, commits, CI results and merges. Issues, pull requests, CI runs and commits can be opened in the browser, and their URLs and hashes copied. GitHub is supported with the account of the GitHub CLI or an access token, and extensions can add other forges.
-- Tools that declare themselves as read-only run without approval, which can be changed in the settings.
+- Tools that declare themselves as read-only run without approval, which can be changed in the settings. A tool can also declare which of its calls only read, so that Plan mode offers just those.
+- Up to four calls of tools that only read run at the same time, and those of the same extension too if it keeps nothing between calls (`is_stateless`).
 - Extensions can require other extensions.
 - File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
 - Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
+- Skills from local `SKILL.md` files of the project and the user, which the model loads when it needs them. Those of a project are off until you enable them in `/skills`, and again after every change. `/skill` loads one yourself. See [doc/skills.md](doc/skills.md).
+- `/doctor` checks the configuration without sending anything, and `/doctor model` asks a local model server for its models. `slab doctor` and `slab web` print the same on the command line, also while slab is open.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
-- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search`/`search.*` providers, `search_order`, opt-in `failover`, per-provider `Retry-After`/backoff cooldowns, session search cache (`cache_seconds`), `/web` command and `view.web` status view, strict `max_chars` budgeting, `article`/`full`/`text`/`raw` extraction modes (`slab.html`), optional `artifacts.put` document caching, and pre-connect/redirect DNS/IP SSRF blocking (`slab.http` `public_only`).
+- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search`/`search.*` providers, `search_order`, opt-in `failover`, per-provider `Retry-After`/backoff cooldowns, session search cache (`cache_seconds`), `/web` to enter API keys, choose and test a search provider and reset cooldowns, strict `max_chars` budgeting, `article`/`full`/`text`/`raw` extraction modes (`slab.html`), optional `artifacts.put` document caching, and pre-connect/redirect DNS/IP SSRF blocking (`slab.http` `public_only`).
 - Opt-in interactive pseudo-terminal sessions in `shell` (`pty: true`, `rows`, `cols`, `wait_ms`) and `job` (`input`, `keys`, `rows`, `cols`, `interrupt`, `screen`, `wait_ms`) backed by `std.process.pty` and `mach-vt`, supporting incremental output reading and rendered terminal screen snapshots.
 - Bidirectional piped process sessions in `slab.process` (`start_pipe`, `close_input`, extended `write`, `wait_output`, and `look` returning `stderr` and `is_pipe`) with separate OS pipes for stdin, stdout, and stderr.
 - Opt-in embedded MCP client extension (`ext/mcp`) supporting persistent stdio and Streamable HTTP (JSON and SSE) servers, `allow_tools` / `deny_tools` filtering, `mcp.approved_commands` and interactive `ask` stdio launch gate, `mcp_servers` / `mcp_call` / `mcp_resource` / `mcp_prompt` tools, `/mcp` command, `MCP` sidebar view, and Playwright MCP documentation (`doc/mcp.md`).
 - `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
 - Three-mode tool use feed (`terminal.tool_feed`: `compact`, `normal`, `verbose`, defaulting to `compact`) with `ctrl+o` cycling, single-line tool summaries in `compact`, multi-edit hunks in `normal`/`verbose`, and per-block click toggle.
-- Opt-in embedded LSP client (`ext/lsp`, disabled by default; see [doc/lsp.md](doc/lsp.md)) with `Content-Length` JSON-RPC 2.0 stdio transport, lazy confirmation-gated server launch, automatic `didOpen`/`didChange`/`didClose` sync on `effect.write`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, read-only `lsp_rename_preview`, `/lsp` command, and `LSP` sidebar view.
-- Extension modules: `slab.account`, `slab.agent`, `slab.browser`, `slab.crypto`, `slab.extension`, `slab.file`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.peer`, `slab.process`, `slab.provider`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
+- Opt-in embedded LSP client (`ext/lsp`, disabled by default; see [doc/lsp.md](doc/lsp.md)) with `Content-Length` JSON-RPC 2.0 stdio transport, lazy confirmation-gated server launch, automatic `didOpen`/`didChange`/`didClose` sync on `effect.write`, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, read-only `lsp_rename_preview`, `/lsp` command, and `LSP` sidebar view. Extensions can add servers with the role `lsp.server.*`.
+- Extension modules: `slab.account`, `slab.agent`, `slab.attachment`, `slab.browser`, `slab.crypto`, `slab.date`, `slab.diff`, `slab.extension`, `slab.file`, `slab.history`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.page`, `slab.peer`, `slab.process`, `slab.provider`, `slab.reads`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 
 ### Fixed
