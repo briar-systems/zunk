@@ -1,5 +1,6 @@
 # slab list, slab approve and slab eject: managing extensions
 
+use slab.cli.failure.failure_print;
 use slab.cli.options.CliOptions;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
@@ -32,8 +33,10 @@ use slab.project.workspace.WORKSPACE_CONFIG_NAME;
 use slab.project.workspace.Workspace;
 use slab.project.workspace.workspace_drop;
 use slab.project.workspace.workspace_find;
+use slab.util.hidden.hidden_reveal;
+use slab.util.hidden.hidden_reveal_line;
+use slab.util.hidden.hidden_reveal_str;
 use slab.util.memory.Bytes;
-use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
@@ -66,7 +69,7 @@ use std.types.string.str_len;
 # why: receives the reason on failure, appended
 # ret: the exit status
 fun ext_fail(why: *Bytes) i64 {
-    print.eprintlnf("slab: {}", bytes_str(why));
+    failure_print("", bytes_str(why));
     ret 2;
 }
 
@@ -83,7 +86,8 @@ fun ext_config_find(options: *CliOptions, workspace: *Workspace, config: *Config
     ret extension_read_config(?sources, false, config, why);
 }
 
-# describe an extension and everything it may do, for a person to read
+# describe an extension and everything it may do, for a person to read. what comes from it cannot add or
+# change a line of this
 # ---
 # files:     the extension's files
 # extension: what the config says about it
@@ -96,22 +100,25 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
     fin { manifest_drop(?manifest); }
     if (!extension_read_manifest(files, extension, root, ?manifest, why)) { ret false; }
 
-    bytes_append_str(out, manifest.name);
+    hidden_reveal_str(out, manifest.name);
     bytes_append_byte(out, ' ');
-    bytes_append_str(out, manifest.version);
+    hidden_reveal_str(out, manifest.version);
     bytes_append_str(out, "  ");
-    bytes_append_str(out, manifest.about);
+    hidden_reveal_str(out, manifest.about);
     bytes_append_byte(out, '\n');
 
     if (files.dir != nil) {
         bytes_append_str(out, "    from ");
-        bytes_append_str(out, files.dir);
+        hidden_reveal_str(out, files.dir);
         bytes_append_byte(out, '\n');
     }
 
     if (manifest.overrides.len > 0) {
+        var takes: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?takes); }
+        extension_describe_overrides(?manifest, ?takes);
         bytes_append_str(out, "    Takes over ");
-        extension_describe_overrides(?manifest, out);
+        hidden_reveal_line(out, takes.data, takes.len);
         bytes_append_byte(out, '\n');
     }
 
@@ -129,16 +136,42 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
             bytes_append_byte(out, ' ');
             if (scope[0] == '!') {
                 bytes_append_str(out, "except ");
-                bytes_append_str(out, ?scope[1]);
+                hidden_reveal_str(out, ?scope[1]);
             }
             or (str_equals(scope, "*")) { bytes_append_str(out, grant.kind.all); }
-            or                          { bytes_append_str(out, scope); }
+            or                          { hidden_reveal_str(out, scope); }
             k = k + 1;
         }
 
         bytes_append_byte(out, '\n');
     }
     ret true;
+}
+
+# show a file that is to be approved, hidden characters spelled out
+# ---
+# file: its path
+# text: what is in it
+# n:    how many bytes that is
+# out:  receives the path and the text, appended
+fun ext_describe_file(file: str, text: *u8, n: usize, out: *Bytes) {
+    hidden_reveal_str(out, file);
+    bytes_append_str(out, "\n\n");
+
+    # a return before a newline only ends the line, as it does in a file from windows
+    var from: usize = 0;
+    var at:   usize = 0;
+    for (at < n) {
+        if (text[at] == '\n') {
+            var end: usize = at;
+            if (end > from && text[end - 1] == '\r') { end = end - 1; }
+            hidden_reveal(out, ?text[from], end - from);
+            bytes_append_byte(out, '\n');
+            from = at + 1;
+        }
+        at = at + 1;
+    }
+    hidden_reveal(out, ?text[from], n - from);
 }
 
 # slab list: describe every extension of this workspace
@@ -163,7 +196,7 @@ pub fun ext_list_main(options: *CliOptions) i64 {
         i = i + 1;
 
         if (extension.off) {
-            bytes_append_str(?out, extension.name);
+            hidden_reveal_str(?out, extension.name);
             bytes_append_str(?out, "  disabled\n");
             cnt;
         }
@@ -177,9 +210,9 @@ pub fun ext_list_main(options: *CliOptions) i64 {
         }
 
         if (why.len > 0) {
-            bytes_append_str(?out, extension.name);
+            hidden_reveal_str(?out, extension.name);
             bytes_append_str(?out, "  failed to load: ");
-            bytes_append(?out, why.data, why.len);
+            hidden_reveal_line(?out, why.data, why.len);
             bytes_append_byte(?out, '\n');
         }
     }
@@ -226,8 +259,8 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
         if (!approval_exists(bytes_str(?h))) {
             asked = asked + 1;
             var shown: Bytes = vector_make[u8]();
-            bytes_append(?shown, text.ok.data, text.ok.len);
-            print.printlnf("{}\n\n{}", file, bytes_str(?shown));
+            ext_describe_file(file, text.ok.data, text.ok.len, ?shown);
+            print.println(bytes_str(?shown));
             vector_drop[u8](?shown);
 
             if (!ext_ask_approval("Approve this file?")) { ret 1; }
@@ -298,11 +331,14 @@ pub fun ext_eject_main(options: *CliOptions) i64 {
     var why: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?why); }
     if (!manage_copy_files(name, dir, ?why)) {
-        print.eprintlnf("slab: {}", bytes_str(?why));
+        failure_print("", bytes_str(?why));
         ret 1;
     }
 
-    print.printlnf("Copied {} to {}. To use it, add this to slab.toml and run: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);
+    var shown: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?shown); }
+    hidden_reveal_str(?shown, dir);
+    print.printlnf("Copied {} to {}. To use it, add this to slab.toml and run: slab approve\n\n[ext]\n{} = '{}'", name, bytes_str(?shown), name, bytes_str(?shown));
     ret 0;
 }
 
@@ -329,4 +365,47 @@ test ext_describe__says_what_is_taken_over_before_the_permissions {
     }
     if (!ext_describe(?files, nil, "/work", ?out, ?why))                                                                                                        { ret 2; }
     if (!str_contains(bytes_str(?out), "    Takes over every request to the model, tool, the tool shell, the approval of tool calls, /undo\n    Run programs")) { ret 3; }
+}
+
+test ext_describe__shows_what_would_hide_a_permission {
+    if (!memory_test_init()) { ret 1; }
+
+    # a manifest that erases the line before it, adds one that looks like it is from slab and turns text around
+    val text: str =
+        \\name = "x"
+        \\version = "1\u001b[2K"
+        \\about = "y\r\n    No permissions"
+        \\overrides = ["tool.a\nb"]
+        \\[grant]
+        \\run = ["git\u001b[1A\u001b[2K", "!\u202egit\u200b"]
+    ;
+    var files: Bundle = bundle_make("/ext\n/x");
+    fin { bundle_drop(?files); }
+    bundle_add(?files, BUNDLE_MANIFEST, text, str_len(text));
+
+    var out: Bytes = vector_make[u8]();
+    var why: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?out);
+        vector_drop[u8](?why);
+    }
+    if (!ext_describe(?files, nil, "/work", ?out, ?why)) { ret 2; }
+    val want: str =
+        \\x 1\u001b[2K  y\u000d\n    No permissions
+        \\    from /ext\n/x
+        \\    Takes over the tool a\nb
+        \\    Run programs, with full access to your account: git\u001b[1A\u001b[2K except \u202egit\u200b
+        \\
+    ;
+    if (!str_equals(bytes_str(?out), want)) { ret 3; }
+}
+
+test ext_describe_file__shows_all_of_it {
+    if (!memory_test_init()) { ret 1; }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+
+    # what is after a zero is not cut off, and a return only stays silent at the end of a line
+    ext_describe_file("/a\rb", "[ext]\r\nx = 1\ry\n\0\tz", 18, ?out);
+    if (!str_equals(bytes_str(?out), "/a\\u000db\n\n[ext]\nx = 1\\u000dy\n\\u0000\tz")) { ret 2; }
 }

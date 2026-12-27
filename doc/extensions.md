@@ -168,7 +168,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.account` | Accounts and token refresh |
 | `slab.terminal` | Screen, keyboard, mouse, clipboard and colors |
 | `slab.json` | JSON parsing and serialization |
-| `slab.utf8` | Find where characters begin and end, and cut a text between them. No permission required |
+| `slab.utf8` | Find where characters begin and end, cut a text between them, and spell out characters a terminal would hide. No permission required |
 
 Each module is documented in its `.mevl` file under `src/api`. The mevl modules `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are available too. `std.file` is not, because it would bypass permissions and the journal. Output of `std.console.print` becomes a `print` entry, since only one extension can own the terminal.
 
