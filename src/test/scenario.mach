@@ -2405,6 +2405,17 @@ test terminal__tool_feed_modes_cycle_and_toggle {
     if (!core_change_setting(?s.core, "terminal", "tool_feed", "\"verbose\"", ?s.why)) { ret 9; }
     if (!scenario_call(?s, "test.feed", "{}"))                                         { ret 10; }
     if (!scenario_said(?s, "\"mode\":\"verbose\""))                                    { ret 11; }
+
+    # reset to compact and exercise thought block streaming, cycling, and show_thinking toggle
+    if (!core_change_setting(?s.core, "terminal", "tool_feed", "\"compact\"", ?s.why)) { ret 12; }
+    if (!scenario_call(?s, "test.feed", "{\"op\":\"thought_cycle\"}"))                 { ret 13; }
+    if (!scenario_said(?s, "\"call_space\":0"))                                        { ret 14; }
+    if (!core_change_setting(?s.core, "terminal", "show_thinking", "false", ?s.why))   { ret 15; }
+    if (!scenario_call(?s, "test.feed", "{\"op\":\"thought_rows\"}"))                  { ret 16; }
+    if (!scenario_said(?s, "\"rows\":0") || !scenario_said(?s, "\"space\":0"))         { ret 17; }
+    if (!core_change_setting(?s.core, "terminal", "show_thinking", "true", ?s.why))    { ret 18; }
+    if (!scenario_call(?s, "test.feed", "{\"op\":\"thought_rows\"}"))                  { ret 19; }
+    if (!scenario_said(?s, "\"rows\":1"))                                              { ret 20; }
 }
 
 test terminal__changes_effort_with_command {
@@ -3770,8 +3781,32 @@ val CHATGPT_WIRE_TEST: [_]u8 =
     \\var parsed_24h: any = json.parse(raw_24h)
     \\chatgpt_expect(parsed_24h.prompt_cache_retention == "24h", "24h retention mismatch")
     \\
+    \\var parsed_sum: any = json.parse(wire.request_build(asked, "", cache, "", "auto"))
+    \\chatgpt_expect(parsed_sum.reasoning != nil and parsed_sum.reasoning.summary == "auto" and parsed_sum.reasoning.effort == nil, "summary without effort")
+    \\var parsed_both: any = json.parse(wire.request_build(asked, "medium", cache, "", "concise"))
+    \\chatgpt_expect(parsed_both.reasoning.effort == "medium" and parsed_both.reasoning.summary == "concise", "effort and summary")
+    \\
+    \\var cg_stream: any = wire.answer_begin()
+    \\wire.event_take(cg_stream, { type: "response.output_item.added", item: { type: "reasoning" } })
+    \\wire.event_take(cg_stream, { type: "response.reasoning_summary_text.delta", delta: "First step" })
+    \\wire.event_take(cg_stream, { type: "response.reasoning_summary_part.added" })
+    \\wire.event_take(cg_stream, { type: "response.reasoning_summary_text.delta", delta: "Second step" })
+    \\wire.event_take(cg_stream, { type: "response.output_item.done", item: { type: "reasoning", encrypted_content: "enc", summary: [{ type: "summary_text", text: "ignored" }] } })
+    \\wire.event_take(cg_stream, { type: "response.output_text.delta", delta: "Done." })
+    \\wire.event_take(cg_stream, { type: "response.output_item.done", item: { type: "message", content: [{ type: "output_text", text: "Done." }] } })
+    \\wire.event_take(cg_stream, { type: "response.completed", response: { model: "gpt-6.3-astra", usage: { input_tokens: 10, output_tokens: 5, output_tokens_details: { reasoning_tokens: 3 } } } })
+    \\var cg_ans: any = wire.answer_end(cg_stream)
+    \\chatgpt_expect(cg_ans.thought == "First step\n\nSecond step" and cg_ans.text == "Done.", "streamed summary thought: {cg_ans.thought}")
+    \\chatgpt_expect(cg_ans.usage.thought == 3 and cg_ans.kept.len == 2, "kept and reasoning tokens")
+    \\
+    \\var cg_fb: any = wire.answer_begin()
+    \\wire.event_take(cg_fb, { type: "response.output_item.done", item: { type: "reasoning", encrypted_content: "enc", summary: [{ type: "summary_text", text: "Fallback note" }] } })
+    \\wire.event_take(cg_fb, { type: "response.completed", response: { model: "gpt-6.3-astra" } })
+    \\var cg_fb_ans: any = wire.answer_end(cg_fb)
+    \\chatgpt_expect(cg_fb_ans.thought == "Fallback note", "fallback summary: {cg_fb_ans.thought}")
+    \\
     \\role.provide("chatgpt.test_request", fun(input: any) any do
-    \\    ret json.parse(wire.request_build(asked, "", cache, session.setting("prompt_cache_retention") or ""))
+    \\    ret json.parse(wire.request_build(asked, "", cache, session.setting("prompt_cache_retention") or "", session.setting("reasoning_summary") or ""))
     \\end)
     \\role.provide("chatgpt.test_headers", fun(input: any) any do
     \\    if input is rec and input.set != nil do
@@ -3989,6 +4024,34 @@ test chatgpt__caches_by_session_and_respects_retention {
     if (!scenario_call(?s1, "chatgpt.test_headers", "null") || !scenario_said(?s1, "\"x-codex-turn-state\":\"turn-tok-5\"")) { ret 33; }
     core_tell(?s1.core, "chatgpt", "provider.change", "{\"name\":\"chatgpt\"}");
     if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 34; }
+
+    # reasoning_summary setting validation and request injection
+    if (!scenario_call(?s1, "chatgpt.test_request", "null") || !scenario_said(?s1, "\"summary\":\"auto\""))     { ret 35; }
+    if (!core_change_setting(?s1.core, "chatgpt", "reasoning_summary", "\"detailed\"", ?s1.why))                { ret 36; }
+    if (!scenario_call(?s1, "chatgpt.test_request", "null") || !scenario_said(?s1, "\"summary\":\"detailed\"")) { ret 37; }
+    if (!core_change_setting(?s1.core, "chatgpt", "reasoning_summary", "\"\"", ?s1.why))                        { ret 38; }
+    if (!scenario_call(?s1, "chatgpt.test_request", "null") || scenario_said(?s1, "\"summary\""))               { ret 39; }
+    if (core_change_setting(?s1.core, "chatgpt", "reasoning_summary", "\"full\"", ?s1.why))                     { ret 40; }
+}
+
+#[testing]
+val OPENAI_WIRE_TEST: [_]u8 =
+    \\var g1: any = wire.answer_begin()
+    \\wire.chunk_take(g1, { choices: [{ delta: { reasoning_content: "Step 1. " } }] })
+    \\wire.chunk_take(g1, { choices: [{ delta: { reasoning: "Step 2." } }] })
+    \\wire.chunk_take(g1, { choices: [{ delta: { content: "Answer." }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 4 } } })
+    \\var a1: any = wire.answer_end(g1)
+    \\if a1.thought != "Step 1. Step 2." or a1.text != "Answer." or a1.usage.thought != 4 do
+    \\    fail "openai wire thought mismatch: {a1.thought} / {a1.text}"
+    \\end
+;
+
+test openai__streams_reasoning_and_content {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_tested(?s, "openai", "", ?OPENAI_WIRE_TEST[0], $length_of(OPENAI_WIRE_TEST))) { ret 2; }
+    if (!core_start(?s.core))                                                                       { ret 3; }
 }
 
 # extension exercising slab.journal.store and slab.journal.blob

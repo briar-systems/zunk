@@ -80,16 +80,18 @@ var blocks: []block = [block{ kind: "title" }]
 # the turn that runs, 0 for none
 var turn_now: int = 0
 
-# the block the model is writing into, or nil
+# the block the model is writing into, or nil, and the thought block it is writing into
 var streaming: block = nil
+var thinking: block = nil
 
 # whether the conversation is being compacted, which is not a part of it
 var is_compacting: bool = false
 var compact_started: num = 0
 
-# how tool calls are shown ("compact", "normal", or "verbose"), and the effective mode of the
-# block being laid out
+# how tool calls are shown ("compact", "normal", or "verbose"), whether thinking blocks are shown,
+# and the effective mode of the block being laid out
 var feed_mode: str = session.setting("tool_feed")
+var show_thinking: bool = session.setting("show_thinking")
 var block_mode: str = "compact"
 var is_expanded: bool = false
 
@@ -147,6 +149,7 @@ end
 fun block_refresh() do
     lines_shown = session.setting("output_lines")
     lines_live = session.setting("live_output_lines")
+    show_thinking = session.setting("show_thinking")
     for b in blocks do
         b.rows = nil
         b.stream = nil
@@ -161,6 +164,9 @@ fun block_toggle_at(row: int) do
     for b in blocks do
         if b.rows == nil do
             ret
+        end
+        if b.rows.len == 0 do
+            cnt
         end
         at = at + b.space
         if row > at and row <= at + b.rows.len do
@@ -228,6 +234,7 @@ fun turn_remove(turn: int) do
     end
     blocks = kept
     streaming = nil
+    thinking = nil
 end
 
 # find the model's last answer
@@ -241,6 +248,17 @@ fun answer_find_last() str do
         end
     end
     ret last
+end
+
+# take in a piece of what the model is thinking
+# ---
+# piece: the piece
+fun thought_append(piece: str) do
+    if thinking == nil do
+        thinking = block_add("thought", "")
+    end
+    thinking.text = thinking.text + piece
+    thinking.rows = nil
 end
 
 # take in a piece of the answer the model is writing
@@ -296,6 +314,18 @@ end
 # message: the message
 fun answer_take(message: any) do
     omitted_take(message)
+
+    var thought: str = message.thought or ""
+    if thinking != nil do
+        if thought != "" do
+            thinking.text = thought
+        end
+        thinking.rows = nil
+        thinking = nil
+    end
+    or thought != "" do
+        block_add("thought", thought)
+    end
 
     # the whole message replaces the pieces it arrived in
     if streaming != nil do
@@ -388,6 +418,10 @@ fun turn_take_end(turn: any) do
         streaming.stream = nil
     end
     streaming = nil
+    if thinking != nil do
+        thinking.rows = nil
+    end
+    thinking = nil
     call_close_all()
     if turn.ended == "stopped" do
         block_add("warn", "Stopped")
@@ -408,6 +442,11 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "undo" do
         turn_remove(data.turn as int)
+    end
+    or entry.kind == "thought.part" do
+        if not is_compacting do
+            thought_append(data.text)
+        end
     end
     or entry.kind == "message.part" do
         if not is_compacting do
@@ -1011,12 +1050,68 @@ fun saying_lay(rows: []any, b: block, columns: int, fg: str) do
     look.well_lay(rows, inner, columns, look.color.panel)
 end
 
-# whether a block is a call that takes a single line
+# lay out what the model thought: hidden when off, one italic preview line in compact, or a
+# dimmed italic well in normal and verbose
+# ---
+# rows:    receives the rows
+# b:       the thought block
+# columns: how wide the screen is
+fun thought_lay(rows: []any, b: block, columns: int) do
+    if not show_thinking do
+        ret
+    end
+    var clean: str = text.trim(plain.output_clean(b.text))
+    if clean == "" do
+        ret
+    end
+
+    var chip: any = look.chip("think", "")
+    var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
+    if block_mode == "compact" do
+        var lines: []str = text.split(clean, "\n")
+        var line: str = plain.hidden_reveal(text.trim(lines[1]))
+        if b == thinking do
+            line = plain.hidden_reveal(text.trim(lines[lines.len]))
+        end
+        if line == "" do
+            line = plain.hidden_reveal(text.join(lines, " "))
+        end
+        var preview: str = plain.line_cut(line, math.max(room, 8) as int)
+        var shown: any = look.part_with(look.dim(preview), "italic", true)
+        rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), shown])
+        ret
+    end
+
+    var header: []any = [look.quiet(look.margin), look.part_with(chip, "quiet", true)]
+    if b == thinking do
+        header.push(look.quiet("  "))
+        header.push(look.part_with(look.dim("thinking..."), "italic", true))
+    end
+    rows.push(header)
+
+    var inner: []any = []
+    var cut: str = "end"
+    if b == thinking do
+        cut = "start"
+    end
+    line_append(inner, clean, look.well_room(columns), "", look.color.muted, cut)
+    for r in inner do
+        var row: []any = r as []any
+        for i, p in row do
+            if p is rec do
+                row[i] = look.part_with(p, "italic", true)
+            end
+        end
+    end
+    look.well_lay(rows, inner, columns, look.color.panel)
+end
+
+# whether a block is a single-line compact item that stacks without gaps
 # ---
 # b:   the block, laid out, or nil
 # ret: whether it is
 fun block_is_line(b: block) bool do
-    ret b != nil and (b.kind == "call" or b.kind == "work") and b.rows.len == 1
+    ret b != nil and (b.kind == "call" or b.kind == "work" or b.kind == "thought") and b.rows.len == 1
 end
 
 # lay out what a session starts with
@@ -1077,6 +1172,9 @@ fun block_lay(b: block, columns: int) []any do
             rows = markdown.markdown_lay(b.text, columns)
         end
     end
+    or b.kind == "thought" do
+        thought_lay(rows, b, columns)
+    end
     or b.kind == "call" do
         call_lay(rows, b, columns)
     end
@@ -1111,6 +1209,10 @@ fun row_count(columns: int) int do
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns
+        end
+        if b.rows.len == 0 do
+            b.space = 0
+            cnt
         end
         b.space = 1
         if above == nil or (block_is_line(above) and block_is_line(b)) do
@@ -1154,6 +1256,9 @@ fun row_slice(from: int, to: int) []any do
     for b in blocks do
         if at >= to do
             brk
+        end
+        if b.rows.len == 0 do
+            cnt
         end
         if b.space == 1 and at + 1 >= from and at < to do
             rows.push("")

@@ -170,18 +170,76 @@ fun usage_read(said: any) any do
     ret usage
 end
 
+# begin an answer
+# ---
+# ret: accumulator for streaming chunks
+fun answer_begin() any do
+    ret { parts: [], thoughts: [], calls: [], usage: nil, is_finished: false, failed: nil }
+end
+
+# take in a parsed chat completions chunk
+# ---
+# got:   the answer so far
+# chunk: parsed sse data record
+fun chunk_take(got: any, chunk: any) do
+    if chunk.error != nil do
+        got.failed = provider.failure_find(chunk)
+        ret
+    end
+    if chunk.usage != nil do
+        got.usage = usage_read(chunk.usage)
+    end
+
+    for choice in (chunk.choices or []) as []any do
+        var delta: any = choice.delta or {}
+        var thought: str = ""
+        if delta.reasoning_content is str and delta.reasoning_content != "" do
+            thought = delta.reasoning_content
+        end
+        or delta.reasoning is str and delta.reasoning != "" do
+            thought = delta.reasoning
+        end
+        if thought != "" do
+            (got.thoughts as []any).push(thought)
+            journal.tell("thought.part", { text: thought })
+        end
+        if delta.content != nil and delta.content != "" do
+            (got.parts as []any).push(delta.content)
+            journal.tell("message.part", { text: delta.content })
+        end
+        for piece in (delta.tool_calls or []) as []any do
+            call_append_piece(got.calls, piece)
+        end
+        got.is_finished = got.is_finished or choice.finish_reason != nil
+    end
+end
+
+# finalize an answer after all chunks are read
+# ---
+# got: the accumulated answer state
+# ret: { text, thought, calls, usage }, or { failed, is_told }
+fun answer_end(got: any) any do
+    var is_told: bool = (got.parts as []any).len > 0
+    if got.failed != nil do
+        ret { failed: got.failed, is_told: is_told }
+    end
+
+    # half an answer could be half a command, so none of it is used
+    if not got.is_finished do
+        ret { failed: { message: "the response was cut off", code: "" }, is_told: is_told }
+    end
+    call_parse_inputs(got.calls)
+    ret { text: text.join(got.parts), thought: text.join(got.thoughts), calls: got.calls, usage: got.usage }
+end
+
 # read an answer from its events, telling its text as it arrives
 # ---
 # stream: the stream
-# ret:    { text, calls, usage }, or { failed, is_told } when the api gave up, is_told being whether
+# ret:    { text, thought, calls, usage }, or { failed, is_told } when the api gave up, is_told being whether
 #         some of its text was told
 fun answer_read(stream: rec) any do
-    var parts: []str = []
-    var calls: []any = []
-    var usage: any = nil
-    var is_finished: bool = false
-
-    for do
+    var got: any = answer_begin()
+    for got.failed == nil do
         var event: rec = http.next(stream)
         if event == nil or event.data == "[DONE]" do
             brk
@@ -189,32 +247,8 @@ fun answer_read(stream: rec) any do
         if event.data == "" do
             cnt
         end
-        var chunk: any = json.parse(event.data)
-        if chunk.error != nil do
-            ret { failed: provider.failure_find(chunk), is_told: parts.len > 0 }
-        end
-        if chunk.usage != nil do
-            usage = usage_read(chunk.usage)
-        end
-
-        for choice in (chunk.choices or []) as []any do
-            var delta: any = choice.delta or {}
-            if delta.content != nil and delta.content != "" do
-                parts.push(delta.content)
-                journal.tell("message.part", { text: delta.content })
-            end
-            for piece in (delta.tool_calls or []) as []any do
-                call_append_piece(calls, piece)
-            end
-            is_finished = is_finished or choice.finish_reason != nil
-        end
+        chunk_take(got, json.parse(event.data))
     end
     http.close(stream)
-
-    # half an answer could be half a command, so none of it is used
-    if not is_finished do
-        ret { failed: { message: "the response was cut off", code: "" }, is_told: parts.len > 0 }
-    end
-    call_parse_inputs(calls)
-    ret { text: text.join(parts), calls: calls, usage: usage }
+    ret answer_end(got)
 end
