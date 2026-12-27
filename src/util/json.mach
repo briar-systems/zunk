@@ -24,7 +24,6 @@ use A: std.allocator;
 #[testing]
 use std.allocator.page;
 use std.format;
-#[testing]
 use std.memory;
 use std.text.utf8;
 use std.types.bool.bool;
@@ -71,16 +70,50 @@ pub fun json_doc_root(doc: *JsonDoc) *JsonValue {
     ret value.document_root(doc);
 }
 
+# whether raw json bytes contain an escape sequence
+# ---
+# s:   the raw bytes
+# n:   how many
+# ret: whether a backslash appears
+fun json_raw_has_escape(s: *u8, n: usize) bool {
+    var i: usize = 0;
+    for (i < n) {
+        if (s[i] == '\\') { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
 # look up a member of an object
 # ---
 # v:   the value, or nil
 # key: the member's key
 # ret: its value, or nil
 pub fun json_value_get(v: *JsonValue, key: str) *JsonValue {
-    if (v == nil) { ret nil; }
-    val got: opt[*value.Value] = value.value_find(v, key, str_len(key));
-    if (sel got.none) { ret nil; }
-    ret got.some;
+    if (v == nil || key == nil || !json_value_is_object(v)) { ret nil; }
+    val key_len: usize = str_len(key);
+    val count:   usize = value.value_count(v);
+    var i:       usize = 0;
+    for (i < count) {
+        val k: opt[str] = value.value_key(v, i);
+        if (sel k.some) {
+            val raw: usize = value.value_key_len(v, i);
+            if (!json_raw_has_escape(k.some, raw)) {
+                if (raw == key_len && (raw == 0 || memory.equal[u8](k.some, key, raw))) {
+                    ret json_value_at(v, i);
+                }
+            }
+            or {
+                var decoded: Bytes = vector_make[u8]();
+                json_value_append_key(v, i, ?decoded);
+                val matched: bool = decoded.len == key_len && (key_len == 0 || memory.equal[u8](decoded.data, key, key_len));
+                vector_drop[u8](?decoded);
+                if (matched) { ret json_value_at(v, i); }
+            }
+        }
+        i = i + 1;
+    }
+    ret nil;
 }
 
 # look up an array's element or an object's value by position
@@ -95,16 +128,24 @@ pub fun json_value_at(v: *JsonValue, i: usize) *JsonValue {
     ret got.some;
 }
 
-# append an object's key by position
+# append an object's key by position with its escapes resolved
 # ---
 # v:   the value, or nil
 # i:   the index of the member
-# out: receives the key as it was written, appended
+# out: receives the key with its escapes resolved, appended
 pub fun json_value_append_key(v: *JsonValue, i: usize, out: *Bytes) {
     if (v == nil) { ret; }
     val k: opt[str] = value.value_key(v, i);
     if (sel k.none) { ret; }
-    bytes_append(out, k.some, value.value_key_len(v, i));
+    val raw:   usize       = value.value_key_len(v, i);
+    var key_v: value.Value = value.make_string(k.some, raw);
+
+    # a decoded string is never longer than its source
+    val into: *u8                   = bytes_reserve(out, raw);
+    val got:  res[usize, JsonError] = decode.value_string_decode(?key_v, into, raw);
+
+    if (sel got.err)   { ret; }
+    if (got.ok <= raw) { out.len = out.len + got.ok; }
 }
 
 # count an array's elements or an object's members
@@ -432,5 +473,39 @@ test json_write__places_commas_and_escapes_read_back {
     val s: str = json_value_copy_text(json_value_get(v, "text"));
     if (str_len(s) != 4 || s[1] != '"' || s[3] != '\n')                                                                    { ret 7; }
     if (!json_value_is_null(json_value_at(json_value_get(v, "list"), 1)) || json_value_is_null(json_value_get(v, "none"))) { ret 8; }
+    json_doc_drop(?tree);
+}
+
+test json_keys__decode_escapes_on_get_append_and_round_trip {
+    var al:   A.Allocator;
+    val made: err[A.Error] = page.make(?al);
+    if (sel made.err) { ret 1; }
+    memory_allocator = ?al;
+
+    val raw:  str = "{\"a\\nb\\\\c\\\"d\":1,\"\\u0061\":2,\"\":3}";
+    var tree: JsonDoc;
+    if (!json_doc_parse(raw, str_len(raw), ?tree)) { ret 2; }
+    val v: *JsonValue = json_doc_root(?tree);
+
+    val key_a: str = "a\nb\\c\"d";
+    if (json_value_int(json_value_get(v, key_a)) != 1) { ret 3; }
+    if (json_value_get(v, "a\\nb\\\\c\\\"d") != nil)   { ret 4; }
+    if (json_value_int(json_value_get(v, "a")) != 2)   { ret 5; }
+    if (json_value_int(json_value_get(v, "")) != 3)    { ret 6; }
+
+    var k0: Bytes = vector_make[u8]();
+    json_value_append_key(v, 0, ?k0);
+    if (k0.len != 7 || !memory.equal[u8](k0.data, key_a, 7)) { ret 7; }
+    vector_drop[u8](?k0);
+
+    var out: Bytes = vector_make[u8]();
+    json_write_value(?out, v);
+    var tree2: JsonDoc;
+    if (!json_doc_parse(out.data, out.len, ?tree2)) { ret 8; }
+    val v2: *JsonValue = json_doc_root(?tree2);
+    if (json_value_int(json_value_get(v2, key_a)) != 1) { ret 9; }
+
+    json_doc_drop(?tree2);
+    vector_drop[u8](?out);
     json_doc_drop(?tree);
 }
