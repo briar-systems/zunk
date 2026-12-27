@@ -20,6 +20,7 @@ use slab.core.core.core_note_failure;
 use slab.core.core.core_open;
 use slab.core.core.core_resolve_agent_folder;
 use slab.core.core.core_start;
+use slab.core.core.core_tell;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
 use slab.core.ext.approval.approval_test_keep;
@@ -3685,14 +3686,66 @@ val CHATGPT_WIRE_TEST: [_]u8 =
     \\    end
     \\end
     \\
+    \\fun chatgpt_is_uuid4(s: str) bool do
+    \\    if s.len != 36 do
+    \\        ret false
+    \\    end
+    \\    var hex: str = "0123456789abcdef"
+    \\    var varhex: str = "89ab"
+    \\    for i in 1..36 do
+    \\        var ch: str = s[i..i]
+    \\        if i == 9 or i == 14 or i == 19 or i == 24 do
+    \\            if ch != "-" do
+    \\                ret false
+    \\            end
+    \\        end
+    \\        or i == 15 do
+    \\            if ch != "4" do
+    \\                ret false
+    \\            end
+    \\        end
+    \\        or i == 20 do
+    \\            if text.find(varhex, ch) == 0 do
+    \\                ret false
+    \\            end
+    \\        end
+    \\        or text.find(hex, ch) == 0 do
+    \\            ret false
+    \\        end
+    \\    end
+    \\    ret true
+    \\end
+    \\
     \\var sid: str = session.id() or ""
     \\if sid != "" do
-    \\    var want_key: str = crypto.sha256("slab:chatgpt:cache:" + sid)[1..32]
-    \\    chatgpt_expect(cache == want_key and cache.len == 32, "cache key mismatch for {sid}")
+    \\    var want_key: str = signin.uuid_from(crypto.sha256("slab:chatgpt:cache:" + sid))
+    \\    chatgpt_expect(cache == want_key and chatgpt_is_uuid4(cache), "UUIDv4 cache key mismatch for {sid}: {cache}")
     \\end
     \\or do
-    \\    chatgpt_expect(cache != "" and cache.len > 0, "empty fallback cache key")
+    \\    chatgpt_expect(chatgpt_is_uuid4(cache), "empty fallback cache key is not UUIDv4: {cache}")
     \\end
+    \\
+    \\var models_hdrs: rec = request_headers("/models")
+    \\chatgpt_expect(models_hdrs["content-type"] == "application/json", "models content-type")
+    \\chatgpt_expect(models_hdrs["session_id"] == nil and models_hdrs["x-codex-turn-state"] == nil, "models headers clean")
+    \\
+    \\var resp_hdrs: rec = request_headers("/responses")
+    \\chatgpt_expect(resp_hdrs["content-type"] == "application/json" and resp_hdrs["session_id"] == cache, "responses session_id matches cache")
+    \\chatgpt_expect(resp_hdrs["x-codex-turn-state"] == nil, "initial turn state absent")
+    \\
+    \\var hdr_set1: rec = {}
+    \\hdr_set1["x-codex-turn-state"] = "tok-1"
+    \\turn_state_take(hdr_set1)
+    \\chatgpt_expect(request_headers("/responses")["x-codex-turn-state"] == "tok-1", "turn state echoed on /responses")
+    \\chatgpt_expect(request_headers("/models")["x-codex-turn-state"] == nil, "turn state omitted on /models")
+    \\turn_state_take({})
+    \\chatgpt_expect(request_headers("/responses")["x-codex-turn-state"] == "tok-1", "empty headers preserve turn state")
+    \\var hdr_set2: rec = {}
+    \\hdr_set2["x-codex-turn-state"] = "tok-2"
+    \\turn_state_take(hdr_set2)
+    \\chatgpt_expect(request_headers("/responses")["x-codex-turn-state"] == "tok-2", "turn state updates")
+    \\turn_state_clear()
+    \\chatgpt_expect(request_headers("/responses")["x-codex-turn-state"] == nil, "turn state cleared")
     \\
     \\var asked: any = {
     \\    model: "gpt-5.4",
@@ -3719,6 +3772,14 @@ val CHATGPT_WIRE_TEST: [_]u8 =
     \\
     \\role.provide("chatgpt.test_request", fun(input: any) any do
     \\    ret json.parse(wire.request_build(asked, "", cache, session.setting("prompt_cache_retention") or ""))
+    \\end)
+    \\role.provide("chatgpt.test_headers", fun(input: any) any do
+    \\    if input is rec and input.set != nil do
+    \\        var h: rec = {}
+    \\        h["x-codex-turn-state"] = input.set
+    \\        turn_state_take(h)
+    \\    end
+    \\    ret request_headers("/responses")
     \\end)
 ;
 
@@ -3898,6 +3959,36 @@ test chatgpt__caches_by_session_and_respects_retention {
     if (!scenario_call(?s1, "chatgpt.test_request", "null") || scenario_said(?s1, "prompt_cache_retention")) { ret 16; }
 
     if (core_change_setting(?s1.core, "chatgpt", "prompt_cache_retention", "\"1h\"", ?s1.why)) { ret 17; }
+
+    # session_id header matches prompt_cache_key and x-codex-turn-state clears across turn/history/provider boundaries
+    if (!scenario_call(?s1, "chatgpt.test_headers", "{\"set\":\"turn-tok-1\"}") || !scenario_said(?s1, "\"x-codex-turn-state\":\"turn-tok-1\"")) { ret 18; }
+    var doc: JsonDoc;
+    if (!json_doc_parse(s1.why.data, s1.why.len, ?doc)) { ret 19; }
+    val hdr_sid: str = json_value_copy_text(json_value_get(json_doc_root(?doc), "session_id"));
+    json_doc_drop(?doc);
+    fin { text_drop(hdr_sid); }
+    if (!scenario_call(?s1, "chatgpt.test_request", "null") || !scenario_said(?s1, hdr_sid)) { ret 20; }
+
+    if (journal_append(?s1.core.journal, "loop", "turn.end", "{}") == 0)                                 { ret 21; }
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 22; }
+
+    if (!scenario_call(?s1, "chatgpt.test_headers", "{\"set\":\"turn-tok-2\"}"))                         { ret 23; }
+    if (journal_append(?s1.core.journal, "loop", "turn.start", "{}") == 0)                               { ret 24; }
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 25; }
+
+    if (!scenario_call(?s1, "chatgpt.test_headers", "{\"set\":\"turn-tok-3\"}"))                         { ret 26; }
+    if (journal_append(?s1.core.journal, "compact", "compact", "{}") == 0)                               { ret 27; }
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 28; }
+
+    if (!scenario_call(?s1, "chatgpt.test_headers", "{\"set\":\"turn-tok-4\"}"))                         { ret 29; }
+    if (journal_append(?s1.core.journal, "undo", "undo", "{\"turn\":1}") == 0)                           { ret 30; }
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 31; }
+
+    if (!scenario_call(?s1, "chatgpt.test_headers", "{\"set\":\"turn-tok-5\"}")) { ret 32; }
+    core_tell(?s1.core, "claude", "provider.change", "{\"name\":\"claude\"}");
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || !scenario_said(?s1, "\"x-codex-turn-state\":\"turn-tok-5\"")) { ret 33; }
+    core_tell(?s1.core, "chatgpt", "provider.change", "{\"name\":\"chatgpt\"}");
+    if (!scenario_call(?s1, "chatgpt.test_headers", "null") || scenario_said(?s1, "x-codex-turn-state")) { ret 34; }
 }
 
 # extension exercising slab.journal.store and slab.journal.blob
