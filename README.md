@@ -89,7 +89,7 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | `/tasks` | Show and manage the session task checklist |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
-| `/extensions` | Install and manage extensions |
+| `/extensions` | Browse, install and manage extensions |
 
 ### Messages during a turn
 
@@ -196,7 +196,16 @@ A project's `slab.toml` may come from someone else's repository, so slab does no
 
 ## Extensions
 
-`/extensions` lists all extensions with their permissions, roles, settings and files. Install one from a folder or a git repository, adding `#folder` for an extension in a subfolder. You can review its permissions and files before it runs. Built-in extensions can be ejected to edit them.
+`/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
+
+To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, and individual files before confirming installation. Built-in extensions can also be ejected to edit them.
+
+Save frequently used folders or Git URLs under `extensions.sources` using `Edit saved sources` on the extensions page or in `slab.toml`:
+
+```toml
+[setting.extensions]
+sources = { custom = "~/dev/my-ext", team = "https://github.com/org/extensions.git#review" }
+```
 
 An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop and undoes every failed turn:
 
