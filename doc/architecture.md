@@ -107,7 +107,9 @@ Refresh tokens can often be used only once, while several processes and subagent
 
 ## Usage tracking
 
-Each response reports its usage, which the loop journals with the message, so session totals are derived from the journal. Subagents have their own journals, so their usage is also appended to the parent's as `usage` entries. Totals across sessions are kept in the `slab.store` of `usage`, as one record per day with hourly totals per model, so its size depends on the number of models and not of requests. A subagent records its own usage there and the parent session only its own, so nothing is counted twice.
+Each response reports its usage, which the loop journals with the message, so session totals are derived from the journal. Subagents have their own journals, so their usage is also appended to the parent's as `usage` entries. Totals across sessions are kept in the `slab.store` of `usage`, as one record per day with totals per model for each hour and for each ten minutes, so its size depends on the number of models and not of requests. A total over the last hours adds up full hours, and ten-minute totals for the hour it starts in. This reads one or two of these records and no journals. A subagent records its own usage there and the parent session only its own, so nothing is counted twice.
+
+Cached input is most of what is sent and costs far less, so it is shown next to the other tokens and never added to them.
 
 Nothing is estimated. Providers omit what the API does not report, `slab.provider` fills in what the model list provides, and `usage` applies prices set by the user.
 
