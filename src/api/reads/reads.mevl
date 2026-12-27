@@ -1,0 +1,181 @@
+# which calls of a tool only read, for whoever offers tools or lets them run
+#
+# a tool says so in its metadata. is_read_only is for one that never changes anything. one that only
+# reads with some of its input has reads, { about, input }, instead:
+#
+#     reads: { about: "List bells.", input: { action: [nil, "list"], tower: true } }
+#
+# input has every input there may be when only reading, each with the values it may have, nil being
+# that it is left out, or true for any value or none. every other input has to be left out. about is
+# what the model is told while it may only read, and can be missing. a tool with runs never only
+# reads, as its command can do anything. what is not understood here counts as no declaration that
+# anything only reads, whatever else the metadata has.
+
+use std.list
+
+# whether an input in a declaration has what it may have there
+# ---
+# accepted: true, or the values
+# ret:      whether it does
+fun accepted_is_valid(accepted: any) bool do
+    if accepted == true do
+        ret true
+    end
+    if not (accepted is []any) or (accepted as []any).len == 0 do
+        ret false
+    end
+    for value in accepted as []any do
+        if value is rec or value is []any do
+            ret false
+        end
+    end
+    ret true
+end
+
+# whether a tool's metadata has a declaration that is understood
+# ---
+# about: the metadata
+# ret:   whether its reads can be relied on
+fun declaration_is_valid(about: rec) bool do
+    var declared: any = about.reads
+    if not (declared is rec) or not (declared.input is rec) do
+        ret false
+    end
+
+    # a part nobody here knows could be one that forbids something
+    for key, _ in declared do
+        if key != "about" and key != "input" do
+            ret false
+        end
+    end
+    if declared.about != nil and not (declared.about is str) do
+        ret false
+    end
+
+    # an input the tool does not have is a mistake in the declaration
+    var own: any = about.input or {}
+    if not (own is rec) or not (own.properties == nil or own.properties is rec) do
+        ret false
+    end
+    var known: rec = own.properties or {}
+    for name, accepted in declared.input do
+        if not (known[name] is rec) or not accepted_is_valid(accepted) do
+            ret false
+        end
+    end
+    ret true
+end
+
+# whether any call of a tool can only read
+# ---
+# about: the tool's metadata
+# ret:   whether it says so in a way that is understood
+fun can_read(about: any) bool do
+    if not (about is rec) or about.runs != nil do
+        ret false
+    end
+    if about.reads == nil do
+        ret about.is_read_only == true
+    end
+    ret declaration_is_valid(about)
+end
+
+# list the values to offer for an input. where leaving it out only reads as well, an empty value
+# says nothing more than that
+# ---
+# accepted: the values it may have
+# ret:      those worth telling the model
+fun values_offered(accepted: []any) []any do
+    var is_optional: bool = list.find(accepted, nil) != 0
+    var offered: []any = []
+    for value in accepted do
+        if value != nil and not (is_optional and (value == "" or value == false)) do
+            offered.push(value)
+        end
+    end
+    ret offered
+end
+
+# narrow the schema of a tool's input to what only reads
+# ---
+# own:      the schema the tool has, or nil
+# declared: the inputs of its declaration, which is valid
+# ret:      a new schema
+fun schema_narrow(own: any, declared: rec) rec do
+    var schema: rec = { type: "object" }
+    for key, value in own or {} do
+        schema[key] = value
+    end
+    var properties: rec = {}
+    var required: []any = []
+
+    for name, accepted in declared do
+        var property: rec = {}
+        for key, value in schema.properties[name] do
+            property[key] = value
+        end
+        var is_required: bool = schema.required is []any and list.find(schema.required as []any, name) != 0
+
+        if accepted != true do
+            var offered: []any = values_offered(accepted as []any)
+            if offered.len == 0 do
+                cnt
+            end
+            property.enum = offered
+            is_required = is_required or list.find(accepted as []any, nil) == 0
+        end
+        properties[name] = property
+        if is_required do
+            required.push(name)
+        end
+    end
+
+    schema.properties = properties
+    schema.required = nil
+    if required.len > 0 do
+        schema.required = required
+    end
+    ret schema
+end
+
+# say what to tell the model of a tool while it may only read
+# ---
+# about: the tool's metadata
+# ret:   { about, input }: the description, nil when it stays the same, and the schema. nil when no
+#        call of the tool is known to only read
+fun offer(about: any) any do
+    if not can_read(about) do
+        ret nil
+    end
+    if about.reads == nil do
+        ret { input: about.input }
+    end
+    ret { about: about.reads.about, input: schema_narrow(about.input, about.reads.input) }
+end
+
+# whether a call of a tool only reads
+# ---
+# about: the tool's metadata
+# value: the input of the call
+# ret:   whether it is known to. false for an input that is neither a record nor nil
+fun allows(about: any, value: any) bool do
+    if not can_read(about) or not (value == nil or value is rec) do
+        ret false
+    end
+    if about.reads == nil do
+        ret true
+    end
+    var given: rec = value or {}
+    var declared: rec = about.reads.input
+    for name, _ in given do
+        if declared[name] == nil do
+            ret false
+        end
+    end
+    for name, accepted in declared do
+        if accepted != true and list.find(accepted as []any, given[name]) == 0 do
+            ret false
+        end
+    end
+    ret true
+end
