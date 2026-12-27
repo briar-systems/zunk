@@ -1,0 +1,192 @@
+# spelling out what a terminal would act on or leave out
+#
+# a text from an extension, a model or a file name can hold characters that erase a line, turn the
+# direction of text around or take no space. where somebody decides by what they read, such as
+# whether to approve an extension, these are spelled out instead of being removed, so that nothing
+# can hide and nothing goes missing.
+
+use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
+use slab.util.memory.bytes_append_str;
+#[testing]
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
+#[testing]
+use slab.util.memory.vector_drop;
+#[testing]
+use slab.util.memory.vector_make;
+use std.text.utf8;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+use std.types.string.str_len;
+
+# code points next to each other
+# ---
+# first: the first one
+# last:  the last one
+rec HiddenRange {
+    first: u32;
+    last:  u32;
+}
+
+# the characters that are spelled out, in order: controls, what separates lines or sets the direction
+# of text, and what unicode says a program can ignore when it cannot show it. variation selectors up
+# to U+FE0F are not among them, since they only choose how the character before them looks
+val HIDDEN_RANGES: [_]HiddenRange = [_]HiddenRange{
+    HiddenRange{first: 0x0000, last: 0x001F},
+    HiddenRange{first: 0x007F, last: 0x009F},
+    HiddenRange{first: 0x00AD, last: 0x00AD},
+    HiddenRange{first: 0x034F, last: 0x034F},
+    HiddenRange{first: 0x061C, last: 0x061C},
+    HiddenRange{first: 0x115F, last: 0x1160},
+    HiddenRange{first: 0x17B4, last: 0x17B5},
+    HiddenRange{first: 0x180E, last: 0x180E},
+    HiddenRange{first: 0x200B, last: 0x200F},
+    HiddenRange{first: 0x2028, last: 0x202E},
+    HiddenRange{first: 0x2060, last: 0x206F},
+    HiddenRange{first: 0x3164, last: 0x3164},
+    HiddenRange{first: 0xFEFF, last: 0xFEFF},
+    HiddenRange{first: 0xFFA0, last: 0xFFA0},
+    HiddenRange{first: 0xFFF0, last: 0xFFFB},
+    HiddenRange{first: 0x1BCA0, last: 0x1BCA3},
+    HiddenRange{first: 0x1D173, last: 0x1D17A},
+    HiddenRange{first: 0xE0000, last: 0xE0FFF}
+};
+
+# whether a character is one that is spelled out
+# ---
+# code: its code point
+# ret:  whether it is
+fun hidden_has(code: u32) bool {
+    var i: usize = 0;
+    for (i < $length_of(HIDDEN_RANGES) && code >= HIDDEN_RANGES[i].first) {
+        if (code <= HIDDEN_RANGES[i].last) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# append a number in hexadecimal
+# ---
+# out:   receives the digits, appended
+# code:  the number
+# least: the fewest digits to write
+fun hidden_append_hex(out: *Bytes, code: u32, least: u32) {
+    val digits: str = "0123456789abcdef";
+    var n:      u32 = 8;
+    for (n > 0) {
+        n = n - 1;
+        if (n < least || (code >> (n * 4)) != 0) { bytes_append_byte(out, digits[(code >> (n * 4)) & 15]); }
+    }
+}
+
+# append a text, hidden characters spelled out
+# ---
+# out:     receives the text, appended
+# text:    the text
+# n:       its byte length
+# is_line: whether newlines and tabs are spelled out too
+fun hidden_append(out: *Bytes, text: *u8, n: usize, is_line: bool) {
+    var i: usize = 0;
+    for (i < n) {
+        var code: u32   = 0;
+        val step: usize = utf8.decode(?text[i], n - i, ?code);
+
+        # a byte that is no character could still be a control to a terminal that does not know utf-8
+        if (step == 0) {
+            bytes_append_str(out, "\\x");
+            hidden_append_hex(out, text[i]::u32, 2);
+            i = i + 1;
+            cnt;
+        }
+
+        if (code == '\n' || code == '\t') {
+            if (!is_line)     { bytes_append_byte(out, text[i]); }
+            or (code == '\n') { bytes_append_str(out, "\\n"); }
+            or                { bytes_append_str(out, "\\t"); }
+        }
+        or (!hidden_has(code)) { bytes_append(out, ?text[i], step); }
+        or (code > 0xFFFF) {
+            bytes_append_str(out, "\\u{");
+            hidden_append_hex(out, code, 1);
+            bytes_append_byte(out, '}');
+        }
+        or {
+            bytes_append_str(out, "\\u");
+            hidden_append_hex(out, code, 4);
+        }
+        i = i + step;
+    }
+}
+
+# append a text of any number of lines, hidden characters spelled out. newlines and tabs stay
+# ---
+# out:  receives the text, appended, with \u202e in place of the character of that number, \u{e0041}
+#       for one that four digits cannot hold, and \xff for a byte that is not UTF-8
+# text: the text
+# n:    its byte length
+pub fun hidden_reveal(out: *Bytes, text: *u8, n: usize) {
+    hidden_append(out, text, n, false);
+}
+
+# append a text that belongs on one line, hidden characters spelled out as hidden_reveal does
+# ---
+# out:  receives the text, appended, with \n and \t in place of newlines and tabs
+# text: the text
+# n:    its byte length
+pub fun hidden_reveal_line(out: *Bytes, text: *u8, n: usize) {
+    hidden_append(out, text, n, true);
+}
+
+# append a string that belongs on one line, as hidden_reveal_line does
+# ---
+# out:  receives the text, appended
+# text: the string, nil read as empty
+pub fun hidden_reveal_str(out: *Bytes, text: str) {
+    if (text == nil) { ret; }
+    hidden_reveal_line(out, text, str_len(text));
+}
+
+# whether a text on one line becomes another
+# ---
+# text: the text
+# want: what it should become
+# ret:  whether it does
+#[testing]
+fun hidden_line_is(text: str, want: str) bool {
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    hidden_reveal_str(?out, text);
+    ret str_equals(bytes_str(?out), want);
+}
+
+test hidden_reveal__leaves_out_nothing {
+    if (!memory_test_init()) { ret 1; }
+
+    # erasing a line, going back to its start, and the same as one character
+    if (!hidden_line_is("a\x1b[2K\rb", "a\\u001b[2K\\u000db")) { ret 2; }
+    if (!hidden_line_is("\xc2\x9b2K\x7f", "\\u009b2K\\u007f")) { ret 3; }
+    if (!hidden_line_is("a\n\tb", "a\\n\\tb"))                 { ret 4; }
+
+    # the direction of text, a zero width space, a line separator and a filler
+    if (!hidden_line_is("\xe2\x80\xae\xe2\x81\xa6\xe2\x80\x8b\xe2\x80\xa8\xe3\x85\xa4", "\\u202e\\u2066\\u200b\\u2028\\u3164")) { ret 5; }
+    if (!hidden_line_is("\xf3\xa0\x81\x81", "\\u{e0041}"))                                                                      { ret 6; }
+
+    # bytes that are no character: a control of one byte, a start without its end, and too long a zero
+    if (!hidden_line_is("\x9b2K \xe2\x80", "\\x9b2K \\xe2\\x80")) { ret 7; }
+    if (!hidden_line_is("\xc0\x80", "\\xc0\\x80"))                { ret 8; }
+
+    # what shows is left alone, on several lines too
+    if (!hidden_line_is("\xc3\xa9 \xe4\xb8\xad \xe2\x9a\xa0\xef\xb8\x8f C:\\new", "\xc3\xa9 \xe4\xb8\xad \xe2\x9a\xa0\xef\xb8\x8f C:\\new")) { ret 9; }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    hidden_reveal(?out, "a\n\tb\0\r", 6);
+    if (!str_equals(bytes_str(?out), "a\n\tb\\u0000\\u000d")) { ret 10; }
+}
