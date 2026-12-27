@@ -36,7 +36,7 @@ var claude: provider.provider = provider.provider{
     secret: "claude",
     billing: "use",
     usage: "https://platform.claude.com/spending/api-usage",
-    final: ["enforced_spend_limit_reached"],
+    kinds: { enforced_spend_limit_reached: "quota", api_error: "busy", timeout_error: "busy" },
     read: wire.limit_read,
     ways: [login.way{
         kind: "key", label: "Enter API key", about: "Stored in a file only you can read",
@@ -52,8 +52,8 @@ var claude: provider.provider = provider.provider{
 # quiet:  the most seconds nothing may come
 # tries:  how often it is sent again while the api is busy
 # read:   reads the stream of an accepted answer
-# ret:    what read returned
-fun request_send(method: str, path: str, body: str, quiet: num, tries: int, read: fun(rec) any) any do
+# ret:    what read returned, or { failed } as provider.ask has it
+fun request_ask(method: str, path: str, body: str, quiet: num, tries: int, read: fun(rec) any) any do
     var url: str = text.trim(session.setting("base_url"))
     if text.ends(url, "/") do
         url = url[1..(url.len - 1)]
@@ -62,7 +62,7 @@ fun request_send(method: str, path: str, body: str, quiet: num, tries: int, read
     headers["content-type"] = "application/json"
     headers["anthropic-version"] = VERSION
     headers["anthropic-beta"] = BETAS
-    ret provider.send(claude, provider.request{
+    ret provider.ask(claude, provider.request{
         method: method, url: url + path, headers: headers, body: body,
         quiet: quiet, tries: tries, header: "x-api-key", prefix: ""
     }, read)
@@ -109,9 +109,12 @@ fun model_list() any do
     var others: []any = []
     var after: str = ""
     for do
-        var page: any = request_send("GET", "/v1/models?limit=1000" + after, "", 20, 0, fun(stream: rec) any do
+        var page: any = request_ask("GET", "/v1/models?limit=1000" + after, "", 20, 0, fun(stream: rec) any do
             ret json.parse(provider.stream_read(stream))
         end)
+        if page.failed != nil do
+            fail page.failed.message
+        end
         for one in page.data as []any do
             if one.id == FIRST do
                 first.push(model_read(one))
@@ -134,7 +137,7 @@ end
 # ask a model
 # ---
 # asked: { model, system, messages, tools }
-# ret:   { text, calls, usage, model, kept }
+# ret:   { text, calls, usage, model, kept }, or { failed } as provider.ask has it
 fun model_ask(asked: any) any do
     var model: any = provider.model_find(claude, asked.model)
 
@@ -157,7 +160,7 @@ fun model_ask(asked: any) any do
     var body: str = wire.request_build(asked, {
         effort: effort, max_tokens: most, can_think: model.can_think == true, falls_back: session.setting("fallback") == true
     })
-    var answer: any = request_send("POST", "/v1/messages", body, session.setting("timeout"), session.setting("retries") as int, wire.answer_read)
+    var answer: any = request_ask("POST", "/v1/messages", body, session.setting("timeout"), session.setting("retries") as int, wire.answer_read)
     if answer.note != nil do
         journal.append("note", { text: answer.note })
     end

@@ -80,8 +80,8 @@ end
 # ---
 # shown: what context built
 # words: what the person wants of it, or ""
-# ret:   the summary
-fun summary_ask(shown: any, words: str) str do
+# ret:   { text }, the summary, or { failed } as the role model has it
+fun summary_ask(shown: any, words: str) any do
     var messages: []any = []
     for message in shown.messages as []any do
         messages.push(message)
@@ -98,11 +98,14 @@ fun summary_ask(shown: any, words: str) str do
     for tools in [shown.tools, []] do
         asked.tools = tools
         var answer: any = role.call("model", asked)
+        if answer.failed != nil do
+            ret answer
+        end
         if answer.usage != nil do
             journal.append("usage", { provider: answer.provider, model: answer.model, usage: answer.usage })
         end
         if text.trim(answer.text) != "" do
-            ret text.trim(answer.text)
+            ret { text: text.trim(answer.text) }
         end
     end
     fail "the model returned an empty summary"
@@ -114,15 +117,19 @@ end
 # is_all: compact all of it when it is short
 # room:   about how many tokens the conversation has room for
 # least:  about how many of them have to be won
-# ret:    whether there was something to compact
-fun summary_make(words: str, is_all: bool, room: num, least: num) bool do
+# ret:    whether there was something to compact, or { failed } as the role model has it
+fun summary_make(words: str, is_all: bool, room: num, least: num) any do
     var shown: any = role.call("context")
     var size: num = room * TOKEN_SIZE
     var to: int = last_find(shown, size * session.setting("keep_recent") / 100, is_all)
     if to == 0 or not gain_is_fair(shown, to, least) do
         ret false
     end
-    var said: str = summary_ask(shown, words)
+    var answer: any = summary_ask(shown, words)
+    if answer.failed != nil do
+        ret answer
+    end
+    var said: str = answer.text
 
     # an undo in the meantime can have taken away what this tells of
     for entry in journal.read(to + 1) do
@@ -155,7 +162,7 @@ end
 # the compact role
 # ---
 # asked: { instructions, is_all, room, least }
-# ret:   whether there was something to compact
+# ret:   whether there was something to compact, or { failed } as the role model has it
 fun compact_take(asked: any) any do
     ret summary_make(asked.instructions or "", asked.is_all == true, asked.room or 0, asked.least or 0)
 end
