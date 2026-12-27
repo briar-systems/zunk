@@ -284,5 +284,46 @@ role.provide("test.shortcuts", fun(_: any) any do
     test_expect(pages.page_name == "settings", "tab is not the focus key then")
     key.keys.focus = "tab"
     pages.page_close()
+
+    # streaming or refreshing while a page is open must not fail in transcript.row_slice even if talk_span survived
+    entry_take({ kind: "turn.start", id: 1, data: {} })
+    entry_take({ kind: "message", data: { role: "user", text: "hi" } })
+    screen_draw()
+    talk_span = select.span{ row: 1, column: 0, to_row: 1, to_column: 2 }
+    pages.page_open("settings")
+    screen_on_entry({ kind: "message.part", data: { text: "hello " } })
+    screen_on_entry({ kind: "message.part", data: { text: "world" } })
+    transcript.block_refresh()
+    screen_draw()
+    test_expect(pages.is_open and place_describe() == "page" and selection_read() == "", "page stays open cleanly while streaming")
+    for b in transcript.blocks do
+        test_expect(b.kind != "bad", "no terminal error block during streaming on page: {b.text}")
+    end
+    pages.page_close()
+
+    # page_open clears active non-empty selection
+    talk_span = select.span{ row: 4, column: 1, to_row: 4, to_column: 3 }
+    page_open("settings")
+    test_expect(talk_span == nil, "page_open clears talk_span")
+    pages.page_close()
+
+    # direct row_slice succeeds after unlaid mutation without calling row_count first
+    entry_take({ kind: "message.part", data: { text: " more" } })
+    var test_slice: []any = transcript.row_slice(1, 4)
+    test_expect(test_slice.len > 0, "row_slice lazily lays out unlaid blocks")
+
+    # ghost selection over empty space is discarded on mouse_release and on keypress
+    talk_span = select.span{ row: 1, column: 0, to_row: 1, to_column: 2 }
+    mouse_release()
+    test_expect(talk_span == nil, "empty mouse_release clears ghost talk_span")
+
+    talk_span = select.span{ row: 1, column: 0, to_row: 1, to_column: 2 }
+    screen_on_event(key.key_make("f2"))
+    test_expect(talk_span == nil and pages.is_open, "keypress clears ghost talk_span")
+
+    entry_take({ kind: "turn.end", data: { ended: "done" } })
+    pages.page_close()
+    layer.layer_close_all()
+    talk_span = nil
     ret nil
 end)
