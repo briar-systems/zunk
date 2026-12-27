@@ -195,7 +195,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running |
-| `view.*` | `{}` when first shown and when opened by its command, `{ id, open }` when details are opened or closed, or `{ id, act, value }` for an action | none. Responds with `view` and `details` entries. `slab.view` handles this |
+| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}`, or `{ id, value }` for a user action | none. Responds with a `page` entry |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
@@ -318,7 +318,9 @@ var clock: view.view = view.view{ name: "clock", list: clock_list, details: cloc
 clock.provide({ title: "Clock", about: "Show how long the session has been open" })
 ```
 
-Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody is looking. `details`, `act` and `shown`, which is called when the view is first shown, are optional.
+Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
+
+What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
 The metadata passed to `provide` can have:
 
