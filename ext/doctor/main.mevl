@@ -1,0 +1,324 @@
+# /doctor is offline unless the person explicitly asks to probe one local model API.
+# Never call model discovery because it can contact all providers with their credentials.
+
+use slab.http
+use slab.journal
+use slab.json
+use slab.role
+use slab.setting
+use std.list
+use std.parse
+use std.text
+
+var HELP: str = "/doctor for offline checks · /doctor model [provider] for one local /models request without credentials · /web test [provider] for a live search"
+
+fun settings() rec do
+    var values: rec = {}
+    for ext in setting.list() do
+        var group: rec = {}
+        for one in ext.settings as []any do
+            group[one.name] = one.value
+        end
+        values[ext.name] = group
+    end
+    ret values
+end
+
+# Match OpenAI-compatible provider names and respect overrides of the built-ins.
+fun base_url(cfg: rec, name: str) str do
+    var providers: any = (cfg.openai or {}).providers or {}
+    if not (providers is rec) do
+        providers = {}
+    end
+    for key, one in providers as rec do
+        if not (one is rec) do
+            cnt
+        end
+        var plain: str = text.lower("{key}")
+        for sep in [".", "/", " ", "_"] do
+            plain = text.replace(plain, sep, "-")
+        end
+        if plain == name and one.url != nil do
+            if one.url is str do
+                ret text.trim(one.url as str)
+            end
+            ret ""
+        end
+    end
+    if name == "ollama" do
+        ret "http://localhost:11434/v1"
+    end
+    if name == "lmstudio" do
+        ret "http://localhost:1234/v1"
+    end
+    ret ""
+end
+
+# Rebuild from an exact loopback host and decimal port. Never forward arbitrary
+# paths, userinfo, query strings, headers, or a redirect to another service.
+fun local_endpoint(url: str) str do
+    if text.ends(url, "/") do
+        url = url[..(url.len - 1)]
+    end
+    var path: str = ""
+    if text.ends(url, "/v1") do
+        url = url[..(url.len - 3)]
+        path = "/v1"
+    end
+    for scheme in ["http://", "https://"] do
+        for host in ["localhost", "127.0.0.1", "[::1]"] do
+            var prefix: str = scheme + host + ":"
+            if text.starts(url, prefix) do
+                var digits: str = url[(prefix.len + 1)..]
+                var port: int = parse.int(digits) or 0
+                if port > 0 and port <= 65535 and digits == "{port}" do
+                    ret "{prefix}{port}{path}/models"
+                end
+            end
+        end
+    end
+    ret ""
+end
+
+fun model_check(cfg: rec, roles: rec, provider: str, model: str, probe: bool) str do
+    if roles.model == nil do
+        ret "Model: selector unavailable. Enable models in /extensions."
+    end
+    if provider == "" do
+        ret "Model: automatic or unqualified. Choose provider/model in /model or specify a local provider, e.g. /doctor model ollama."
+    end
+    var by: any = roles["provider." + provider]
+    if by == nil do
+        ret "Model: provider not registered. Check /provider and /extensions."
+    end
+    if by != "openai" do
+        ret "Model: {provider} registered. Only local OpenAI-compatible providers can be probed. See /provider."
+    end
+    var endpoint: str = local_endpoint(base_url(cfg, provider))
+    if endpoint == "" do
+        ret "Model: {provider} registered. No probe: expected a loopback URL with explicit port and optional /v1. Check /provider."
+    end
+    var title: str = "Local model: {provider} ({endpoint})"
+    if not probe do
+        ret "{title} configured, untested."
+    end
+    var response: rec = nil
+    var problem: err = try do
+        response = http.send(http.request{ url: endpoint, seconds: 3, max_bytes: 1048576, redirects: 0 })
+    end
+    if problem != nil do
+        ret "{title} not reachable. Start the model server and check the port and protocol."
+    end
+    if response.status == 401 or response.status == 403 do
+        ret "{title} reachable but requires authorization. No credentials sent. Check /provider."
+    end
+    if response.status != 200 do
+        ret "{title} HTTP {response.status}. Check the API base URL (usually /v1)."
+    end
+    var ids: []str = []
+    var invalid: err = try do
+        var data: any = json.parse(response.body)
+        if not (data.data is []any) do
+            fail "missing model list"
+        end
+        for one in data.data as []any do
+            if one.id is str and one.id != "" do
+                ids.push(one.id)
+            end
+        end
+    end
+    if invalid != nil do
+        ret "{title} invalid model list. Check that the API is OpenAI-compatible."
+    end
+    if ids.len == 0 do
+        ret "{title} reachable but empty. Install or load a model."
+    end
+    if model != "" and list.find(ids, model) == 0 do
+        ret "{title} reachable, selected model not listed. Load it or choose another in /model."
+    end
+    ret "{title} reachable, {ids.len} model(s) available."
+end
+
+fun tool_check(cfg: rec, model: str) str do
+    var context: rec = cfg.context or {}
+    var only: []any = context.enabled_tools or []
+    var overrides: rec = context.model_overrides or {}
+    var disabled: []any = []
+    if model != "" do
+        var pattern: str = setting.pattern_find(overrides, model)
+        if pattern != nil do
+            disabled = overrides[pattern].disabled_tools or []
+        end
+    end
+    var tools: []any = role.list("tool.")
+    var off: []str = []
+    for tool in tools do
+        var name: str = (tool.name as str)[6..]
+        var change: any = (context.tools or {})[name] or {}
+        if change.on == false or list.find(disabled, name) != 0 or (only.len > 0 and list.find(only, name) == 0) do
+            off.push(name)
+        end
+    end
+    var line: str = "Tools: {tools.len} registered"
+    if tools.len == 0 or cfg.context == nil do
+        line = line + ", check context and tool extensions in /extensions"
+    end
+    if off.len > 0 do
+        line = line + ", disabled in /context: " + text.join(off, ", ")
+    end
+    ret line
+end
+
+# Merge extension-provided lsp.server.* roles with cfg.lsp.servers overrides.
+fun lsp_servers(group: rec) rec do
+    var merged: rec = {}
+    var provided: []any = role.list("lsp.server.")
+    list.sort(provided, fun(a: any, b: any) bool do
+        ret (a.name as str) < (b.name as str)
+    end)
+    for one in provided do
+        var rname: str = one.name as str
+        if rname.len <= 11 do
+            cnt
+        end
+        var sname: str = rname[12..]
+        if sname == "" do
+            cnt
+        end
+        var desc: any = nil
+        try do
+            desc = role.call(rname, { op: "describe" })
+        end
+        if desc is rec do
+            merged[sname] = { enabled: desc.enabled != false }
+        end
+    end
+
+    var raw: any = group.servers or {}
+    if raw is rec do
+        for sname, srv in raw as rec do
+            if srv is rec do
+                if merged[sname] is rec do
+                    var enabled: bool = merged[sname].enabled == true
+                    if srv.enabled != nil do
+                        enabled = srv.enabled != false
+                    end
+                    merged[sname] = { enabled: enabled }
+                end
+                or do
+                    merged[sname] = srv
+                end
+            end
+            or do
+                merged[sname] = srv
+            end
+        end
+    end
+    ret merged
+end
+
+fun server_check(group: any, name: str, resolved: any = nil) str do
+    if group == nil do
+        ret "{name}: extension inactive"
+    end
+    var raw: any = resolved
+    if raw == nil do
+        raw = (group.servers or {})
+    end
+    if not (raw is rec) do
+        raw = {}
+    end
+    var servers: rec = raw as rec
+    var keys: []str = []
+    for k, _ in servers do
+        keys.push("{k}")
+    end
+    list.sort(keys)
+
+    var count: int = 0
+    var enabled: int = 0
+    var labels: []str = []
+    for sname in keys do
+        var server: any = servers[sname]
+        count = count + 1
+        if server is rec and server.enabled != false do
+            enabled = enabled + 1
+            labels.push(sname)
+        end
+        or do
+            labels.push("{sname} (disabled)")
+        end
+    end
+    if count == 0 do
+        ret "{name}: 0/0 servers enabled (not contacted)"
+    end
+    ret "{name}: {enabled}/{count} servers enabled (not contacted): {text.join(labels, ", ")}"
+end
+
+fun report(arg: str) str do
+    var cfg: rec = settings()
+    var roles: rec = {}
+    for one in role.list() do
+        roles[one.name] = one.by
+    end
+    var wanted: str = (cfg.models or {}).model or ""
+    var at: int = text.find(wanted, "/")
+    var provider: str = ""
+    var model: str = wanted
+    if at > 1 do
+        var prefix: str = wanted[..(at - 1)]
+        if text.find(prefix, ".") == 0 and roles["provider." + prefix] != nil do
+            provider = prefix
+            model = wanted[(at + 1)..]
+        end
+    end
+    if arg == "model" or text.starts(arg, "model ") do
+        var name: str = text.trim(arg[6..])
+        if name != "" and name != provider do
+            provider = name
+            model = ""
+        end
+        ret model_check(cfg, roles, provider, model, true)
+    end
+    if arg != "" do
+        ret HELP
+    end
+    var lines: []str = ["Doctor (offline)", model_check(cfg, roles, provider, model, false), tool_check(cfg, model)]
+    if roles["gate.approve"] == nil do
+        lines.push("Approval gate missing. Check /extensions before running tools.")
+    end
+    or (cfg.approve or {}).mode == "allow" do
+        lines.push("Approval: all tools allowed without asking. Review /approve.")
+    end
+    or do
+        lines.push("Approval: gate registered. Review exceptions in /approve.")
+    end
+    if cfg.loop == nil do
+        lines.push("Agent loop inactive. Check /extensions.")
+    end
+    or do
+        lines.push("Turn limits (0 = unlimited): {cfg.loop.max_steps} steps, {cfg.loop.max_tokens} tokens, {cfg.loop.max_seconds}s, ${cfg.loop.max_cost}")
+    end
+    lines.push(server_check(cfg.mcp, "MCP"))
+    if cfg.lsp == nil do
+        lines.push(server_check(nil, "LSP"))
+    end
+    or do
+        lines.push(server_check(cfg.lsp, "LSP", lsp_servers(cfg.lsp as rec)))
+    end
+    var web: str = "Web status unavailable. Check /extensions."
+    if roles["web.status"] == "web" do
+        try do
+            web = role.call("web.status") as str
+        end
+    end
+    lines.push(web)
+    lines.push(HELP)
+    ret text.join(lines, "\n")
+end
+
+role.provide("command.doctor", fun(sent: any) any do
+    var result: str = report(text.trim((sent or {}).text or ""))
+    journal.append("note", { text: result })
+    ret result
+end, { about: "Check configuration offline or test a local model with /doctor model [provider]" })

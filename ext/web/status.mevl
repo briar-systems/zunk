@@ -5,7 +5,9 @@
 use search
 use slab.journal
 use slab.role
+use slab.setting
 use slab.view
+use std.list
 use std.text
 
 # format a timestamp age or "never"
@@ -16,34 +18,30 @@ fun format_time_ago(ts: num) str do
     ret view.ago(ts)
 end
 
-# format a single provider status line for text output
-fun format_provider_line(p: rec) str do
+fun state_label(p: rec) str do
     if p.status == "cooldown" do
-        var msg: str = "- {p.label}: cooldown {p.cooldown_left}s"
-        if p.last_error != "" do
-            msg = "{msg} ({p.last_error})"
-        end
-        ret msg
+        ret "cooldown {p.cooldown_left}s"
     end
-    if p.status == "auth_error" do
-        var msg: str = "- {p.label}: auth error"
-        if p.last_error != "" do
-            msg = "{msg} ({p.last_error})"
-        end
-        ret msg
+    if p.status == "untested" do
+        ret "configured, untested"
     end
-    if p.status == "error" do
-        var msg: str = "- {p.label}: error"
-        if p.last_error != "" do
-            msg = "{msg} ({p.last_error})"
-        end
-        ret msg
-    end
-    if p.status == "unconfigured" do
-        ret "- {p.label}: unconfigured"
-    end
-    ret "- {p.label}: ready"
+    ret text.replace(p.status, "_", " ")
 end
+
+fun guidance(p: rec) str do
+    if not p.configured do
+        ret p.missing
+    end
+    if p.status == "cooldown" do
+        ret "{p.last_error}. Wait {p.cooldown_left}s before retrying or switch providers. Reset only clears the local timer."
+    end
+    if p.last_error != "" do
+        ret "{p.last_error}. Retry with /web test {p.name}."
+    end
+    ret p.source or "custom search extension"
+end
+
+var HELP: str = "Select a provider in Web to configure it. Never put API keys in commands or settings.\n/web use auto|brave|tavily|searxng|duckduckgo · /web test [provider] (one live query, may cost credit) · /web failover on|off · /web clear"
 
 # format a plain-text status summary for /web
 fun format_report() str do
@@ -52,10 +50,10 @@ fun format_report() str do
     var lines: []str = [
         "Web search: engine={snap.engine}, failover={snap.failover}, cache={snap.cache_seconds}s ({cache_items.len} entries)",
         "Counts: {snap.searches} searches ({snap.cache_hits} cached), {snap.fetches} fetches, {snap.artifacts} artifacts",
-        "Providers:"
+        "Auto order: custom providers first, then {text.join(snap.search_order as []str, ", ")}"
     ]
     for p in snap.providers as []rec do
-        lines.push(format_provider_line(p))
+        lines.push("- {p.label}: {state_label(p)} - {guidance(p)}")
     end
     ret text.join(lines, "\n")
 end
@@ -68,6 +66,44 @@ fun find_provider(snap: rec, name: str) rec do
         end
     end
     ret nil
+end
+
+fun summary_actions(snap: rec) []any do
+    var actions: []any = [{ id: "auto", label: "Use automatic selection" }]
+    if snap.failover do
+        actions.push({ id: "disable", label: "Disable failover" })
+    end
+    or do
+        actions.push({ id: "enable", label: "Enable failover", confirm: "Allow auto to send failed queries to other providers, including paid ones?" })
+    end
+    actions.push({ id: "clear_cache", label: "Clear cache" })
+    actions.push({ id: "reset_cooldowns", label: "Reset cooldowns" })
+    ret actions
+end
+
+fun provider_actions(p: rec) []any do
+    var actions: []any = []
+    if search.keyed(p.name) do
+        # No prefilled key. The value comes directly from the view action, never a command.
+        actions.push({ id: "key", label: "Set {p.label} API key", kind: "text",
+            about: "Visible while typing. Saved privately for all projects and overrides the environment." })
+        if p.source == "saved key" do
+            actions.push({ id: "forget", label: "Forget saved key", confirm: "Remove this key for all projects? An environment key will still be used if set." })
+        end
+    end
+    if p.name == "searxng" do
+        actions.push({ id: "url", label: "Set SearXNG base URL", kind: "text", about: "Saved in settings. No credentials. Leave blank to disable." })
+    end
+    if p.configured do
+        actions.push({ id: "test", label: "Test {p.label}", confirm: "Send one search for 'example' to {p.label}? This may use API credit." })
+        if not p.is_custom do
+            actions.push({ id: "use", label: "Use {p.label} only" })
+        end
+    end
+    if p.status == "cooldown" do
+        actions.push({ id: "reset_provider", label: "Reset local cooldown" })
+    end
+    ret actions
 end
 
 # list items for view.web
@@ -84,10 +120,7 @@ fun web_list() any do
         value: "{snap.searches} searches, {snap.fetches} fetches",
         about: "engine={snap.engine}, failover={snap.failover}, cache hits={snap.cache_hits}, artifacts={snap.artifacts}",
         has_details: true,
-        actions: [
-            { id: "clear_cache", label: "Clear cache" },
-            { id: "reset_cooldowns", label: "Reset cooldowns" }
-        ]
+        actions: summary_actions(snap)
     })
 
     items.push({
@@ -100,39 +133,20 @@ fun web_list() any do
     })
 
     for p in snap.providers as []rec do
-        var fg: str = "good"
-        var val_text: str = "ready"
-        if p.status == "cooldown" do
+        var fg: str = "muted"
+        if p.status == "ready" do
+            fg = "good"
+        end
+        or p.status == "cooldown" do
             fg = "warn"
-            val_text = "cooldown {p.cooldown_left}s"
         end
-        or p.status == "auth_error" do
+        or p.status == "error" or p.status == "auth_error" do
             fg = "bad"
-            val_text = "auth error"
         end
-        or p.status == "error" do
-            fg = "bad"
-            val_text = "error"
-        end
-        or p.status == "unconfigured" do
-            fg = "muted"
-            val_text = "unconfigured"
-        end
-
-        var item: any = {
-            id: "provider:{p.name}",
-            label: p.label,
-            value: val_text,
-            fg: fg,
-            has_details: true
-        }
-        if p.last_error != "" do
-            item.about = p.last_error
-        end
-        if p.status == "cooldown" or p.status == "auth_error" or p.status == "error" do
-            item.actions = [{ id: "reset_provider", label: "Reset cooldown" }]
-        end
-        items.push(item)
+        items.push({
+            id: "provider:{p.name}", label: p.label, value: state_label(p), fg: fg,
+            about: guidance(p), has_details: true, actions: provider_actions(p)
+        })
     end
 
     ret { sum: "{snap.engine}", items: items }
@@ -150,10 +164,7 @@ fun web_details(id: str) any do
         var order_str: str = text.join(snap.search_order as []str, ", ")
         ret {
             title: "Web session",
-            actions: [
-                { id: "clear_cache", label: "Clear cache" },
-                { id: "reset_cooldowns", label: "Reset cooldowns" }
-            ],
+            actions: summary_actions(snap),
             items: [
                 { kind: "fact", label: "Search engine", value: snap.engine },
                 { kind: "fact", label: "Search order", value: order_str },
@@ -198,8 +209,8 @@ fun web_details(id: str) any do
             ret nil
         end
         var items: []any = [
-            { kind: "fact", label: "Status", value: p.status },
-            { kind: "fact", label: "Configured", value: "{p.configured}" },
+            { kind: "fact", label: "Status", value: state_label(p) },
+            { kind: "fact", label: "Setup", value: guidance(p) },
             { kind: "fact", label: "Requests", value: "{p.requests}" },
             { kind: "fact", label: "Failures", value: "{p.failures}" },
             { kind: "fact", label: "Last request", value: format_time_ago(p.last_request) },
@@ -208,50 +219,97 @@ fun web_details(id: str) any do
         if p.cooldown_left > 0 do
             items.push({ kind: "fact", label: "Cooldown", value: "{p.cooldown_left}s" })
         end
-        if p.last_error != "" do
-            items.push({ kind: "fact", label: "Last error", value: p.last_error })
-        end
-        var actions: []any = []
-        if p.status == "cooldown" or p.status == "auth_error" or p.status == "error" do
-            actions.push({ id: "reset_provider", label: "Reset cooldown" })
-        end
-        ret { title: p.label, items: items, actions: actions }
+        ret { title: p.label, items: items, actions: provider_actions(p) }
     end
 
     ret nil
 end
 
+fun select_engine(name: str) str do
+    if name != "auto" and list.find(search.DEFAULT_ORDER, name) == 0 do
+        ret HELP
+    end
+    setting.change("web", "search_engine", name)
+    ret "Web search engine: {name}. Run /web test to check it."
+end
+
 # handle actions in view.web
-fun web_act(id: str, act: str, _: any) do
+fun web_act(id: str, act: str, value: any) do
     if act == "clear_cache" do
         search.clear_cache()
     end
     or act == "reset_cooldowns" do
         search.reset_cooldowns("")
     end
-    or act == "reset_provider" and text.starts(id, "provider:") do
-        search.reset_cooldowns(id[10..])
+    or act == "auto" do
+        select_engine("auto")
+    end
+    or act == "enable" or act == "disable" do
+        setting.change("web", "failover", act == "enable")
+    end
+    or text.starts(id, "provider:") do
+        var name: str = id[10..]
+        if act == "reset_provider" do
+            search.reset_cooldowns(name)
+        end
+        or act == "key" and value is str do
+            search.key_change(name, value)
+        end
+        or act == "forget" do
+            search.key_change(name, nil)
+        end
+        or act == "url" and name == "searxng" and value is str do
+            var url: str = text.trim(value)
+            if url != "" and not search.valid_base(url) do
+                fail "Enter an HTTP(S) base URL without credentials, query or fragment."
+            end
+            setting.change("web", "searxng_url", url)
+        end
+        or act == "use" do
+            select_engine(name)
+        end
+        or act == "test" do
+            journal.append("note", { text: search.test_provider(name) })
+        end
     end
 end
 
 # the sidebar view
 var shown: view.view = view.view{ name: "web", list: web_list, details: web_details, act: web_act }
 
-# /web command handler
-fun web_command(sent: any) any do
-    var arg: str = text.trim(((sent or {}).text) or "")
+# Commands go into editor history. Do not take keys or echo unknown arguments.
+fun command_result(arg: str) str do
+    if arg == "" do
+        journal.tell("view.show", { name: "web" })
+        ret format_report() + "\n" + HELP
+    end
     if arg == "clear" do
         search.clear_cache()
         search.reset_cooldowns("")
-        shown.tell()
-        var msg: str = "Cleared web search cache and provider cooldowns."
-        journal.append("note", { text: msg })
-        ret msg
+        ret "Cleared web search cache and local cooldowns. Provider limits still apply."
     end
+    if arg == "failover on" or arg == "failover off" do
+        setting.change("web", "failover", arg == "failover on")
+        ret "Auto {arg}. Failover may send queries to other paid providers."
+    end
+    if text.starts(arg, "use ") do
+        ret select_engine(text.trim(arg[5..]))
+    end
+    if arg == "test" or text.starts(arg, "test ") do
+        ret search.test_provider(text.trim(arg[5..]))
+    end
+    ret HELP
+end
 
-    var report: str = format_report()
+fun web_command(sent: any) any do
+    var report: str = ""
+    var problem: err = try do
+        report = command_result(text.trim(((sent or {}).text) or ""))
+    end
+    if problem != nil do
+        report = problem.message
+    end
     journal.append("note", { text: report })
-    journal.tell("view.show", { name: "web" })
     shown.tell()
     ret report
 end
@@ -261,5 +319,9 @@ fun notify() do
     shown.tell()
 end
 
-shown.provide({ title: "Web", about: "Show search provider status and session cache", empty: "No search providers" })
-role.provide("command.web", web_command, { about: "Show search provider status and session cache" })
+shown.provide({ title: "Web", about: "Configure and test search providers, inspect cache", empty: "No search providers" })
+role.provide("command.web", web_command, { about: "Configure and test search providers, inspect cache" })
+
+role.provide("web.status", fun(_: any) any do
+    ret format_report()
+end)
