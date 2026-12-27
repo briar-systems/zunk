@@ -50,6 +50,7 @@ var FEED_MODES: []str = ["compact", "normal", "verbose"]
 # attachments: the files that went with a message, or nil
 # omitted: the hashes of those the model could not be shown when it was asked last, or nil
 # model:  which model that was
+# stream: incremental markdown cache while streaming, or nil
 def block as {
     kind:   str
     text:   str
@@ -67,6 +68,7 @@ def block as {
     attachments: any
     omitted: any
     model:  str
+    stream: markdown.stream_state = nil
 }
 
 # how much of a session's name is shown over its message
@@ -147,6 +149,7 @@ fun block_refresh() do
     lines_live = session.setting("live_output_lines")
     for b in blocks do
         b.rows = nil
+        b.stream = nil
     end
 end
 
@@ -298,6 +301,7 @@ fun answer_take(message: any) do
     if streaming != nil do
         streaming.text = message.text
         streaming.rows = nil
+        streaming.stream = nil
         streaming = nil
     end
     or message.text != "" do
@@ -380,6 +384,9 @@ end
 # ---
 # turn: the turn.end entry's payload
 fun turn_take_end(turn: any) do
+    if streaming != nil do
+        streaming.stream = nil
+    end
     streaming = nil
     call_close_all()
     if turn.ended == "stopped" do
@@ -1060,7 +1067,15 @@ fun block_lay(b: block, columns: int) []any do
         look.band_lay(rows, inner, columns, look.color.person)
     end
     or b.kind == "answer" do
-        rows = markdown.markdown_lay(b.text, columns)
+        if b == streaming do
+            if b.stream == nil do
+                b.stream = markdown.stream_state{}
+            end
+            rows = markdown.markdown_lay_stream(b.stream, b.text, columns)
+        end
+        or do
+            rows = markdown.markdown_lay(b.text, columns)
+        end
     end
     or b.kind == "call" do
         call_lay(rows, b, columns)
