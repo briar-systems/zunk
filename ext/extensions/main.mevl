@@ -46,17 +46,6 @@ var STATES: any = {
 # how one that is broken is shown when all it takes is a choice
 var CONTESTED: any = { said: "Needs a choice", fg: "warn" }
 
-# what a person knows the roles of slab by, of which an extension may take over any. one that is
-# not here is called by its name
-var ROLES: rec = {
-    loop: "the agent loop",
-    model: "every request to the model",
-    context: "what the model is told",
-    compact: "compaction",
-    ask: "your approval prompts"
-}
-ROLES["gate.approve"] = "the approval of tool calls"
-
 # the titles of the page, with what each is about
 var GROUPS: []any = [
     { name: "Needs attention", about: "Tools are blocked until these are resolved" },
@@ -186,31 +175,6 @@ fun change_items(name: str) []any do
         items.push({ kind: "view", id: "change/{name}/{path}", label: path, sum: sum, format: "diff", value: diff.diff_write(found) })
     end
     ret items
-end
-
-# say what an extension takes over from slab
-# ---
-# names: the roles it overrides
-# ret:   how a person would say it, "" for none
-fun overrides_describe(names: []any) str do
-    var said: []str = []
-    for name in names do
-        # model.about goes with model, which says it already
-        var base: str = text.split(name, ".")[1]
-        if name != base and ROLES[base] != nil and list.find(names, base) != 0 do
-            cnt
-        end
-        if text.starts(name, "tool.") do
-            said.push("the tool " + name[6..])
-        end
-        or text.starts(name, "command.") do
-            said.push("/" + name[9..])
-        end
-        or do
-            said.push(ROLES[name] or name)
-        end
-    end
-    ret text.join(said, ", ")
 end
 
 # list the extensions that can answer a role
@@ -425,10 +389,9 @@ end
 # ---
 # items: receives a fact, unless it takes over nothing
 # one:   the extension, as slab.extension gives it
-fun overrides_add(items: []any, one: any) do
-    var said: str = overrides_describe(one.overrides or [])
-    if said != "" do
-        items.push({ kind: "fact", label: "Takes over", value: said, fg: "warn" })
+fun takes_add(items: []any, one: any) do
+    if (one.takes or "") != "" do
+        items.push({ kind: "fact", label: "Takes over", value: one.takes, fg: "warn" })
     end
 end
 
@@ -464,7 +427,7 @@ fun extension_item(one: any, roles: []any, all: []any) any do
         if (one.problem or "") != "" do
             items.push({ kind: "fact", label: "Problem", value: "{one.problem}", fg: "bad" })
         end
-        overrides_add(items, one)
+        takes_add(items, one)
     end
     or one.why != "" do
         items.push({ kind: "fact", label: "Status", value: one.why })
@@ -687,7 +650,7 @@ fun review_add(items: []any, all: []any) do
     if (found.problem or "") != "" do
         items.push({ kind: "fact", label: "Problem", value: found.problem, fg: "bad" })
     end
-    overrides_add(items, found)
+    takes_add(items, found)
     items.push({ kind: "title", label: "Permissions" })
     for item in grant_items(found.grants as []any) do
         items.push(item)
@@ -698,9 +661,8 @@ fun review_add(items: []any, all: []any) do
     end
     if action != "" do
         var confirm: str = "Approve these files and permissions and enable {found.name}?"
-        var taken: str = overrides_describe(found.overrides or [])
-        if taken != "" do
-            confirm = confirm + " It takes over {taken}."
+        if (found.takes or "") != "" do
+            confirm = confirm + " It takes over {found.takes}."
         end
         if (found.problem or "") != "" do
             confirm = "This extension fails to load and will block tools. Approve anyway?"

@@ -19,8 +19,20 @@ use std.parse
 use std.text
 use std.time
 
-# errors that another try does not help against, though the status says it could
-var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, usage_limit_reached: true }
+# what the codes most apis have say of a failure. its kind is what others go by, in place of its
+# words:
+#
+#     quota  what the account may use is used up, so every other request fails as well, until it
+#            begins anew or the person does something about it
+#     rate   there were too many requests just now, and one that comes later is answered
+#     busy   the api has trouble of its own, which passes
+#
+# a failure without one is about the request, or nobody knows
+var KINDS: rec = {
+    insufficient_quota: "quota", billing_hard_limit_reached: "quota", usage_limit_reached: "quota", billing_error: "quota",
+    rate_limit_exceeded: "rate", rate_limit_error: "rate",
+    server_error: "busy", server_is_overloaded: "busy", overloaded_error: "busy"
+}
 
 # a provider
 # ---
@@ -43,7 +55,8 @@ var FINAL: rec = { insufficient_quota: true, billing_hard_limit_reached: true, u
 # items:    more items for its page, given the account that is used
 # act:      called with { id, value } when one of these is chosen, and returns whether the models
 #           may be others now
-# final:    codes of errors that stay however often one tries again, next to the ones most apis have
+# kinds:    what other codes of its api say of a failure, each one of quota, rate and busy as in KINDS
+# final:    codes of errors that stay however often one tries again, though their kind says otherwise
 # window:   asks how many tokens a model that just answered can take, by its name, where the list of
 #           models does not say, or returns nil
 # billing:  who pays for an answer: use when it is paid by what is used, plan when it is a part of
@@ -70,6 +83,7 @@ def provider as {
     answer:   fun(any) any
     items:    fun(any) []any
     act:      fun(any) bool
+    kinds:    rec
     final:    []str
     window:   fun(str) num
     billing:  str
@@ -120,6 +134,9 @@ var unlisted: rec = {}
 
 # how many seconds a person is kept waiting at most because an api asks for it
 var WAIT_SECONDS: num = 60
+
+# a limit that lasts longer than this many seconds is one for the hour or the day, and no brief one
+var RATE_SECONDS: num = 600
 
 # limits that are asked for are asked for again after so many seconds, while answers come
 var LIMIT_SECONDS: num = 300
@@ -208,20 +225,46 @@ fun failure_describe(of: provider, status: int, failed: any, explain: fun(any) s
     ret "{of.title} returned {status}: {why}"
 end
 
-# whether another try can help
+# find what kind of failure an error is. its code says more than the status, which several share
 # ---
 # of:     the provider
 # status: the status of the answer
+# code:   the code of the error, or ""
+# wait:   how many seconds the api wants one to wait, 0 when it does not say
+# ret:    quota, rate or busy as in KINDS, or nil when it is none of them
+fun failure_kind(of: provider, status: int, code: str, wait: num) str do
+    var kind: str = of.kinds[code] or KINDS[code]
+    if kind == nil and status == 402 do
+        kind = "quota"
+    end
+    or kind == nil and status == 429 do
+        kind = "rate"
+    end
+    or kind == nil and status >= 500 do
+        kind = "busy"
+    end
+
+    # some apis have the same code for the limit of a minute and that of a day
+    if kind == "rate" and wait > RATE_SECONDS do
+        ret "quota"
+    end
+    ret kind
+end
+
+# whether another try can help
+# ---
+# of:     the provider
+# kind:   what kind of failure it is, as failure_kind says
 # failed: { code, message, passes }, passes telling it for sure when it is there
 # ret:    whether it can
-fun failure_passes(of: provider, status: int, failed: any) bool do
+fun failure_passes(of: provider, kind: str, failed: any) bool do
     if failed.passes != nil do
         ret failed.passes
     end
-    if FINAL[failed.code] or list.find(of.final, failed.code) != 0 do
+    if list.find(of.final, failed.code) != 0 do
         ret false
     end
-    ret status == 429 or status >= 500 or failed.code == "server_error" or failed.code == "server_is_overloaded" or failed.code == "overloaded_error" or failed.code == "rate_limit_exceeded"
+    ret kind == "rate" or kind == "busy"
 end
 
 # read how long something takes, as 6m0s, 7.66s, 120ms or a number of seconds
@@ -400,8 +443,12 @@ fun cost_find(usage: any, price: any) num do
     ret (fresh * (price.input or 0) + cached * (price.cached or price.input or 0) + (usage.output or 0) * (price.output or 0)) / 1000000
 end
 
-# send a request as the account that is used, again with growing pauses while the provider is
-# busy, and once more with a new token when the one it has is not accepted
+# send a request for an answer as the account that is used, again with growing pauses while the
+# provider is busy, and once more with a new token when the one it has is not accepted
+#
+# when the api gives none, that is returned and does not fail, since a failure only carries its
+# words from one extension to another. answer hands it on as it is, and so who asked the model
+# learns its kind
 # ---
 # of:      the provider
 # asked:   the request
@@ -409,8 +456,9 @@ end
 #          is_told } when the api gave up after all, is_told being whether some of its text was
 #          told already, which cannot be done twice
 # explain: gives a better sentence for an error { status, code, message }, or nil
-# ret:     what read returned
-fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str = nil) any do
+# ret:     what read returned, or { failed: { kind, message } } when the api gave no answer, kind being
+#          as in KINDS and nil when it is none of these
+fun ask(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str = nil) any do
     var refused: str = ""
     var pause: num = 1
     var left: int = asked.tries
@@ -458,13 +506,29 @@ fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str
 
         # an api that says when to come back is taken at its word, unless nobody would wait so long
         var wait: num = duration_read(stream.headers["retry-after"] or "") or 0
-        if got.is_told or left == 0 or wait > WAIT_SECONDS or not failure_passes(of, status, got.failed) do
-            fail failure_describe(of, status, got.failed, explain)
+        var kind: str = failure_kind(of, status, got.failed.code or "", wait)
+        if got.is_told or left == 0 or wait > WAIT_SECONDS or not failure_passes(of, kind, got.failed) do
+            ret { failed: { kind: kind, message: failure_describe(of, status, got.failed, explain) } }
         end
         left = left - 1
         session.sleep(math.max(pause, wait))
         pause = pause * 3
     end
+end
+
+# send a request as ask does, for anything but an answer
+# ---
+# of:      the provider
+# asked:   the request
+# read:    as ask has it
+# explain: as ask has it
+# ret:     what read returned. fails when the api gave no answer
+fun send(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str = nil) any do
+    var got: any = ask(of, asked, read, explain)
+    if got is rec and got.failed != nil do
+        fail got.failed.message
+    end
+    ret got
 end
 
 # get the models of a provider
@@ -610,6 +674,9 @@ fun add(of: provider) do
     var on: service.service = service_of(of)
     role.provide("provider.{of.name}", fun(asked: any) any do
         var answer: any = of.answer(asked)
+        if answer is rec and answer.failed != nil do
+            ret answer
+        end
         usage_add(of, asked.model, answer)
         if of.limits != nil do
             journal.tell("provider.answered", { name: of.name })

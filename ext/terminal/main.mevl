@@ -164,6 +164,10 @@ var retry_message: transcript.block = nil
 var notice: str = ""
 var last_draw: num = 0
 
+# whether the last turn ended because the quota of the provider is used up. until something changes,
+# what comes in from the background waits, since a turn for it would send the whole conversation in vain
+var is_exhausted: bool = false
+
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
     var farewell: str = ""
@@ -1915,6 +1919,26 @@ fun retry_take(entry: any, active_turn: int) do
     end
 end
 
+# follow whether the quota of the provider is used up
+# ---
+# entry: the entry
+fun quota_take(entry: any) do
+    if entry.kind == "turn.end" do
+        is_exhausted = entry.data.failed != nil and entry.data.failed.kind == "quota"
+    end
+    or entry.kind == "turn.start" or entry.kind == "provider.change" or entry.kind == "setting" and entry.data.name == "model" do
+        is_exhausted = false
+    end
+end
+
+# whether the person at this session said something
+# ---
+# say: the say entry's payload
+# ret: whether they did
+fun say_is_own(say: any) bool do
+    ret say.by == nil and say.from == nil
+end
+
 # take a journal entry
 # ---
 # entry: the entry
@@ -1932,7 +1956,8 @@ fun entry_take(entry: any) do
         # the conversation, where it is, is not in sight
         notice = plain.line_cut(plain.hidden_reveal(text.split(entry.data.text, "\n")[1]), look.band_room(view_columns) // 2)
     end
-    if entry.kind == "say" and not turn_is_running and queue.queue_is_wanted() do
+    quota_take(entry)
+    if entry.kind == "say" and not turn_is_running and (not is_exhausted or say_is_own(entry.data)) and queue.queue_is_wanted() do
         turn_send({ text: "" })
     end
     or entry.kind == "turn.end" do

@@ -1,10 +1,11 @@
 # the agent loop
 #
-# loop { text, attachments, hold } takes one turn and returns { turn, ended, text, why }, where ended
-# is "done", "stopped" or "failed". attachments are as slab.attachment has them. with hold the turn goes on until what runs in the background has ended,
-# for whoever only takes the one turn. everything goes into the journal as it happens: turn.start, a
-# message entry for each thing that is said, and turn.end. what anyone appends as a say entry is
-# told to the model with the next thing it is asked, in this turn or the next.
+# loop { text, attachments, hold } takes one turn and returns { turn, ended, text, why, failed }, where
+# ended is "done", "stopped" or "failed", and failed is there when the model gave no answer, as the role
+# model has it. attachments are as slab.attachment has them. with hold the turn goes on until what runs
+# in the background has ended, for whoever only takes the one turn. everything goes into the journal as
+# it happens: turn.start, a message entry for each thing that is said, and turn.end. what anyone appends
+# as a say entry is told to the model with the next thing it is asked, in this turn or the next.
 
 use slab.journal
 use slab.role
@@ -61,6 +62,19 @@ fun say_take() do
     says = []
 end
 
+# whether something waits that the model has to be asked for. what is quiet is told with whatever it
+# is asked next, and is no reason to ask
+# ---
+# ret: whether something does
+fun say_is_loud() bool do
+    for say in says do
+        if say.data.quiet != true do
+            ret true
+        end
+    end
+    ret false
+end
+
 # whether something goes on in the background that is sure to end by itself
 # ---
 # ret: whether it does
@@ -74,13 +88,14 @@ fun work_ends() bool do
 end
 
 # wait while something goes on in the background, until there is something to tell the model. what
-# may never end is only waited for so long
+# may never end is only waited for so long. once nothing goes on the turn has to end with all that
+# came of it, so then what is quiet counts too
 # ---
 # ret: whether there is
 fun work_wait() bool do
     var until: num = time.clock() + session.setting("background_timeout")
     entry_read()
-    for says.len == 0 and works.len > 0 and (time.clock() < until or work_ends()) do
+    for not say_is_loud() and works.len > 0 and (time.clock() < until or work_ends()) do
         journal.wait("", last_read, math.max(until - time.clock(), 1))
         entry_read()
     end
@@ -179,13 +194,17 @@ end
 # ---
 # turn:  the turn's id
 # shown: what context built
-# ret:   that, or what it built again after one of them changed something
+# ret:   that, or what it built again after one of them changed something, or { failed } as the role
+#        model has it, when one of them found that the model cannot be asked
 fun step_call_all(turn: int, shown: any) any do
     var is_changed: bool = false
     for step in role.list("step.") do
         var said: any = role.call(step.name, {
             turn: turn, size: shown.size, limit: shown.limit, tokens: shown.tokens, window: shown.window, is_cut: shown.is_cut
         })
+        if said is rec and said.failed != nil do
+            ret said
+        end
         is_changed = is_changed or said == true
     end
     if is_changed do
@@ -244,8 +263,9 @@ end
 # ---
 # turn:    the turn's id
 # is_held: it goes on until what runs in the background has ended
-# ret:     the model's last text
-fun turn_run(turn: int, is_held: bool) str do
+# ret:     { text }, the model's last, or { failed } as the role model has it. it is not asked again
+#          then, as its provider did that already as far as it helps
+fun turn_run(turn: int, is_held: bool) any do
     var tries: int = 0
     var max_steps: int = session.setting("max_steps") as int
     var raw_cost: num = 0
@@ -268,7 +288,13 @@ fun turn_run(turn: int, is_held: bool) str do
         loop_tell()
         say_take()
         var shown: any = step_call_all(turn, role.call("context"))
+        if shown.failed != nil do
+            ret shown
+        end
         var answer: any = role.call("model", shown)
+        if answer.failed != nil do
+            ret answer
+        end
         journal.append("message", {
             role: "assistant",
             text: answer.text,
@@ -296,14 +322,14 @@ fun turn_run(turn: int, is_held: bool) str do
 
         # it did not hear all of it yet
         entry_read()
-        if says.len > 0 or is_held and work_wait() do
+        if say_is_loud() or is_held and work_wait() do
             cnt
         end
 
         # the model thinks it is done, and the checks decide whether it is
         var problem: str = check_call_all(turn)
         if problem == "" do
-            ret answer.text
+            ret { text: answer.text }
         end
         if tries >= (session.setting("check_retries") as int) do
             fail "the project check still fails after {tries} attempts"
@@ -363,7 +389,7 @@ end
 # ---
 # request: { text, attachments, hold }, what the person asks, "" when all there is to it waits as say
 #          entries, the files that go with it, and whether the turn goes on until what runs in the background has ended
-# ret:     { turn, ended, text, why }
+# ret:     { turn, ended, text, why, failed }
 fun turn_take(request: any) any do
     var turn: int = journal.append("turn.start")
     say_take()
@@ -376,8 +402,9 @@ fun turn_take(request: any) any do
     end
 
     var result: any = { turn: turn, ended: "done", text: "" }
+    var got: any = nil
     var failure: err = try do
-        result.text = turn_run(turn, request.hold == true)
+        got = turn_run(turn, request.hold == true)
     end
     turn_state = nil
     loop_tell()
@@ -385,10 +412,19 @@ fun turn_take(request: any) any do
         result.ended = "failed"
         result.why = failure.message
     end
+    or got.failed != nil do
+        result.ended = "failed"
+        result.why = got.failed.message
+        result.failed = got.failed
+    end
+    or do
+        result.text = got.text
+    end
     if role.stopped() or result.why == "stopped" do
         result.ended = "stopped"
         result.why = "stopped"
         result.text = ""
+        result.failed = nil
     end
 
     journal.append("turn.end", result)

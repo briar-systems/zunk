@@ -13,6 +13,7 @@ use slab.core.ext.bundle.bundle_open;
 use slab.core.ext.instance.instance_check;
 use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
+use slab.core.ext.manifest.manifest_overrides;
 use slab.core.ext.manifest.manifest_read;
 use slab.core.ext.manifest.manifest_resolve_grants;
 use slab.core.ext.setting.SETTING_FROM_PROJECT;
@@ -40,15 +41,18 @@ use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.text_copy;
+use slab.util.memory.text_copy_n;
+use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
-use std.collections.vector.Vector;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
 
 # read the config with an entry for every extension there is, and settle which of them run
 # ---
@@ -170,20 +174,74 @@ pub fun extension_read_manifest(files: *Bundle, extension: *ExtensionConfig, roo
     ret true;
 }
 
-# write a list of names
+# what a person knows a role by
 # ---
-# out:   receives it, appended to an open json object
-# key:   the name of the member it is
-# names: the names
-fun extension_write_names(out: *Bytes, key: str, names: *Vector[str]) {
-    json_write_key(out, key);
-    json_write_open(out, '[');
+# role:  the role's name
+# words: how a person would say it
+rec RoleWords {
+    role:  str;
+    words: str;
+}
+
+# how many roles have words of their own
+val ROLE_WORDS_COUNT: usize = 6;
+# the roles that say little by their name. any other is called by that
+val ROLE_WORDS: [ROLE_WORDS_COUNT]RoleWords = [ROLE_WORDS_COUNT]RoleWords{
+    RoleWords{role: "loop", words: "the agent loop"},
+    RoleWords{role: "model", words: "every request to the model"},
+    RoleWords{role: "context", words: "what the model is told"},
+    RoleWords{role: "compact", words: "compaction"},
+    RoleWords{role: "ask", words: "your approval prompts"},
+    RoleWords{role: "gate.approve", words: "the approval of tool calls"}
+};
+
+# find the words of a role
+# ---
+# role: the role's name
+# n:    how much of the name counts, in bytes
+# ret:  its words, or nil when it has none
+fun role_words_find(role: str, n: usize) str {
     var i: usize = 0;
-    for (i < names.len) {
-        json_write_string(out, names.data[i]);
+    for (i < ROLE_WORDS_COUNT) {
+        if (str_len(ROLE_WORDS[i].role) == n && str_starts_with(role, ROLE_WORDS[i].role)) { ret ROLE_WORDS[i].words; }
         i = i + 1;
     }
-    json_write_close(out, ']');
+    ret nil;
+}
+
+# say what an extension takes over from slab, for whoever is to approve it
+# ---
+# manifest: its manifest
+# out:      receives the roles it overrides in words, appended. nothing when there are none
+pub fun extension_describe_overrides(manifest: *Manifest, out: *Bytes) {
+    val start: usize = out.len;
+    var i:     usize = 0;
+    for (i < manifest.overrides.len) {
+        val role: str = manifest.overrides.data[i];
+        i = i + 1;
+
+        # model.about goes with model, which says it already
+        val words: str   = role_words_find(role, str_len(role));
+        var base:  usize = 0;
+        for (role[base] != 0 && role[base] != '.') { base = base + 1; }
+        if (words == nil && role[base] != 0 && role_words_find(role, base) != nil) {
+            val whole: str = text_copy_n(role, base);
+            fin { text_drop(whole); }
+            if (manifest_overrides(manifest, whole)) { cnt; }
+        }
+
+        if (out.len > start) { bytes_append_str(out, ", "); }
+        if (words != nil)    { bytes_append_str(out, words); }
+        or (str_starts_with(role, "tool.")) {
+            bytes_append_str(out, "the tool ");
+            bytes_append_str(out, ?role[5]);
+        }
+        or (str_starts_with(role, "command.")) {
+            bytes_append_str(out, "/");
+            bytes_append_str(out, ?role[8]);
+        }
+        or { bytes_append_str(out, role); }
+    }
 }
 
 # describe an extension's files: what they say they are, what they ask for and how large they are
@@ -191,8 +249,8 @@ fun extension_write_names(out: *Bytes, key: str, names: *Vector[str]) {
 # files:     the files
 # extension: what the config says about the extension, or nil
 # root:      the workspace's folder
-# out:       receives version, about, hash, requires, overrides, grants, settings and files as members of an open json
-#            object. name is one too when the config does not know the extension
+# out:       receives version, about, hash, requires, takes, grants, settings and files as members of an open json object.
+#            name is one too when the config does not know the extension
 # why:       receives what is wrong with its manifest
 # ret:       whether the manifest is valid
 pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
@@ -215,12 +273,24 @@ pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root:
     json_write_key(out, "hash");
     json_write_string(out, bytes_str(?hash));
 
-    extension_write_names(out, "requires", ?manifest.requires);
-    extension_write_names(out, "overrides", ?manifest.overrides);
+    json_write_key(out, "requires");
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < manifest.requires.len) {
+        json_write_string(out, manifest.requires.data[i]);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+
+    var takes: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?takes); }
+    extension_describe_overrides(?manifest, ?takes);
+    json_write_key(out, "takes");
+    json_write_string(out, bytes_str(?takes));
 
     json_write_key(out, "grants");
     json_write_open(out, '[');
-    var i: usize = 0;
+    i = 0;
     for (i < manifest.grants.len) {
         val grant: *Grant = ?manifest.grants.data[i];
         i = i + 1;
