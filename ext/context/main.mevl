@@ -15,6 +15,7 @@ use used
 use slab.attachment
 use slab.file
 use slab.journal
+use slab.reads
 use slab.role
 use slab.session
 use slab.setting
@@ -355,28 +356,6 @@ fun note_list() []any do
     ret notes
 end
 
-# Offer only the read operations of mixed tools in Plan. The approval gate
-# checks the actual arguments even if the model ignores the schema.
-# ---
-# tool: a fresh tool from tool_list, not a setting
-fun plan_restrict(tool: any) do
-    if tool.name == "tasks" do
-        tool.about = "List tasks or show those ready to start."
-        tool.input = { type: "object", properties: { action: { type: "string", enum: ["list", "ready"] } } }
-    end
-    or tool.name == "watch" do
-        tool.about = "List current watches."
-        tool.input = { type: "object", properties: {} }
-    end
-    or tool.name == "mcp_servers" do
-        var props: rec = {}
-        if tool.input is rec and tool.input.properties is rec and tool.input.properties.server != nil do
-            props = { server: tool.input.properties.server }
-        end
-        tool.input = { type: "object", properties: props }
-    end
-end
-
 # list every tool there is
 # ---
 # rule: what is different for the model, as rule_find gives it
@@ -400,9 +379,12 @@ fun tool_list(rule: any) []any do
             about: change.about or provided.about.about, input: provided.about.input, is_on: is_on, is_changed: not is_on or changes[name] != nil
         }
         if terminal_mode == "plan" and is_on do
-            tool.is_on = provided.about.is_read_only == true and provided.about.runs == nil
+            # the approval gate checks what is called, even if the model ignores the schema
+            var reading: any = reads.offer(provided.about)
+            tool.is_on = reading != nil
             if tool.is_on do
-                plan_restrict(tool)
+                tool.about = reading.about or tool.about
+                tool.input = reading.input
             end
         end
         tools.push(tool)

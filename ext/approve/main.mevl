@@ -9,6 +9,7 @@ use allowed
 use command
 use slab.journal
 use slab.json
+use slab.reads
 use slab.role
 use slab.session
 use slab.utf8
@@ -84,33 +85,6 @@ fun command_is_allowed(tool: str, value: any) bool do
     ret false
 end
 
-# Plan requires an explicit read-only declaration. Some tools that are safe to run
-# without approval in Build also have actions that change session state.
-# ---
-# tool:  the tool's name
-# value: its input
-# ret:   whether this call only reads
-fun call_only_reads(tool: str, value: any) bool do
-    var about: any = tool_about(tool)
-    if about.is_read_only != true or about.runs != nil do
-        ret false
-    end
-    if not (value is rec) do
-        ret value == nil
-    end
-    if tool == "tasks" do
-        var action: str = text.trim("{value.action or "list"}")
-        ret action == "" or action == "list" or action == "ready"
-    end
-    if tool == "watch" do
-        ret value.type == nil and value.stop == nil
-    end
-    if tool == "mcp_servers" do
-        ret value.refresh != true
-    end
-    ret true
-end
-
 # whether a call may go ahead without asking
 # ---
 # tool:  the tool's name
@@ -120,8 +94,11 @@ fun call_is_allowed(tool: str, value: any) bool do
     if session.setting("mode") == "allow" do
         ret true
     end
-    if session.setting("allow_read_only") and tool_about(tool).is_read_only == true do
-        ret true
+    if session.setting("allow_read_only") do
+        var about: any = tool_about(tool)
+        if about.is_read_only == true or about.is_harmless == true or reads.allows(about, value) do
+            ret true
+        end
     end
     if list.find(session.setting("allowed_tools") as []any, tool) != 0 or allowed.allowed_has("tool", tool, "") do
         ret true
@@ -156,7 +133,7 @@ fun call_gate(call: any) any do
     var tool: str = name[6..]
     # This gate also judges calls from agents. Check Plan before any allowances.
     if terminal_mode == "plan" do
-        if not call_only_reads(tool, call.value) do
+        if not reads.allows(tool_about(tool), call.value) do
             ret "Plan mode is read-only. Cannot use {tool} for this action. Describe the proposed changes instead."
         end
         ret nil

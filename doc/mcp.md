@@ -38,7 +38,7 @@ Each entry under `[setting.mcp.servers.<name>]` supports:
 
 When `mcp` is enabled, the model receives four tools:
 
-- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (`is_read_only = true`).
+- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (declared `is_harmless`, and to only read without `refresh`).
 - `mcp_call`: calls a tool on a server (`server`, `tool`, `arguments`), enforcing `allow_tools` and `deny_tools` and gated by `approve`.
 - `mcp_resource`: reads a resource URI from a server (`server`, `uri`).
 - `mcp_prompt`: fetches a prompt template from a server (`server`, `name`, `arguments`).
