@@ -67,6 +67,13 @@ var TITLE_COLUMNS: int = 60
 # every agent, oldest first
 var helpers: []helper = []
 
+# the provider this session's model was last known to be of, "" while nobody said
+var own_provider: str = ""
+
+# why no agent is started with the models of a provider, by its name: what it said when the quota of
+# one that was at work was used up
+var exhausted: rec = {}
+
 # find an agent
 # ---
 # id:  its number
@@ -628,16 +635,64 @@ fun agent_budget_label(one: helper) str do
     ret text.join(parts, ", ")
 end
 
-# whether an agent failure was caused by a provider usage or rate limit
+# take in that the quota of a provider was used up, if that is what an agent ended for
 # ---
 # result: what its loop returned
-# ret:    true when the failure reason names a usage or rate limit
-fun is_quota_failure(result: any) bool do
-    if result.ended != "failed" do
-        ret false
+fun quota_take(result: any) do
+    if result.failed != nil and result.failed.kind == "quota" and (result.failed.provider or "") != "" do
+        exhausted[result.failed.provider] = result.failed.message
     end
-    var why: str = text.lower("{result.why or ""}")
-    ret text.find(why, "usage limit") != 0 or text.find(why, "rate limit") != 0
+end
+
+# whether the model here is held to the limit an agent ended for, so that telling it of that would
+# only have it asked in vain. every session uses the same account of a provider, so the provider
+# settles it. a brief limit is over by then, and one of another provider is not its own
+# ---
+# result: what the loop of the agent returned
+# ret:    whether it is
+fun limit_is_shared(result: any) bool do
+    ret result.failed != nil and result.failed.kind == "quota" and own_provider != "" and result.failed.provider == own_provider
+end
+
+# find the provider whose model an agent would be asked with now
+# ---
+# one: the agent
+# ret: its name, or "" when the setting names only the model
+fun provider_find(one: helper) str do
+    var model: str = (effective_field(one, "model") or "") as str
+    if model == "" do
+        ret own_provider
+    end
+    var at: int = text.find(model, "/")
+    if at > 1 and role_has("provider." + model[1..(at - 1)]) do
+        ret model[1..(at - 1)]
+    end
+    ret ""
+end
+
+# refuse to have the model start an agent that would only fail like the one before it
+# ---
+# one: the agent
+fun quota_check(one: helper) do
+    var provider: str = provider_find(one)
+    if exhausted[provider] != nil do
+        fail "no agent was started, as the quota of {provider} is used up: {exhausted[provider]}. do the work yourself, use a model of another provider, or leave it to the user"
+    end
+end
+
+# take in a message of this session: who answers has quota left, and a person who writes may have
+# done something about it
+# ---
+# entry: a message entry
+fun message_take(entry: any) do
+    var said: any = entry.data
+    if said.role == "assistant" and (said.provider or "") != "" do
+        own_provider = said.provider
+        exhausted[said.provider] = nil
+    end
+    or said.role == "user" and said.by == nil and said.from == nil do
+        exhausted = {}
+    end
 end
 
 # note the end of an agent's turn, and tell the model unless it was the one to stop it
@@ -648,6 +703,7 @@ end
 fun helper_end(one: helper, result: any, entries: []any) do
     one.took = time.now() - one.started
     one.ended = result.ended
+    quota_take(result)
     var said: str = text.trim(result.text or "")
     if result.ended == "stopped" do
         said = talk.answer_find_last(entries)
@@ -686,7 +742,7 @@ fun helper_end(one: helper, result: any, entries: []any) do
         end
         journal.append("say", {
             text: "agent {one.id}, \"{one.title}\": {state} ({text.join(meta, ", ")})\n\n{told}",
-            by: "agents", work: one.work, quiet: one.stopped != "" or is_quota_failure(result)
+            by: "agents", work: one.work, quiet: one.stopped != "" or limit_is_shared(result)
         })
     end
 
@@ -744,6 +800,7 @@ fun entry_take(entry: any) do
     end
     if (held.data.provider or "") != "" do
         one.provider = held.data.provider
+        exhausted[one.provider] = nil
     end
     if held.data.usage != nil do
         var step_tok: int = ((held.data.usage.input or 0) + (held.data.usage.output or 0)) as int
@@ -824,6 +881,7 @@ fun task_give(input: any) any do
     end
     title = utf8.text_cut(title, TITLE_COLUMNS)
     var one: helper = helper{ title: title, as_kind: input.type or "general", overrides: overrides }
+    quota_check(one)
     helper_run(one, input.task, input.task_id, input.worktree)
     if one.worktree != "" do
         ret "agent {one.id} started in worktree {one.worktree} (branch {one.branch})"
@@ -902,6 +960,9 @@ fun helper_look(input: any) any do
         ret worktree_cleanup(one)
     end
     if text.trim(input.text or "") != "" do
+        if one.ended != "" do
+            quota_check(one)
+        end
         ret helper_tell(one, input.text)
     end
 
@@ -980,6 +1041,7 @@ fun helper_list() any do
             end
             if one.ended == "failed" do
                 item.fg = "bad"
+                item.about = text.split(text.trim(one.doing), "\n")[1]
             end
             ended.push(item)
         end
@@ -1063,11 +1125,14 @@ end
 # the view with the agents
 var shown: view.view = view.view{ name: "agents", list: helper_list, details: helper_details, act: helper_act }
 
-# take in an agent of an earlier run of slab
+# take in what an earlier run of slab left of an agent, and which provider answered then
 # ---
-# entry: a work.start or work.end entry
+# entry: an entry of the journal
 fun helper_take(entry: any) do
-    if entry.kind == "work.start" and entry.data.kind == "agent" do
+    if entry.kind == "message" do
+        message_take(entry)
+    end
+    or entry.kind == "work.start" and entry.data.kind == "agent" do
         var one: helper = helper_find(entry.data.agent)
         if one == nil do
             one = helper{ id: entry.id as int, title: entry.data.title, as_kind: entry.data.as, overrides: entry.data.overrides }
@@ -1146,6 +1211,13 @@ if agent.depth() < session.setting("max_depth") do
     })
     shown.provide({ title: "Agents", about: "Show running and finished agents", empty: "No agents. The model starts them for broad research or parallel work." })
 end
+journal.on("message", message_take)
+journal.on("model", fun(entry: any) do
+    own_provider = entry.data.provider or ""
+end)
+journal.on("provider.change", fun(entry: any) do
+    exhausted[entry.data.name] = nil
+end)
 journal.on("agent.entry", entry_take)
 journal.on("agent.end", turn_take_end)
 for entry in journal.read(1) do

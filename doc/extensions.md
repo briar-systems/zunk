@@ -174,18 +174,18 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 
 | Role | Input | Result |
 |---|---|---|
-| `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why }`, where `ended` is `done`, `stopped` or `failed` |
+| `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
 | `context` | none | `{ system, messages, tools, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. Unknown values are omitted |
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`) |
-| `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction |
-| `compact` | `{ instructions, is_all }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation | Whether anything was compacted. The result is a `compact` entry |
-| `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values |
+| `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
+| `compact` | `{ instructions, is_all }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation | Whether anything was compacted. The result is a `compact` entry. `{ failed }` as returned by the `model` role if the model gave no summary |
+| `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values. If the provider got no answer, the result is only `{ failed: { kind, message, provider, model } }`, see [Failures](#failures). Check for it before reading the rest |
 | `model.about` | none | `{ name, note, provider }` of the current model. `note` is a short text shown next to it |
 | `model.inputs` | none | none. Responds with a `model.inputs` entry |
 | `model.look` | none | none. Responds with a `models` entry per provider |
 | `model.choose` | `{ provider, name }` | none. Switches the model |
-| `provider.*` | `{ model, system, messages, tools }` | Same as `model`. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
+| `provider.*` | `{ model, system, messages, tools }` | Same as `model`, with `{ failed: { kind, message } }` if there is no answer. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
 | `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price, inputs }`, with `price` as `{ input, output, cached }` in dollars per million tokens, and `inputs` as the attachments it accepts: `image`, `audio`, `video` and `pdf`. Omit unknown values. `why` explains an empty list. Fails if the list cannot be loaded |
 | `provider.*.page` | Same as `page.*` | none. Responds with a `provider` entry |
 | `usage.look` | none | none. Responds with a `usage.total` entry |
@@ -246,15 +246,26 @@ If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A d
 
 `slab.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
 
+### Failures
+
+A role that fails only passes on a message for the user, and nothing should depend on its wording. When a model request fails, others have to act on the reason, so it is returned as a value: `{ failed: { kind, message } }`. The provider sets both, and `models` adds the names of the `provider` and the `model`. The `model` role returns it to its caller, and `loop` puts it into its result and the `turn.end` entry. Messages of any other failure, such as a missing sign-in, still arrive as a failed call.
+
+| `kind` | Meaning | What to do |
+|---|---|---|
+| `quota` | The plan, the credit or the spending limit of the account is used up | Do not send anything to this provider until the user acts or the limit resets |
+| `rate` | Too many requests at the moment | Trying again later works. `slab.provider` already did so a few times |
+| `busy` | The API is overloaded or has an error of its own | Same as `rate` |
+| omitted | Anything else, such as an invalid request | Do not retry |
+
 ## Journal entries
 
 Entries used by the built-in extensions. Any other name is available for your own. Entries marked as transient are delivered to listeners but not stored.
 
 | Kind | Data |
 |---|---|
-| `turn.start`, `turn.end` | Nothing, and the result of `loop` |
+| `turn.start`, `turn.end` | Nothing, and the result of `loop`: `{ turn, ended, text, why, failed }`. `failed` is `{ kind, message, provider, model }` if the model gave no answer, see [Failures](#failures) |
 | `message` | A message |
-| `say` | `{ text, attachments, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
+| `say` | `{ text, attachments, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set, and a running turn makes no additional request just for a `quiet` one. After a turn that failed because of a [`quota`](#failures), only the user starts another one, and entries of extensions and other sessions wait for it. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
 | `say.back` | `{ say }`. Withdraws the `say` entry with this id |
 | `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
@@ -505,13 +516,21 @@ var weather: provider.provider = provider.provider{
 }
 
 fun weather_answer(asked: any) any do
-    ret provider.send(weather, provider.request{ method: "POST", url: URL + "/chat", body: body_build(asked), tries: 4 }, answer_read)
+    ret provider.ask(weather, provider.request{ method: "POST", url: URL + "/chat", body: body_build(asked), tries: 4 }, answer_read)
 end
 ```
 
-`send` adds the credentials of the active account, retries while the API is busy, and calls `answer_read` with the response stream. That function returns `{ text, calls, usage }`, or `{ failed: { code, message }, is_told }` if the API failed mid-response, where `is_told` says whether any text was already streamed.
+`ask` adds the credentials of the active account, retries while the API is busy, and calls `answer_read` with the response stream. That function returns `{ text, calls, usage }`, or `{ failed: { code, message }, is_told }` if the API failed mid-response, where `is_told` says whether any text was already streamed.
 
-It requires these permissions: `net` for the API, `secret` for the provider name, `env` for the variable and `browser` for the page.
+If there is no answer, `ask` returns `{ failed: { kind, message } }`, which your function has to return unchanged. The [kind](#failures) is derived from the error code and the status, and a `quota` is never retried. If the API has codes of its own, list them in `kinds`:
+
+```
+weather.kinds = { monthly_credit_spent: "quota", too_many_streams: "rate" }
+```
+
+For requests other than answers, such as a list of models, use `provider.send`. It works the same, but fails with the message.
+
+A provider requires these permissions: `net` for the API, `secret` for the provider name, `env` for the variable and `browser` for the page.
 
 ```toml
 [grant]

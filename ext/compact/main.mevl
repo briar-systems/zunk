@@ -18,18 +18,33 @@ var failed_in: int = 0
 # ---
 # words:  what the person wants of it, or ""
 # is_all: compact all of it when it is short
-# ret:    whether there was something to compact
-fun compact_call(words: str, is_all: bool) bool do
+# ret:    { is_done, failed }, is_done being whether there was something to compact, and failed why
+#         the model gave no answer, as the role model has it, or nil
+fun compact_call(words: str, is_all: bool) any do
     journal.tell("compact.start", {})
-    var is_done: bool = false
+    var got: any = nil
     var failure: err = try do
-        is_done = role.call("compact", { instructions: words, is_all: is_all }) == true
+        got = role.call("compact", { instructions: words, is_all: is_all })
     end
     journal.tell("compact.end", {})
     if failure != nil do
         fail failure
     end
-    ret is_done
+    if got is rec and got.failed != nil do
+        ret { is_done: false, failed: got.failed }
+    end
+    ret { is_done: got == true }
+end
+
+# whether the model of the turn is held to the limit that kept the conversation from being compacted
+# ---
+# failed: why the model gave no answer, as the role model has it
+# ret:    whether it is. another model can write the summary, and its provider be another one
+fun limit_is_shared(failed: any) bool do
+    if failed.kind != "quota" do
+        ret false
+    end
+    ret failed.provider == role.call("model.about").provider
 end
 
 # whether there is hardly any room left
@@ -50,25 +65,37 @@ end
 # the step.compact role: compact before the model is asked, when it is time
 # ---
 # told: { turn, size, limit, tokens, window, is_cut }
-# ret:  whether the model is told something else now
+# ret:  whether the model is told something else now, or { failed } when it cannot be asked at all
 fun step_take(told: any) any do
     if not session.setting("auto") or told.turn == failed_in or not room_is_low(told) do
         ret false
     end
-    var is_done: bool = false
+    var got: any = nil
     var failure: err = try do
-        is_done = compact_call("", false)
+        got = compact_call("", false)
     end
-    if failure == nil do
-        ret is_done
-    end
-    if failure.message == "stopped" do
+    if failure != nil and failure.message == "stopped" do
         fail failure
+    end
+    if failure == nil and got.failed == nil do
+        ret got.is_done
+    end
+
+    # the turn would send the whole conversation once more, only to hear the same
+    if failure == nil and limit_is_shared(got.failed) do
+        ret { failed: got.failed }
     end
 
     # the turn can still go on, and what there is no room for is left out
+    var why: str = ""
+    if failure != nil do
+        why = failure.message
+    end
+    or do
+        why = got.failed.message
+    end
     failed_in = told.turn as int
-    journal.append("note", { text: "Automatic compaction failed: {failure.message}" })
+    journal.append("note", { text: "Automatic compaction failed: {why}" })
     ret false
 end
 
@@ -80,7 +107,11 @@ fun person_compact(words: str) do
         fail "cannot compact while a turn is running"
     end
     var failure: err = try do
-        if not compact_call(words, true) do
+        var got: any = compact_call(words, true)
+        if got.failed != nil do
+            fail got.failed.message
+        end
+        if not got.is_done do
             fail "nothing to compact yet"
         end
     end

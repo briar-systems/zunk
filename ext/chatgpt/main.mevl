@@ -63,7 +63,7 @@ var chatgpt: provider.provider = provider.provider{
     title: "ChatGPT",
     about: "Models included in your ChatGPT plan",
     note: "ChatGPT plan",
-    final: ["subscription_sharing_usage_limit_exceeded", "subscription_sharing_workplace_individual_usage_limit_exceeded"],
+    kinds: { subscription_sharing_usage_limit_exceeded: "quota", subscription_sharing_workplace_individual_usage_limit_exceeded: "quota" },
     billing: "plan",
     usage: USAGE,
     ways: [signin.way_make()],
@@ -111,8 +111,8 @@ end
 # path:   the path of the api
 # body:   the body
 # read:   reads the stream of an accepted answer
-# ret:    what read returned
-fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
+# ret:    what read returned, or { failed } as provider.ask has it
+fun request_ask(method: str, path: str, body: str, read: fun(rec) any) any do
     var headers: rec = request_headers(path)
     var on_read: fun(rec) any = read
     if path == "/responses" do
@@ -121,7 +121,7 @@ fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
             ret read(stream)
         end
     end
-    var got: any = provider.send(chatgpt, provider.request{
+    var got: any = provider.ask(chatgpt, provider.request{
         method: method, url: API + path, headers: headers, body: body,
         quiet: session.setting("timeout"), tries: session.setting("retries") as int
     }, on_read, fun(failed: any) str do
@@ -131,7 +131,7 @@ fun request_send(method: str, path: str, body: str, read: fun(rec) any) any do
         end
         ret ERRORS[failed.code]
     end)
-    if method == "POST" do
+    if method == "POST" and got.failed == nil do
         provider.limit_tell(chatgpt, [{ name: LIMIT }])
     end
     ret got
@@ -164,9 +164,12 @@ end
 # ---
 # ret: { models, why }
 fun model_list() any do
-    var listed: any = request_send("GET", "/models", "", fun(stream: rec) any do
+    var listed: any = request_ask("GET", "/models", "", fun(stream: rec) any do
         ret json.parse(provider.stream_read(stream))
     end)
+    if listed.failed != nil do
+        fail listed.failed.message
+    end
     var shown: []any = []
     for model in listed.models as []any do
         if model.visibility == "list" do
@@ -183,7 +186,7 @@ end
 # ask a model
 # ---
 # asked: { model, system, messages, tools }
-# ret:   { text, calls, usage, model, kept }
+# ret:   { text, calls, usage, model, kept }, or { failed } as provider.ask has it
 fun model_ask(asked: any) any do
     var model: any = provider.model_find(chatgpt, asked.model)
 
@@ -204,8 +207,10 @@ fun model_ask(asked: any) any do
     if wanted_summary != "" and model.can_summarize == true do
         summary = wanted_summary
     end
-    var answer: any = request_send("POST", "/responses", wire.request_build(asked, effort, cache, retention, summary), wire.answer_read)
-    answer.model = asked.model
+    var answer: any = request_ask("POST", "/responses", wire.request_build(asked, effort, cache, retention, summary), wire.answer_read)
+    if answer.failed == nil do
+        answer.model = asked.model
+    end
     ret answer
 end
 
