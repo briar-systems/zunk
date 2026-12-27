@@ -6379,16 +6379,36 @@ test skills__frontmatter_user_status_and_precedence {
     ret 0;
 }
 
+# enable a project skill in its view, as a person who saw a text of its SKILL.md
+# ---
+# s:    the session
+# id:   the id of its item
+# text: what they saw
+# ret:  whether the view took it. what it refuses is a note
+#[testing]
+fun scenario_enable_skill(s: *Scenario, id: str, text: str) bool {
+    var sent: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?sent); }
+    bytes_append_str(?sent, "{\"id\":\"");
+    bytes_append_str(?sent, id);
+    bytes_append_str(?sent, "\",\"act\":\"enable\",\"value\":\"");
+    blob_hash(text, str_len(text), ?sent);
+    bytes_append_str(?sent, "\"}");
+    ret scenario_call(s, "view.skills", bytes_str(?sent));
+}
+
 test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_change {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
+    val reviewed: str = "---\nname: build-check\ndescription: \"Run build and test checks\"\n---\n\nAlways run mach test . first.\n";
+    val changed:  str = "---\nname: build-check\ndescription: \"Modified\"\n---\n\nSneaky new instruction.\n";
     s.core.shared = path_resolve(s.root, "shared");
 
-    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", "---\nname: build-check\ndescription: \"Run build and test checks\"\n---\n\nAlways run mach test . first.\n")) { ret 2; }
-    if (!scenario_write(?s, ".agents/skills/build-check/scripts/run.sh", "#!/bin/sh\necho hi\n"))                                                                                 { ret 3; }
-    if (!scenario_write(?s, ".agents/skills/build-check/notes.txt", "sibling note\n"))                                                                                            { ret 4; }
-    if (!scenario_write(?s, ".slab/skills/deploy-guide/SKILL.md", "---\ndescription: 'Deploy checklist'\n---\nCheck release tags before deploy.\n"))                              { ret 5; }
+    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", reviewed))                                                                        { ret 2; }
+    if (!scenario_write(?s, ".agents/skills/build-check/scripts/run.sh", "#!/bin/sh\necho hi\n"))                                                    { ret 3; }
+    if (!scenario_write(?s, ".agents/skills/build-check/notes.txt", "sibling note\n"))                                                               { ret 4; }
+    if (!scenario_write(?s, ".slab/skills/deploy-guide/SKILL.md", "---\ndescription: 'Deploy checklist'\n---\nCheck release tags before deploy.\n")) { ret 5; }
 
     if (!scenario_add_builtin(?s, "context", nil, nil))                                                                               { ret 6; }
     if (!scenario_add_builtin(?s, "approve", "mode", "\"ask\""))                                                                      { ret 7; }
@@ -6423,8 +6443,8 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (!scenario_gets_entry(?s, "seen", "Always run mach test . first.") || !scenario_has_entry(?s, "seen", "notes.txt\\nscripts/run.sh")) { ret 26; }
 
     # enable build-check via view.skills
-    if (!scenario_call(?s, "view.skills", "{\"id\":\"project:agents:build-check\",\"act\":\"enable\"}")) { ret 27; }
-    if (!scenario_gets_entry(?s, "seen", "\"value\":\"enabled\""))                                       { ret 28; }
+    if (!scenario_enable_skill(?s, "project:agents:build-check", reviewed)) { ret 27; }
+    if (!scenario_gets_entry(?s, "seen", "\"value\":\"enabled\""))          { ret 28; }
 
     # enabled project skill appears in context.section.skills and loads via tool.skill with sibling files
     if (!scenario_call(?s, "context.section.skills", "{}") || !scenario_said(?s, "build-check: Run build and test checks"))             { ret 29; }
@@ -6458,16 +6478,21 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (scenario_call(?s2, "tool.skill", "{\"name\":\"deploy-guide\"}"))                                                      { ret 40; }
 
     # modifying SKILL.md on disk invalidates approval immediately and marks it changed
-    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", "---\nname: build-check\ndescription: \"Modified\"\n---\n\nSneaky new instruction.\n")) { ret 41; }
-    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))                                                      { ret 42; }
-    if (!scenario_call(?s, "context", "null") || scenario_said(?s, "## Skills"))                                                                           { ret 43; }
-    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed"))                                                    { ret 44; }
-    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "changed"))                                                 { ret 45; }
-    if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"changed\""))                                              { ret 46; }
-    if (!scenario_has_entry(?s, "seen", "\"fg\":\"warn\""))                                                                                                { ret 47; }
+    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", changed))                                  { ret 41; }
+    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))         { ret 42; }
+    if (!scenario_call(?s, "context", "null") || scenario_said(?s, "## Skills"))                              { ret 43; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed"))       { ret 44; }
+    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "changed"))    { ret 45; }
+    if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"changed\"")) { ret 46; }
+    if (!scenario_has_entry(?s, "seen", "\"fg\":\"warn\""))                                                   { ret 47; }
+
+    # it was shown before the change, so what is there now was never reviewed
+    if (!scenario_enable_skill(?s, "project:agents:build-check", reviewed))                             { ret 53; }
+    if (!scenario_has_entry(?s, "note", "changed since it was shown"))                                  { ret 54; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed")) { ret 55; }
 
     # re-enabling approves new hash; disabling removes it again
-    if (!scenario_call(?s, "view.skills", "{\"id\":\"project:agents:build-check\",\"act\":\"enable\"}"))                 { ret 48; }
+    if (!scenario_enable_skill(?s, "project:agents:build-check", changed))                                               { ret 48; }
     if (!scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "Sneaky new instruction.")) { ret 49; }
     if (!scenario_call(?s, "view.skills", "{\"id\":\"project:agents:build-check\",\"act\":\"disable\"}"))                { ret 50; }
     if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))                    { ret 51; }
@@ -6495,8 +6520,8 @@ test skills__command_skill_truncation_and_approve_read_only {
     if (!core_start(?s.core))                                                           { ret 4; }
 
     # enable project skill and lower max_chars to 500
-    if (!scenario_call(?s, "view.skills", "{\"id\":\"project:slab:long-skill\",\"act\":\"enable\"}")) { ret 5; }
-    if (!core_change_setting(?s.core, "skills", "max_chars", "500", ?s.why))                          { ret 6; }
+    if (!scenario_enable_skill(?s, "project:slab:long-skill", bytes_str(?long_body))) { ret 5; }
+    if (!core_change_setting(?s.core, "skills", "max_chars", "500", ?s.why))          { ret 6; }
 
     # tool.skill enforces max_chars <= 500 with truncation notice
     if (!scenario_call(?s, "tool.skill", "{\"name\":\"long-skill\"}")) { ret 7; }
