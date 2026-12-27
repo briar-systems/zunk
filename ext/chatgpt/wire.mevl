@@ -103,8 +103,9 @@ end
 # effort:    how long to think, or "" for what is usual
 # cache:     what tells this conversation from others, so the api finds what it still knows of it
 # retention: prompt cache retention policy ("in_memory" or "24h"), or "" to omit
+# summary:   reasoning summary mode ("auto", "concise", or "detailed"), or "" to omit
 # ret:       the body
-fun request_build(asked: any, effort: str, cache: str, retention: str = "") str do
+fun request_build(asked: any, effort: str, cache: str, retention: str = "", summary: str = "") str do
     var items: []any = []
     for message in asked.messages as []any do
         message_add(items, message)
@@ -113,8 +114,15 @@ fun request_build(asked: any, effort: str, cache: str, retention: str = "") str 
         model: asked.model, instructions: asked.system, input: items,
         store: false, stream: true, include: ["reasoning.encrypted_content"], prompt_cache_key: cache
     }
+    var reasoning: rec = {}
     if effort != "" do
-        body.reasoning = { effort: effort }
+        reasoning.effort = effort
+    end
+    if summary != "" do
+        reasoning.summary = summary
+    end
+    if reasoning.effort != nil or reasoning.summary != nil do
+        body.reasoning = reasoning
     end
     if retention != "" do
         body.prompt_cache_retention = retention
@@ -132,76 +140,160 @@ fun request_build(asked: any, effort: str, cache: str, retention: str = "") str 
     ret json.write(body)
 end
 
+# tell a piece of what the model is thinking as it arrives
+# ---
+# got:   the answer so far
+# piece: the delta text
+fun thought_tell(got: any, piece: str) do
+    if piece == "" do
+        ret
+    end
+    if got.thought_apart and (got.thought_pieces as []any).len > 0 do
+        piece = "\n\n" + piece
+    end
+    got.thought_apart = false
+    (got.thought_pieces as []any).push(piece)
+    journal.tell("thought.part", { text: piece })
+end
+
+# collect reasoning summary text from a completed reasoning item when none streamed
+# ---
+# item: the completed reasoning item
+# ret:  joined summary paragraphs, or "" when absent
+fun summary_read(item: any) str do
+    var pieces: []str = []
+    for part in (item.summary or []) as []any do
+        if part is rec and part.text is str and part.text != "" do
+            pieces.push(part.text)
+        end
+    end
+    ret text.join(pieces, "\n\n")
+end
+
+# begin an answer
+# ---
+# ret: accumulator for streaming events
+fun answer_begin() any do
+    ret {
+        said: [], calls: [], kept: [], thought_pieces: [], thought_fallback: [],
+        thought_apart: false, is_told: false, is_done: false
+    }
+end
+
+# take in a single sse event for a responses answer
+# ---
+# got: the answer so far
+# one: the parsed event record
+fun event_take(got: any, one: any) do
+    if one.type == "response.output_text.delta" do
+        got.is_told = true
+        journal.tell("message.part", { text: one.delta })
+    end
+    or one.type == "response.reasoning_summary_text.delta" or one.type == "response.reasoning_text.delta" do
+        thought_tell(got, one.delta or "")
+    end
+    or one.type == "response.reasoning_summary_part.added" do
+        if (got.thought_pieces as []any).len > 0 do
+            got.thought_apart = true
+        end
+    end
+    or one.type == "response.output_item.added" and one.item != nil do
+        if one.item.type == "message" and got.is_told do
+            journal.tell("message.part", { text: "\n\n" })
+        end
+        or one.item.type == "reasoning" and (got.thought_pieces as []any).len > 0 do
+            got.thought_apart = true
+        end
+    end
+    or one.type == "response.output_item.done" do
+        var item: any = one.item
+        var back: any = item_keep(item)
+        if back != nil do
+            (got.kept as []any).push(back)
+        end
+        if item.type == "message" do
+            var pieces: []str = []
+            for piece in item.content as []any do
+                pieces.push(piece.text or piece.refusal or "")
+            end
+            (got.said as []any).push(text.join(pieces))
+        end
+        or item.type == "reasoning" do
+            var fallback: str = summary_read(item)
+            if fallback != "" do
+                (got.thought_fallback as []any).push(fallback)
+            end
+        end
+        or item.type == "function_call" do
+            var call: any = { id: item.call_id, name: item.name }
+            var failure: err = try do
+                call.input = json.parse(item.arguments) as rec
+            end
+            if failure != nil do
+                call.raw = item.arguments
+            end
+            (got.calls as []any).push(call)
+        end
+    end
+    or one.type == "response.failed" or one.type == "error" do
+        got.failed = provider.failure_find(one.response or one) or { code: "", message: "no reason given" }
+    end
+    or one.type == "response.incomplete" do
+        var why: str = one.response.incomplete_details.reason or "no reason given"
+        got.failed = { code: "", message: "the response was cut off: {why}" }
+    end
+    or one.type == "response.completed" do
+        var thought: str = text.join(got.thought_pieces)
+        if thought == "" do
+            thought = text.join(got.thought_fallback, "\n\n")
+        end
+        var answer: any = {
+            text: text.join(got.said, "\n\n"), thought: thought,
+            calls: got.calls, kept: got.kept, model: one.response.model
+        }
+        if one.response.usage != nil do
+            var took: any = one.response.usage
+            answer.usage = {
+                input: took.input_tokens, output: took.output_tokens,
+                cached: (took.input_tokens_details or {}).cached_tokens, thought: (took.output_tokens_details or {}).reasoning_tokens
+            }
+        end
+        got.answer = answer
+        got.is_done = true
+    end
+end
+
+# finalize an answer after the stream closes or completes
+# ---
+# got: the accumulated answer state
+# ret: { text, thought, calls, usage, model, kept }, or { failed, is_told }
+fun answer_end(got: any) any do
+    if got.failed != nil do
+        ret { failed: got.failed, is_told: got.is_told }
+    end
+    if not got.is_done do
+        ret { failed: { code: "", message: "the response was cut off" }, is_told: got.is_told }
+    end
+    ret got.answer
+end
+
 # read an answer from its events, telling its text as it arrives
 # ---
 # stream: the stream
-# ret:    { text, calls, usage, model, kept }, or { failed: { code, message }, is_told } when the
-#         api gave up, is_told being whether some of its text was told
+# ret:    { text, thought, calls, usage, model, kept }, or { failed: { code, message }, is_told }
+#         when the api gave up, is_told being whether some of its text was told
 fun answer_read(stream: rec) any do
-    var said: []str = []
-    var calls: []any = []
-    var kept: []any = []
-    var is_told: bool = false
-
-    for do
+    var got: any = answer_begin()
+    for not got.is_done and got.failed == nil do
         var event: rec = http.next(stream)
         if event == nil do
-            ret { failed: { code: "", message: "the response was cut off" }, is_told: is_told }
+            brk
         end
         if event.data == "" or event.data == "[DONE]" do
             cnt
         end
-        var one: any = json.parse(event.data)
-
-        if one.type == "response.output_text.delta" do
-            is_told = true
-            journal.tell("message.part", { text: one.delta })
-        end
-        or one.type == "response.output_item.added" and one.item.type == "message" and is_told do
-            journal.tell("message.part", { text: "\n\n" })
-        end
-        or one.type == "response.output_item.done" do
-            var item: any = one.item
-            var back: any = item_keep(item)
-            if back != nil do
-                kept.push(back)
-            end
-            if item.type == "message" do
-                var pieces: []str = []
-                for piece in item.content as []any do
-                    pieces.push(piece.text or piece.refusal or "")
-                end
-                said.push(text.join(pieces))
-            end
-            or item.type == "function_call" do
-                var call: any = { id: item.call_id, name: item.name }
-                var failure: err = try do
-                    call.input = json.parse(item.arguments) as rec
-                end
-                if failure != nil do
-                    call.raw = item.arguments
-                end
-                calls.push(call)
-            end
-        end
-        or one.type == "response.failed" or one.type == "error" do
-            ret { failed: provider.failure_find(one.response or one) or { code: "", message: "no reason given" }, is_told: is_told }
-        end
-        or one.type == "response.incomplete" do
-            var why: str = one.response.incomplete_details.reason or "no reason given"
-            ret { failed: { code: "", message: "the response was cut off: {why}" }, is_told: is_told }
-        end
-        or one.type == "response.completed" do
-            var answer: any = { text: text.join(said, "\n\n"), calls: calls, kept: kept, model: one.response.model }
-            if one.response.usage != nil do
-                var took: any = one.response.usage
-                answer.usage = {
-                    input: took.input_tokens, output: took.output_tokens,
-                    cached: (took.input_tokens_details or {}).cached_tokens, thought: (took.output_tokens_details or {}).reasoning_tokens
-                }
-            end
-            http.close(stream)
-            ret answer
-        end
+        event_take(got, json.parse(event.data))
     end
+    http.close(stream)
+    ret answer_end(got)
 end

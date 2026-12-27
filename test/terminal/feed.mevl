@@ -39,7 +39,7 @@ fun test_block_start(target: transcript.block) int do
     var at: int = 0
     for b in transcript.blocks do
         at = at + b.space
-        if b.call != nil and b.call == target.call do
+        if b == target or (b.call != nil and b.call == target.call) do
             ret at + 1
         end
         at = at + b.rows.len
@@ -230,10 +230,68 @@ transcript.block_toggle_at(test_work_start())
 transcript.row_count(100)
 test_expect(b_work.rows.len == 1, "second click on work collapses back to compact")
 
-# role hook for verifying setting journal updates from scenario.mach
+# role hook for verifying setting journal updates and thinking blocks
 role.provide("test.feed", fun(asked: any) any do
     if asked.op == "cycle" do
         test_press("ctrl+o")
     end
-    ret { mode: transcript.feed_mode }
+    or asked.op == "thought_cycle" do
+        # stream a thought piece, finalize into a tool-calling message (empty text), and test layout
+        transcript.entry_take({ kind: "thought.part", data: { text: "Line one\nLine two" } })
+        transcript.row_count(100)
+        var b_thought: transcript.block = transcript.blocks[transcript.blocks.len]
+        test_expect(b_thought.kind == "thought" and b_thought.rows.len == 1, "streaming thought is 1 row in compact")
+        test_expect(text.find(test_block_text(b_thought), "Line two") != 0, "streaming thought preview shows latest line")
+
+        transcript.entry_take({
+            kind: "message",
+            data: { role: "assistant", text: "", thought: "First point\nSecond point\nThird point", calls: [{ id: "ct", name: "read", input: { path: "t.mevl" } }] }
+        })
+        transcript.row_count(100)
+        test_expect(b_thought.rows.len == 1 and b_thought.space == 0, "settled thought compact 1 row stacks with work")
+        test_expect(text.find(test_block_text(b_thought), "First point") != 0, "settled thought preview shows opening line")
+
+        var b_call: transcript.block = transcript.blocks[transcript.blocks.len]
+        test_expect(b_call.kind == "call" and b_call.space == 0, "call directly below compact thought has no gap")
+
+        # click toggle on thought expands to well and second click collapses
+        transcript.block_toggle_at(test_block_start(b_thought))
+        transcript.row_count(100)
+        test_expect(b_thought.rows.len > 1 and b_thought.space == 1 and text.find(test_block_text(b_thought), "think") != 0 and text.find(test_block_text(b_thought), "Third point") != 0, "clicked thought expands to well")
+        transcript.block_toggle_at(test_block_start(b_thought))
+        transcript.row_count(100)
+        test_expect(b_thought.rows.len == 1 and b_thought.space == 0, "second click restores compact thought")
+
+        # check italic style flag on compact thought preview
+        var row_parts: []any = b_thought.rows[1] as []any
+        var has_italic: bool = false
+        for p in row_parts do
+            if p is rec and p.italic == true do
+                has_italic = true
+            end
+        end
+        test_expect(has_italic, "thought row carries italic style")
+
+        # normal and verbose show thought well
+        test_press("ctrl+o")
+        transcript.row_count(100)
+        test_expect(b_thought.rows.len > 1, "normal mode shows thought well")
+        test_press("ctrl+o")
+        transcript.row_count(100)
+        test_expect(b_thought.rows.len > 1, "verbose mode shows thought well")
+        test_press("ctrl+o")
+
+        ret { rows: b_thought.rows.len, call_space: b_call.space }
+    end
+    or asked.op == "thought_rows" do
+        transcript.row_count(100)
+        transcript.row_slice(1, 200)
+        for b in transcript.blocks do
+            if b.kind == "thought" do
+                ret { rows: b.rows.len, space: b.space }
+            end
+        end
+        ret { rows: -1 }
+    end
+    ret { mode: transcript.feed_mode, show_thinking: transcript.show_thinking }
 end)

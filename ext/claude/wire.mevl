@@ -205,22 +205,25 @@ fun request_build(asked: any, with: any) str do
     ret json.write(body)
 end
 
-# tell a piece of the text of an answer as it arrives
+# emit a streaming text or thought piece, inserting a paragraph break across block boundaries
 # ---
-# got:   the answer so far
-# piece: the piece
-fun text_tell(got: any, piece: str) do
+# parts:    accumulated pieces
+# is_apart: whether a previous block ended
+# kind:     journal event kind ("message.part" or "thought.part")
+# piece:    incoming text piece
+# ret:      updated is_apart flag
+fun stream_tell(parts: []any, is_apart: bool, kind: str, piece: str) bool do
     if piece == "" do
-        ret
+        ret is_apart
     end
 
     # each block is a paragraph of its own, but a model that takes over goes on where the text ended
-    if got.is_apart and got.parts.len > 0 do
+    if is_apart and parts.len > 0 do
         piece = "\n\n" + piece
     end
-    got.is_apart = false
-    (got.parts as []any).push(piece)
-    journal.tell("message.part", { text: piece })
+    parts.push(piece)
+    journal.tell(kind, { text: piece })
+    ret false
 end
 
 # take in a piece of a block
@@ -231,11 +234,11 @@ end
 fun block_append(got: any, block: any, delta: any) do
     if delta.type == "text_delta" do
         got.pieces.push(delta.text)
-        text_tell(got, delta.text)
+        got.is_apart = stream_tell(got.parts, got.is_apart, "message.part", delta.text)
     end
     or delta.type == "thinking_delta" do
         got.pieces.push(delta.thinking)
-        text_tell(got, delta.thinking)
+        got.thought_apart = stream_tell(got.thought_parts, got.thought_apart, "thought.part", delta.thinking)
     end
     or delta.type == "input_json_delta" do
         got.pieces.push(delta.partial_json)
@@ -303,6 +306,8 @@ fun fallback_take(got: any, block: any) do
     got.calls = []
     got.model = block.to.model
     got.is_apart = false
+    got.thought_parts = []
+    got.thought_apart = false
     var why: str = ""
     if block.trigger != nil and block.trigger.category != nil do
         why = " ({block.trigger.category})"
@@ -345,11 +350,13 @@ end
 
 # begin an answer
 # ---
-# ret: what is known of it so far: { parts, blocks, calls, took, block, pieces, is_apart, model, note, reason,
-#      details, failed, is_done }. parts is the text that was told, blocks what the model gets back,
-#      and block the one that arrives, in pieces
+# ret: what is known of it so far: { parts, thought_parts, blocks, calls, took, block, pieces, is_apart,
+#      thought_apart, model, note, reason, details, failed, is_done }
 fun answer_begin() any do
-    ret { parts: [], blocks: [], calls: [], took: {}, pieces: [], is_apart: false, is_done: false }
+    ret {
+        parts: [], thought_parts: [], blocks: [], calls: [], took: {}, pieces: [],
+        is_apart: false, thought_apart: false, is_done: false
+    }
 end
 
 # take in an event of the stream
@@ -369,7 +376,9 @@ fun event_take(got: any, one: any) do
         fallback_take(got, one.content_block)
     end
     or one.type == "content_block_start" do
-        got.is_apart = got.is_apart or got.blocks.len > 0 and got.blocks[got.blocks.len].type != "fallback"
+        var apart: bool = got.blocks.len > 0 and got.blocks[got.blocks.len].type != "fallback"
+        got.is_apart = got.is_apart or apart
+        got.thought_apart = got.thought_apart or apart
         got.block = one.content_block
         got.pieces = []
     end
@@ -418,8 +427,8 @@ fun answer_end(got: any) any do
         got.blocks = block_list(got.blocks, "tool_use")
     end
     ret {
-        text: text.join(got.parts), calls: got.calls, usage: usage_read(got.model, got.took),
-        model: got.model, kept: got.blocks, note: got.note
+        text: text.join(got.parts), thought: text.join(got.thought_parts), calls: got.calls,
+        usage: usage_read(got.model, got.took), model: got.model, kept: got.blocks, note: got.note
     }
 end
 
