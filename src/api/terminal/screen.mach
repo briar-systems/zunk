@@ -429,13 +429,16 @@ val MOUSE_ACT_NAMES: [3]str = [3]str{"press", "release", "move"};
 
 # emit an event for something the mouse did
 # ---
-# m: what it did
-fun screen_emit_mouse(m: io.Mouse) {
+# m:     what it did
+# count: how many coalesced wheel ticks this event represents
+fun screen_emit_mouse(m: io.Mouse, count: i64) {
     var b: Bytes;
     if (m.act == io.WHEEL_UP || m.act == io.WHEEL_DOWN) {
         b = screen_event_begin("wheel");
         json_write_key(?b, "up");
         json_write_bool(?b, m.act == io.WHEEL_UP);
+        json_write_key(?b, "count");
+        json_write_int(?b, count);
     }
     or {
         b = screen_event_begin("mouse");
@@ -499,8 +502,28 @@ fun screen_on_input(in: io.Input) {
 
     i = 0;
     for (i < in.nmouse) {
-        screen_emit_mouse(in.mouse[i]);
+        var m:     io.Mouse = in.mouse[i];
+        var count: i64      = 1;
         i = i + 1;
+
+        # coalesce consecutive wheel ticks at the same position or rapid pointer moves
+        if (m.act == io.WHEEL_UP || m.act == io.WHEEL_DOWN) {
+            for (i < in.nmouse) {
+                val next: io.Mouse = in.mouse[i];
+                if (next.act != m.act || next.x != m.x || next.y != m.y || next.mods != m.mods) { brk; }
+                count = count + 1;
+                i     = i + 1;
+            }
+        }
+        or (m.act == io.MOVE) {
+            for (i < in.nmouse) {
+                val next: io.Mouse = in.mouse[i];
+                if (next.act != io.MOVE || next.button != m.button || next.mods != m.mods) { brk; }
+                m = next;
+                i = i + 1;
+            }
+        }
+        screen_emit_mouse(m, count);
     }
 }
 

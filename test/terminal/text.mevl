@@ -100,3 +100,41 @@ test_expect(test_rows("````md\n```\na\n```\n````\nb") == "```" + text.repeat(" "
 test_expect(text.starts(test_rows("  ~~~ python\n  a\n    b\n  ~~~"), "a") and text.find(test_rows("  ~~~ python\n  a\n    b\n  ~~~"), "python|b") != 0, "a language")
 test_expect(text.find(test_rows("a\n\n---\n\nb"), "───") != 0, "a rule")
 test_expect(text.find(test_rows("| a \\| b | c |\n|---|---|\n| d | e |"), "a | b") != 0, "an escaped pipe")
+
+# serialize laid-out rows with full part styling so incremental streaming equivalence is exact
+fun test_rows_exact(rows: []any) str do
+    var out: []str = []
+    for row in rows do
+        var parts: []str = []
+        for p in look.row_join([], row) do
+            if p is str do
+                parts.push("s:{p}")
+            end
+            or do
+                parts.push("p:{p.fg}|{p.bg}|{p.bold}|{p.dim}|{p.italic}|{p.underline}|{p.strike}|{p.quiet}|{p.join}|{p.text}")
+            end
+        end
+        out.push(text.join(parts, ";"))
+    end
+    ret text.join(out, "\n")
+end
+
+var stream_doc: str = "  \n# Heading **one**\n\n- item *italic* and `code`\n- second [link](https://example.com/a) item\n\n> quoted line\n\n---\n\n```python\nfor i in range(2):\n    print(i)\n```\n\n| Col A | Col B |\n|---:|---|\n| 1 | two |\n\nFinal trailing paragraph   \n"
+var stream_state: markdown.stream_state = markdown.stream_state{}
+var at_pos: int = 1
+for at_pos <= stream_doc.len do
+    var step_end: int = at_pos + 2
+    if step_end > stream_doc.len do
+        step_end = stream_doc.len
+    end
+    var prefix: str = stream_doc[1..step_end]
+    var got_stream: str = test_rows_exact(markdown.markdown_lay_stream(stream_state, prefix, 48))
+    var want_full: str = test_rows_exact(markdown.markdown_lay(prefix, 48))
+    test_expect(got_stream == want_full, "stream mismatch at byte {step_end}")
+    at_pos = step_end + 1
+end
+
+# changing width mid-stream invalidates settled cache cleanly and matches full layout
+var resized_stream: str = test_rows_exact(markdown.markdown_lay_stream(stream_state, stream_doc, 32))
+var resized_full: str = test_rows_exact(markdown.markdown_lay(stream_doc, 32))
+test_expect(resized_stream == resized_full, "stream mismatch after width change")
