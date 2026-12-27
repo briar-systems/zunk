@@ -65,6 +65,7 @@ use slab.core.journal.journal.JournalEntry;
 use slab.core.journal.journal.journal_append;
 use slab.core.journal.journal.journal_get;
 use slab.core.journal.journal.journal_last_id;
+use slab.core.role.role.ROLE_SPARE_COUNT;
 use slab.core.role.role.RoleChoice;
 use slab.core.role.role.role_call;
 use slab.core.role.role.role_list;
@@ -6590,6 +6591,238 @@ test loop__stop_reaches_parallel_and_nested_calls_but_not_unrelated_work {
     journal_append(?s.core.journal, "test", "release", "null");
     if (!scenario_gets_entry(?s, "finished.delta", "release") || scenario_has_entry(?s, "started.delta", "queued")) { ret 8; }
     if (!scenario_call(?s, "loop", "{\"text\":\"again\"}") || !scenario_said(?s, "next turn"))                      { ret 9; }
+}
+
+#[testing]
+#[embed("../../test/loop/twin.mevl")]
+val LOOP_TWIN: [_]u8;
+
+#[testing]
+#[embed("../../test/loop/relay.mevl")]
+val LOOP_RELAY: [_]u8;
+
+#[testing]
+#[embed("../../test/loop/porter.mevl")]
+val LOOP_PORTER: [_]u8;
+
+#[testing]
+val LOOP_TWIN_MANIFEST: [_]u8 =
+    \\name = "twins"
+    \\version = "0.1.0"
+    \\about = "tools of one extension"
+    \\[setting.word]
+    \\about = "part of each answer"
+    \\default = "one"
+;
+
+#[testing]
+val LOOP_RELAY_MANIFEST: [_]u8 =
+    \\name = "relay"
+    \\version = "0.1.0"
+    \\about = "calls a role for another extension"
+;
+
+#[testing]
+val LOOP_PORTER_MANIFEST: [_]u8 =
+    \\name = "porter"
+    \\version = "0.1.0"
+    \\about = "a gate that journals"
+;
+
+# open a session with an extension whose tools can run together, one that calls roles for it and a
+# gate, and start it
+# ---
+# s:     receives the session, released with scenario_close
+# steps: what the model answers, as json text
+# ret:   whether it runs
+#[testing]
+fun scenario_open_twins(s: *Scenario, steps: str) bool {
+    if (!scenario_open_turns(s, "\"allow\"", steps))                                                                                      { ret false; }
+    if (!scenario_add(s, ?LOOP_TWIN_MANIFEST[0], $length_of(LOOP_TWIN_MANIFEST), ?LOOP_TWIN[0], $length_of(LOOP_TWIN), nil, nil))         { ret false; }
+    if (!scenario_add(s, ?LOOP_RELAY_MANIFEST[0], $length_of(LOOP_RELAY_MANIFEST), ?LOOP_RELAY[0], $length_of(LOOP_RELAY), nil, nil))     { ret false; }
+    if (!scenario_add(s, ?LOOP_PORTER_MANIFEST[0], $length_of(LOOP_PORTER_MANIFEST), ?LOOP_PORTER[0], $length_of(LOOP_PORTER), nil, nil)) { ret false; }
+    ret core_start(?s.core);
+}
+
+test loop__parallel_calls_of_one_extension_overlap_in_order {
+    # each of the first four waits until all four are under way, and ends only after the one behind it
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"twin","input":{"name":"a","meets":["b","c","d"],"after":"done.b"}},
+        \\{"id":"b","name":"twin","input":{"name":"b","meets":["a","c","d"],"after":"done.c"}},
+        \\{"id":"c","name":"twin","input":{"name":"c","meets":["a","b","d"],"after":"done.d"}},
+        \\{"id":"d","name":"twin","input":{"name":"d","meets":["a","b","c"]}},
+        \\{"id":"e","name":"twin","input":{"name":"e"}}]}, {"text":"all done"}]
+    ;
+    if (!scenario_open_twins(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done")) { ret 2; }
+
+    # answers come in the order of the calls, though the last one ended first
+    val a: i64 = scenario_find_entry(?s, "message", "twin a one");
+    val b: i64 = scenario_find_entry(?s, "message", "twin b one");
+    val c: i64 = scenario_find_entry(?s, "message", "twin c one");
+    val d: i64 = scenario_find_entry(?s, "message", "twin d one");
+    if (a == 0 || a >= b || b >= c || c >= d) { ret 3; }
+
+    # every gate was asked, in order, before anything ran
+    val asked_a: i64 = scenario_find_entry(?s, "asked", "\"name\":\"a\"");
+    val asked_b: i64 = scenario_find_entry(?s, "asked", "\"name\":\"b\"");
+    val asked_c: i64 = scenario_find_entry(?s, "asked", "\"name\":\"c\"");
+    val asked_d: i64 = scenario_find_entry(?s, "asked", "\"name\":\"d\"");
+    if (asked_a == 0 || asked_a >= asked_b || asked_b >= asked_c || asked_c >= asked_d) { ret 4; }
+    val names: [4]str = [4]str{"here.a", "here.b", "here.c", "here.d"};
+    var i:     usize  = 0;
+    for (i < $length_of(names)) {
+        if (scenario_find_entry(?s, names[i], "") <= asked_d) { ret 5; }
+        i = i + 1;
+    }
+
+    # a fifth waits for the group before it
+    if (scenario_find_entry(?s, "asked", "\"name\":\"e\"") <= d) { ret 6; }
+}
+
+test loop__parallel_calls_leave_state_to_the_lead {
+    # count overlaps the twins around it, but not itself, and always finds its variable
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"twin","input":{"name":"a","meets":["b"]}},
+        \\{"id":"b","name":"count","input":{"name":"b","meets":["a","c"]}},
+        \\{"id":"c","name":"twin","input":{"name":"c","meets":["b"]}},
+        \\{"id":"d","name":"count","input":{}},
+        \\{"id":"e","name":"twin","input":{"name":"e","deny":true}},
+        \\{"id":"f","name":"count","input":{}}]}, {"text":"all done"}]
+    ;
+    if (!scenario_open_twins(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_change_setting(?s.core, "twins", "word", "\"two\"", ?s.why))                 { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done")) { ret 3; }
+
+    # a changed setting reaches every instance
+    if (!scenario_has_entry(?s, "message", "twin a two") || !scenario_has_entry(?s, "message", "twin c two")) { ret 4; }
+
+    val first:  i64 = scenario_find_entry(?s, "message", "count 1");
+    val second: i64 = scenario_find_entry(?s, "message", "count 2");
+    val denied: i64 = scenario_find_entry(?s, "message", "twin denied");
+    val third:  i64 = scenario_find_entry(?s, "message", "count 3");
+    if (first == 0 || first >= second || second >= denied || denied >= third) { ret 5; }
+    if (scenario_has_entry(?s, "here.e", ""))                                 { ret 6; }
+}
+
+test loop__parallel_calls_of_one_extension_detect_cycles {
+    # a waits for the loop, which waits for it. b gets to the lead of its own extension and back,
+    # which is no cycle, and c goes round once too often
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"twin","input":{"name":"a","meets":["b"],"nested":"loop.status"}},
+        \\{"id":"b","name":"twin","input":{"name":"b","meets":["a"],"nested":"relay","with":{"role":"tool.twin","value":{"name":"inner"}}}}]},
+        \\{"calls":[{"id":"c","name":"twin","input":{"name":"c","nested":"relay","with":{"role":"tool.twin","value":{"name":"round","nested":"relay","with":{"role":"loop.status"}}}}}]},
+        \\{"text":"all done"}]
+    ;
+    if (!scenario_open_twins(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done"))               { ret 2; }
+    if (!scenario_has_entry(?s, "message", "twins called the role loop.status while its provider loop")) { ret 3; }
+    if (!scenario_has_entry(?s, "message", "twin b one [twin inner one]"))                               { ret 4; }
+    if (!scenario_has_entry(?s, "message", "twins called the role relay while its provider relay"))      { ret 5; }
+}
+
+test loop__stop_reaches_every_call_of_one_extension_but_not_unrelated_work {
+    # the lead is busy for somebody else, so three calls run and the fourth still waits for it
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"twin","input":{"name":"a","after":"never"}},
+        \\{"id":"b","name":"twin","input":{"name":"b","after":"never"}},
+        \\{"id":"c","name":"twin","input":{"name":"c","nested":"relay","with":{"role":"tool.count","value":{"name":"inner","meets":["never"]}}}},
+        \\{"id":"d","name":"twin","input":{"name":"d"}}]}, {"text":"next turn"}]
+    ;
+    if (!scenario_open_twins(?s, steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!role_send(?s.core.roles, "twin.hold", "{\"name\":\"other\",\"after\":\"release\"}", ?s.why) || !scenario_gets_entry(?s, "here.other", "")) { ret 2; }
+    if (!role_send(?s.core.roles, "loop", "{\"text\":\"go\"}", ?s.why))                                                                             { ret 3; }
+    if (!scenario_gets_entry(?s, "here.a", "") || !scenario_gets_entry(?s, "here.b", "") || !scenario_gets_entry(?s, "here.c", ""))                 { ret 4; }
+    role_stop(?s.core.roles, "loop");
+    if (!scenario_gets_entry(?s, "turn.end", "\"ended\":\"stopped\""))                                    { ret 5; }
+    if (!scenario_has_entry(?s, "caught.a", "stopped") || !scenario_has_entry(?s, "caught.b", "stopped")) { ret 6; }
+    if (scenario_has_entry(?s, "done.c", "") || scenario_has_entry(?s, "message", "\"role\":\"tool\""))   { ret 7; }
+
+    # what the lead does for somebody else goes on, and the queued calls never start
+    if (scenario_has_entry(?s, "caught.other", "") || scenario_has_entry(?s, "done.other", "")) { ret 8; }
+    journal_append(?s.core.journal, "test", "release", "null");
+    if (!scenario_gets_entry(?s, "done.other", ""))                                            { ret 9; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"again\"}") || !scenario_said(?s, "next turn")) { ret 10; }
+    if (scenario_has_entry(?s, "here.d", "") || scenario_has_entry(?s, "here.inner", ""))      { ret 11; }
+}
+
+test loop__parallel_reads_see_the_write_before_them {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"read","input":{"path":"a.txt"}},
+        \\{"id":"b","name":"search","input":{"path":".","pattern":"old"}},
+        \\{"id":"c","name":"write","input":{"path":"a.txt","text":"new text"}},
+        \\{"id":"d","name":"read","input":{"path":"a.txt"}},
+        \\{"id":"e","name":"search","input":{"path":".","pattern":"new"}},
+        \\{"id":"f","name":"find","input":{"name":"*.txt"}},
+        \\{"id":"g","name":"list","input":{}}]}, {"text":"all done"}]
+    ;
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "a.txt", "old text") || !core_start(?s.core))                  { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done")) { ret 3; }
+
+    val ids:   [7]str = [7]str{"\"call\":\"a\"", "\"call\":\"b\"", "\"call\":\"c\"", "\"call\":\"d\"", "\"call\":\"e\"", "\"call\":\"f\"", "\"call\":\"g\""};
+    val wants: [7]str = [7]str{"old text", "1: old text", "wrote a.txt", "new text", "1: new text", "a.txt", "a.txt"};
+    var last:  i64    = 0;
+    var i:     usize  = 0;
+    for (i < $length_of(ids)) {
+        val at: i64 = scenario_find_entry(?s, "message", ids[i]);
+        if (at <= last || !str_contains(journal_get(?s.core.journal, at).data, wants[i])) { ret 4 + i::i32; }
+        last = at;
+        i    = i + 1;
+    }
+}
+
+# an extension whose program is not the same when it is loaded again
+#[testing]
+val UNSTEADY_MANIFEST: [_]u8 =
+    \\name = "unsteady"
+    \\version = "0.1.0"
+    \\about = "changes as it loads"
+;
+
+#[testing]
+val UNSTEADY_MAIN: [_]u8 =
+    \\use slab.role
+    \\use slab.session
+    \\if session.kept() != nil do
+    \\    role.provide("extra", fun(_: any) any do ret nil end)
+    \\end
+    \\session.keep(1)
+    \\role.provide("tool.unsteady", fun(_: any) any do ret nil end, { is_read_only: true, is_parallel: true, is_stateless: true })
+;
+
+test extension__gets_spares_only_for_stateless_tools {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+
+    # of these only files promises that its tools keep nothing
+    var i: usize = 0;
+    for (i < s.core.running.len) {
+        val lead: *Instance = s.core.running.data[i];
+        var want: usize     = 0;
+        if (str_equals(lead.about.name, "files")) { want = ROLE_SPARE_COUNT; }
+        if (lead.spares.len != want)              { ret 2; }
+        i = i + 1;
+    }
+    if (s.core.instances.len != s.core.running.len + ROLE_SPARE_COUNT) { ret 3; }
+
+    # one that a spare cannot stand in for does not load, and leaves nothing behind
+    if (scenario_add(?s, ?UNSTEADY_MANIFEST[0], $length_of(UNSTEADY_MANIFEST), ?UNSTEADY_MAIN[0], $length_of(UNSTEADY_MAIN), nil, nil)) { ret 4; }
+    if (!scenario_said(?s, "the role extra is not provided the same way each time the program loads"))                                  { ret 5; }
+    if (s.core.instances.len != s.core.running.len + ROLE_SPARE_COUNT)                                                                  { ret 6; }
+    if (!core_start(?s.core) || scenario_call(?s, "tool.unsteady", "{}"))                                                               { ret 7; }
+    if (!scenario_said(?s, "no extension provides role tool.unsteady"))                                                                 { ret 8; }
 }
 
 test loop__enforces_token_cost_and_time_budgets {

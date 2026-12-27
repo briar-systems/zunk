@@ -3,8 +3,13 @@
 # each has its own vm and its own thread, so a slow, stuck or broken one only holds up those
 # who wait for it. it reaches the outside only through the modules it is given, and handles
 # one message of its mailbox at a time.
+#
+# one instance of an extension is its lead: it answers its roles, hears the journal and has its
+# state. an extension whose tools keep nothing between calls has spares too, which run the same
+# program and only take tool calls that would otherwise wait for the lead.
 
 use mevl.compile;
+use mevl.image.Image;
 use mevl.vm;
 use slab.core.ext.bundle.BUNDLE_MAIN;
 use slab.core.ext.bundle.Bundle;
@@ -97,9 +102,11 @@ pub rec RoleWait {
 
 # a running extension
 # ---
-# about:         its manifest, with the settings and grants that apply here
-# guard:         guards the settings and grants, which another thread may change
-# dir:           the folder it came from, or nil for a built-in extension
+# lead:          the instance of the extension that has its state, itself unless it is a spare
+# spares:        the lead's spares, settled before any thread starts. a spare has none
+# about:         its manifest, with the settings and grants that apply here. spares use the lead's
+# guard:         guards the settings and grants, which another thread may change. spares use the lead's
+# dir:           the folder it came from, or nil for a built-in extension. spares use the lead's
 # program:       its vm
 # loaded:        its program is in the vm
 # hooks:         the functions it registered, each held in the vm
@@ -112,8 +119,10 @@ pub rec RoleWait {
 # fault:         called when a message nobody waits on fails
 # host:          what native functions get from vm.host
 pub rec Instance {
-    about:         Manifest;
-    guard:         mutex.Mutex;
+    lead:          *Instance;
+    spares:        Vector[*Instance];
+    about:         *Manifest;
+    guard:         *mutex.Mutex;
     dir:           str;
     program:       vm.Vm;
     loaded:        bool;
@@ -207,17 +216,45 @@ fun library_find(ctx: ptr, name: View, out: *View) u1 {
     ret true;
 }
 
-# make an instance whose program is not loaded yet
+# make the lead of an extension, whose program is not loaded yet
 # ---
-# about: its manifest, owned by the instance from here
+# about: its manifest, whose contents are the caller's to release before instance_drop
 # dir:   the folder it came from, copied, or nil
 # fault: called when a message nobody waits on fails
 # ret:   the instance, released with instance_drop
 pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance {
+    val lead: *Instance = instance_make_bare(fault);
+    lead.lead   = lead;
+    lead.about  = object_make[Manifest]();
+    @lead.about = about;
+    lead.guard  = object_make[mutex.Mutex]();
+    @lead.guard = mutex.make();
+    if (dir != nil) { lead.dir = text_copy(dir); }
+    ret lead;
+}
+
+# make a spare of an extension, whose program is not loaded yet. it has the lead's settings and
+# grants, so a change to those reaches it as well
+# ---
+# lead: the lead, which has to outlive the spare's last message
+# ret:  the spare, among the lead's from here, released with instance_drop
+pub fun instance_make_spare(lead: *Instance) *Instance {
+    val spare: *Instance = instance_make_bare(lead.fault);
+    spare.lead  = lead;
+    spare.about = lead.about;
+    spare.guard = lead.guard;
+    spare.dir   = lead.dir;
+    vector_push[*Instance](?lead.spares, spare);
+    ret spare;
+}
+
+# make an instance with what every one has for itself
+# ---
+# fault: called when a message nobody waits on fails
+# ret:   the instance, without an extension
+fun instance_make_bare(fault: FaultListener) *Instance {
     val instance: *Instance = object_make[Instance]();
-    instance.about = about;
-    instance.guard = mutex.make();
-    if (dir != nil) { instance.dir = text_copy(dir); }
+    instance.spares        = vector_make[*Instance]();
     instance.hooks         = vector_make[vm.Value]();
     instance.subscriptions = vector_make[Subscription]();
     instance.mailbox       = mailbox_make();
@@ -235,7 +272,7 @@ pub fun instance_make(about: Manifest, dir: str, fault: FaultListener) *Instance
 # made:    receives the program, released with compile.dnit whatever is returned
 # why:     receives what is wrong with it, appended
 # ret:     whether it compiled
-fun instance_compile(files: *Bundle, modules: *Module, count: usize, made: *compile.Result, why: *Bytes) bool {
+pub fun instance_compile(files: *Bundle, modules: *Module, count: usize, made: *compile.Result, why: *Bytes) bool {
     val main: *BundleFile   = bundle_find(files, BUNDLE_MAIN);
     var lib:  ModuleLibrary = ModuleLibrary{files: files, modules: modules, count: count};
     if (compile.text(made, memory_allocator, compile.Options{level: compile.FULL, find: library_find, ctx: ?lib}, "main", View{data: main.text, len: main.len})) { ret true; }
@@ -256,20 +293,16 @@ pub fun instance_check(files: *Bundle, modules: *Module, count: usize, why: *Byt
     ret instance_compile(files, modules, count, ?made, why);
 }
 
-# compile an extension's program and run its top level, where it registers its functions
+# run the top level of an extension's program, where it registers its functions
 # ---
-# x:       the instance, its seat set
-# files:   the extension's files
+# x:       the instance, its host set
+# image:   the program as instance_compile made it, copied
 # modules: the modules it can import
 # count:   how many modules there are
 # out:     called with what the program prints and the instance's host
 # why:     receives why it did not load
-# ret:     whether it compiled and ran
-pub fun instance_load(x: *Instance, files: *Bundle, modules: *Module, count: usize, out: vm.Output, why: *Bytes) bool {
-    var made: compile.Result;
-    fin { compile.dnit(?made); }
-    if (!instance_compile(files, modules, count, ?made, why)) { ret false; }
-
+# ret:     whether it ran
+pub fun instance_load(x: *Instance, image: Image, modules: *Module, count: usize, out: vm.Output, why: *Bytes) bool {
     vm.init(?x.program, memory_allocator, vm.Options{threads: 1, ctx: x.host, out: out, err: out, limit: INSTANCE_LOAD_SECONDS});
     x.loaded = true;
 
@@ -285,7 +318,7 @@ pub fun instance_load(x: *Instance, files: *Bundle, modules: *Module, count: usi
     }
 
     # the limit is for the top level only. a message may take as long as it needs
-    if (!vm.load(?x.program, made.image)) {
+    if (!vm.load(?x.program, image)) {
         val said: View = vm.failure(?x.program);
         bytes_append(why, said.data, said.len);
         ret false;
@@ -470,7 +503,7 @@ pub fun instance_finish(instance: *Instance) {
     instance.started = false;
 }
 
-# release an instance whose thread has ended
+# release an instance whose thread has ended. what spares share goes with the lead
 # ---
 # instance: the extension instance
 pub fun instance_drop(instance: *Instance) {
@@ -489,6 +522,12 @@ pub fun instance_drop(instance: *Instance) {
     vector_drop[vm.Value](?instance.hooks);
     vector_drop[Message](?instance.mailbox.queue);
 
-    text_drop(instance.dir);
+    vector_drop[*Instance](?instance.spares);
+
+    if (instance.lead == instance) {
+        text_drop(instance.dir);
+        object_drop[Manifest](instance.about);
+        object_drop[mutex.Mutex](instance.guard);
+    }
     object_drop[Instance](instance);
 }

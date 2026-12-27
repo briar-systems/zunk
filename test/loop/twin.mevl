@@ -1,0 +1,53 @@
+# One extension with several tools. tool.twin keeps nothing, so its calls may run together, and
+# tool.count has a variable. Every order is made with journal signals and none with a stopwatch.
+use slab.journal
+use slab.role
+use slab.session
+
+var counted: int = 0
+
+# wait for what another call appends, or fail when it cannot come
+# ---
+# kind: the entry's kind
+fun signal_wait(kind: str) do
+    if journal.wait(kind, 0, 10) == nil do
+        fail "no {kind}"
+    end
+end
+
+# tool.twin
+# ---
+# input: { name, meets, after, nested, deny }: what the call goes by, the calls that have to be under
+#        way before it goes on, the kind it waits for before it ends, and a role to call
+# ret:   its answer
+fun twin_take(input: any) any do
+    journal.append("here.{input.name}")
+    var caught: err = try do
+        for other in input.meets or [] do
+            signal_wait("here.{other}")
+        end
+        if input.after != nil do
+            signal_wait(input.after)
+        end
+    end
+    if caught != nil do
+        journal.append("caught.{input.name}", caught.message)
+        fail caught
+    end
+    var said: str = "twin {input.name} {session.setting("word")}"
+    if input.nested != nil do
+        said = "{said} [{role.call(input.nested, input.with)}]"
+    end
+    journal.append("done.{input.name}")
+    ret said
+end
+
+role.provide("tool.twin", twin_take, { about: "twin", input: {}, is_read_only: true, is_parallel: true, is_stateless: true })
+role.provide("tool.count", fun(input: any) any do
+    counted = counted + 1
+    if input.meets != nil do
+        twin_take(input)
+    end
+    ret "count {counted}"
+end, { about: "count", input: {}, is_read_only: true, is_parallel: true })
+role.provide("twin.hold", twin_take)

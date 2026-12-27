@@ -7,6 +7,8 @@
 # it is opened, given its extensions and started in that order, because every role needs its
 # provider before the first call.
 
+use mevl.compile;
+use mevl.image.Image;
 use mevl.vm;
 use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
@@ -14,11 +16,13 @@ use slab.core.ext.bundle.BundleFile;
 use slab.core.ext.bundle.bundle_find;
 use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.Module;
+use slab.core.ext.instance.instance_compile;
 use slab.core.ext.instance.instance_drop;
 use slab.core.ext.instance.instance_failure_reason;
 use slab.core.ext.instance.instance_finish;
 use slab.core.ext.instance.instance_load;
 use slab.core.ext.instance.instance_make;
+use slab.core.ext.instance.instance_make_spare;
 use slab.core.ext.instance.instance_start;
 use slab.core.ext.instance.instance_stop;
 use slab.core.ext.manifest.Manifest;
@@ -43,8 +47,10 @@ use slab.core.journal.journal.journal_kind_matches;
 use slab.core.journal.journal.journal_open;
 use slab.core.role.mailbox.mailbox_close;
 use slab.core.role.mailbox.mailbox_post;
+use slab.core.role.role.ROLE_SPARE_COUNT;
 use slab.core.role.role.RoleChoice;
 use slab.core.role.role.RoleTable;
+use slab.core.role.role.role_needs_spares;
 use slab.core.role.role.role_table_bar;
 use slab.core.role.role.role_table_drop;
 use slab.core.role.role.role_table_forget;
@@ -228,7 +234,8 @@ pub rec ExtensionKept {
 # session:   the session's id
 # journal:   the session's journal
 # roles:     the role table
-# running:   every extension, in the order they were added
+# running:   the lead of every extension, in the order they were added
+# instances: every instance there is, each extension's lead before its spares
 # failures:  those that cannot run, though they should. no tool runs while there is one
 # warnings:  what a person should put right, though slab goes on
 # modules:   the modules extensions can import
@@ -255,6 +262,7 @@ pub rec Core {
     journal:   Journal;
     roles:     RoleTable;
     running:   Vector[*Instance];
+    instances: Vector[*Instance];
     failures:  Vector[ExtensionFailure];
     warnings:  Vector[str];
     modules:   *Module;
@@ -301,6 +309,7 @@ pub fun core_open(core: *Core, workspace: str, session: str, file: str, blobs: s
     core.session   = text_copy(session);
     core.roles     = role_table_make();
     core.running   = vector_make[*Instance]();
+    core.instances = vector_make[*Instance]();
     core.failures  = vector_make[ExtensionFailure]();
     core.warnings  = vector_make[str]();
 
@@ -457,23 +466,68 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
         ret true;
     }
 
-    val instance: *Instance      = instance_make(manifest, files.dir, core_on_fault);
-    val host:     *ExtensionHost = object_make[ExtensionHost]();
+    # it is compiled once, however many instances run it
+    var made: compile.Result;
+    fin { compile.dnit(?made); }
+    if (!instance_compile(files, core.modules, core.count, ?made, why)) {
+        manifest_drop(?manifest);
+        ret false;
+    }
+
+    val first: usize     = core.instances.len;
+    val lead:  *Instance = instance_make(manifest, files.dir, core_on_fault);
+    var ok:    bool      = core_load_instance(core, lead, made.image, why);
+    if (ok && role_needs_spares(?core.roles, lead)) {
+        for (ok && lead.spares.len < ROLE_SPARE_COUNT) { ok = core_load_instance(core, instance_make_spare(lead), made.image, why); }
+    }
+    if (!ok) {
+        core_discard_instances(core, first);
+        ret false;
+    }
+    vector_push[*Instance](?core.running, lead);
+    ret true;
+}
+
+# load an instance of an extension
+# ---
+# core:     the core, not started yet, whose instance it is from here whatever is returned
+# instance: the instance, a spare only once its lead has loaded
+# image:    the extension's program
+# why:      receives why it did not load
+# ret:      whether it did, a spare with the same functions as its lead
+fun core_load_instance(core: *Core, instance: *Instance, image: Image, why: *Bytes) bool {
+    val host: *ExtensionHost = object_make[ExtensionHost]();
     host.core     = core;
     host.instance = instance;
     instance.host = host;
+    vector_push[*Instance](?core.instances, instance);
 
-    if (!instance_load(instance, files, core.modules, core.count, core_on_print, why)) {
-        # whatever it took before it failed is free again
-        core_release_modules(core, instance);
+    if (!instance_load(instance, image, core.modules, core.count, core_on_print, why)) { ret false; }
+    if (instance.hooks.len == instance.lead.hooks.len)                                 { ret true; }
+    bytes_append_str(why, "the program does not register the same functions each time it loads, which is_stateless requires");
+    ret false;
+}
 
-        # whatever it got to provide goes to the one below it
-        role_table_forget(?core.roles, instance);
-        core_drop_instance(instance);
-        ret false;
+# take back the instances of an extension that did not load
+# ---
+# core:  the core, not started yet
+# first: the index of its lead, which only its spares follow
+fun core_discard_instances(core: *Core, first: usize) {
+    # whatever they took before is free again
+    var i: usize = first;
+    for (i < core.instances.len) {
+        core_release_modules(core, core.instances.data[i]);
+        i = i + 1;
     }
-    vector_push[*Instance](?core.running, instance);
-    ret true;
+
+    # whatever it got to provide goes to the one below it
+    role_table_forget(?core.roles, core.instances.data[first]);
+    i = first;
+    for (i < core.instances.len) {
+        core_drop_instance(core.instances.data[i]);
+        i = i + 1;
+    }
+    core.instances.len = first;
 }
 
 # have every module give back what an extension took
@@ -488,12 +542,13 @@ fun core_release_modules(core: *Core, instance: *Instance) {
     }
 }
 
-# release an extension whose thread has ended or was never started
+# release an instance whose thread has ended or was never started. a lead takes what it shares with
+# its spares along, so none of them may run any more
 # ---
-# instance: the extension
+# instance: the instance
 fun core_drop_instance(instance: *Instance) {
     object_drop[ExtensionHost](instance.host);
-    manifest_drop(?instance.about);
+    if (instance.lead == instance) { manifest_drop(instance.about); }
     instance_drop(instance);
 }
 
@@ -567,15 +622,15 @@ fun core_tell_failure(core: *Core, failure: *ExtensionFailure) {
     core_tell(core, CORE_NAME, "fault", bytes_str(?data));
 }
 
-# start every extension's thread. roles can be called from here on
+# start the thread of every instance. roles can be called from here on
 # ---
 # core: the core
 # ret:  whether the host gave the threads
 pub fun core_start(core: *Core) bool {
     core.started = true;
     var i: usize = 0;
-    for (i < core.running.len) {
-        if (!instance_start(core.running.data[i])) { ret false; }
+    for (i < core.instances.len) {
+        if (!instance_start(core.instances.data[i])) { ret false; }
         i = i + 1;
     }
 
@@ -721,9 +776,9 @@ val CORE_CLOSE_GRACE_MS: i64 = 2000;
 # core: the core
 fun core_stop_extensions(core: *Core) {
     var i: usize = 0;
-    for (i < core.running.len) {
-        mailbox_close(?core.running.data[i].mailbox);
-        instance_stop(core.running.data[i]);
+    for (i < core.instances.len) {
+        mailbox_close(?core.instances.data[i].mailbox);
+        instance_stop(core.instances.data[i]);
         i = i + 1;
     }
 }
@@ -734,8 +789,8 @@ fun core_stop_extensions(core: *Core) {
 # ret:  whether one is
 fun core_is_busy(core: *Core) bool {
     var i: usize = 0;
-    for (i < core.running.len) {
-        if (atomic.load(?core.running.data[i].mailbox.busy) != 0) { ret true; }
+    for (i < core.instances.len) {
+        if (atomic.load(?core.instances.data[i].mailbox.busy) != 0) { ret true; }
         i = i + 1;
     }
     ret false;
@@ -759,15 +814,15 @@ pub fun core_end(core: *Core) {
     core_stop_extensions(core);
 
     var i: usize = 0;
-    for (i < core.running.len) {
-        instance_finish(core.running.data[i]);
+    for (i < core.instances.len) {
+        instance_finish(core.instances.data[i]);
         i = i + 1;
     }
 
     # what a module still does for one may use the others
     i = 0;
-    for (i < core.running.len) {
-        core_release_modules(core, core.running.data[i]);
+    for (i < core.instances.len) {
+        core_release_modules(core, core.instances.data[i]);
         i = i + 1;
     }
 }
@@ -779,11 +834,12 @@ pub fun core_close(core: *Core) {
     core_end(core);
 
     var i: usize = 0;
-    for (i < core.running.len) {
-        core_drop_instance(core.running.data[i]);
+    for (i < core.instances.len) {
+        core_drop_instance(core.instances.data[i]);
         i = i + 1;
     }
     vector_drop[*Instance](?core.running);
+    vector_drop[*Instance](?core.instances);
 
     i = 0;
     for (i < core.failures.len) {
@@ -858,10 +914,10 @@ pub fun core_change_setting(core: *Core, extension: str, name: str, text: str, w
     if (applies.json == nil) { applies = Setting{json: text_copy(setting.base), origin: SETTING_FROM_DEFAULT}; }
     fin { text_drop(applies.json); }
 
-    mutex.lock(?instance.guard);
+    mutex.lock(instance.guard);
     setting_list_set(?instance.about.settings, name, applies.json, applies.origin);
-    manifest_resolve_grants(?instance.about, core.workspace);
-    mutex.unlock(?instance.guard);
+    manifest_resolve_grants(instance.about, core.workspace);
+    mutex.unlock(instance.guard);
 
     var data: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?data); }
