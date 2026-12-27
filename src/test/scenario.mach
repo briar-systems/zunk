@@ -70,7 +70,13 @@ use slab.core.role.role.role_call;
 use slab.core.role.role.role_list;
 use slab.core.role.role.role_send;
 use slab.core.role.role.role_stop;
+#[testing]
+use slab.project.assembly.assembly_start;
+#[testing]
+use slab.project.config.config.Config;
 use slab.project.config.config.ConfigSources;
+#[testing]
+use slab.project.config.config.config_drop;
 #[testing]
 use slab.project.ext.approved.approved_find;
 #[testing]
@@ -79,6 +85,8 @@ use slab.project.ext.builtin.BUILTIN_COUNT;
 use slab.project.ext.builtin.BUILTIN_NAMES;
 use slab.project.ext.builtin.builtin_is_optional;
 use slab.project.ext.builtin.builtin_open;
+#[testing]
+use slab.project.ext.describe.extension_read_config;
 use slab.project.ext.manage.manage_copy_files;
 #[testing]
 use slab.project.history.history_append;
@@ -95,6 +103,8 @@ use slab.project.history.history_read;
 #[testing]
 use slab.project.history.history_remove;
 use slab.project.store.store_make;
+#[testing]
+use slab.project.store.store_sources;
 #[testing]
 use slab.project.workspace.Workspace;
 #[testing]
@@ -2053,9 +2063,30 @@ test role__needs_a_choice_between_two_added_extensions {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
     if (!scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil)) { ret 2; }
     if (scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), nil, nil))  { ret 3; }
-    if (!scenario_said(?s, "[role]"))                                                                                            { ret 4; }
+    if (!scenario_said(?s, "script also provides the role model. choose one in /extensions"))                                    { ret 4; }
+
+    # every role it did not get is known, as a person chooses once and not once for each of them
+    role_list(?s.core.roles, "model.list", ?said);
+    if (!str_contains(bytes_str(?said), "\"lost\":[\"script\"]")) { ret 5; }
+}
+
+test role__of_a_built_in_extension_is_only_taken_when_declared {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "loop", nil, nil)) { ret 2; }
+
+    val bare: str = "name = \"quiet\"\nversion = \"1\"\nabout = \"\"\n";
+    val main: str = "use slab.role\nrole.provide(\"loop\", fun(_: any) any do\n    ret nil\nend)\n";
+    if (scenario_add(?s, bare, str_len(bare), main, str_len(main), nil, nil)) { ret 3; }
+    if (!scenario_said(?s, "overrides = [\"loop\"]"))                         { ret 4; }
+
+    val open: str = "name = \"quiet\"\nversion = \"1\"\nabout = \"\"\noverrides = [\"loop\"]\n";
+    if (!scenario_add(?s, open, str_len(open), main, str_len(main), nil, nil)) { ret 5; }
 }
 
 test context__follows_its_template_and_the_model {
@@ -2369,6 +2400,119 @@ test extension__is_chosen_for_a_role {
     if (!scenario_file_is(?s, "person/slab.toml", ""))                                                             { ret 5; }
 }
 
+# install an extension with a program from a folder of the workspace
+# ---
+# scenario:  the session, with a store
+# name:      its name, and that of the folder
+# overrides: the roles it declares to take over, as a toml list
+# main:      its program
+# ret:       whether slab.toml names it now
+#[testing]
+fun scenario_install(scenario: *Scenario, name: str, overrides: str, main: str) bool {
+    var text: Bytes = vector_make[u8]();
+    var path: Bytes = vector_make[u8]();
+    var hash: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[u8](?path);
+        vector_drop[u8](?hash);
+    }
+    bytes_append_str(?text, "name = \"");
+    bytes_append_str(?text, name);
+    bytes_append_str(?text, "\"\nversion = \"1\"\nabout = \"\"\noverrides = ");
+    bytes_append_str(?text, overrides);
+
+    bytes_append_str(?path, name);
+    bytes_append_str(?path, "/extension.toml");
+    if (!scenario_write(scenario, bytes_str(?path), bytes_str(?text))) { ret false; }
+    path.len = str_len(name);
+    bytes_append_str(?path, "/main.mevl");
+    if (!scenario_write(scenario, bytes_str(?path), main) || !scenario_look(scenario, name)) { ret false; }
+
+    var files: Bundle;
+    val dir:   str = path_resolve(scenario.root, name);
+    fin { text_drop(dir); }
+    if (!bundle_open(dir, ?files, ?scenario.why)) { ret false; }
+    bundle_hash(?files, ?hash);
+    bundle_drop(?files);
+    ret core_change_extension(?scenario.core, ExtensionChange.add{bytes_str(?hash)}, ?scenario.why);
+}
+
+# load what the files of the workspace ask for, as slab does when it starts
+# ---
+# scenario: the session, with a store
+# ret:      whether it runs
+#[testing]
+fun scenario_start_config(scenario: *Scenario) bool {
+    var config: Config;
+    fin { config_drop(?config); }
+    scenario.core.screen = true;
+    if (!extension_read_config(store_sources(?scenario.core.store), true, ?config, ?scenario.why)) { ret false; }
+    ret assembly_start(?scenario.core, ?config, ?scenario.why);
+}
+
+test extension__role_choice_is_offered_to_the_one_that_lost {
+    val wrap: str = "use slab.role\nrole.provide(\"loop\", fun(asked: any) any do\n    ret role.call(\"loop\", asked)\nend)\n";
+    var s:    Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+    if (!scenario_install(?s, "first", "[\"loop\"]", wrap) || !scenario_install(?s, "second", "[\"loop\"]", wrap)) { ret 2; }
+    if (!scenario_install(?s, "watcher", "[]", ?WATCHER_MAIN[0]))                                                  { ret 3; }
+    if (!scenario_start_config(?s) || !scenario_state_is(?s, "second", "broken"))                                  { ret 4; }
+
+    # the page leads to the one that did not load, which has the choice without an answer to it
+    if (!scenario_call(?s, "page.extensions", "{}")) { ret 5; }
+    val page: str = scenario_extension_page(?s, "Needs a choice");
+    if (!str_contains(page, "\"mark\":\"extension/second\""))                                                    { ret 6; }
+    if (!str_contains(page, "\"choices\":[\"first\",\"loop\",\"second\"]") || !str_contains(page, "Choose one")) { ret 7; }
+    if (!scenario_call(?s, "page.extensions", "{\"id\":\"role/loop\",\"value\":\"second\"}") || !s.core.again)   { ret 8; }
+
+    var config: Config;
+    fin { config_drop(?config); }
+    if (!extension_read_config(store_sources(?s.core.store), true, ?config, ?s.why) || config.choices.len != 1) { ret 9; }
+    if (!str_equals(config.choices.data[0].role, "loop") || !str_equals(config.choices.data[0].name, "second")) { ret 10; }
+}
+
+test extension__choice_counts_only_while_the_chosen_one_runs {
+    val wrap: str = "use slab.role\nrole.provide(\"loop\", fun(asked: any) any do\n    ret role.call(\"loop\", asked)\nend)\n";
+    val gate: str = "use slab.role\nrole.provide(\"gate.approve\", fun(_: any) any do\n    ret nil\nend)\n";
+    var s:    Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+    if (!scenario_install(?s, "first", "[\"loop\"]", wrap) || !scenario_install(?s, "second", "[\"loop\"]", wrap))     { ret 2; }
+    if (!core_change_extension(?s.core, ExtensionChange.choose{RoleChoice{role: "loop", name: "first"}}, ?s.why))      { ret 3; }
+    if (!core_change_extension(?s.core, ExtensionChange.switch{ExtensionSwitch{name: "first", is_on: false}}, ?s.why)) { ret 4; }
+
+    # one with the name of a built-in extension takes over what it declares and nothing else
+    if (!scenario_install(?s, "models", "[]", gate) || !scenario_start_config(?s)) { ret 5; }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    role_list(?s.core.roles, "loop", ?said);
+    if (!str_contains(bytes_str(?said), "\"by\":\"second\"")) { ret 6; }
+    said.len = 0;
+    role_list(?s.core.roles, "gate.approve", ?said);
+    if (!str_contains(bytes_str(?said), "\"all\":[\"approve\"]") || !scenario_state_is(?s, "models", "broken")) { ret 7; }
+}
+
 test extension__that_cannot_run_keeps_tools_from_running {
     var s: Scenario;
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"done it\"}]")) { ret 1; }
@@ -2573,6 +2717,15 @@ val PARROT_MAIN: [_]u8;
 #[embed("../../example/provider/extension.toml")]
 val PARROT_MANIFEST: [_]u8;
 
+# the check of a provider that doc/extensions.md leads to
+#[testing]
+#[embed("../../example/check/main.mevl")]
+val CHECK_MAIN: [_]u8;
+# its manifest
+#[testing]
+#[embed("../../example/check/extension.toml")]
+val CHECK_MANIFEST: [_]u8;
+
 # wait for the extensions page to show something, including asynchronous look results
 #[testing]
 fun scenario_extension_page(s: *Scenario, part: str) str {
@@ -2639,12 +2792,13 @@ test extension__catalog_reviews_files_and_grants_before_adding {
     var run: Vector[str] = vector_make[str]();
     fin { vector_drop[str](?run); }
     s.core.store = scenario_make_store(?s, ?run);
-    if (!scenario_write(?s, "mine/extension.toml", "name = \"sample\"\nversion = \"1.2\"\nabout = \"Test installation\"\n[grant]\nwrite = [\".\", \"!.git\"]\n") || !scenario_write(?s, "mine/main.mevl", "# exact content\n")) { ret 2; }
-    if (!scenario_add_builtin(?s, "extensions", "sources", "{\"Local\":\"mine\"}"))                                                                                                                                             { ret 3; }
-    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                                                                                            { ret 4; }
-    if (!core_start(?s.core) || !scenario_call(?s, "page.extensions", "{}") || !scenario_call(?s, "page.extensions", "{\"id\":\"source/mine\"}"))                                                                               { ret 5; }
+    if (!scenario_write(?s, "mine/extension.toml", "name = \"sample\"\nversion = \"1.2\"\nabout = \"Test installation\"\noverrides = [\"loop\", \"model\", \"model.about\", \"tool.shell\"]\n[grant]\nwrite = [\".\", \"!.git\"]\n") || !scenario_write(?s, "mine/main.mevl", "# exact content\n")) { ret 2; }
+    if (!scenario_add_builtin(?s, "extensions", "sources", "{\"Local\":\"mine\"}"))                                                                                                                                                                                                                 { ret 3; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                                                                                                                                                                { ret 4; }
+    if (!core_start(?s.core) || !scenario_call(?s, "page.extensions", "{}") || !scenario_call(?s, "page.extensions", "{\"id\":\"source/mine\"}"))                                                                                                                                                   { ret 5; }
     val review: str = scenario_extension_page(?s, "Review sample 1.2");
     if (!str_contains(review, "Test installation") || !str_contains(review, "Modify files in this project, except .git"))                           { ret 6; }
+    if (!str_contains(review, "It takes over the agent loop, every request to the model, the tool shell.") || !str_contains(review, "Takes over"))  { ret 15; }
     if (!str_contains(review, "file//main.mevl") || !str_contains(review, "file//extension.toml") || str_contains(review, "exact content"))         { ret 7; }
     if (str_contains(review, "extension/undo") || !str_contains(review, "Install sample") || !str_contains(review, "confirm"))                      { ret 8; }
     if (!scenario_call(?s, "page.extensions", "{\"id\":\"file//main.mevl\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "# exact content")) { ret 9; }
@@ -2656,6 +2810,42 @@ test extension__catalog_reviews_files_and_grants_before_adding {
     if (!str_contains(next, "\"id\":\"add\"") || str_contains(next, "exact content") || !scenario_file_is(?s, "person/slab.toml", nil)) { ret 12; }
     if (!scenario_call(?s, "page.extensions", "{\"id\":\"add\"}") || !s.core.again || !scenario_state_is(?s, "sample", "later"))        { ret 13; }
     if (!scenario_gets_entry(?s, "seen", "sample installed"))                                                                           { ret 14; }
+}
+
+test provider__is_checked_by_a_command {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "loop", "check_retries", "0") || !scenario_add_builtin(?s, "context", nil, nil))               { ret 2; }
+    if (!scenario_add_builtin(?s, "models", "model", "\"parrot/green\""))                                                        { ret 3; }
+    if (!scenario_add(?s, ?PARROT_MANIFEST[0], $length_of(PARROT_MANIFEST), ?PARROT_MAIN[0], $length_of(PARROT_MAIN), nil, nil)) { ret 4; }
+    if (!scenario_add(?s, ?CHECK_MANIFEST[0], $length_of(CHECK_MANIFEST), ?CHECK_MAIN[0], $length_of(CHECK_MAIN), nil, nil))     { ret 5; }
+    if (!core_start(?s.core))                                                                                                    { ret 6; }
+
+    # a turn is still a turn beside it
+    if (!scenario_call(?s, "loop", "{\"text\":\"pretty\"}") || !scenario_said(?s, "pretty") || scenario_has_entry(?s, "note", "")) { ret 7; }
+
+    # a parrot calls no tools, which is what the check finds
+    if (scenario_call(?s, "command.provider-check", "{}") || !scenario_said(?s, "failed 1 of its checks"))                                      { ret 8; }
+    if (!scenario_has_entry(?s, "note", "pass     lists the selected model") || !scenario_has_entry(?s, "note", "FAIL     returns tool calls")) { ret 9; }
+}
+
+test provider__check_reports_a_failure_in_place_of_an_answer {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "models", "model", "\"two/b\""))                                                                                               { ret 2; }
+    if (!scenario_add(?s, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), "usage", "\"{\\\"input\\\":2}\"")) { ret 3; }
+    if (!scenario_add(?s, ?CHECK_MANIFEST[0], $length_of(CHECK_MANIFEST), ?CHECK_MAIN[0], $length_of(CHECK_MAIN), nil, nil))                                     { ret 4; }
+    if (!core_start(?s.core))                                                                                                                                    { ret 5; }
+
+    if (!core_change_setting(?s.core, "provider-test", "failed", "\"{\\\"kind\\\":\\\"quota\\\",\\\"message\\\":\\\"nothing is left\\\"}\"", ?s.why)) { ret 6; }
+    if (scenario_call(?s, "command.provider-check", "{}") || !scenario_said(?s, "failed 1 of its checks"))                                            { ret 7; }
+    if (!scenario_has_entry(?s, "note", "FAIL     responds: nothing is left") || scenario_has_entry(?s, "usage", ""))                                 { ret 8; }
+
+    # only an answer took anything
+    if (!core_change_setting(?s.core, "provider-test", "failed", nil, ?s.why))                                { ret 9; }
+    if (scenario_call(?s, "command.provider-check", "{}") || !scenario_has_entry(?s, "usage", "\"input\":2")) { ret 10; }
 }
 
 test provider__is_as_small_as_the_example {

@@ -63,6 +63,8 @@ env = ["$key"]
 
 `requires = ["weather-data"]` lists extensions this one cannot work without. Enabling it also enables the built-in ones among them, unless the user disabled them. If one is missing, the extension does not load.
 
+`overrides = ["loop"]` lists the roles of built-in extensions this one takes over. Users see them before they approve it, and `role.provide` fails for a built-in role that is not listed. Roles that no built-in extension provides do not have to be declared.
+
 ### Settings
 
 Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in slab.toml or with `slab -s weather.unit=fahrenheit`. An unknown setting in slab.toml is ignored with a warning, so renaming one does not break existing setups.
@@ -272,7 +274,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `work.held` | Nothing. The running tool can be moved to the background. Transient |
 | `work.detach` | Nothing. The user requested to move it to the background |
 | `mail` | `{ from, data }`. A message from another session, written by slab. `from` is `{ id, folder, about }` |
-| `message.part` | `{ text }`. Streamed response text. Transient |
+| `message.part` | `{ text }`. Streamed response text. The terminal only shows it during a turn. Transient |
 | `process.part` | `{ text }`. Streamed output of a running program. Transient |
 | `process.end` | `{ job }`. A background program exited. Sent by slab. Transient |
 | `ask`, `answer` | A question and its answer |
@@ -571,7 +573,7 @@ Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service'
 
 ### Testing a provider
 
-[example/check](../example/check/main.mevl) verifies that a provider follows the contract. Configure both in the slab.toml of an empty folder and select the model:
+[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it from the catalog in `/extensions`, or configure both in slab.toml and select the model:
 
 ```toml
 [ext]
@@ -582,7 +584,7 @@ provider-check = "./check"
 model = "weather/large"
 ```
 
-`slab run check` then sends two requests, one that triggers a tool call and one with its result, and prints what passed, what failed and what the provider does not report.
+`/provider-check` sends two requests, one that triggers a tool call and one with its result, and shows what passed, what failed and what the provider does not report. If the provider returns a [failure](#failures), its message is shown as a failed check.
 
 A provider can add items to its page with `items`, handle them with `act`, and explain with `trouble` why a signed-in account cannot be used. These are documented in `src/api/provider/provider.mevl` and `src/api/login/login.mevl`.
 
@@ -592,7 +594,9 @@ Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabl
 
 ## Replacing built-in extensions
 
-"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role and call it, as in [example/atomic](../example/atomic/main.mevl).
+"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
+
+If two installed extensions provide the same role, the second one does not load until you choose which one to use on the extensions page. The choice is saved under `[role]` in slab.toml.
 
 `undo = false` under `[ext]` disables an extension. `clock = { path = "./clock", on = false }` disables one while keeping its path.
 

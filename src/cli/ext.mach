@@ -3,9 +3,15 @@
 use slab.cli.options.CliOptions;
 use slab.core.ext.approval.approval_add;
 use slab.core.ext.approval.approval_exists;
+#[testing]
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
+#[testing]
+use slab.core.ext.bundle.bundle_add;
 use slab.core.ext.bundle.bundle_drop;
 use slab.core.ext.bundle.bundle_hash;
+#[testing]
+use slab.core.ext.bundle.bundle_make;
 use slab.core.ext.manifest.Manifest;
 use slab.core.ext.manifest.manifest_drop;
 use slab.core.grant.Grant;
@@ -17,6 +23,7 @@ use slab.project.config.config.ExtensionConfig;
 use slab.project.config.config.config_drop;
 use slab.project.config.config.config_sources_drop;
 use slab.project.ext.builtin.builtin_exists;
+use slab.project.ext.describe.extension_describe_overrides;
 use slab.project.ext.describe.extension_open_files;
 use slab.project.ext.describe.extension_read_config;
 use slab.project.ext.describe.extension_read_manifest;
@@ -31,6 +38,8 @@ use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
 use slab.util.memory.memory_allocator;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
@@ -46,7 +55,11 @@ use std.types.bool.true;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+#[testing]
+use std.types.string.str_contains;
 use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
 
 # print why a command failed
 # ---
@@ -93,6 +106,12 @@ fun ext_describe(files: *Bundle, extension: *ExtensionConfig, root: str, out: *B
     if (files.dir != nil) {
         bytes_append_str(out, "    from ");
         bytes_append_str(out, files.dir);
+        bytes_append_byte(out, '\n');
+    }
+
+    if (manifest.overrides.len > 0) {
+        bytes_append_str(out, "    Takes over ");
+        extension_describe_overrides(?manifest, out);
         bytes_append_byte(out, '\n');
     }
 
@@ -285,4 +304,29 @@ pub fun ext_eject_main(options: *CliOptions) i64 {
 
     print.printlnf("Copied {} to {}. To use it, add this to slab.toml and run: slab approve\n\n[ext]\n{} = '{}'", name, dir, name, dir);
     ret 0;
+}
+
+test ext_describe__says_what_is_taken_over_before_the_permissions {
+    if (!memory_test_init()) { ret 1; }
+    val text: str =
+        \\name = "x"
+        \\version = "1"
+        \\about = "y"
+        \\overrides = ["model", "model.about", "tool", "tool.shell", "gate.approve", "command.undo"]
+        \\[grant]
+        \\run = ["git"]
+    ;
+    var files: Bundle = bundle_make("test");
+    fin { bundle_drop(?files); }
+    bundle_add(?files, BUNDLE_MANIFEST, text, str_len(text));
+
+    # a part is only left out beside the role that says it, so nothing can be hidden behind a made up one
+    var out: Bytes = vector_make[u8]();
+    var why: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?out);
+        vector_drop[u8](?why);
+    }
+    if (!ext_describe(?files, nil, "/work", ?out, ?why))                                                                                                        { ret 2; }
+    if (!str_contains(bytes_str(?out), "    Takes over every request to the model, tool, the tool shell, the approval of tool calls, /undo\n    Run programs")) { ret 3; }
 }

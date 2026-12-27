@@ -43,6 +43,9 @@ var STATES: any = {
     off:     { said: "Disabled", fg: "", group: "Disabled" }
 }
 
+# how one that is broken is shown when all it takes is a choice
+var CONTESTED: any = { said: "Needs a choice", fg: "warn" }
+
 # the titles of the page, with what each is about
 var GROUPS: []any = [
     { name: "Needs attention", about: "Tools are blocked until these are resolved" },
@@ -174,6 +177,35 @@ fun change_items(name: str) []any do
     ret items
 end
 
+# list the extensions that can answer a role
+# ---
+# one: the role, as role.list gives it
+# ret: their names, with those that wait until somebody chooses
+fun role_providers(one: any) []any do
+    var names: []any = []
+    for name in one.all do
+        names.push(name)
+    end
+    for name in one.lost do
+        names.push(name)
+    end
+    ret names
+end
+
+# whether an extension waits until somebody chooses who answers a role
+# ---
+# name:  the extension
+# roles: every role
+# ret:   whether it does
+fun role_is_lost(name: str, roles: []any) bool do
+    for one in roles do
+        if list.find(one.lost, name) != 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
 # list the roles an extension answers, or would without another one above it
 # ---
 # name:  the extension
@@ -182,10 +214,8 @@ end
 fun role_filter(name: str, roles: []any) []any do
     var mine: []any = []
     for one in roles do
-        for provider in one.all do
-            if provider == name do
-                mine.push(one)
-            end
+        if list.find(role_providers(one), name) != 0 do
+            mine.push(one)
         end
     end
     ret mine
@@ -199,7 +229,7 @@ end
 fun role_only(name: str, roles: []any) []str do
     var names: []str = []
     for one in role_filter(name, roles) do
-        if (one.all as []any).len == 1 do
+        if role_providers(one).len == 1 do
             names.push(one.name)
         end
     end
@@ -215,7 +245,8 @@ end
 fun role_parts(base: str, by: any, roles: []any) []str do
     var names: []str = []
     for one in roles do
-        if text.starts(one.name, base + ".") and (one.all as []any).len > 1 and (by == nil or list.find(one.all, by) != 0) do
+        var known: []any = role_providers(one)
+        if text.starts(one.name, base + ".") and known.len > 1 and (by == nil or list.find(known, by) != 0) do
             names.push(one.name)
         end
     end
@@ -226,7 +257,8 @@ end
 # ---
 # name:  the extension
 # roles: every role
-# ret:   a fact for each role, and a choice where there are several to choose from
+# ret:   a fact for each role, and a choice where there are several to choose from, without a value
+#        when somebody has to
 fun role_items(name: str, roles: []any) []any do
     var mine: []any = role_filter(name, roles)
     if mine.len == 0 do
@@ -234,7 +266,8 @@ fun role_items(name: str, roles: []any) []any do
     end
     var items: []any = [{ kind: "title", label: "Roles", about: "Functions it provides to other extensions" }]
     for one in mine do
-        if (one.all as []any).len == 1 do
+        var known: []any = role_providers(one)
+        if known.len == 1 do
             items.push({ kind: "fact", label: "", value: one.name })
             cnt
         end
@@ -243,7 +276,7 @@ fun role_items(name: str, roles: []any) []any do
         var base: str = text.split(one.name, ".")[1]
         var is_part: bool = false
         for other in mine do
-            is_part = is_part or (other.name == base and one.name != base and (other.all as []any).len > 1)
+            is_part = is_part or (other.name == base and one.name != base and role_providers(other).len > 1)
         end
         if is_part do
             cnt
@@ -253,7 +286,13 @@ fun role_items(name: str, roles: []any) []any do
         if parts.len > 0 do
             about = "Provider of this role and {text.join(parts, ", ")}. It can call the ones it overrides."
         end
-        items.push({ kind: "choice", id: "role/{one.name}", label: one.name, value: one.by, choices: one.all, is_changed: one.chosen != nil, about: about })
+        var item: any = { kind: "choice", id: "role/{one.name}", label: one.name, value: one.by, choices: known, is_changed: one.chosen != nil, about: about }
+        if (one.lost as []any).len > 0 do
+            item.value = ""
+            item.sum = "Choose one"
+            item.fg = "warn"
+        end
+        items.push(item)
     end
     ret items
 end
@@ -346,6 +385,16 @@ fun action_items(one: any, roles: []any, all: []any, is_changed: bool) []any do
     ret items
 end
 
+# tell what an extension takes over, which a person has to know before they approve it
+# ---
+# items: receives a fact, unless it takes over nothing
+# one:   the extension, as slab.extension gives it
+fun takes_add(items: []any, one: any) do
+    if (one.takes or "") != "" do
+        items.push({ kind: "fact", label: "Takes over", value: one.takes, fg: "warn" })
+    end
+end
+
 # make the item of an extension
 # ---
 # one:   the extension, as slab.extension gives it
@@ -356,7 +405,19 @@ fun extension_item(one: any, roles: []any, all: []any) any do
     var state: any = STATES[one.state]
     var items: []any = []
     var changes: []any = []
-    if one.state == "new" do
+
+    # what keeps it from running is settled right here
+    var is_lost: bool = one.state == "broken" and role_is_lost(one.name, roles)
+    if is_lost do
+        state = CONTESTED
+        items.push({ kind: "fact", label: "Status", value: "Another extension provides the same role. Choose which one to use" })
+        for item in role_items(one.name, roles) do
+            if item.kind == "choice" do
+                items.push(item)
+            end
+        end
+    end
+    or one.state == "new" do
         changes = change_items(one.name)
         var status: str = "New, or changed since it was approved"
         if changes.len > 0 do
@@ -366,6 +427,7 @@ fun extension_item(one: any, roles: []any, all: []any) any do
         if (one.problem or "") != "" do
             items.push({ kind: "fact", label: "Problem", value: "{one.problem}", fg: "bad" })
         end
+        takes_add(items, one)
     end
     or one.why != "" do
         items.push({ kind: "fact", label: "Status", value: one.why })
@@ -398,8 +460,10 @@ fun extension_item(one: any, roles: []any, all: []any) any do
             items.push(item)
         end
     end
-    for item in role_items(one.name, roles) do
-        items.push(item)
+    if not is_lost do
+        for item in role_items(one.name, roles) do
+            items.push(item)
+        end
     end
     if one.running and (one.settings or []).len > 0 do
         items.push({ kind: "title", label: "Settings" })
@@ -451,7 +515,7 @@ var EXAMPLES: []any = [
     { name: "atomic", folder: "atomic", about: "Undo file changes when a turn fails" },
     { name: "clock", folder: "clock", about: "Show how long the session has been open" },
     { name: "parrot", folder: "provider", about: "Try a model provider that echoes your message" },
-    { name: "provider-check", folder: "check", about: "Test a provider in place of the normal loop (two model calls)" }
+    { name: "provider-check", folder: "check", about: "Test a provider with /provider-check (two requests)" }
 ]
 
 # offer each source once, leaving installed copies to their own menus
@@ -586,6 +650,7 @@ fun review_add(items: []any, all: []any) do
     if (found.problem or "") != "" do
         items.push({ kind: "fact", label: "Problem", value: found.problem, fg: "bad" })
     end
+    takes_add(items, found)
     items.push({ kind: "title", label: "Permissions" })
     for item in grant_items(found.grants as []any) do
         items.push(item)
@@ -596,6 +661,9 @@ fun review_add(items: []any, all: []any) do
     end
     if action != "" do
         var confirm: str = "Approve these files and permissions and enable {found.name}?"
+        if (found.takes or "") != "" do
+            confirm = confirm + " It takes over {found.takes}."
+        end
         if (found.problem or "") != "" do
             confirm = "This extension fails to load and will block tools. Approve anyway?"
         end
