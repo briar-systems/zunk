@@ -39,7 +39,7 @@ A command that needs no session, such as `slab doctor`, runs in one that is not 
 
 ## Extensions
 
-Each extension has its own VM, thread and mailbox, and processes one message at a time. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
+Each extension has its own VM, thread and mailbox, and processes one message at a time. An extension with tools that keep no state, such as `files`, has three more instances that only answer calls of those tools, so several reads or searches run together. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
 
 Resources opened while handling a message, such as connections, are closed when it completes.
 

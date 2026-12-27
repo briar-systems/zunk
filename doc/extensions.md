@@ -193,7 +193,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). Setting both `is_read_only` and `is_parallel` allows `slab.role.call_tools` to run up to four tools from distinct providers together, while `slab.role.stopped` lets handlers poll for cancellation between blocking steps. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments }`. Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). Setting `is_parallel` as well lets it run beside other tools, see [Tools that run together](#tools-that-run-together). A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
@@ -211,6 +211,22 @@ When a tool fails, its error message is returned to the model. A message is `{ r
 `attachments` is a list of what `slab.attachment.add` returns for a file: `{ hash, name, path, type, size, width, height }`. The content is stored under `hash`, and the journal only contains this record. A provider only receives attachments the model accepts, and gets their content with `attachment.url` or `attachment.encode`. The others, and text files, are part of the text by then.
 
 You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
+
+### Tools that run together
+
+`slab.role.call_tools`, which the loop uses, runs up to four tool calls together and returns their results in order. The metadata of a tool tells what it can run beside:
+
+| Metadata | Runs beside |
+|---|---|
+| neither of these, or no `is_read_only` | Nothing |
+| `is_read_only` and `is_parallel` | Tools of other extensions |
+| `is_read_only`, `is_parallel` and `is_stateless` | Tools of its own extension too, and other calls of itself |
+
+`is_stateless` promises that the tool uses no variable that changes after the program has loaded, such as a cache, a counter or a list of open connections. slab then loads the extension's program four times. The first instance handles everything as usual. The other three share its settings and permissions, receive no journal entries, and only answer calls of stateless tools. The top level of the program runs in each of them, so it should only set variables, provide roles and listen to the journal, and has to do so in the same order each time. If any of the instances fails to load, the extension does not load.
+
+The other tools of such an extension can keep state, since they always run in the first instance. To have a stateless tool contribute to that state, send it there with `journal.tell`.
+
+`slab.role.stopped` lets a tool check between blocking steps whether it was stopped.
 
 ### Tools that sometimes only read
 

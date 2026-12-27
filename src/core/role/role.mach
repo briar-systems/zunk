@@ -17,17 +17,22 @@
 # a tool acts with its own extension's grants for anyone who calls it, so approval is
 # checked here and not by the caller: every gate.* role is asked before any tool.* role is
 # called, and each of them can refuse.
+#
+# what a tool promises in its metadata decides what it may run beside, see RoleReach. a call has
+# one seat, the instance that answers it: the lead of the extension, or a spare for a tool that
+# keeps nothing between calls.
 
 use slab.core.ext.instance.Instance;
 use slab.core.ext.instance.RoleWait;
 use slab.core.ext.instance.instance_stop_call;
 use slab.core.ext.manifest.manifest_overrides;
-use slab.core.role.mailbox.Mailbox;
 use slab.core.role.mailbox.Request;
+use slab.core.role.mailbox.mailbox_is_idle;
 use slab.core.role.mailbox.mailbox_post;
 use slab.core.role.mailbox.request_make;
 use slab.core.role.mailbox.request_wait;
 use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
 use slab.util.json.json_doc_drop;
 use slab.util.json.json_doc_parse;
 use slab.util.json.json_doc_root;
@@ -63,8 +68,8 @@ use std.types.string.str_starts_with;
 
 # an extension that provides a role
 # ---
-# owner: the extension
-# hook:  the index of its function
+# owner: the lead of the extension
+# hook:  the index of its function, the same in the lead and its spares
 # about: what it says about the role, as json text
 rec RoleProvider {
     owner: *Instance;
@@ -223,11 +228,12 @@ fun role_top_provider(role: *Role) *RoleProvider {
 # find an extension among a role's providers
 # ---
 # role:     the role
-# instance: the extension
+# instance: any instance of the extension, or nil for slab itself
 # ret:      its index, or how many providers there are when it is none of them
 fun role_provider_index(role: *Role, instance: *Instance) usize {
+    if (instance == nil) { ret role.providers.len; }
     var i: usize = 0;
-    for (i < role.providers.len && role.providers.data[i].owner != instance) { i = i + 1; }
+    for (i < role.providers.len && role.providers.data[i].owner != instance.lead) { i = i + 1; }
     ret i;
 }
 
@@ -313,7 +319,7 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
     val had: *Role = role_table_find(table, name);
 
     # a person has to be told what an extension takes over before any of it runs
-    if (had != nil && instance.dir != nil && role_is_carried(had) && !manifest_overrides(?instance.about, name)) {
+    if (had != nil && instance.dir != nil && role_is_carried(had) && !manifest_overrides(instance.about, name)) {
         bytes_append_str(why, "it overrides the built-in role ");
         bytes_append_str(why, name);
         bytes_append_str(why, " without declaring it. extension.toml needs overrides = [\"");
@@ -361,6 +367,28 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
     ret true;
 }
 
+# check that a spare registers a role as its lead did, since messages refer to functions by index
+# ---
+# table: the role table
+# spare: the spare
+# name:  the role's name
+# hook:  the index of the function behind it in the spare
+# why:   receives why not
+# ret:   whether it does
+pub fun role_confirm(table: *RoleTable, spare: *Instance, name: str, hook: usize, why: *Bytes) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    val role: *Role = role_table_find(table, name);
+    if (role != nil) {
+        val at: usize = role_provider_index(role, spare);
+        if (at < role.providers.len && role.providers.data[at].hook == hook) { ret true; }
+    }
+    bytes_append_str(why, "the role ");
+    bytes_append_str(why, name);
+    bytes_append_str(why, " is not provided the same way each time the program loads, which is_stateless requires");
+    ret false;
+}
+
 # whether a call would make extensions wait for each other in a cycle
 # ---
 # from: the extension that calls, or nil for slab itself
@@ -400,12 +428,13 @@ fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
 # ---
 # table:   the role table
 # from:    the extension that calls, or nil for slab itself
+# seat:    the instance of the provider that is to answer, or nil for its lead
 # name:    the role's name
 # data:    the argument as json text
 # request: receives the answer, or nil when nobody waits
 # why:     receives the reason on failure, appended
 # ret:     whether it was accepted
-fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
+fun role_post(table: *RoleTable, from: *Instance, seat: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
     # check under the same lock as publishing the wait, so stop cannot miss a new child
@@ -421,8 +450,7 @@ fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request:
     }
 
     # a provider that calls its own role reaches the one below it
-    var at: usize = role.providers.len;
-    if (from != nil) { at = role_provider_index(role, from); }
+    val at: usize = role_provider_index(role, from);
     if (at == 0) {
         bytes_append_str(why, from.about.name);
         bytes_append_str(why, " called the role ");
@@ -432,23 +460,25 @@ fun role_post(table: *RoleTable, from: *Instance, name: str, data: str, request:
     }
 
     # a caller that already waits, directly or not, would never be answered
-    val to: *RoleProvider = ?role.providers.data[at - 1];
-    if (request != nil && role_wait_is_ring(from, to.owner)) {
+    val by: *RoleProvider = ?role.providers.data[at - 1];
+    var to: *Instance     = by.owner;
+    if (seat != nil) { to = seat; }
+    if (request != nil && role_wait_is_ring(from, to)) {
         bytes_append_str(why, from.about.name);
         bytes_append_str(why, " called the role ");
         bytes_append_str(why, name);
         bytes_append_str(why, " while its provider ");
-        bytes_append_str(why, to.owner.about.name);
+        bytes_append_str(why, to.about.name);
         bytes_append_str(why, " is waiting for it, which would deadlock");
         ret false;
     }
 
-    if (!mailbox_post(?to.owner.mailbox, to.hook, data, request)) {
+    if (!mailbox_post(?to.mailbox, by.hook, data, request)) {
         bytes_append_str(why, "slab is shutting down");
         ret false;
     }
     if (request != nil && from != nil) {
-        vector_push[RoleWait](?from.waiting, RoleWait{to: to.owner, request: request});
+        vector_push[RoleWait](?from.waiting, RoleWait{to: to, request: request});
     }
     ret true;
 }
@@ -558,7 +588,7 @@ fun role_allowed(table: *RoleTable, from: *Instance, name: str, data: str, out: 
 # ret:   whether it succeeded
 fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
     var request: Request = request_make();
-    if (!role_post(table, from, name, data, ?request, out)) { ret false; }
+    if (!role_post(table, from, nil, name, data, ?request, out)) { ret false; }
     role_join(from, ?request);
     bytes_append(out, request.reply.data, request.reply.len);
     vector_drop[u8](?request.reply);
@@ -584,8 +614,22 @@ fun role_join(from: *Instance, request: *Request) {
     }
 }
 
-# one bounded group uses existing mailbox workers, never a second thread in a vm
+# how many tools of one group run together, each on the thread of its seat and never two in a vm
 pub val ROLE_TOOL_LIMIT: usize = 4;
+# how many spares an extension with a stateless tool has. with its lead that seats a whole group
+pub val ROLE_SPARE_COUNT: usize = ROLE_TOOL_LIMIT - 1;
+
+# what the calls of a tool may run beside, by what its metadata promises
+# ---
+# alone:  nothing
+# across: tools of other extensions, with is_read_only and is_parallel
+# within: those of its own extension too, with is_stateless as well. it answers the same from any
+#         instance, since it uses nothing the program changes after it loaded
+tag RoleReach: u8 {
+    alone;
+    across;
+    within;
+}
 
 # one tool call entry prepared for role_call_tools
 # ---
@@ -598,27 +642,82 @@ pub rec RoleTool {
     request: Request;
 }
 
-# check whether a tool declares both is_read_only and is_parallel at top provider
+# read what a provider promises about its tool. approval's read-only flag alone is not enough
+# (e.g. tasks or watch), so each further step takes a promise of its own
+# ---
+# by:  the provider
+# ret: what the tool may run beside
+fun role_provider_reach(by: *RoleProvider) RoleReach {
+    var doc: JsonDoc;
+    if (!json_doc_parse(by.about, str_len(by.about), ?doc)) { ret RoleReach.alone{}; }
+    fin { json_doc_drop(?doc); }
+    val about: *JsonValue = json_doc_root(?doc);
+    if (!json_value_bool(json_value_get(about, "is_read_only"))) { ret RoleReach.alone{}; }
+    if (!json_value_bool(json_value_get(about, "is_parallel")))  { ret RoleReach.alone{}; }
+    if (!json_value_bool(json_value_get(about, "is_stateless"))) { ret RoleReach.across{}; }
+    ret RoleReach.within{};
+}
+
+# whether an extension provides a tool that a spare can answer. only while extensions load
+# ---
+# table: the role table
+# lead:  the lead of the extension, loaded
+# ret:   whether it does
+pub fun role_needs_spares(table: *RoleTable, lead: *Instance) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    var i: usize = 0;
+    for (i < table.all.len) {
+        val role: *Role = ?table.all.data[i];
+        val at:   usize = role_provider_index(role, lead);
+        i = i + 1;
+        if (at == role.providers.len || !str_starts_with(role.name, ROLE_TOOL_PREFIX)) { cnt; }
+        val reach: RoleReach = role_provider_reach(?role.providers.data[at]);
+        if (sel reach.within) { ret true; }
+    }
+    ret false;
+}
+
+# find a seat for one more tool of a group. wrappers calling through to a lower provider stay serial
 # ---
 # table: the role table
 # from:  the calling extension instance, or nil
 # name:  the tool role name
-# ret:   owning instance when safe to run in parallel, or nil
-fun role_parallel_owner(table: *RoleTable, from: *Instance, name: str) *Instance {
-    # approval's read-only flag alone is not enough (e.g. tasks or watch). require an explicit
-    # promise from the actual provider. wrappers calling through to a lower provider stay serial
+# taken: the seats of the tools before it
+# count: how many there are
+# ret:   the instance that is to answer, or nil when the tool cannot run beside those
+fun role_find_seat(table: *RoleTable, from: *Instance, name: str, taken: **Instance, count: usize) *Instance {
     val role: *Role = role_table_find(table, name);
     if (role == nil || role_provider_index(role, from) < role.providers.len) { ret nil; }
-    val by:  *RoleProvider = role_top_provider(role);
-    var doc: JsonDoc;
-    if (!json_doc_parse(by.about, str_len(by.about), ?doc)) { ret nil; }
-    fin { json_doc_drop(?doc); }
-    if (!json_value_bool(json_value_get(json_doc_root(?doc), "is_read_only"))) { ret nil; }
-    if (!json_value_bool(json_value_get(json_doc_root(?doc), "is_parallel")))  { ret nil; }
+    val by:    *RoleProvider = role_top_provider(role);
+    val reach: RoleReach     = role_provider_reach(by);
+    if (sel reach.alone) { ret nil; }
+
+    # spares go first, which leaves the lead to a tool of the extension that needs its state
+    if (sel reach.within) {
+        var i: usize = 0;
+        for (i < by.owner.spares.len) {
+            if (!role_seat_is_taken(by.owner.spares.data[i], taken, count)) { ret by.owner.spares.data[i]; }
+            i = i + 1;
+        }
+    }
+    if (role_seat_is_taken(by.owner, taken, count)) { ret nil; }
     ret by.owner;
 }
 
-# run a contiguous prefix, stopping at a serial tool or repeated mailbox. the table is fixed
+# whether a tool of the group has a seat already
+# ---
+# seat:  the instance
+# taken: the seats of the group
+# count: how many there are
+# ret:   whether the instance is among them
+fun role_seat_is_taken(seat: *Instance, taken: **Instance, count: usize) bool {
+    var i: usize = 0;
+    for (i < count && taken[i] != seat) { i = i + 1; }
+    ret i < count;
+}
+
+# run a contiguous prefix, stopping at a serial tool or one without a free seat. the table is fixed
 # once started. ask gates in order before posting, and always join every accepted request
 # before returning its storage to the caller, including on stop or partial failure
 # ---
@@ -628,16 +727,12 @@ fun role_parallel_owner(table: *RoleTable, from: *Instance, name: str) *Instance
 # count: number of entries in tools
 # ret:   number of tools executed from the front of tools
 pub fun role_call_tools(table: *RoleTable, from: *Instance, tools: *RoleTool, count: usize) usize {
-    var owners: [ROLE_TOOL_LIMIT]*Instance;
-    var n:      usize = 0;
+    var seats: [ROLE_TOOL_LIMIT]*Instance;
+    var n:     usize = 0;
     for (n < count && n < ROLE_TOOL_LIMIT) {
-        val owner: *Instance = role_parallel_owner(table, from, bytes_str(?tools[n].name));
-        if (owner == nil) { brk; }
-        var i: usize = 0;
-        for (i < n && owners[i] != owner) { i = i + 1; }
-        if (i < n) { brk; }
-        owners[n] = owner;
-        n         = n + 1;
+        seats[n] = role_find_seat(table, from, bytes_str(?tools[n].name), ?seats[0], n);
+        if (seats[n] == nil) { brk; }
+        n = n + 1;
     }
     if (n == 0 && count > 0) { n = 1; }
 
@@ -659,7 +754,7 @@ pub fun role_call_tools(table: *RoleTable, from: *Instance, tools: *RoleTool, co
     for (i < n) {
         val tool: *RoleTool = ?tools[i];
         if (pending[i]) {
-            pending[i] = role_post(table, from, bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request, ?tool.request.reply);
+            pending[i] = role_post(table, from, seats[i], bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request, ?tool.request.reply);
         }
         i = i + 1;
     }
@@ -685,7 +780,20 @@ pub fun role_send(table: *RoleTable, name: str, data: str, why: *Bytes) bool {
         bytes_append_str(why, "tools must be called with call, not send");
         ret false;
     }
-    ret role_post(table, nil, name, data, nil, why);
+    ret role_post(table, nil, nil, name, data, nil, why);
+}
+
+# copy what the extension that answers a role says about it
+# ---
+# table: the role table
+# name:  the role's name
+# ret:   its metadata as json text, released with text_drop, or nil when nobody provides the role
+pub fun role_copy_about(table: *RoleTable, name: str) str {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    val role: *Role = role_table_find(table, name);
+    if (role == nil) { ret nil; }
+    ret text_copy(role_top_provider(role).about);
 }
 
 # copy what the extension that answers a role says about it
@@ -712,14 +820,14 @@ pub fun role_is_idle(table: *RoleTable, name: str) bool {
     val role: *Role = role_table_find(table, name);
     if (role == nil) { ret true; }
 
-    val mailbox: *Mailbox = ?role_top_provider(role).owner.mailbox;
-    mutex.lock(?mailbox.lock);
-    fin { mutex.unlock(?mailbox.lock); }
-    ret atomic.load(?mailbox.busy) == 0 && mailbox.queue.len == 0;
+    val lead: *Instance = role_top_provider(role).owner;
+    var i:    usize     = 0;
+    for (i < lead.spares.len && mailbox_is_idle(?lead.spares.data[i].mailbox)) { i = i + 1; }
+    ret i == lead.spares.len && mailbox_is_idle(?lead.mailbox);
 }
 
 # stop a role's provider and every extension it waits for in turn, as far as they work on this
-# call. a second stop interrupts whichever ignored the first
+# call, in each instance that has one. a second stop interrupts whichever ignored the first
 # ---
 # table: the role table
 # name:  the role's name
@@ -731,6 +839,12 @@ pub fun role_stop(table: *RoleTable, name: str) {
 
     val by: *RoleProvider = role_top_provider(role);
     if (instance_stop_call(by.owner, by.hook, nil, ROLE_STOPPED)) { role_stop_waits(by.owner); }
+    var i: usize = 0;
+    for (i < by.owner.spares.len) {
+        val spare: *Instance = by.owner.spares.data[i];
+        if (instance_stop_call(spare, by.hook, nil, ROLE_STOPPED)) { role_stop_waits(spare); }
+        i = i + 1;
+    }
 }
 
 # only the branch that owns a mailbox's active request may descend through it. queued
