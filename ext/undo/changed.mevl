@@ -1,10 +1,11 @@
 # the view with the files that were changed in the session
 
-use slab.diff
 use history
+use slab.diff
+use slab.file
 use slab.journal
 use slab.session
-use slab.view
+use std.math
 use std.text
 
 # the comparisons of files, by the hashes before and after, each as diff.text_compare gives it
@@ -12,9 +13,6 @@ var compared: any = {}
 
 # a file is only compared up to this size
 var COMPARED_BYTES: int = 400000
-
-# the view with them
-var shown: view.view = view.view{ name: "changes", list: change_list, details: change_details }
 
 # compare a file with what it held before
 # ---
@@ -35,20 +33,26 @@ fun change_compare(before: any, after: any) any do
         if said == nil or (said as str).len > COMPARED_BYTES do
             ret nil
         end
+        if text.find(said, text.char(0)) != 0 do
+            ret nil
+        end
         held.push(said)
     end
-    compared[key] = diff.text_compare(held[1], held[2])
-    ret compared[key]
+    var found: any = diff.text_compare(held[1], held[2])
+    found.old_end = text.ends(held[1], "\n")
+    found.new_end = text.ends(held[2], "\n")
+    compared[key] = found
+    ret found
 end
 
 # find what the turns did to files, all of them together
 # ---
-# ret: a history.change by path, without what was put back
-fun change_find() rec do
+# turns: the session's turns
+# ret:   a history.change by path, without what was put back
+fun change_find(turns: []history.turn) rec do
     var changes: rec = {}
-    var turns: []history.turn = history.turn_read()
     for i in 1..turns.len do
-        history.change_add(changes, turns[turns.len + 1 - i])
+        history.change_add(changes, turns[turns.len + 1 - i], true)
     end
     var found: rec = {}
     for path, c in changes do
@@ -71,6 +75,58 @@ fun path_show(path: str) str do
     ret path
 end
 
+# group the diff marks into hunks, matching diff.diff_write
+# ---
+# found: a comparison from change_compare
+# ret:   the hunks, each { first, last, old, old_end, line }
+fun hunk_list(found: any) []any do
+    var hunks: []any = []
+    var h: any = nil
+    var old: int = 1
+    var now: int = 1
+    for i, one in found.lines do
+        if one.mark != " " do
+            if h == nil or i - h.last > 2 * diff.AROUND + 1 do
+                h = { first: i, old: old, old_end: old, line: math.max(1, now - diff.AROUND) as int }
+                hunks.push(h)
+            end
+            h.last = i
+        end
+        if one.mark != "+" do
+            old = old + 1
+        end
+        if one.mark != "-" do
+            now = now + 1
+        end
+        if h != nil and i == h.last do
+            h.old_end = old
+        end
+    end
+    ret hunks
+end
+
+# list the revert actions for a changed file
+# ---
+# c:     the file's net change
+# found: its line comparison, or nil
+# ret:   the actions bound to the current before and after hashes
+fun action_list(c: history.change, found: any = nil) []any do
+    var path: str = path_show(c.path)
+    var version: str = "{c.before}:{c.after}"
+    var about: str = "Restore {path} to its original contents"
+    if c.before == nil do
+        about = "Remove the new file {path}"
+    end
+    var actions: []any = [{ id: "revert", label: "Revert file", about: about, confirm: "{about}?", value: version }]
+    if found != nil and c.before != nil and c.after != nil do
+        for i, h in hunk_list(found) do
+            var label: str = "Revert hunk {i} (line {h.line})"
+            actions.push({ id: "hunk:{i}", label: label, confirm: "{label} in {path}?", value: version })
+        end
+    end
+    ret actions
+end
+
 # list the files
 # ---
 # ret: the items, and how many lines came and went in all
@@ -78,8 +134,9 @@ fun change_list() any do
     var items: []any = []
     var added: int = 0
     var removed: int = 0
-    for path, c in change_find() do
+    for path, c in change_find(history.turn_read()) do
         var item: any = { id: path, label: path_show(path), has_details: true, mention: path_show(path) }
+        item.actions = action_list(c as history.change)
         var count: any = change_compare(c.before, c.after)
         if count != nil do
             item.value = "+{count.added} -{count.removed}"
@@ -106,7 +163,7 @@ end
 # path: the file
 # ret:  its details, or nil when it is as it was
 fun change_details(path: str) any do
-    var c: any = change_find()[path]
+    var c: any = change_find(history.turn_read())[path]
     if c == nil do
         ret nil
     end
@@ -121,11 +178,206 @@ fun change_details(path: str) any do
     var items: []any = [{ kind: "fact", label: "Change", value: state }]
     var found: any = change_compare(c.before, c.after)
     if found == nil do
-        items.push({ kind: "fact", label: "Lines", value: "Too large to compare" })
+        items.push({ kind: "fact", label: "Lines", value: "Comparison unavailable" })
     end
     or do
         items[1].value = "{state}, +{found.added} -{found.removed}"
         items.push({ kind: "text", format: "diff", value: diff.diff_write(found) })
     end
-    ret { title: path_show(path), items: items, mention: path_show(path) }
+    ret { title: path_show(path), items: items, mention: path_show(path), actions: action_list(c as history.change, found) }
+end
+
+# build the file text with one hunk reverted to its old lines
+# ---
+# found: a comparison from change_compare
+# h:     the hunk from hunk_list
+# ret:   the resulting file text
+fun hunk_revert(found: any, h: any) str do
+    var lines: []str = []
+    for i, one in found.lines do
+        var inside: bool = i >= h.first and i <= h.last
+        if one.mark == " " or inside and one.mark == "-" or not inside and one.mark == "+" do
+            lines.push(one.line)
+        end
+    end
+    var newline: bool = found.new_end
+    if h.last == found.lines.len do
+        newline = found.old_end
+    end
+    if newline and lines.len > 0 do
+        lines.push("")
+    end
+    ret text.join(lines, "\n")
+end
+
+# check whether an earlier change-run overlaps the reverted hunk
+# ---
+# r_start: first old line of the change-run
+# r_end:   exclusive end old line of the change-run
+# h:       the reverted hunk from the net comparison
+# ret:     whether they overlap
+fun run_overlaps(r_start: int, r_end: int, h: any) bool do
+    if r_start < r_end and h.old < h.old_end do
+        ret r_start < h.old_end and h.old < r_end
+    end
+    ret r_start <= h.old_end and h.old <= r_end
+end
+
+# build an earlier turn snapshot with any edits overlapping the reverted hunk removed
+# ---
+# earlier: comparison from c.before to the turn's snapshot
+# h:       the reverted hunk from the net comparison
+# is_eof:  whether the reverted hunk reaches the end of the file
+# ret:     the snapshot text with overlapping edits reverted
+fun snapshot_revert(earlier: any, h: any, is_eof: bool) str do
+    var lines: []str = []
+    var old_pos: int = 1
+    var i: int = 1
+    var count: int = earlier.lines.len
+    for i <= count do
+        var one: any = earlier.lines[i]
+        if one.mark == " " do
+            lines.push(one.line)
+            old_pos = old_pos + 1
+            i = i + 1
+            cnt
+        end
+
+        var r_start: int = old_pos
+        var old_lines: []str = []
+        var new_lines: []str = []
+        for i <= count and earlier.lines[i].mark != " " do
+            var cur: any = earlier.lines[i]
+            if cur.mark == "-" do
+                old_lines.push(cur.line)
+                old_pos = old_pos + 1
+            end
+            or do
+                new_lines.push(cur.line)
+            end
+            i = i + 1
+        end
+        var r_end: int = old_pos
+        var chosen: []str = new_lines
+        if run_overlaps(r_start, r_end, h) do
+            chosen = old_lines
+        end
+        for line in chosen do
+            lines.push(line)
+        end
+    end
+
+    var newline: bool = earlier.new_end
+    if is_eof do
+        newline = earlier.old_end
+    end
+    if newline and lines.len > 0 do
+        lines.push("")
+    end
+    ret text.join(lines, "\n")
+end
+
+# compute per-turn surviving writes after reverting one hunk
+# ---
+# turns:  the session's turns
+# c:      the file's net change
+# action: the chosen hunk action id
+# kept:   receives the surviving write per turn id
+# ret:    the hash of the file contents to write to disk
+fun hunk_keep(turns: []history.turn, c: history.change, action: str, kept: rec) str do
+    var found: any = change_compare(c.before, c.after)
+    var h: any = nil
+    if found != nil and c.before != nil and c.after != nil do
+        for i, one in hunk_list(found) do
+            if action == "hunk:{i}" do
+                h = one
+            end
+        end
+    end
+    if h == nil do
+        fail "no such hunk in {c.path}"
+    end
+
+    var is_eof: bool = h.last == found.lines.len
+    var before_text: str = journal.blob(c.before)
+    var reverted_text: str = hunk_revert(found, h)
+    var reverted: str = journal.store(reverted_text)
+    var before: str = c.before
+    var after: str = nil
+    for t in turns do
+        if t.is_back do
+            cnt
+        end
+        var last: any = nil
+        for write in t.writes do
+            if write.path == c.path do
+                last = write
+            end
+        end
+        if last == nil do
+            cnt
+        end
+        after = last.after
+        if after == c.after do
+            after = reverted
+        end
+        or after != nil and after != c.before do
+            var earlier: any = change_compare(c.before, after)
+            if earlier != nil do
+                var next_text: str = snapshot_revert(earlier, h, is_eof)
+                if next_text == before_text do
+                    after = c.before
+                end
+                or next_text == reverted_text do
+                    after = reverted
+                end
+                or do
+                    after = journal.store(next_text)
+                end
+            end
+        end
+        if before != after do
+            kept["{t.id}"] = { path: c.path, before: before, after: after }
+        end
+        before = after
+    end
+    ret after
+end
+
+# revert a whole file or one hunk from the comparison the user saw
+# ---
+# path:    the file path
+# action:  "revert" or "hunk:N"
+# version: the "before:after" hash pair from the action
+fun change_revert(path: str, action: str, version: any) do
+    var turns: []history.turn = history.turn_read()
+    var c: history.change = change_find(turns)[path]
+    if c == nil or version != "{c.before}:{c.after}" do
+        fail "stale comparison for {path}, review the changes again"
+    end
+    if c.is_broken or file.hash(path) != c.after do
+        fail "cannot revert {path}, modified outside of slab"
+    end
+
+    var kept: rec = {}
+    var after: str = c.before
+    if action != "revert" do
+        after = hunk_keep(turns, c, action, kept)
+    end
+
+    var contents: str = nil
+    if after != nil do
+        contents = journal.blob(after)
+        if contents == nil do
+            fail "cannot revert {path}, stored contents unavailable"
+        end
+    end
+
+    if after == nil do
+        file.remove(path)
+    end
+    or do
+        file.write(path, contents)
+    end
+    journal.append("revert", { path: path, before: c.after, after: after, kept: kept })
 end

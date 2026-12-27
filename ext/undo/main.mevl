@@ -21,6 +21,30 @@ var agents: []int = []
 # the view with the messages
 var rewinds: view.view = view.view{ name: "rewind", list: rewind.turn_list, act: turn_choose }
 
+# the files that were changed, without taking back the conversation
+var changes_view: view.view = view.view{ name: "changes", list: changed.change_list, details: changed.change_details, act: change_choose }
+
+# fail when a turn or subagent is currently running
+fun undo_check() do
+    if is_running do
+        fail "cannot undo while a turn is running"
+    end
+    if agents.len > 0 do
+        fail "cannot undo while an agent is running"
+    end
+end
+
+# revert one file or hunk from the comparison the user saw
+# ---
+# path:    the file path
+# action:  "revert" or "hunk:N"
+# version: the "before:after" hash pair from the action
+fun change_choose(path: str, action: str, version: any) do
+    undo_check()
+    changed.change_revert(path, action, version)
+    rewinds.tell()
+end
+
 # go back to before a turn
 # ---
 # turns: every turn
@@ -28,12 +52,7 @@ var rewinds: view.view = view.view{ name: "rewind", list: rewind.turn_list, act:
 # how:   "files" to put files back, "over" to do so even when something else changed them, and
 #        "talk" to leave them
 fun turn_rewind(turns: []history.turn, to: history.turn, how: str) do
-    if is_running do
-        fail "cannot undo while a turn is running"
-    end
-    if agents.len > 0 do
-        fail "cannot undo while an agent is running"
-    end
+    undo_check()
 
     var changes: rec = {}
     var dirs: rec = {}
@@ -126,12 +145,12 @@ end
 
 role.provide("command.undo", turn_undo, { about: "Undo the last turn and its file changes" })
 rewinds.provide({ title: "Rewind", about: "Rewind to an earlier message", place: "main", empty: "No messages yet" })
-changed.shown.provide({ title: "Changes", about: "Show the files changed in this session", empty: "No files changed" })
+changes_view.provide({ title: "Changes", about: "Show the files changed in this session", empty: "No files changed" })
 journal.on("effect.write", fun(_: any) do
-    changed.shown.tell()
+    changes_view.tell()
 end)
 journal.on("undo", fun(_: any) do
-    changed.shown.tell()
+    changes_view.tell()
 end)
 journal.on("turn.start", fun(_: any) do
     is_running = true

@@ -256,6 +256,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `artifact.add` | Journaled stored artifact metadata (`{ id, hash, kind, title, source, chars, lines }`) |
 | `lsp.allow`, `lsp.revoke` | Session approvals for language server commands (`{ server, command }` and `{ server }`), used by the opt-in `lsp` extension (see [doc/lsp.md](lsp.md)) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
+| `revert` | `{ path, before, after, kept }`. A file or hunk was reverted from `/changes`. `before` and `after` are the file hashes (nil when absent), and `kept` maps turn ids to surviving `{ path, before, after }` writes |
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
 | `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
