@@ -1,0 +1,217 @@
+# tests for the Ctrl+P launcher, dynamic option picker, and empty-conversation welcome screen
+
+fun launch_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+fun launch_row_text(row: any) str do
+    if row is str do
+        ret row
+    end
+    var out: str = ""
+    for part in row as []any do
+        if part is str do
+            out = out + part
+        end
+        or do
+            out = out + (part.text or "")
+        end
+    end
+    ret out
+end
+
+fun launch_rows_have(rows: []any, needle: str) bool do
+    for row in rows do
+        if text.find(launch_row_text(row), needle) != 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+fun launch_box_has(needle: str) bool do
+    ret launch_rows_have(modal.box_rows, needle)
+end
+
+fun launch_type(said: str) do
+    for i in 1..said.len do
+        key_take({ kind: "key", key: said[i], text: said[i] })
+    end
+    screen_draw()
+end
+
+role.provide("test.launcher", fun(_: any) any do
+    event_take({ kind: "size", width: 120, height: 34 })
+
+    # score_match monotonicity: contiguous match at large offset always beats subsequence match
+    var long_prefix: str = text.repeat("z", 250) + "abc"
+    var s_exact: int = launcher.score_match("abc", "abc")
+    var s_prefix: int = launcher.score_match("abcdef", "abc")
+    var s_late_contig: int = launcher.score_match(long_prefix, "abc")
+    var s_early_subseq: int = launcher.score_match("axbxc", "abc")
+    var s_loose_subseq: int = launcher.score_match("axxxbxxxc", "abc")
+    launch_expect(s_exact == 1 and s_prefix == 2, "exact and prefix scores: {s_exact} {s_prefix}")
+    launch_expect(s_prefix < s_late_contig, "prefix beats late contiguous: {s_prefix} < {s_late_contig}")
+    launch_expect(s_late_contig < s_early_subseq, "late contiguous beats early subsequence: {s_late_contig} < {s_early_subseq}")
+    launch_expect(s_early_subseq < s_loose_subseq, "tighter subsequence beats looser: {s_early_subseq} < {s_loose_subseq}")
+    launch_expect(launcher.score_match("ab", "abc") == 0, "longer query than name returns 0 without error")
+    launch_expect(launcher.score_match("ab", "") == 1, "empty query returns 1")
+
+    # extension entries carry about hints so launcher matches extension descriptions
+    var built: []any = launcher.entries_build()
+    var has_ext_about: bool = false
+    for one in built do
+        if one.page == "extensions" and (one.about or "") != "" do
+            has_ext_about = true
+            brk
+        end
+    end
+    launch_expect(has_ext_about, "extension launcher entries populate about hints")
+
+    var hint_hits: []any = launcher.matches(built, "uniquesearchhint")
+    launch_expect(hint_hits.len >= 1 and text.find(hint_hits[1].label, "Extension") != 0, "launcher matches extension by about hint")
+
+    # dynamic option.mevl: empty placeholder falls back cleanly, non-empty renders
+    layer.layer_close_all()
+    layer.layer_open({
+        kind: "choice", id: "dyn_empty", label: "Dyn", is_loose: true, placeholder: "",
+        options: fun(q: str) []any do
+            var out: []any = []
+            for label in ["alpha", "beta", "gamma"] do
+                if q == "" or text.find(label, q) != 0 do
+                    out.push({ label: label, value: label })
+                end
+            end
+            ret out
+        end,
+        apply: fun(_: any) do
+        end
+    })
+    screen_draw()
+    launch_expect(launch_box_has("Type to search"), "empty placeholder falls back to Type to search")
+    launch_type("zzz")
+    launch_expect(launch_box_has("No matches"), "dynamic option shows No matches when filtered empty")
+    layer.layer_close_all()
+
+    # Ctrl+P clears active talk selection/drag and opens launcher
+    entry_take({ kind: "model", data: { name: "m1", provider: "prov", note: "Test", why: "" } })
+    views.view_take({ name: "sessions", sum: "1", items: [
+        { id: "s1", label: "First recent session", value: "2m", actions: [{ id: "open", label: "Open" }] }
+    ] })
+    screen_draw()
+
+    # welcome screen visible on empty conversation with model, mode, quick actions, and recent sessions
+    var initial_rows: []any = transcript.row_slice(1, transcript.row_count(view_columns))
+    launch_expect(launch_rows_have(initial_rows, "m1"), "welcome shows active model")
+    launch_expect(launch_rows_have(initial_rows, "build"), "welcome shows working mode")
+    launch_expect(launch_rows_have(initial_rows, "ctrl+p"), "welcome shows ctrl+p quick action")
+    launch_expect(launch_rows_have(initial_rows, "/model"), "welcome shows /model quick action")
+    launch_expect(launch_rows_have(initial_rows, "/mode"), "welcome shows /mode quick action")
+    launch_expect(launch_rows_have(initial_rows, "/settings"), "welcome shows /settings quick action")
+    launch_expect(launch_rows_have(initial_rows, "/doctor"), "welcome shows /doctor when registered")
+    launch_expect(launch_rows_have(initial_rows, "/skills"), "welcome shows /skills when registered")
+    launch_expect(launch_rows_have(initial_rows, "First recent session"), "welcome shows recent session")
+
+    # clicking a welcome quick action runs it (e.g. /settings)
+    var settings_y: int = -1
+    var settings_x: int = -1
+    for i, r in initial_rows do
+        if text.find(launch_row_text(r), "/settings") != 0 do
+            settings_y = i - 1
+            settings_x = look.margin.len + 2
+            brk
+        end
+    end
+    launch_expect(settings_y >= 0, "found /settings row on welcome screen")
+    mouse_take({ kind: "mouse", act: "press", button: "left", clicks: 1, x: view_from + settings_x, y: settings_y })
+    mouse_take({ kind: "mouse", act: "release", button: "left", x: view_from + settings_x, y: settings_y })
+    screen_draw()
+    launch_expect(pages.is_open and pages.page_name == "settings", "clicking /settings on welcome opens settings")
+    pages.page_close()
+    screen_draw()
+
+    # terminal.welcome = false hides welcome panel while conversation is empty
+    setting.change("terminal", "welcome", false)
+    entry_take({ kind: "setting", data: { extension: "terminal", name: "welcome", value: false } })
+    screen_draw()
+    var hidden_rows: []any = transcript.row_slice(1, transcript.row_count(view_columns))
+    launch_expect(not launch_rows_have(hidden_rows, "Quick") and not launch_rows_have(hidden_rows, "/settings"), "welcome=false hides welcome panel")
+
+    # terminal.welcome = true restores welcome panel
+    setting.change("terminal", "welcome", true)
+    entry_take({ kind: "setting", data: { extension: "terminal", name: "welcome", value: true } })
+    screen_draw()
+    var shown_again: []any = transcript.row_slice(1, transcript.row_count(view_columns))
+    launch_expect(launch_rows_have(shown_again, "/settings"), "welcome=true restores welcome panel")
+
+    # start a drag then press Ctrl+P to verify drag/selection cancellation + live session refresh
+    screen_on_event({ kind: "mouse", act: "press", button: "left", clicks: 1, x: view_from + look.margin.len, y: 1 })
+    screen_on_event({ kind: "mouse", act: "move", button: "left", x: view_from + look.margin.len + 3, y: 1 })
+    screen_on_event(key.key_make("ctrl+p"))
+    screen_on_event({ kind: "mouse", act: "move", button: "left", x: view_from + look.margin.len + 5, y: 1 })
+    screen_on_event({ kind: "mouse", act: "release", button: "left", x: view_from + look.margin.len + 5, y: 1 })
+    screen_draw()
+    launch_expect(talk_span == nil and drag == nil and drag_kind == "", "Ctrl+P cancels active talk drag")
+    launch_expect(layer.layers.len == 1 and layer.layers[1].item.id == "launcher", "Ctrl+P opens launcher layer")
+    launch_expect(launch_box_has("Commands, sessions, settings and extensions"), "launcher shows custom placeholder")
+
+    # async sessions view update refreshes open launcher entries without jumping cursor
+    key_take(key.key_make("down"))
+    screen_draw()
+    var marked_before: int = layer.layers[1].state.marked as int
+    entry_take({ kind: "view", data: { name: "sessions", sum: "2", items: [
+        { id: "s1", label: "First recent session", value: "2m", actions: [{ id: "open", label: "Open" }] },
+        { id: "s2", label: "Refreshed session", value: "1m", actions: [{ id: "open", label: "Open" }] }
+    ] } })
+    screen_draw()
+    var has_refreshed: bool = false
+    for opt in layer.layers[1].state.results as []any do
+        if text.find(opt.label, "Refreshed session") != 0 do
+            has_refreshed = true
+            brk
+        end
+    end
+    launch_expect(has_refreshed, "live sessions view update refreshes open launcher results")
+    launch_expect((layer.layers[1].state.marked as int) == marked_before, "async sessions update preserves marked row")
+
+    # arrow bounds check with as int
+    for _ in 1..200 do
+        key_take(key.key_make("down"))
+    end
+    screen_draw()
+    launch_expect((layer.layers[1].state.marked as int) <= (layer.layers[1].state.results as []any).len, "down key clamps within dynamic results")
+    launch_expect((layer.layers[1].state.top as int) is int and (layer.layers[1].state.last as int) is int, "option scroll bounds stay ints")
+
+    # filter to refreshed session and verify it renders in modal box, then filter to settings
+    launch_type("Refreshed")
+    launch_expect(launch_box_has("Refreshed session"), "filtered refreshed session renders in launcher")
+    key_take(key.key_make("escape"))
+    layer.layer_close_all()
+    screen_on_event(key.key_make("ctrl+p"))
+    screen_draw()
+    launch_type("settings")
+    key_take(key.key_make("enter"))
+    screen_draw()
+    launch_expect(pages.is_open and pages.page_name == "settings" and layer.layers.len == 0, "launcher opens selected /settings destination")
+    pages.page_close()
+
+    # first message makes welcome screen disappear automatically
+    entry_take({ kind: "turn.start", id: 10, data: {} })
+    entry_take({ kind: "message", data: { role: "user", text: "hello world" } })
+    screen_draw()
+    var after_msg: []any = transcript.row_slice(1, transcript.row_count(view_columns))
+    launch_expect(not launch_rows_have(after_msg, "/settings") and not launch_rows_have(after_msg, "First recent session"), "welcome disappears once a message arrives")
+
+    # undoing the only turn brings welcome screen back
+    entry_take({ kind: "undo", data: { turn: 10 } })
+    screen_draw()
+    var after_undo: []any = transcript.row_slice(1, transcript.row_count(view_columns))
+    launch_expect(launch_rows_have(after_undo, "/settings"), "welcome returns when conversation becomes empty again")
+
+    for b in transcript.blocks do
+        launch_expect(b.kind != "bad", "no terminal error block in launcher/welcome tests: {b.text}")
+    end
+    ret nil
+end)

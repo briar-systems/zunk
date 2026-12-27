@@ -1,0 +1,156 @@
+# tests for /mode UI (Plan, Build, Autonomous) and /retry recovery
+
+fun mode_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+fun mode_row_text(row: any) str do
+    if row is str do
+        ret row
+    end
+    var out: str = ""
+    for part in row as []any do
+        if part is str do
+            out = out + part
+        end
+        or do
+            out = out + (part.text or "")
+        end
+    end
+    ret out
+end
+
+fun mode_box_text() str do
+    var lines: []str = []
+    for row in modal.box_rows do
+        lines.push(mode_row_text(row))
+    end
+    ret text.join(lines, "\n")
+end
+
+fun mode_has_command(name: str) bool do
+    for one in command.command_list() do
+        if one.name == name do
+            ret true
+        end
+    end
+    ret false
+end
+
+role.provide("test.modes", fun(_: any) any do
+    event_take({ kind: "size", width: 120, height: 34 })
+
+    # mode command is registered when built-in approve is present
+    mode_expect(mode_has_command("mode"), "/mode is registered")
+    mode_expect(not mode_has_command("retry"), "/retry is absent before any failure")
+
+    # direct /mode plan switches without leaving a modal open
+    mode_expect(command_run("mode plan"), "/mode plan succeeds")
+    mode_expect(working_mode == "plan" and layer.layers.len == 0 and notice == "Mode: Plan", "direct /mode plan switches cleanly")
+    screen_draw()
+    mode_expect(text.find(mode_row_text(status_row), "plan") != 0, "status bar shows plan chip")
+
+    # direct /mode build switches back
+    mode_expect(command_run("mode build"), "/mode build succeeds")
+    mode_expect(working_mode == "build" and layer.layers.len == 0 and notice == "Mode: Build", "direct /mode build switches cleanly")
+
+    # interactive /mode menu shows active-mode marker even when another row is marked, and single confirm prompt
+    mode_expect(command_run("mode"), "/mode opens working mode menu")
+    mode_expect(layer.layers.len == 1 and layer.layers[1].item.label == "Working mode", "Working mode menu open")
+    screen_draw()
+    var menu_obj: any = layer.layers[1].state.menu
+    var build_item: any = menu_obj.items[2]
+    var auto_item: any = menu_obj.items[3]
+    mode_expect(build_item.note == "Current mode" and build_item.lead != nil, "active mode has lead and Current mode note")
+    mode_expect(auto_item.confirm == "Allow commands with your full user permissions?", "autonomous confirm text has no duplicate suffix")
+
+    # move down to Build (active), then down to Autonomous (Build is now unmarked yet keeps * lead)
+    key_take(key.key_make("down"))
+    screen_draw()
+    mode_expect(text.find(mode_box_text(), "Current mode") != 0, "Current mode note visible when Build is marked")
+    key_take(key.key_make("down"))
+    screen_draw()
+    mode_expect(text.find(mode_box_text(), "* Build") != 0, "active mode keeps visible * marker even when unmarked")
+
+    # enter once asks confirmation, enter twice applies autonomous mode
+    key_take(key.key_make("enter"))
+    screen_draw()
+    var confirm_txt: str = mode_box_text()
+    var first_confirm: int = text.find(confirm_txt, "Press enter again to")
+    var second_confirm: int = 0
+    if first_confirm != 0 do
+        second_confirm = text.find(confirm_txt[(first_confirm + 1)..], "Press enter again to")
+    end
+    mode_expect(text.find(confirm_txt, "Allow commands with your full user permissions?") != 0 and first_confirm != 0 and text.find(confirm_txt, "confirm.") != 0 and second_confirm == 0, "single confirmation prompt shown: {confirm_txt}")
+    key_take(key.key_make("enter"))
+    screen_draw()
+    mode_expect(working_mode == "autonomous" and layer.layers.len == 0 and notice == "Mode: Autonomous", "confirmed autonomous mode applies cleanly")
+
+    # invalid /mode argument shows guidance notice without altering mode
+    command_run("mode bogus")
+    mode_expect(working_mode == "autonomous" and notice == "Choose /mode plan, build or autonomous", "invalid /mode sets guidance notice")
+
+    # switching mode while a turn is active is refused
+    turn_is_running = true
+    command_run("mode plan")
+    mode_expect(working_mode == "autonomous" and notice == "Finish or stop active work before switching modes", "refuses mode switch during active turn")
+    turn_is_running = false
+
+    # return to build
+    mode_expect(command_run("mode build"), "restore build mode")
+
+    # /retry after turn.end(failed): inline hint on bad block, active-turn refusal, and draft recovery
+    entry_take({ kind: "turn.start", id: 20, data: {} })
+    entry_take({ kind: "message", data: { role: "user", text: "fix the widget", attachments: [{ hash: "h1", name: "shot.png", type: "image/png", size: 120 }] } })
+    entry_take({ kind: "turn.end", data: { turn: 20, ended: "failed", why: "network timeout" } })
+    mode_expect(command.can_retry and mode_has_command("retry"), "/retry available after failed turn.end")
+    var bad_turn: transcript.block = transcript.blocks[transcript.blocks.len]
+    mode_expect(bad_turn.kind == "bad" and text.find(bad_turn.detail, "/retry") != 0, "failed turn block shows inline /retry hint")
+
+    turn_is_running = true
+    editor.draft.set("/retry")
+    draft_send()
+    mode_expect(notice == "Finish or stop the active turn before running /retry", "/retry shows notice when turn is active")
+    mode_expect(command.can_retry and retry_message != nil, "active-turn refusal preserves retry_message")
+    turn_is_running = false
+
+    editor.draft.set("/retry")
+    draft_send()
+    mode_expect(editor.draft.said == "fix the widget", "/retry restores prompt text")
+    mode_expect(attach.files.len == 1 and attach.files[1].name == "shot.png", "/retry restores attachments")
+    mode_expect(not command.can_retry and retry_message == nil, "/retry clears retry state after restoring")
+    mode_expect(notice == "Review before sending. Earlier changes remain.", "/retry shows review notice")
+    editor.draft.set("")
+    attach.files_take()
+
+    # /retry after loop fault entry
+    entry_take({ kind: "turn.start", id: 30, data: {} })
+    entry_take({ kind: "message", data: { role: "user", text: "retry after fault" } })
+    entry_take({ kind: "fault", data: { extension: "loop", why: "boom" } })
+    mode_expect(command.can_retry and retry_message != nil, "/retry populated on loop fault")
+    var bad_fault: transcript.block = transcript.blocks[transcript.blocks.len]
+    mode_expect(bad_fault.kind == "bad" and text.find(bad_fault.detail, "/retry") != 0, "loop fault block shows inline /retry hint")
+    editor.draft.set("/retry")
+    draft_send()
+    mode_expect(editor.draft.said == "retry after fault" and not command.can_retry, "/retry restores prompt after loop fault")
+    editor.draft.set("")
+    ret nil
+end)
+
+role.provide("test.mode_run", fun(arg: any) any do
+    command_run("mode " + (arg.name as str))
+    if arg.confirm == true and layer.layers.len == 1 do
+        screen_draw()
+        key_take(key.key_make("enter"))
+        screen_draw()
+        key_take(key.key_make("enter"))
+        screen_draw()
+    end
+    ret { mode: working_mode, notice: notice }
+end)
+
+role.provide("test.retry_state", fun(_: any) any do
+    ret { can_retry: command.can_retry, text: (retry_message or {}).text or "" }
+end)

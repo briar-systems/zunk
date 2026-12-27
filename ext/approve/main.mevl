@@ -19,6 +19,9 @@ use std.text
 # how much of an exact call the page shows
 var CALL_COLUMNS: int = 60
 
+# Only a live terminal selection overrides the configured approval policy.
+var terminal_mode: str = "build"
+
 # whether somebody has seen the page, so that it is worth telling
 var is_shown: bool = false
 
@@ -80,6 +83,33 @@ fun command_is_allowed(tool: str, value: any) bool do
     ret false
 end
 
+# Plan requires an explicit read-only declaration. Some tools that are safe to run
+# without approval in Build also have actions that change session state.
+# ---
+# tool:  the tool's name
+# value: its input
+# ret:   whether this call only reads
+fun call_only_reads(tool: str, value: any) bool do
+    var about: any = tool_about(tool)
+    if about.is_read_only != true or about.runs != nil do
+        ret false
+    end
+    if not (value is rec) do
+        ret value == nil
+    end
+    if tool == "tasks" do
+        var action: str = text.trim("{value.action or "list"}")
+        ret action == "" or action == "list" or action == "ready"
+    end
+    if tool == "watch" do
+        ret value.type == nil and value.stop == nil
+    end
+    if tool == "mcp_servers" do
+        ret value.refresh != true
+    end
+    ret true
+end
+
 # whether a call may go ahead without asking
 # ---
 # tool:  the tool's name
@@ -123,7 +153,14 @@ end
 fun call_gate(call: any) any do
     var name: str = call.role
     var tool: str = name[6..]
-    if call_is_allowed(tool, call.value) do
+    # This gate also judges calls from agents. Check Plan before any allowances.
+    if terminal_mode == "plan" do
+        if not call_only_reads(tool, call.value) do
+            ret "Plan mode is read-only. Cannot use {tool} for this action. Describe the proposed changes instead."
+        end
+        ret nil
+    end
+    if terminal_mode == "autonomous" or call_is_allowed(tool, call.value) do
         ret nil
     end
 
@@ -198,14 +235,29 @@ fun page_tell() do
     if not is_shown do
         ret
     end
-    var items: []any = [{ kind: "title", label: "Approval", about: "Which tools can run without asking you" }]
+    var policy: str = "Build: ask before calls not covered by the settings or session allowances below."
+    if terminal_mode == "plan" do
+        policy = "Plan: read-only calls only. No allowance can authorize changes or delegation."
+    end
+    or terminal_mode == "autonomous" do
+        policy = "Autonomous: skip approval prompts without changing your Build settings."
+    end
+    or session.setting("mode") == "allow" do
+        policy = "Build: approve.mode is allow. All tools, including shell commands, skip approval prompts."
+    end
+    var items: []any = [
+        { kind: "title", label: "Approval", about: "Applies to this session and its agents. Other gates still apply." },
+        { kind: "fact", id: "policy", label: "Active policy", value: policy },
+        { kind: "title", label: "Build settings", about: "Build is the default on opening a session." },
+        { kind: "fact", id: "defaults", label: "Defaults", value: "Ask except for declared read-only tools, file changes, jobs and agents. Shell commands require approval." }
+    ]
     for name in ["mode", "allow_read_only", "allowed_tools", "allowed_commands"] do
         items.push({ kind: "setting", setting: "approve." + name })
     end
     items.push({ kind: "title", label: "Allowed for this session", about: "Select one to remove it" })
     for one in allowed.all do
         var said: any = allowance_describe(one)
-        items.push({ kind: "action", id: "{one.id}", label: said.label, about: said.about, confirm: "Remove? You will be asked again" })
+        items.push({ kind: "action", id: "{one.id}", label: said.label, about: said.about, confirm: "Remove this session allowance?" })
     end
     if allowed.all.len == 0 do
         items.push({ kind: "fact", id: "none", label: "", value: "None" })
@@ -240,6 +292,21 @@ fun free_offer(_: any) any do
 end
 
 allowed.allowed_load()
+journal.on("terminal.mode", fun(entry: any) do
+    if entry.by != "terminal" or entry.id != 0 or entry.kind != "terminal.mode" or not (entry.data is rec) do
+        ret
+    end
+    var name: any = entry.data.name
+    if name == "plan" or name == "build" or name == "autonomous" do
+        terminal_mode = name
+        page_tell()
+    end
+end)
+journal.on("setting", fun(entry: any) do
+    if entry.data.extension == "approve" do
+        page_tell()
+    end
+end)
 role.provide("gate.approve", call_gate)
 role.provide("page.approve", page_take, { title: "Approval", about: "Manage what runs without approval" })
 role.provide("choice.approve.allowed_tools", free_offer)

@@ -266,6 +266,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `view` | `{ name, sum, items }`. Contents of a view. Transient |
 | `view.show` | `{ name }`. Asks the interface to open a view. Transient |
 | `details` | `{ view, id, title, items, actions, mention, is_tail }`. Details of an item. Transient |
+| `terminal.mode` | `{ name }`. Working mode selected in the terminal (`"plan"`, `"build"`, or `"autonomous"`). Only entries from `terminal` count. Transient |
 | `choice` | `{ setting, choices, why }`. Possible values of a setting, or why they are unknown. Transient |
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
 | `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
