@@ -1,4 +1,7 @@
 # putting a slab together: a workspace, its config, and a core with every extension in it
+#
+# the session comes before the extensions. as they load they restore from its journal, append to
+# it and open it to other sessions, so none can be exchanged for another one afterwards.
 
 use slab.core.core.AgentStart;
 use slab.core.core.Core;
@@ -15,7 +18,9 @@ use slab.core.core.core_take_kept;
 use slab.core.ext.bundle.Bundle;
 use slab.core.ext.bundle.bundle_drop;
 use slab.core.ext.instance.Module;
+use slab.core.journal.journal.journal_is_saved;
 use slab.core.role.role.RoleChoice;
+use slab.core.role.role.role_copy_about;
 use slab.project.config.config.Config;
 use slab.project.config.config.ConfigSources;
 use slab.project.config.config.ExtensionConfig;
@@ -50,6 +55,12 @@ use slab.project.workspace.workspace_find;
 use slab.project.workspace.workspace_newest_session_id;
 use slab.project.workspace.workspace_prepare;
 use slab.project.workspace.workspace_session_path;
+use slab.util.json.JsonDoc;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_bool;
+use slab.util.json.json_value_get;
 use slab.util.lock.Lock;
 use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
@@ -74,6 +85,7 @@ use std.types.size.usize;
 use std.types.string.OwnedString;
 use std.types.string.owned_dnit;
 use std.types.string.str;
+use std.types.string.str_len;
 
 # how to put a slab together
 # ---
@@ -94,19 +106,38 @@ pub rec AssemblyOptions {
     count:    usize;
 }
 
+# the person's own slab.toml for tests, or nil for the one there is
+var assembly_person: str = nil;
+# the folder every slab of a person shares for tests, or nil for the one there is
+var assembly_shared: str = nil;
+
+# take what is a person's own from somewhere else, so a test leaves theirs alone
+# ---
+# person: the path of a slab.toml, which has to stay
+# shared: the path of a folder, which has to stay
+#[testing]
+pub fun assembly_test_keep(person: str, shared: str) {
+    assembly_person = person;
+    assembly_shared = shared;
+}
+
 # say where the config of a workspace is from
 # ---
 # workspace: the workspace
 # options:   the assembly options
 # ret:       the sources, released with config_sources_drop
 pub fun assembly_find_sources(workspace: *Workspace, options: *AssemblyOptions) ConfigSources {
-    ret ConfigSources{person: config_home_path(), project: path_resolve(workspace.root, WORKSPACE_CONFIG_NAME), run: ?options.settings};
+    var person: str = nil;
+    if (assembly_person != nil) { person = text_copy(assembly_person); }
+    or                          { person = config_home_path(); }
+    ret ConfigSources{person: person, project: path_resolve(workspace.root, WORKSPACE_CONFIG_NAME), run: ?options.settings};
 }
 
 # find the folder every slab of a person shares
 # ---
 # ret: its path, released with text_drop, or nil when the host has no place for it
 fun assembly_find_shared() str {
+    if (assembly_shared != nil) { ret text_copy(assembly_shared); }
     val got: res[OwnedString, env.DirError] = env.state_dir(memory_allocator);
     if (sel got.err) { ret nil; }
     var dir: OwnedString = got.ok;
@@ -153,14 +184,58 @@ fun assembly_add_extension(core: *Core, extension: *ExtensionConfig, why: *Bytes
     ret false;
 }
 
-# put a slab together and start it
+# claim the session the options ask for and open a core on it
 # ---
-# core:    receives the core, released with core_close
-# options: the assembly options
-# kept:    what extensions kept from the last time, taken by the core, or nil
-# why:     receives why it could not be
-# ret:     whether it runs
-pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[ExtensionKept], why: *Bytes) bool {
+# core:      receives the core, released with core_close
+# workspace: the workspace
+# options:   the assembly options
+# why:       receives why it could not be, appended
+# ret:       whether it is open
+fun assembly_open_session(core: *Core, workspace: *Workspace, options: *AssemblyOptions, why: *Bytes) bool {
+    if (!workspace_prepare(workspace)) {
+        bytes_append_str(why, "cannot store sessions in ");
+        bytes_append_str(why, workspace.root);
+        ret false;
+    }
+
+    var id: str = nil;
+    if (options.session != nil)      { id = text_copy(options.session); }
+    if (id == nil && options.resume) { id = workspace_newest_session_id(workspace); }
+    var claim: *Lock = nil;
+    if (id == nil) {
+        claim = workspace_claim_new_session(workspace, ?id);
+        if (claim == nil) {
+            bytes_append_str(why, HISTORY_UNLOCKED);
+            ret false;
+        }
+    }
+    or { claim = history_claim(workspace, id, why); }
+    val file: str = workspace_session_path(workspace, id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+    if (claim == nil) { ret false; }
+
+    if (!core_open(core, workspace.root, id, file, workspace.blobs, options.modules, options.count)) {
+        bytes_append_str(why, "could not read the session: ");
+        bytes_append_str(why, file);
+        lock_release(claim);
+        ret false;
+    }
+    core.claim = claim;
+    ret true;
+}
+
+# put a slab together without starting it
+# ---
+# core:     receives the core, released with core_close
+# options:  the assembly options
+# is_saved: whether it has the session the options ask for, or one that is not saved
+# kept:     what extensions kept from the last time, taken by the core, or nil
+# why:      receives why it could not be, appended
+# ret:      whether every extension is loaded
+fun assembly_load(core: *Core, options: *AssemblyOptions, is_saved: bool, kept: *Vector[ExtensionKept], why: *Bytes) bool {
     var workspace: Workspace = workspace_find(options.dir);
     fin { workspace_drop(?workspace); }
 
@@ -175,38 +250,10 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
     fin { config_drop(?config); }
     if (!extension_read_config(?sources, true, ?config, why)) { ret false; }
 
-    if (!workspace_prepare(?workspace)) {
-        bytes_append_str(why, "cannot store sessions in ");
-        bytes_append_str(why, workspace.root);
-        ret false;
-    }
-
-    var id: str = nil;
-    if (options.session != nil)      { id = text_copy(options.session); }
-    if (id == nil && options.resume) { id = workspace_newest_session_id(?workspace); }
-    var claim: *Lock = nil;
-    if (id == nil) {
-        claim = workspace_claim_new_session(?workspace, ?id);
-        if (claim == nil) {
-            bytes_append_str(why, HISTORY_UNLOCKED);
-            ret false;
-        }
-    }
-    or { claim = history_claim(?workspace, id, why); }
-    val file: str = workspace_session_path(?workspace, id);
-    fin {
-        text_drop(id);
-        text_drop(file);
-    }
-    if (claim == nil) { ret false; }
-
-    if (!core_open(core, workspace.root, id, file, workspace.blobs, options.modules, options.count)) {
-        bytes_append_str(why, "could not read the session: ");
-        bytes_append_str(why, file);
-        lock_release(claim);
-        ret false;
-    }
-    core.claim = claim;
+    var is_open: bool = false;
+    if (is_saved) { is_open = assembly_open_session(core, ?workspace, options, why); }
+    or            { is_open = core_open(core, workspace.root, "", nil, nil, options.modules, options.count); }
+    if (!is_open) { ret false; }
 
     core.store = assembly_make_store(sources);
     is_kept    = true;
@@ -214,7 +261,53 @@ pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[Exte
     core.shared = assembly_find_shared();
     core.screen = options.screen;
     if (kept != nil) { core_take_kept(core, kept); }
-    ret assembly_start(core, ?config, why);
+    ret assembly_add_extensions(core, ?config, why);
+}
+
+# put a slab together and start it
+# ---
+# core:    receives the core, released with core_close
+# options: the assembly options
+# kept:    what extensions kept from the last time, taken by the core, or nil
+# why:     receives why it could not be
+# ret:     whether it runs
+pub fun assembly_open(core: *Core, options: *AssemblyOptions, kept: *Vector[ExtensionKept], why: *Bytes) bool {
+    ret assembly_load(core, options, true, kept, why) && assembly_start(core, why);
+}
+
+# whether a command works on a session. it does unless its metadata has is_sessionless
+# ---
+# core: the core, its extensions loaded
+# role: the command's role
+# ret:  whether it does. a command nobody provides needs none to fail
+fun assembly_command_has_session(core: *Core, role: str) bool {
+    val about: str = role_copy_about(?core.roles, role);
+    if (about == nil) { ret false; }
+    fin { text_drop(about); }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(about, str_len(about), ?doc)) { ret true; }
+    fin { json_doc_drop(?doc); }
+    ret !json_value_bool(json_value_get(json_doc_root(?doc), "is_sessionless"));
+}
+
+# put a slab together for a command an extension provides and start it: in the newest session, or
+# in one that is not saved when the command needs none
+# ---
+# core:    receives the core, released with core_close
+# options: the assembly options, set to continue the newest session when the command needs one
+# role:    the command's role
+# why:     receives why it could not be, appended
+# ret:     whether it runs
+pub fun assembly_open_command(core: *Core, options: *AssemblyOptions, role: str, why: *Bytes) bool {
+    # only a loaded extension can say what its command needs, and a session that turns out not to be
+    # needed must not have been touched. so the extensions load without one first
+    if (!assembly_load(core, options, false, nil, why)) { ret false; }
+    if (!assembly_command_has_session(core, role))      { ret assembly_start(core, why); }
+
+    core_close(core);
+    options.resume = true;
+    ret assembly_open(core, options, nil, why);
 }
 
 # make the store of a core
@@ -245,6 +338,12 @@ fun assembly_make_store(sources: ConfigSources) Store {
 # why:     receives why it could not be, appended
 # ret:     whether it runs
 fun assembly_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *Core, why: *Bytes) bool {
+    # an agent goes on from its journal, which is kept with that of its owner
+    if (!journal_is_saved(?owner.journal)) {
+        bytes_append_str(why, "agents cannot be started in a session that is not saved");
+        ret false;
+    }
+
     val workspace: str = core_resolve_agent_folder(owner, start.folder, why);
     if (workspace == nil) { ret false; }
     fin { text_drop(workspace); }
@@ -287,7 +386,7 @@ fun assembly_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *C
     }
     core.store = assembly_make_store(sources);
     core_belong(core, owner, start);
-    ret assembly_start(core, ?config, why);
+    ret assembly_add_extensions(core, ?config, why) && assembly_start(core, why);
 }
 
 # make the id of an agent's session
@@ -309,8 +408,9 @@ fun assembly_make_agent_session_id(owner: *Core, id: i64) str {
 # context: not used
 # owner:   the core it works for
 # id:      its number
-# ret:     the path, released with text_drop
+# ret:     the path, released with text_drop, or nil when the owner's session is not saved
 fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
+    if (!journal_is_saved(?owner.journal)) { ret nil; }
     var root: *Core = owner;
     for (root.owner != nil) { root = root.owner; }
     var workspace: Workspace = workspace_find(root.workspace);
@@ -322,13 +422,13 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
     ret workspace_agent_path(?workspace, session);
 }
 
-# add the extensions the config asks for and start them. the core is released when that fails
+# add the extensions the config asks for. the core is released when that fails
 # ---
 # core:   the core
 # config: the config
 # why:    receives why it could not be, appended
-# ret:    whether it runs
-fun assembly_start(core: *Core, config: *Config, why: *Bytes) bool {
+# ret:    whether slab can go on
+fun assembly_add_extensions(core: *Core, config: *Config, why: *Bytes) bool {
     var i: usize = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
@@ -355,7 +455,15 @@ fun assembly_start(core: *Core, config: *Config, why: *Bytes) bool {
         }
         i = i + 1;
     }
+    ret true;
+}
 
+# start the extensions of a core. the core is released when that fails
+# ---
+# core: the core, its extensions added
+# why:  receives why it could not be, appended
+# ret:  whether it runs
+fun assembly_start(core: *Core, why: *Bytes) bool {
     if (core_start(core)) { ret true; }
     bytes_append_str(why, "could not create threads");
     core_close(core);

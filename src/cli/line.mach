@@ -17,6 +17,10 @@ use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_int;
 use slab.util.memory.bytes_append_str;
+#[testing]
+use slab.util.memory.bytes_str;
+#[testing]
+use slab.util.memory.memory_test_init;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use std.types.size.usize;
@@ -118,6 +122,18 @@ pub fun line_append_progress(entry: *JournalEntry, out: *Bytes) {
     }
 }
 
+# append the whole text of a note, for when it is what was asked for
+# ---
+# entry: the journal entry, a note
+# out:   receives its text as it is and the end of the line, appended
+pub fun line_append_note(entry: *JournalEntry, out: *Bytes) {
+    var doc: JsonDoc;
+    if (!json_doc_parse(entry.data, str_len(entry.data), ?doc)) { ret; }
+    fin { json_doc_drop(?doc); }
+    json_value_append_text(json_value_get(json_doc_root(?doc), "text"), out);
+    bytes_append_byte(out, '\n');
+}
+
 # append a line with a label and a string member of an object
 # ---
 # out:   receives the line, appended
@@ -144,4 +160,18 @@ pub fun line_append_entry(entry: *JournalEntry, out: *Bytes) {
     bytes_append_byte(out, '\t');
     line_append_brief(out, entry.data, str_len(entry.data));
     bytes_append_byte(out, '\n');
+}
+
+test line_append_note__keeps_the_whole_text {
+    if (!memory_test_init()) { ret 1; }
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    var entry: JournalEntry = JournalEntry{id: 1, at: 1, by: "a", kind: "note", data: "{\"text\":\"one\\ntwo\"}"};
+    line_append_note(?entry, ?out);
+    if (!str_equals(bytes_str(?out), "one\ntwo\n")) { ret 2; }
+
+    # as progress it is one line
+    out.len = 0;
+    line_append_progress(?entry, ?out);
+    if (!str_equals(bytes_str(?out), "one two\n")) { ret 3; }
 }

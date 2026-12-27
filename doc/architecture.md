@@ -35,6 +35,8 @@ A compaction summary is an ordinary entry that says which entries it replaces, a
 
 Only one slab process can have a session open at a time, enforced with a lock in `.slab/lock`.
 
+A command that needs no session, such as `slab doctor`, runs in one that is not saved: its journal is only in memory, and it has neither a lock nor a folder for file contents. File changes are refused there, since they could not be undone.
+
 ## Extensions
 
 Each extension has its own VM, thread and mailbox, and processes one message at a time. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
