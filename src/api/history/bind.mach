@@ -5,20 +5,33 @@ use slab.api.call.call_copy_text;
 use slab.api.call.call_fail;
 use slab.api.call.call_is_granted;
 use slab.api.call.call_write_value;
+use slab.core.core.Core;
 use slab.core.core.ExtensionHost;
+use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_read;
+use slab.core.ext.value.value_write;
 use slab.core.grant.GRANT_HISTORY;
+use slab.core.journal.journal.JournalEntry;
+use slab.core.journal.journal.journal_entry_write;
 use slab.core.journal.journal.journal_kind_is_open;
+use slab.util.clock.clock_wall;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
+use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_str;
+use slab.util.memory.text_copy_n;
 use slab.util.memory.text_drop;
+use slab.util.memory.text_drop_n;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
 
 # the module's declarations
 #[embed("history.mevl")]
@@ -58,6 +71,108 @@ fun history_api_list(call: *vm.Call) vm.Value {
     if (!host.core.store.session_list(host.core.store.context, host.core, ?out, ?why)) { ret call_fail(call, ?why); }
     vector_drop[u8](?why);
     ret value_read(call.vm, out.data, out.len);
+}
+
+# slab.history.read
+# ---
+# call: the native call
+# ret:  all complete entries, in order
+fun history_api_read(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val id:   str            = call_copy_text(call, 0);
+    var file: Bytes          = vector_make[u8]();
+    fin {
+        text_drop(id);
+        vector_drop[u8](?file);
+    }
+
+    var read_fn: fun(ptr, *Core, str, *Bytes, *Bytes) bool;
+    var ctx:     ptr;
+    {
+        mutex.lock(?host.core.changing);
+        fin { mutex.unlock(?host.core.changing); }
+        if (call.failed || !history_api_may(call)) { ret vm.NIL; }
+        if (host.core.store.session_read == nil)   { ret vm.fail(call, "sessions cannot be read here"); }
+        read_fn = host.core.store.session_read;
+        ctx     = host.core.store.context;
+    }
+
+    var why: Bytes = vector_make[u8]();
+    if (!read_fn(ctx, host.core, id, ?file, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+
+    val all:  vm.Value = vm.array(call.vm);
+    var from: usize    = 0;
+    var i:    usize    = 0;
+    for (i < file.len) {
+        if (file.data[i] == '\n') {
+            val one: vm.Value = value_read(call.vm, ?file.data[from], i - from);
+            if (!vm.is_record(one)) { ret vm.fail(call, "damaged session journal"); }
+            val entry_id: vm.Value = vm.at(call.vm, one, "id");
+            if (!vm.is_int(entry_id) || vm.as_int(entry_id) != vm.len(all)::i64 + 1) { ret vm.fail(call, "damaged session journal"); }
+            vm.push(call.vm, all, one);
+            from = i + 1;
+        }
+        i = i + 1;
+    }
+    ret all;
+}
+
+# slab.history.create
+# ---
+# call: the native call
+# ret:  the new session's id
+fun history_api_create(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val all:  vm.Value       = vm.arg_some(call, 0);
+
+    var create_fn: fun(ptr, *Core, *Bytes, *Bytes) str;
+    var ctx:       ptr;
+    {
+        mutex.lock(?host.core.changing);
+        fin { mutex.unlock(?host.core.changing); }
+        if (call.failed || !history_api_may(call)) { ret vm.NIL; }
+        if (host.core.store.session_create == nil) { ret vm.fail(call, "sessions cannot be created here"); }
+        create_fn = host.core.store.session_create;
+        ctx       = host.core.store.context;
+    }
+
+    if (!vm.is_array(all) || vm.len(all) == 0) { ret vm.fail(call, "expected entries for the new session"); }
+
+    # Build the whole file before claiming a session. No caller-supplied ids or authors.
+    var file: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?file); }
+    var i: u64 = 0;
+    for (i < vm.len(all)) {
+        val one: vm.Value = vm.item(call.vm, all, i);
+        if (!vm.is_record(one)) { ret vm.fail(call, "expected an entry with kind and data"); }
+        val kind_val: vm.Value = vm.at(call.vm, one, "kind");
+        if (!vm.is_str(kind_val)) { ret vm.fail(call, "entry kind must be a non-empty string"); }
+        val name: View = vm.as_str(kind_val);
+        if (name.len == 0) { ret vm.fail(call, "entry kind must be a non-empty string"); }
+        val kind: str = text_copy_n(name.data, name.len);
+        fin { text_drop_n(kind, name.len); }
+        if (str_len(kind) != name.len || !journal_kind_is_open(kind)) { ret vm.fail(call, "this entry kind is reserved for slab"); }
+        var data: Bytes = vector_make[u8]();
+        var line: Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?data);
+            vector_drop[u8](?line);
+        }
+        val problem: str = value_write(call.vm, vm.at(call.vm, one, "data"), ?data);
+        if (problem != nil) { ret vm.fail(call, problem); }
+        i = i + 1;
+        var entry: JournalEntry = JournalEntry{id: i::i64, at: clock_wall(), by: host.instance.about.name, kind: kind, data: bytes_str(?data)};
+        journal_entry_write(?entry, ?line);
+        bytes_append(?file, line.data, line.len);
+        bytes_append_byte(?file, '\n');
+    }
+    var why: Bytes = vector_make[u8]();
+    val id:  str   = create_fn(ctx, host.core, ?file, ?why);
+    if (id == nil) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    fin { text_drop(id); }
+    ret value_from_str(call.vm, id);
 }
 
 # slab.history.find
@@ -146,6 +261,8 @@ fun history_api_remove(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun history_api_bind(program: *vm.Vm) {
     vm.native(program, "slab.history.list", history_api_list);
+    vm.native(program, "slab.history.read", history_api_read);
+    vm.native(program, "slab.history.create", history_api_create);
     vm.native(program, "slab.history.find", history_api_find);
     vm.native(program, "slab.history.append", history_api_append);
     vm.native(program, "slab.history.remove", history_api_remove);

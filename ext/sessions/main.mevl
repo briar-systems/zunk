@@ -4,6 +4,7 @@
 # a mail entry, and is told to the model here as a say entry with the session it is from.
 
 use saved
+use turns
 use slab.attachment
 use slab.journal
 use slab.peer
@@ -20,9 +21,6 @@ var START_COLUMNS: int = 60
 var name: str = ""
 var start: str = ""
 
-# whether a turn runs
-var is_working: bool = false
-
 # the turns in a row that other sessions began
 var rounds: turn.counter = turn.counter{ is_mine: fun(said: any) bool do
     ret said.from != nil
@@ -38,7 +36,7 @@ fun session_tell() do
         shown = start
     end
     var failure: err = try do
-        peer.open({ name: shown, is_working: is_working })
+        peer.open({ name: shown, is_working: turns.is_running })
     end
     problem = ""
     if failure != nil do
@@ -156,19 +154,19 @@ fun entry_take(entry: any) do
         name = entry.data.text
     end
     or entry.kind == "turn.start" do
-        is_working = true
+        turns.is_running = true
     end
-    or entry.kind == "turn.end" do
-        is_working = false
+    or entry.kind == "turn.end" or entry.kind == "fault" and entry.data.extension == "loop" do
+        turns.is_running = false
     end
 end
 
 journal.on("mail", mail_take)
 journal.on("work", saved.work_note)
 journal.on("", fun(entry: any) do
-    var was: str = "{name}{start}{is_working}"
+    var was: str = "{name}{start}{turns.is_running}"
     entry_take(entry)
-    if was != "{name}{start}{is_working}" do
+    if was != "{name}{start}{turns.is_running}" do
         session_tell()
         saved.sessions.tell()
     end
@@ -178,9 +176,10 @@ end)
 for entry in journal.read(1) do
     entry_take(entry)
 end
-is_working = false
+turns.is_running = false
 session_tell()
 
+turns.provide()
 saved.sessions.provide({ title: "Sessions", about: "Show the sessions of this project", place: "main", empty: "No sessions yet" })
 
 # command.clear and command.open

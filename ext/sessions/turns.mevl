@@ -1,0 +1,452 @@
+# Browse conversations without opening them. Turn numbers are for people. Bookmarks and view
+# actions use the id of turn.start, which keeps its meaning after an undo and another turn.
+
+use saved
+use slab.history
+use slab.journal
+use slab.role
+use slab.session
+use slab.utf8
+use slab.view
+use std.text
+
+var is_running: bool = false
+var query: str = ""
+var RESULT_LIMIT: int = 100
+var DETAIL_BYTES: int = 48000
+
+def turn as {
+    id:       int
+    end_id:   int
+    number:   int
+    messages: []any
+    msg_ids:  []int
+    ended:    any
+    bookmark: str = nil
+}
+
+# Replay only the conversation, including messages behind a compaction. An unmatched start
+# can be left by a crash. It can be read, but is never a fork point.
+fun turn_read(id: str) []turn do
+    var entries: []any = []
+    if id == session.id() do
+        entries = journal.read(1)
+    end
+    or do
+        entries = history.read(id)
+    end
+    var all: []turn = []
+    var open: turn = nil
+    var marks: rec = {}
+    for entry in entries do
+        if entry.kind == "turn.start" do
+            open = turn{ id: entry.id as int, end_id: entry.id as int, number: all.len + 1 }
+            all.push(open)
+        end
+        or entry.kind == "message" and open != nil do
+            open.messages.push(entry.data)
+            open.msg_ids.push(entry.id as int)
+            open.end_id = entry.id as int
+        end
+        or entry.kind == "turn.end" and open != nil and entry.data.turn == open.id do
+            open.ended = entry.data
+            open.end_id = entry.id as int
+            open = nil
+        end
+        or entry.kind == "undo" do
+            for all.len > 0 and all[all.len].id >= entry.data.turn do
+                all.pop()
+            end
+            open = nil
+        end
+        or entry.kind == "bookmark" and entry.by == "sessions" do
+            marks["{entry.data.turn}"] = entry.data.text
+        end
+    end
+    for t in all do
+        t.bookmark = marks["{t.id}"]
+    end
+    ret all
+end
+
+# Resolve /fork [number] or the last finished turn for /bookmark and /fork.
+fun turn_choose(all: []turn, number: str) turn do
+    for back in 1..all.len do
+        var t: turn = all[all.len + 1 - back]
+        if t.ended != nil and (number == "" or number == "{t.number}") do
+            ret t
+        end
+    end
+    fail "No such finished turn. See /history for turn numbers"
+end
+
+# Read the active session name and any active compaction summary up to the fork point.
+fun fork_meta(limit: int) any do
+    var title: str = ""
+    var summaries: []any = []
+    for entry in journal.read(1) do
+        if entry.kind == "name" do
+            title = entry.data.text or ""
+        end
+        or entry.kind == "undo" do
+            var kept: []any = []
+            for one in summaries do
+                if one.to < entry.data.turn do
+                    kept.push(one)
+                end
+            end
+            summaries = kept
+        end
+        or entry.kind == "compact" and (entry.data.to or 0) <= limit do
+            var kept: []any = []
+            for one in summaries do
+                if one.id != entry.data.was do
+                    kept.push(one)
+                end
+            end
+            if (entry.data.text or "") != "" do
+                kept.push({ id: entry.id, to: entry.data.to, text: entry.data.text, tokens: entry.data.tokens })
+            end
+            summaries = kept
+        end
+    end
+    var summary: any = nil
+    if summaries.len > 0 do
+        summary = summaries[summaries.len]
+    end
+    ret { name: title, summary: summary }
+end
+
+# Seed a *new* journal, not a file snapshot. Rebuild turn boundaries and copy only messages,
+# never effects (even a later /undo must not restore the parent's files), permissions, queued
+# input, work or other extension state. The blobs of attachments belong to the project.
+fun fork(all: []turn, to: turn) do
+    if is_running do
+        fail "Cannot fork while a turn is running"
+    end
+    var source: str = session.id()
+    var meta: any = fork_meta(to.end_id)
+    var origin: str = source
+    if meta.name != "" do
+        origin = meta.name
+    end
+    var title: str = "Fork of {origin} at turn {to.number}"
+    var entries: []any = [
+        { kind: "fork", data: { session: source, turn: to.id, number: to.number } },
+        { kind: "name", data: { text: title } }
+    ]
+    var compact_to: int = 0
+    for t in all do
+        if t.id > to.id do
+            brk
+        end
+        if t.ended == nil do
+            cnt
+        end
+        entries.push({ kind: "turn.start" })
+        var start: int = entries.len
+        for i, message in t.messages do
+            # These refer to entries in the parent, and its usage has already been counted.
+            message.say = nil
+            message.work = nil
+            message.usage = nil
+            entries.push({ kind: "message", data: message })
+            if meta.summary != nil and t.msg_ids[i] <= meta.summary.to do
+                compact_to = entries.len
+            end
+        end
+        t.ended.turn = start
+        entries.push({ kind: "turn.end", data: t.ended })
+    end
+    if meta.summary != nil and compact_to > 0 do
+        entries.push({ kind: "compact", data: { to: compact_to, text: meta.summary.text, tokens: meta.summary.tokens } })
+    end
+    entries.push({ kind: "note", data: { text: "{title}. Project files were not changed." } })
+    var id: str = history.create(entries)
+    var failure: err = try do
+        session.open(id)
+    end
+    if failure != nil do
+        fail "Fork saved as {id}, but could not open it: {failure.message}"
+    end
+end
+
+# The visible text of a message, not provider data, thoughts or attachment contents.
+fun message_text(message: any) str do
+    var said: str = message.text or ""
+    for one in (message.attachments or []) as []any do
+        said = "{said}\n[{one.name}]"
+    end
+    ret text.trim(said)
+end
+
+# Show the first match with a little context, even in a long reply.
+fun preview(t: turn, needle: str) str do
+    if t.bookmark != nil and needle != "" and text.find(text.lower(t.bookmark), needle) != 0 do
+        ret utf8.text_cut(t.bookmark, 120)
+    end
+    for message in t.messages do
+        var said: str = message_text(message)
+        if said == "" do
+            cnt
+        end
+        if needle != "" do
+            var at: int = text.find(text.lower(said), needle)
+            if at == 0 do
+                cnt
+            end
+            if at > 32 do
+                said = "…" + said[(utf8.cut_find(said, at - 32) + 1)..]
+            end
+        end
+        ret "{message.role}: " + text.replace(utf8.text_cut(said, 120), "\n", " ")
+    end
+    if needle == "" do
+        ret "No message text"
+    end
+    ret ""
+end
+
+fun session_is_open(id: str) bool do
+    if id == session.id() do
+        ret true
+    end
+    var is_open: bool = false
+    var _: err = try do
+        for one in history.list() do
+            if one.id == id do
+                is_open = one.is_open == true
+                brk
+            end
+        end
+    end
+    ret is_open
+end
+
+fun actions(t: turn, id: str, is_open: bool) []any do
+    if id != session.id() do
+        if is_open do
+            ret []
+        end
+        ret [saved.open_action()]
+    end
+    if t.ended == nil do
+        ret []
+    end
+    var all: []any = [{ kind: "text", id: "bookmark", label: "Bookmark", about: "Optional label", value: t.bookmark or "" }]
+    if t.bookmark != nil do
+        all.push({ id: "remove", label: "Remove bookmark" })
+    end
+    var branch: any = { id: "fork", label: "Fork through this turn", about: "Copy the conversation into a new session. Files stay as they are" }
+    if saved.work_count > 0 do
+        branch.confirm = "Stop running jobs and agents and open the fork?"
+    end
+    all.push(branch)
+    ret all
+end
+
+# Only explicit searches and the bookmarks view scan other sessions. Keep just the results,
+# and re-read the selected session on demand for details and actions.
+fun turn_list(needle: str, marked: bool) any do
+    var items: []any = []
+    var sessions: []any = [{ id: session.id(), is_open: true }]
+    if marked or needle != "" do
+        for one in saved.ordered() do
+            if one.id != session.id() do
+                sessions.push(one)
+            end
+        end
+    end
+    var skipped: int = 0
+    var limited: bool = false
+    for one in sessions do
+        var failure: err = try do
+            var all: []turn = turn_read(one.id)
+            for back in 1..all.len do
+                var t: turn = all[all.len + 1 - back]
+                if marked and t.bookmark == nil do
+                    cnt
+                end
+                var said: str = preview(t, needle)
+                if said == "" do
+                    cnt
+                end
+                var label: str = "#{t.number}"
+                if t.bookmark != nil do
+                    var mark_text: str = utf8.text_cut(t.bookmark, 60)
+                    if mark_text == "" do
+                        label = "{label} ★"
+                    end
+                    or do
+                        label = "{label} ★ {mark_text}"
+                    end
+                end
+                if t.ended == nil do
+                    label = "{label} (unfinished)"
+                end
+                var where: str = one.id
+                if where == session.id() do
+                    where = "current"
+                end
+                items.push({ id: "{one.id}:{t.id}", label: label, value: where, about: said, has_details: true, actions: actions(t, one.id, one.is_open) })
+                if items.len == RESULT_LIMIT do
+                    limited = true
+                    brk
+                end
+            end
+        end
+        if failure != nil do
+            skipped = skipped + 1
+        end
+        if limited do
+            brk
+        end
+    end
+    var sum: str = "{items.len}"
+    if limited do
+        sum = "First {RESULT_LIMIT}"
+    end
+    if needle != "" do
+        sum = "{sum} for \"{needle}\""
+    end
+    if skipped > 0 do
+        sum = "{sum}, {skipped} sessions unavailable"
+    end
+    ret { sum: sum, items: items }
+end
+
+fun turn_find(all: []turn, key: str) turn do
+    for t in all do
+        if "{t.id}" == key do
+            ret t
+        end
+    end
+    fail "This turn is no longer available"
+end
+
+fun details(id: str) any do
+    var parts: []str = text.split(id, ":")
+    if parts.len < 2 do
+        ret nil
+    end
+    var t: turn = turn_find(turn_read(parts[1]), parts[2])
+    var items: []any = []
+    if (t.bookmark or "") != "" do
+        items.push({ kind: "fact", label: "Bookmark", value: t.bookmark })
+    end
+    var room: int = DETAIL_BYTES
+    var omitted: int = 0
+    for message in t.messages do
+        var said: str = message_text(message)
+        if said == "" do
+            cnt
+        end
+        if room <= 0 do
+            omitted = omitted + 1
+            cnt
+        end
+        var heading: str = message.role or ""
+        if (message.name or "") != "" do
+            heading = message.name
+        end
+        items.push({ kind: "title", label: heading })
+        items.push({ kind: "text", value: utf8.start_keep(said, room) })
+        room = room - said.len
+    end
+    if omitted > 0 do
+        var unit: str = "messages"
+        if omitted == 1 do
+            unit = "message"
+        end
+        items.push({ kind: "fact", label: "Truncated", value: "{omitted} later {unit} omitted" })
+    end
+    ret { title: "{parts[1]} · Turn {t.number}", items: items, actions: actions(t, parts[1], session_is_open(parts[1])) }
+end
+
+# An empty label is a bookmark too. Only a nil label takes it back.
+fun mark(t: turn, label: str) do
+    if label != nil do
+        label = text.trim(text.replace(label, "\n", " "))
+    end
+    journal.append("bookmark", { turn: t.id, text: label })
+end
+
+fun act(id: str, action: str, value: any) bool do
+    var parts: []str = text.split(id, ":")
+    if parts.len < 2 do
+        fail "Invalid turn id"
+    end
+    var all: []turn = turn_read(parts[1])
+    var t: turn = turn_find(all, parts[2])
+    if parts[1] != session.id() do
+        if action == "open" do
+            session.open(parts[1])
+        end
+        ret false
+    end
+    if t.ended == nil do
+        fail "This turn has not finished"
+    end
+    if action == "fork" do
+        fork(all, t)
+        ret false
+    end
+    or action == "bookmark" do
+        mark(t, value or "")
+        ret true
+    end
+    or action == "remove" do
+        mark(t, nil)
+        ret true
+    end
+    ret false
+end
+
+var shown: view.view = view.view{ name: "history", details: details, act: fun(id: str, action: str, value: any) do
+    if act(id, action, value) do
+        bookmarks.tell()
+    end
+end, list: fun() any do
+    ret turn_list(query, false)
+end }
+var bookmarks: view.view = view.view{ name: "bookmarks", details: details, act: fun(id: str, action: str, value: any) do
+    if act(id, action, value) do
+        shown.tell()
+    end
+end, list: fun() any do
+    ret turn_list("", true)
+end }
+
+fun provide() do
+    shown.provide({ title: "History", place: "main", empty: "No matching turns" })
+    bookmarks.provide({ title: "Bookmarks", about: "Show bookmarked turns in this project", place: "main", empty: "No bookmarks. Use /bookmark or choose a turn in /history" })
+    role.provide("command.history", fun(said: any) any do
+        query = text.lower(text.trim(said.text or ""))
+        shown.tell()
+        journal.tell("view.show", { name: "history" })
+        ret nil
+    end, { about: "Browse this conversation or add search text to find turns across this project" })
+    role.provide("command.bookmark", fun(said: any) any do
+        var t: turn = turn_choose(turn_read(session.id()), "")
+        mark(t, said.text or "")
+        journal.tell("note", { text: "Bookmarked turn {t.number}. See /bookmarks" })
+        bookmarks.tell()
+        shown.tell()
+        ret nil
+    end, { about: "Bookmark the latest finished turn with an optional label. For an earlier turn use /history" })
+    role.provide("command.fork", fun(said: any) any do
+        var all: []turn = turn_read(session.id())
+        var target: str = text.trim(said.text or "")
+        if target.len > 1 and target[1] == "#" do
+            target = text.trim(target[2..])
+        end
+        fork(all, turn_choose(all, target))
+        ret nil
+    end, { about: "Branch the conversation through the latest finished turn or a turn number from /history. Files stay as they are", is_leaving: true })
+    for kind in ["turn.end", "undo"] do
+        journal.on(kind, fun(_: any) do
+            shown.tell()
+            bookmarks.tell()
+        end)
+    end
+end

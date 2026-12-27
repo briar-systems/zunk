@@ -126,7 +126,7 @@ If the possible values are only known at runtime, such as the models of an API, 
 | `setting` | Extensions whose settings it can read and change, which includes permissions derived from them |
 | `extension` | Extensions it can list, enable, approve and remove. Installing requires `*` |
 | `session` | Project folders whose sessions it can exchange messages with |
-| `history` | `this project`, to read, rename and delete its sessions |
+| `history` | `this project`, to list, read, create, rename and delete its sessions |
 | `secret` | Names of secrets it can store, read and change |
 | `browser` | `host:port` of pages it can open in the user's browser. Any scope also allows receiving callbacks |
 | `agent` | Extensions whose settings it can override for agents it starts, or `*` |
@@ -141,7 +141,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.journal` | Read, append and listen to journal entries |
 | `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
 | `slab.peer` | List and message other open sessions on this machine |
-| `slab.history` | List, read, change and delete the sessions of this project |
+| `slab.history` | List, read (`slab.history.read`), create (`slab.history.create`), change and delete the sessions of this project |
 | `slab.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
 | `slab.setting` | Read and change the settings of all extensions |
 | `slab.extension` | List, install and manage extensions |
@@ -237,6 +237,8 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `compact` | `{ to, text, was, tokens }`. The model receives `text` in place of everything up to the entry `to`. `was` is the id of the `compact` entry it replaces. An empty `text` only removes that one. Undoing a turn at or before `to` removes it as well. `tokens` is the approximate token count before compaction |
 | `compact.start`, `compact.end` | Nothing. Compaction started, and finished or failed. Model output in between is not a response. Transient |
 | `name` | `{ text }`. Session name. The last one applies, an empty one removes it |
+| `fork` | `{ session, turn, number }`. Records the source session id, `turn.start` entry id and turn number a forked session branched from |
+| `bookmark` | `{ turn, text }`. Marks a `turn.start` entry id with an optional label, or `nil` for `text` when removed. Written by `sessions` |
 | `provider` | `{ name, said, items }`. A provider's section on the providers page. `said` is its sign-in status. An item `{ kind: "models" }` marks where its models are listed. Transient |
 | `provider.change` | `{ name }`. The provider's models may have changed, for example after sign-in. Transient |
 | `provider.answered` | `{ name }`. The provider returned a response, so its limits may have changed. Used internally by `slab.provider`. Transient |

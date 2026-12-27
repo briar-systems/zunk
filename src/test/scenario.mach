@@ -72,9 +72,13 @@ use slab.project.history.history_append;
 #[testing]
 use slab.project.history.history_check;
 #[testing]
+use slab.project.history.history_create;
+#[testing]
 use slab.project.history.history_find;
 #[testing]
 use slab.project.history.history_list;
+#[testing]
+use slab.project.history.history_read;
 #[testing]
 use slab.project.history.history_remove;
 use slab.project.store.store_make;
@@ -90,6 +94,8 @@ use slab.project.workspace.workspace_find;
 use slab.project.workspace.workspace_has_session;
 #[testing]
 use slab.project.workspace.workspace_prepare;
+#[testing]
+use slab.project.workspace.workspace_session_path;
 use slab.util.clock.clock_now;
 use slab.util.json.JsonDoc;
 use slab.util.json.JsonValue;
@@ -1340,13 +1346,174 @@ test sessions__are_left_for_a_new_one {
     if (!scenario_call(?s, "command.clear", "{}") || !s.core.again || !str_equals(s.core.next, ""))                       { ret 5; }
 }
 
+# session management with a real project store and a watcher in place of the terminal
+#[testing]
+fun scenario_sessions(s: *Scenario) bool {
+    if (!scenario_add_builtin(s, "sessions", nil, nil))                                                                             { ret false; }
+    if (!scenario_add(s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret false; }
+    var workspace: Workspace = workspace_find(s.core.workspace);
+    fin { workspace_drop(?workspace); }
+    if (!workspace_prepare(?workspace)) { ret false; }
+    s.core.screen = true;
+    s.core.store  = Store{session_list: history_list, session_read: history_read, session_create: history_create, session_find: history_find, session_append: history_append, session_remove: history_remove, session_check: history_check};
+    ret true;
+}
+
+test sessions__fork_copies_conversation_not_file_history {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{\"text\":\"written\",\"usage\":{\"cost\":4}},{\"text\":\"later\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_sessions(?s) || !core_start(?s.core)) { ret 2; }
+    if (scenario_call(?s, "command.fork", "{}"))        { ret 3; }
+    journal_append(?s.core.journal, "approve", "approve.allow", "{\"kind\":\"tool\",\"tool\":\"write\"}");
+    if (!scenario_call(?s, "loop", "{\"text\":\"write this\"}") || !scenario_file_is(?s, "a.txt", "one")) { ret 4; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"second\"}"))                                              { ret 5; }
+    journal_append(?s.core.journal, "test", "say", "{\"text\":\"queued\"}");
+    val last: i64 = journal_last_id(?s.core.journal);
+    if (scenario_call(?s, "command.fork", "{\"text\":\"3\"}") || s.core.again)                         { ret 6; }
+    if (!scenario_call(?s, "command.fork", "{\"text\":\"1\"}") || !s.core.again || s.core.next == nil) { ret 7; }
+    if (journal_last_id(?s.core.journal) != last || !scenario_has_entry(?s, "message", "later"))       { ret 8; }
+
+    # Start a fresh core from the child on disk, without reading anything from its parent.
+    var workspace: Workspace = workspace_find(s.root);
+    fin { workspace_drop(?workspace); }
+    val id:   str = text_copy(s.core.next);
+    val file: str = workspace_session_path(?workspace, id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+    core_close(?s.core);
+    s.core = Core{};
+    if (!core_open(?s.core, s.root, id, file, workspace.blobs, ?API_MODULES[0], API_MODULE_COUNT))                                                                    { ret 9; }
+    if (!scenario_add_builtin(?s, "context", nil, nil) || !scenario_add_builtin(?s, "undo", nil, nil) || !core_start(?s.core))                                        { ret 10; }
+    if (!scenario_has_entry(?s, "fork", "\"session\":\"test\"") || !scenario_has_entry(?s, "turn.end", "\"turn\":3"))                                                 { ret 11; }
+    if (scenario_has_entry(?s, "effect.write", "") || scenario_has_entry(?s, "approve.allow", "") || scenario_has_entry(?s, "say", ""))                               { ret 12; }
+    if (!scenario_call(?s, "tool.history", "{\"turn\":1}") || !scenario_said(?s, "write this") || !scenario_said(?s, "wrote a.txt") || !scenario_said(?s, "written")) { ret 13; }
+    if (scenario_call(?s, "tool.history", "{\"turn\":2}") || scenario_has_entry(?s, "message", "cost"))                                                               { ret 14; }
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, "a.txt", "one"))                                                                            { ret 15; }
+    if (!scenario_reopen(?s) || !scenario_has_entry(?s, "message", "later") || scenario_has_entry(?s, "undo", ""))                                                    { ret 16; }
+}
+
+test sessions__fork_hash_preserves_rename_and_compaction_summary {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"first answer\"},{\"text\":\"second answer\"},{\"text\":\"third answer\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_sessions(?s) || !core_start(?s.core))                                                          { ret 2; }
+    if (journal_append(?s.core.journal, "sessions", "name", "{\"text\":\"Sourdough\"}") == 0)                    { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"alpha\"}") || !scenario_call(?s, "loop", "{\"text\":\"beta\"}")) { ret 4; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"gamma\"}"))                                                      { ret 5; }
+    val t1_end: i64 = scenario_find_entry(?s, "message", "first answer");
+    val t3_end: i64 = scenario_find_entry(?s, "message", "third answer");
+    if (t1_end == 0 || t3_end == 0) { ret 6; }
+
+    var c1: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?c1); }
+    bytes_append_str(?c1, "{\"to\":");
+    bytes_append_int(?c1, t1_end);
+    bytes_append_str(?c1, ",\"text\":\"Summary of turn 1\",\"tokens\":50}");
+    val c1_id: i64 = journal_append(?s.core.journal, "summary", "compact", bytes_str(?c1));
+    if (c1_id == 0) { ret 7; }
+
+    var c2: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?c2); }
+    bytes_append_str(?c2, "{\"to\":");
+    bytes_append_int(?c2, t3_end);
+    bytes_append_str(?c2, ",\"text\":\"Summary of all 3\",\"was\":");
+    bytes_append_int(?c2, c1_id);
+    bytes_append_str(?c2, ",\"tokens\":120}");
+    if (journal_append(?s.core.journal, "summary", "compact", bytes_str(?c2)) == 0) { ret 8; }
+
+    if (!scenario_call(?s, "command.fork", "{\"text\":\"#2\"}") || !s.core.again || s.core.next == nil) { ret 9; }
+
+    var workspace: Workspace = workspace_find(s.root);
+    fin { workspace_drop(?workspace); }
+    val id:   str = text_copy(s.core.next);
+    val file: str = workspace_session_path(?workspace, id);
+    fin {
+        text_drop(id);
+        text_drop(file);
+    }
+    core_close(?s.core);
+    s.core = Core{};
+    if (!core_open(?s.core, s.root, id, file, workspace.blobs, ?API_MODULES[0], API_MODULE_COUNT))                                { ret 10; }
+    if (!scenario_add_builtin(?s, "context", nil, nil) || !scenario_add_builtin(?s, "compact", nil, nil) || !core_start(?s.core)) { ret 11; }
+    if (!scenario_has_entry(?s, "name", "Fork of Sourdough at turn 2"))                                                           { ret 12; }
+    if (!scenario_has_entry(?s, "compact", "Summary of turn 1") || scenario_has_entry(?s, "compact", "Summary of all 3"))         { ret 13; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "Summary of turn 1") || !scenario_said(?s, "beta"))             { ret 14; }
+    if (scenario_said(?s, "alpha") || scenario_said(?s, "gamma"))                                                                 { ret 15; }
+}
+
+test sessions__bookmarks_survive_reopen_and_follow_turn_ids {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_sessions(?s) || !core_start(?s.core))                                                                                                    { ret 2; }
+    if (scenario_call(?s, "command.bookmark", "{}"))                                                                                                       { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"bread\"}") || !scenario_call(?s, "command.bookmark", "{\"text\":\"starter\"}"))                            { ret 4; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"gone\"}") || !scenario_call(?s, "command.bookmark", "{\"text\":\"discard\"}"))                             { ret 5; }
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_call(?s, "loop", "{\"text\":\"replacement\"}"))                                              { ret 6; }
+    if (!scenario_reopen(?s) || !scenario_sessions(?s) || !core_start(?s.core))                                                                            { ret 7; }
+    if (!scenario_call(?s, "view.bookmarks", "{}") || !scenario_gets_entry(?s, "seen", "starter"))                                                         { ret 8; }
+    if (scenario_has_entry(?s, "seen", "discard") || scenario_has_entry(?s, "seen", "replacement"))                                                        { ret 9; }
+    if (!scenario_call(?s, "view.history", "{\"id\":\"test:1\",\"act\":\"bookmark\",\"value\":\"recipe\"}") || !scenario_gets_entry(?s, "seen", "recipe")) { ret 10; }
+    if (!scenario_call(?s, "view.bookmarks", "{\"id\":\"test:1\",\"act\":\"remove\"}") || !scenario_gets_entry(?s, "seen", "\"sum\":\"0\""))               { ret 11; }
+    if (!scenario_call(?s, "command.fork", "{}") || s.core.next == nil)                                                                                    { ret 12; }
+    var file: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?file); }
+    if (!history_read(nil, ?s.core, s.core.next, ?file, ?s.why) || !str_contains(bytes_str(?file), "replacement") || str_contains(bytes_str(?file), "gone")) { ret 13; }
+}
+
+test sessions__empty_bookmark_and_details_live_open_state {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"reply one\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_sessions(?s) || !core_start(?s.core))                                                                       { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"hello\"}") || !scenario_call(?s, "command.bookmark", "{\"text\":\"\"}"))      { ret 3; }
+    if (!scenario_call(?s, "view.history", "{}") || !scenario_gets_entry(?s, "seen", "#1 ★\""))                               { ret 4; }
+    if (!scenario_call(?s, "view.history", "{\"id\":\"test:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "hello")) { ret 5; }
+    if (scenario_has_entry(?s, "seen", "\"kind\":\"fact\",\"label\":\"Bookmark\""))                                           { ret 6; }
+    if (!scenario_call(?s, "command.history", "{\"text\":\"HELLO\"}") || !scenario_call(?s, "view.history", "{}"))            { ret 7; }
+    if (!scenario_gets_entry(?s, "seen", "1 for \\\"hello\\\""))                                                              { ret 8; }
+
+    val other: str = "{\"id\":1,\"kind\":\"turn.start\"}\n{\"id\":2,\"kind\":\"message\",\"data\":{\"role\":\"user\",\"text\":\"ask\"}}\n{\"id\":3,\"kind\":\"message\",\"data\":{\"role\":\"assistant\",\"name\":\"\",\"text\":\"ans\"}}\n{\"id\":4,\"kind\":\"turn.end\",\"data\":{\"turn\":1}}\n";
+    if (!scenario_write(?s, ".slab/session/77.jsonl", other)) { ret 9; }
+    var workspace: Workspace = workspace_find(s.core.workspace);
+    fin { workspace_drop(?workspace); }
+    val held: LockTry = workspace_claim_session(?workspace, "77");
+    if (!sel held.taken) { ret 10; }
+    if (!scenario_call(?s, "view.history", "{\"id\":\"77:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "\"label\":\"assistant\"")) {
+        lock_release(held.taken);
+        ret 11;
+    }
+    if (scenario_has_entry(?s, "seen", "Open session")) {
+        lock_release(held.taken);
+        ret 12;
+    }
+    lock_release(held.taken);
+    if (!scenario_call(?s, "view.history", "{\"id\":\"77:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "Open session")) { ret 13; }
+}
+
+test sessions__searches_saved_turns_without_repairing_or_replaying_them {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_sessions(?s) || !core_start(?s.core)) { ret 2; }
+    val old: str = "{\"id\":1,\"kind\":\"turn.start\"}\n{\"id\":2,\"kind\":\"message\",\"data\":{\"role\":\"user\",\"text\":\"baker\"}}\n{\"id\":3,\"kind\":\"message\",\"data\":{\"role\":\"assistant\",\"text\":\"use Rye flour\",\"thought\":\"private\"}}\n{\"id\":4,\"kind\":\"turn.end\",\"data\":{\"turn\":1}}\n{\"id\":5,\"kind\":\"bookmark\",\"by\":\"sessions\",\"data\":{\"turn\":1,\"text\":\"loaf\"}}\n{\"id\":6";
+    if (!scenario_write(?s, ".slab/session/42.jsonl", old) || !scenario_write(?s, ".slab/session/43.jsonl", "bad\n"))                                        { ret 3; }
+    if (!scenario_call(?s, "command.history", "{\"text\":\"RYE\"}") || !scenario_call(?s, "view.history", "{}"))                                             { ret 4; }
+    if (!scenario_gets_entry(?s, "seen", "Rye flour") || !scenario_has_entry(?s, "seen", "42:1") || !scenario_has_entry(?s, "seen", "unavailable"))          { ret 5; }
+    if (!scenario_call(?s, "view.history", "{\"id\":\"42:1\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "baker"))                                  { ret 6; }
+    if (scenario_has_entry(?s, "seen", "private") || !scenario_file_is(?s, ".slab/session/42.jsonl", old))                                                   { ret 7; }
+    if (!scenario_call(?s, "view.bookmarks", "{}") || !scenario_gets_entry(?s, "seen", "\"name\":\"bookmarks\"") || !scenario_has_entry(?s, "seen", "loaf")) { ret 8; }
+    if (!scenario_call(?s, "view.history", "{\"id\":\"42:1\",\"act\":\"open\"}") || !s.core.again || !str_equals(s.core.next, "42"))                         { ret 9; }
+}
+
 test sessions__are_listed_and_changed {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_add_builtin(?s, "sessions", nil, nil))                                                                             { ret 2; }
-    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
-    s.core.store = Store{session_list: history_list, session_find: history_find, session_append: history_append, session_remove: history_remove, session_check: history_check};
+    if (!scenario_sessions(?s)) { ret 2; }
 
     # three sessions, one of which nothing was said in, and one that is open elsewhere
     var workspace: Workspace = workspace_find(s.core.workspace);
