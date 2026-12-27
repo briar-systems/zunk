@@ -187,7 +187,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `model.inputs` | none | none. Responds with a `model.inputs` entry |
 | `model.look` | none | none. Responds with a `models` entry per provider |
 | `model.choose` | `{ provider, name }` | none. Switches the model |
-| `provider.*` | `{ model, system, messages, tools }` | Same as `model`, with `{ failed: { kind, message } }` if there is no answer. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`) and `usage` (URL of the service's usage page). Invalid responses are rejected with an explanation |
+| `provider.*` | `{ model, system, messages, tools }` | Same as `model`, with `{ failed: { kind, message } }` if there is no answer. `kept` is opaque data returned to the provider with the same message on later requests to the same model. Its metadata can have `title`, `about`, `note` (shown next to its models), `more` (the setting used to add similar providers), `billing` (`use`, `plan` or `free`), `usage` (URL of the service's usage page) and `hours` (how many hours back the limit of its plan counts). Invalid responses are rejected with an explanation |
 | `provider.*.models` | `{ fresh }`, whether to bypass the cache | `{ models, why }`. Each model is `{ name, window, price, inputs }`, with `price` as `{ input, output, cached }` in dollars per million tokens, and `inputs` as the attachments it accepts: `image`, `audio`, `video` and `pdf`. Omit unknown values. `why` explains an empty list. Fails if the list cannot be loaded |
 | `provider.*.page` | Same as `page.*` | none. Responds with a `provider` entry |
 | `usage.look` | none | none. Responds with a `usage.total` entry |
@@ -599,7 +599,7 @@ weather.limits = fun() []any do
 end
 ```
 
-Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service's usage page. This is all that `/usage` needs to support a new provider.
+Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service's usage page. If its plan has a limit for a number of hours, set `hours` to that number. The sidebar then shows what all sessions used in the last `hours` hours, or in the last five if it is not set. This is a sum of what responses reported, so it also works for an API that says nothing of a limit until it is reached. This is all that `/usage` needs to support a new provider.
 
 ### Testing a provider
 

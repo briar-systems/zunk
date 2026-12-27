@@ -1337,6 +1337,27 @@ fun scenario_gets_entry(scenario: *Scenario, kind: str, part: str) bool {
     ret false;
 }
 
+# wait until the last entry of a kind has one text in its payload and not another
+# ---
+# scenario: the session
+# kind:     the kind
+# part:     the text it has
+# without:  the text it does not have
+# ret:      whether it came
+#[testing]
+fun scenario_gets_last(scenario: *Scenario, kind: str, part: str, without: str) bool {
+    val until: i64 = clock_now() + 5000;
+    for (clock_now() < until) {
+        val id: i64 = scenario_find_last(scenario, kind);
+        if (id != 0) {
+            val data: str = journal_get(?scenario.core.journal, id).data;
+            if (str_contains(data, part) && !str_contains(data, without)) { ret true; }
+        }
+        os.sleep(10000000);
+    }
+    ret false;
+}
+
 # open a session that shares a folder with another
 # ---
 # scenario: receives the session, released with scenario_close
@@ -2660,6 +2681,95 @@ test usage__of_a_plan_costs_nothing {
     if (!core_change_setting(?s.core, "usage", "prices", "{\"*\":{\"input\":1,\"output\":10}}", ?s.why))                          { ret 3; }
     if (!scenario_call(?s, "loop", "{\"text\":\"a\"}") || !scenario_call(?s, "view.usage", "{\"id\":\"session\",\"open\":true}")) { ret 4; }
     if (!scenario_gets_entry(?s, "seen", "included in plan"))                                                                     { ret 5; }
+}
+
+# puts something into what all sessions used, as long ago as a test wants
+#[testing]
+val USAGE_LEDGER_TEST: [_]u8 =
+    \\role.provide("test.use", fun(sent: any) any do
+    \\    ledger.ledger_add("one/x", { answers: 1, input: sent.input, output: 0, cached: 0, cost: 0, unknown: 0 }, time.now() - sent.seconds)
+    \\    ret nil
+    \\end)
+;
+
+# open a session that counts what it and others use
+# ---
+# scenario: receives the session, released with scenario_close
+# other:    the one it shares a folder with, which has to be closed later, or nil for the first
+# hours:    how many hours the plan of its provider counts, as json text
+# ret:      whether it runs
+#[testing]
+fun scenario_open_usage_shared(scenario: *Scenario, other: *Scenario, hours: str) bool {
+    if (!scenario_open(scenario))                                                                                                                    { ret false; }
+    if (other == nil)                                                                                                                                { scenario.core.shared = path_resolve(scenario.root, "shared"); }
+    or                                                                                                                                               { scenario.core.shared = text_copy(other.core.shared); }
+    if (!scenario_add_builtin(scenario, "loop", "check_retries", "0"))                                                                               { ret false; }
+    if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                                        { ret false; }
+    if (!scenario_add_builtin(scenario, "models", "model", "\"one/x\""))                                                                             { ret false; }
+    if (!scenario_add_tested(scenario, "usage", "", ?USAGE_LEDGER_TEST[0], $length_of(USAGE_LEDGER_TEST)))                                           { ret false; }
+    if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), "hours", hours)) { ret false; }
+    if (!scenario_add(scenario, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))           { ret false; }
+    ret core_start(?scenario.core);
+}
+
+test usage__sums_the_last_hours_of_all_sessions {
+    var a: Scenario;
+    var b: Scenario;
+    var c: Scenario;
+    if (!scenario_open_usage_shared(?a, nil, "0")) { ret 1; }
+    fin { scenario_close(?a); }
+    if (!scenario_open_usage_shared(?b, ?a, "0")) { ret 2; }
+    fin { scenario_close(?b); }
+
+    # one just inside of five hours counts, and one just outside does not
+    if (!scenario_call(?a, "test.use", "{\"input\":1000,\"seconds\":17700}")) { ret 3; }
+    if (!scenario_call(?a, "test.use", "{\"input\":5000,\"seconds\":18900}")) { ret 4; }
+
+    # what another session used counts as well, and its cached input is told apart
+    if (!core_change_setting(?b.core, "provider-test", "usage", "\"{\\\"input\\\":3000,\\\"output\\\":100,\\\"cached\\\":2000}\"", ?b.why))                     { ret 5; }
+    if (!scenario_call(?b, "loop", "{\"text\":\"a\"}") || !scenario_call(?b, "usage.status", "{}"))                                                             { ret 6; }
+    if (!scenario_call(?a, "view.usage", "{}"))                                                                                                                 { ret 7; }
+    if (!scenario_gets_entry(?a, "seen", "\"label\":\"Last 5 hours\",\"value\":\"2.1k tokens\"") || !scenario_has_entry(?a, "seen", "\"about\":\"2k cached\"")) { ret 8; }
+    if (!scenario_call(?a, "view.usage", "{\"id\":\"recent\",\"open\":true}") || !scenario_gets_entry(?a, "seen", "Last 5 hours, all sessions and projects"))   { ret 9; }
+
+    # a provider that says how long its plan counts has it shown for that long, before any answer
+    if (!scenario_open_usage_shared(?c, ?a, "6")) { ret 10; }
+    fin { scenario_close(?c); }
+    if (!scenario_call(?c, "context.model", "null") || !scenario_call(?c, "view.usage", "{}"))                             { ret 11; }
+    if (!scenario_gets_entry(?c, "seen", "\"label\":\"Last 6 hours\"") || !scenario_gets_entry(?c, "seen", "7.1k tokens")) { ret 12; }
+}
+
+test usage__tells_how_much_of_a_turn_is_from_agents {
+    var s:      Scenario;
+    val steps:  str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"look\",\"title\":\"one\"}}],\"usage\":{\"input\":1000,\"output\":100,\"cached\":500}},{\"text\":\"wait\"},{\"text\":\"done\"}]";
+    val asteps: str = "[{\"text\":\"looked\",\"usage\":{\"input\":3000,\"output\":300,\"cached\":1500}}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps) || !scenario_add_builtin(?s, "agents", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 2; }
+    s.core.shared = path_resolve(s.root, "shared");
+    s.core.store  = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", asteps, SETTING_FROM_RUN);
+    if (!core_start(?s.core) || !scenario_call(?s, "view.usage", "{}")) { ret 3; }
+
+    # 600 tokens of the model and 1800 of its agent, while they run
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}") || !scenario_call(?s, "usage.status", "{}"))                         { ret 4; }
+    if (!scenario_gets_entry(?s, "seen", "\"about\":\"75% subagents\",\"id\":\"turn\",\"label\":\"This turn\",\"value\":\"2.4k tokens\"")) { ret 5; }
+
+    # and none of it once nothing runs, when the sum still has it
+    if (!scenario_gets_last(?s, "seen", "2.4k tokens", "This turn")) { ret 6; }
+
+    # a turn that an agent starts belongs to what the person asked for, and one of the person does not
+    journal_append(?s.core.journal, "loop", "turn.start", "null");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"it is done\",\"by\":\"agents\"}");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"text\":\"woken\",\"calls\":[],\"usage\":{\"input\":600}}");
+    journal_append(?s.core.journal, "loop", "turn.end", "{}");
+    if (!scenario_call(?s, "view.usage", "{\"id\":\"session\",\"open\":true}")) { ret 7; }
+    if (!scenario_gets_entry(?s, "seen", "3k tokens + 2k cached"))              { ret 8; }
+    if (!scenario_gets_entry(?s, "seen", "60% subagents"))                      { ret 9; }
+    journal_append(?s.core.journal, "loop", "turn.start", "null");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"next\"}");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"text\":\"next\",\"calls\":[],\"usage\":{\"input\":600}}");
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"Last turn\",\"value\":\"600 tokens, ")) { ret 10; }
 }
 
 test models__gives_back_only_what_a_model_kept_itself {

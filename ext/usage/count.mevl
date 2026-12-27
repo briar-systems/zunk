@@ -3,6 +3,9 @@
 # a count is { answers, input, output, cached, cost, unknown }: input and output in tokens, cached
 # the part of the input the api still knew, cost in dollars, and unknown how many answers cost
 # something nobody could say.
+#
+# most input is cached, and costs or uses up far less than the rest. so the tokens of a count are what
+# went in anew and what came out, and the cached ones are written next to them and never added.
 
 use slab.role
 use slab.session
@@ -92,6 +95,14 @@ fun answer_count(said: any) any do
     ret one
 end
 
+# get the tokens of a count that were not cached
+# ---
+# one: the count
+# ret: how many went in anew or came out
+fun count_tokens(one: any) num do
+    ret one.input - one.cached + one.output
+end
+
 # write how many tokens there are
 # ---
 # count: how many
@@ -100,10 +111,18 @@ fun tokens_write(count: num) str do
     if count < 1000 do
         ret "{count as int}"
     end
-    if count < 1000000 do
-        ret text.replace("{count / 1000:.1}k", ".0k", "k")
+
+    # what rounds to a thousand of a unit is one of the next
+    var unit: str = "k"
+    var size: num = count / 1000
+    if size >= 999.5 do
+        unit = "M"
+        size = size / 1000
     end
-    ret text.replace("{count / 1000000:.1}M", ".0M", "M")
+    if size >= 99.95 do
+        ret "{math.round(size) as int}{unit}"
+    end
+    ret text.replace("{size:.1}{unit}", ".0{unit}", unit)
 end
 
 # write an amount of money
@@ -137,9 +156,12 @@ end
 # write a count in one line
 # ---
 # one: the count
-# ret: the tokens and the cost
+# ret: as 412k tokens + 8.1M cached · $4.20
 fun count_write(one: any) str do
-    var said: str = "{tokens_write(one.input + one.output)} tokens"
+    var said: str = "{tokens_write(count_tokens(one))} tokens"
+    if one.cached > 0 do
+        said = "{said} + {tokens_write(one.cached)} cached"
+    end
     var cost: str = count_cost_write(one)
     if cost != "" do
         said = said + " · " + cost
@@ -161,11 +183,11 @@ end
 # write what the tokens of a count are
 # ---
 # one: the count
-# ret: how many went in and out, and how much of it was still known
+# ret: how many went in anew, how many were still known, and how many came out
 fun count_parts_write(one: any) str do
-    var said: str = "{tokens_write(one.input)} in"
-    if one.cached > 0 and one.input > 0 do
-        said = said + ", {math.round(one.cached * 100 / one.input) as int}% cached"
+    var said: str = "{tokens_write(one.input - one.cached)} in"
+    if one.cached > 0 do
+        said = "{said} + {tokens_write(one.cached)} cached"
     end
     ret said + ", {tokens_write(one.output)} out"
 end

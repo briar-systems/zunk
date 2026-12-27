@@ -1,40 +1,57 @@
 # what was used over all sessions and projects, which every slab of the person adds to
 #
-# there is a value of slab.store for each day, day-N by the days of unix time, { hours }. hours has
-# by the hours of unix time what each model took in it, by provider/model. so little is written for
-# an answer, however long it is remembered.
+# there is a value of slab.store for each day, day-N by the days of unix time, { hours, slots }. hours
+# has by the hours of unix time what each model took in it, by provider/model, and slots has the same by
+# parts of an hour. so little is written for an answer, however long it is remembered.
+#
+# a sum goes by the hours, and by the slots for the one hour that is only in part of its time.
 
 use count
 use slab.session
 use slab.store
+use std.math
 use std.time
+
+# how long a slot is, in seconds, which is how much a sum can go back too far
+var SLOT_SECONDS: int = 600
 
 # the days before today that were read, which nobody changes any more
 var past: rec = {}
+
+# add a count to what the models took in some time
+# ---
+# spans: what they took, by the hours or by the slots
+# span:  which of them
+# name:  provider/model
+# one:   the count
+fun span_add(spans: rec, span: int, name: str, one: any) do
+    var models: rec = spans["{span}"] or {}
+    models[name] = models[name] or count.count_make()
+    count.count_add(models[name], one)
+    spans["{span}"] = models
+end
 
 # add an answer
 # ---
 # name: provider/model
 # one:  its count
-fun ledger_add(name: str, one: any) do
-    var hour: int = (time.now() // 3600) as int
-    var day: int = hour // 24
+# at:   when it was given, in unix seconds
+fun ledger_add(name: str, one: any, at: num) do
+    var day: int = (at // 86400) as int
     var held: int = store.hold("day-{day}")
     var failure: err = try do
         var kept: any = store.read("day-{day}")
 
         # the first answer of a day makes room for it
         if kept == nil do
-            kept = { hours: {} }
+            kept = { hours: {}, slots: {} }
             for old in ((session.setting("retention") as int) + 1)..((session.setting("retention") as int) + 30) do
                 store.write("day-{day - old}", nil)
             end
         end
-        var models: rec = kept.hours["{hour}"] or {}
-        var sum: any = models[name] or count.count_make()
-        count.count_add(sum, one)
-        models[name] = sum
-        kept.hours["{hour}"] = models
+        kept.slots = kept.slots or {}
+        span_add(kept.hours, (at // 3600) as int, name, one)
+        span_add(kept.slots, (at // SLOT_SECONDS) as int, name, one)
         store.write("day-{day}", kept)
     end
     store.release(held)
@@ -46,44 +63,59 @@ end
 # read a day
 # ---
 # day: the day
-# ret: what each model took in its hours, by the hour
-fun day_read(day: int) rec do
+# ret: { hours, slots }, what each model took in its hours and in its slots
+fun day_read(day: int) any do
     var name: str = "day-{day}"
     if past[name] != nil do
         ret past[name]
     end
-    var hours: rec = (store.read(name) or { hours: {} }).hours
+    var kept: any = store.read(name) or { hours: {} }
+    kept.slots = kept.slots or {}
 
     # another slab can still be writing the last answer of a day that just ended
     if day < (time.now() // 86400) as int - 1 do
-        past[name] = hours
+        past[name] = kept
     end
-    ret hours
+    ret kept
+end
+
+# add what the models took in some time to a sum
+# ---
+# found:  receives it, { sum, models }
+# models: their counts by provider/model, or nil when nothing was used then
+fun span_take(found: any, models: any) do
+    for name, one in (models or {}) as rec do
+        found.models[name] = found.models[name] or count.count_make()
+        count.count_add(found.models[name], one)
+        count.count_add(found.sum, one)
+    end
 end
 
 # add up what was used
 # ---
-# hours: how many hours back
+# hours: how many hours back from now
 # ret:   { sum, models }, models being the counts by provider/model
 fun ledger_sum(hours: int) any do
+    var from: num = time.now() - hours * 3600
+    var first: int = (from // 3600) as int
+    var slot: int = (from // SLOT_SECONDS) as int
+    var found: any = { sum: count.count_make(), models: {} }
+
+    # the hour it begins in counts from its slot on
+    var slots: rec = day_read(first // 24).slots
+    for part in slot..((first + 1) * 3600 // SLOT_SECONDS - 1) do
+        span_take(found, slots["{part}"])
+    end
+
+    # all others count in full
     var now: int = (time.now() // 3600) as int
-    var first: int = now - hours + 1
-    var sum: any = count.count_make()
-    var models: rec = {}
-    for day in (first // 24)..(now // 24) do
-        var taken: rec = day_read(day)
-        for hour in (day * 24)..(day * 24 + 23) do
-            if hour < first or taken["{hour}"] == nil do
-                cnt
-            end
-            for name, one in taken["{hour}"] as rec do
-                models[name] = models[name] or count.count_make()
-                count.count_add(models[name], one)
-                count.count_add(sum, one)
-            end
+    for day in ((first + 1) // 24)..(now // 24) do
+        var taken: rec = day_read(day).hours
+        for hour in (math.max(day * 24, first + 1) as int)..(day * 24 + 23) do
+            span_take(found, taken["{hour}"])
         end
     end
-    ret { sum: sum, models: models }
+    ret found
 end
 
 # how long stored provider limits without an explicit reset timestamp remain valid, in seconds

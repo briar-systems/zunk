@@ -199,7 +199,7 @@ max_tokens = 150000
 
 ## Usage and cost
 
-`/usage` shows tokens, cache hits and cost for the last turn, the session and all sessions, along with the current rate and provider limits. Limits you are close to also appear in the sidebar. Prices and limits come from the providers, except for Claude, whose API reports no prices, so slab has a list of them. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
+`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The sidebar shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so slab has a list of them. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]
@@ -207,7 +207,7 @@ budget = 50                                          # dollars per 30 days, only
 prices = { "qwen*" = { input = 0.3, output = 1.2 } } # per million tokens
 ```
 
-OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. See its [usage page](https://chatgpt.com/settings/usage).
+OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what slab used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
 
 ## Configuration
 

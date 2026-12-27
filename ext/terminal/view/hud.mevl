@@ -1,4 +1,4 @@
-# the pinned hud at the top of the sidebar: active model, context window bar, and session usage
+# the pinned hud at the top of the sidebar: active model, context window bar, and recent usage
 #
 # stays fixed above the tabbed panes whenever context or usage is enabled and not hidden, and
 # opens /context, /provider, or usage details when clicked.
@@ -6,6 +6,7 @@
 use draw.look
 use draw.plain
 use slab.terminal
+use std.list
 use std.math
 use std.text
 use view.views
@@ -260,17 +261,92 @@ fun context_row_lay(columns: int, room: int) []any do
     ret hud_row(look.row_split([look.part(label)], right, room), columns, click)
 end
 
-# shorten usage text for compact hud display
+# say what was used of late, in the ways there may be room for
 # ---
-# text_in: formatted usage text
-# ret:     shortened text
-fun compact_tokens(text_in: str) str do
-    var out: str = text.replace(text_in, " · unknown cost", "")
-    out = text.replace(out, "unknown cost", "")
-    ret text.replace(out, " tokens", " tok")
+# item: the item of the usage view for it, or nil when nothing was used yet
+# ret:  the texts, the longest first
+fun recent_write(item: any) []str do
+    if item == nil do
+        ret ["No usage yet"]
+    end
+    var label: str = text.replace(text.replace(item.label, " hours", "h"), " days", "d")
+
+    # that a price is not known is said in the details
+    var value: str = text.replace(item.value or "", "unknown cost · ", "")
+    var said: []str = ["{label} {value}", "{label} {text.replace(value, " tokens", "")}", "{label} {text.split(value, " · ")[1]}"]
+    if (item.about or "") != "" do
+        list.insert(said, 1, "{label} {value} + {item.about}")
+    end
+    ret said
 end
 
-# lay out row 3: session usage summary and inline limit warning tag if present
+# say what the turn that runs has used, in the ways there may be room for
+# ---
+# item: the item of the usage view for it, or nil when none runs
+# ret:  the texts, the longest first, the last one empty
+fun turn_write(item: any) []str do
+    if item == nil do
+        ret [""]
+    end
+    var value: str = text.replace(item.value or "", " tokens", "")
+    if (item.about or "") == "" do
+        ret ["turn {value}", ""]
+    end
+    ret ["turn {value}, {item.about}", "turn {item.about}", ""]
+end
+
+# make the tag for the limit that is closest to being reached
+# ---
+# item: the item of the usage view for it, or nil when none is close
+# room: usable inner width
+# ret:  the parts, none without a limit
+fun limit_tag(item: any, room: int) []any do
+    if item == nil do
+        ret []
+    end
+    var said: str = "{math.round((item.part as num) * 100) as int}%"
+    if room >= 30 and item.label == "Budget" do
+        said = said + " budget"
+    end
+    or room >= 30 do
+        said = said + " limit"
+    end
+    var shade: str = look.color.warn
+    if item.fg == "bad" do
+        shade = look.color.bad
+    end
+    ret [look.chip(said, shade)]
+end
+
+# choose the longest texts that fit side by side. the right one is shortened last, since the turn that
+# runs is what a person can still stop
+# ---
+# lefts:  texts for the left, the longest first
+# rights: texts for the right, the longest first, the last one empty
+# tag:    how wide the tag right of them is, 0 without one
+# room:   how wide all of it can be, with a gap of two after the left one
+# ret:    { left, right }
+fun pair_choose(lefts: []str, rights: []str, tag: int, room: int) any do
+    var left_room: int = room
+    for right in rights do
+        left_room = room - terminal.width(right) - tag
+        if right != "" or tag > 0 do
+            left_room = left_room - 2
+        end
+        if right != "" and tag > 0 do
+            left_room = left_room - 1
+        end
+        for left in lefts do
+            if terminal.width(left) <= left_room do
+                ret { left: left, right: right }
+            end
+        end
+    end
+    ret { left: plain.line_cut(lefts[lefts.len], math.max(left_room, 6) as int), right: "" }
+end
+
+# lay out row 3: what was used of late, how much of the turn that runs is from subagents, and a limit
+# that is close
 # ---
 # columns: sidebar width
 # room:    usable inner width
@@ -279,76 +355,43 @@ fun usage_row_lay(columns: int, room: int) any do
     if not has_view("usage") do
         ret nil
     end
-    var items: []any = views.view_items("usage")
-    var session_item: any = nil
-    var month_item: any = nil
-    var worst_limit: any = nil
-    for one in items do
-        if one.id == "session" do
-            session_item = one
+    var recent: any = nil
+    var turn: any = nil
+    var limit: any = nil
+    for one in views.view_items("usage") do
+        if one.id == "recent" do
+            recent = one
         end
-        or one.id == "month" do
-            month_item = one
+        or one.id == "turn" do
+            turn = one
         end
-        or one.part != nil do
-            if worst_limit == nil or (one.part as num) > (worst_limit.part as num) do
-                worst_limit = one
-            end
+        or one.part != nil and (limit == nil or (one.part as num) > (limit.part as num)) do
+            limit = one
         end
     end
 
     # omit the third line before the first response unless usage is the only hud view
-    if session_item == nil and worst_limit == nil and month_item == nil and has_view("context") do
+    if recent == nil and limit == nil and has_view("context") do
         ret nil
     end
 
-    var summary: str = ""
-    if session_item != nil do
-        summary = compact_tokens(session_item.value or "")
-        if (session_item.about or "") != "" do
-            if summary != "" do
-                summary = "{summary} · {session_item.about}"
-            end
-            or do
-                summary = session_item.about
-            end
-        end
-    end
-    or month_item != nil do
-        summary = "30d {compact_tokens(month_item.value or "")}"
-    end
-    or do
-        summary = "No usage yet"
-    end
-
+    var tag: []any = limit_tag(limit, room)
+    var said: any = pair_choose(recent_write(recent), turn_write(turn), look.row_width(tag), room)
     var right: []any = []
-    if worst_limit != nil do
-        var pct: int = math.round((worst_limit.part as num) * 100) as int
-        var tag_bg: str = look.color.warn
-        if worst_limit.fg == "bad" do
-            tag_bg = look.color.bad
-        end
-        var tag_text: str = "{pct}% limit"
-        if worst_limit.label == "Budget" do
-            tag_text = "{pct}% budget"
-        end
-        if room < 30 do
-            tag_text = "{pct}%"
-        end
-        right.push(look.chip(tag_text, tag_bg))
+    if said.right != "" do
+        right.push(look.dim(said.right))
     end
+    if said.right != "" and tag.len > 0 do
+        right.push(" ")
+    end
+    right = look.row_join(right, tag)
 
-    var max_left: int = room
-    if right.len > 0 do
-        max_left = math.max(room - look.row_width(right) - 2, 6) as int
-    end
-    var left: []any = [look.dim(plain.line_cut(summary, max_left))]
     var click: any = fun(_: int) do
         if on_usage != nil do
             on_usage()
         end
     end
-    ret hud_row(look.row_split(left, right, room), columns, click)
+    ret hud_row(look.row_split([look.dim(said.left)], right, room), columns, click)
 end
 
 # lay out the pinned hud and its bottom divider

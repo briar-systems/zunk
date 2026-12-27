@@ -9,6 +9,7 @@ use ledger
 use slab.journal
 use slab.role
 use slab.session
+use slab.timer
 use slab.view
 use std.list
 use std.math
@@ -20,27 +21,48 @@ use std.time
 var RATE_SECONDS: num = 1800
 var RATE_LEAST: num = 120
 
-# the spans the use of all sessions is shown for, in hours, by their names, and what they are called
+# the spans the use of all sessions is shown for, in hours, by their names. there is one more, recent,
+# which is as long as what the plan of the provider counts
 var SPANS: any = { hour: 1, day: 24, week: 168, month: 720 }
-var SPAN_TITLES: any = { hour: "Last hour", day: "Last 24 hours", week: "Last 7 days", month: "Last 30 days" }
+
+# how many hours recent has when the provider does not say what its plan counts, or there is no plan
+var RECENT_HOURS: int = 5
+
+# after how many seconds the view is told again though nothing happened here, since what was used
+# gets too old to count and other sessions use more
+var AGE_SECONDS: num = 300
+
+# the provider of the model in use, "" until it is known
+var provider_name: str = ""
 
 # what the last turn took
 var turn: any = count.count_make()
 
+# what was used since the person's last message, and how much of that by agents. an agent that ends can
+# start another turn, which still belongs to that message and is shown as a part of the one turn
+var asked: any = count.count_make()
+var asked_agents: any = count.count_make()
+
+# whether a turn began and the model has yet to answer, so all it was told so far started the turn
+var is_beginning: bool = false
+
 # what this session took, its answers of late { at, tokens, cost }, and per-agent spend keyed
 # by agent id
 var total: any = count.count_make()
-var recent: []any = []
+var late: []any = []
 var by_agent: rec = {}
 
-# the last entry that is counted
-var counted: int = 0
+# the last entry that was read
+var last_read: int = 0
 
 # the limits by provider, as the limits entry has them
 var limits: rec = {}
 
 # whether a turn runs, since nothing is used otherwise
 var is_running: bool = false
+
+# the ids of the work.start entries of the agents that have not ended
+var helpers: []int = []
 
 # record per-agent token, cost, model, and latest context usage when an entry came from an agent
 # ---
@@ -74,24 +96,34 @@ end
 # ---
 # entry: a message or a usage entry
 fun session_add(entry: any) do
-    if entry.id <= counted or entry.data == nil or entry.data.usage == nil do
+    if entry.data == nil or entry.data.usage == nil do
         ret
     end
-    counted = entry.id
     var one: any = count.answer_count(entry.data)
     count.count_add(total, one)
     count.count_add(turn, one)
+    count.count_add(asked, one)
     if entry.data.agent != nil do
+        count.count_add(asked_agents, one)
         agent_record(entry, one)
     end
-    recent.push({ at: entry.at / 1000, tokens: one.input + one.output, cost: one.cost })
+    late.push({ at: entry.at / 1000, tokens: count.count_tokens(one), cost: one.cost })
 end
 
-# count what this session took before it was opened again
+# count what this session took since the last time, or all of it when it was opened again
 fun session_read() do
-    for entry in journal.read(counted + 1) do
+    for entry in journal.read(last_read + 1) do
+        last_read = entry.id as int
         if entry.kind == "turn.start" do
             turn = count.count_make()
+            is_beginning = true
+        end
+        if is_beginning and entry.kind == "message" and entry.data.role != "user" do
+            is_beginning = false
+        end
+        if is_beginning and entry.kind == "message" and entry.data.by == nil do
+            asked = count.count_make()
+            asked_agents = count.count_make()
         end
         if entry.kind == "message" or entry.kind == "usage" do
             session_add(entry)
@@ -105,18 +137,18 @@ end
 #      happened of late
 fun rate_find() any do
     var now: num = time.now()
-    for recent.len > 0 and recent[1].at < now - RATE_SECONDS do
-        recent = recent[2..]
+    for late.len > 0 and late[1].at < now - RATE_SECONDS do
+        late = late[2..]
     end
-    if recent.len < 2 or now - recent[1].at < RATE_LEAST do
+    if late.len < 2 or now - late[1].at < RATE_LEAST do
         ret nil
     end
     var sum: any = { tokens: 0, cost: 0 }
-    for one in recent do
+    for one in late do
         sum.tokens = sum.tokens + one.tokens
         sum.cost = sum.cost + one.cost
     end
-    var seconds: num = now - recent[1].at
+    var seconds: num = now - late[1].at
     ret { tokens: sum.tokens * 3600 / seconds, cost: sum.cost * 3600 / seconds, seconds: seconds }
 end
 
@@ -238,26 +270,109 @@ fun limit_color(one: any) str do
     ret "bad"
 end
 
+# find how long a span is
+# ---
+# name: recent, or one of SPANS
+# ret:  its hours
+fun span_hours(name: str) int do
+    if name != "recent" do
+        ret SPANS[name] as int
+    end
+    for provided in role.list("provider.{provider_name}") do
+        var hours: num = (provided.about or {}).hours or 0
+        if provided.name == "provider.{provider_name}" and hours >= 1 do
+            ret hours as int
+        end
+    end
+    ret RECENT_HOURS
+end
+
+# write how long a span is
+# ---
+# name: the span
+# ret:  as Last hour, Last 5 hours or Last 7 days
+fun span_title(name: str) str do
+    var hours: int = span_hours(name)
+    if hours == 1 do
+        ret "Last hour"
+    end
+    if hours > 24 and hours % 24 == 0 do
+        ret "Last {hours // 24} days"
+    end
+    ret "Last {hours} hours"
+end
+
+# list the spans as links to their details, the shortest first
+# ---
+# without: the name of one to leave out, or ""
+# ret:     a link for each
+fun span_items(without: str) []any do
+    var names: []str = ["hour", "day", "week", "month"]
+    var at: int = 1
+    for at <= names.len and span_hours(names[at]) < span_hours("recent") do
+        at = at + 1
+    end
+
+    # a plan can count as long as another span is
+    if at <= names.len and span_hours(names[at]) == span_hours("recent") do
+        names[at] = "recent"
+    end
+    or do
+        list.insert(names, at, "recent")
+    end
+    var items: []any = []
+    for name in names do
+        if name != without do
+            items.push({ kind: "link", id: name, label: span_title(name), value: count.count_write(ledger.ledger_sum(span_hours(name)).sum) })
+        end
+    end
+    ret items
+end
+
+# write how much of what was used since the person's last message was by agents
+# ---
+# ret: as 67% subagents, or "" when there were none
+fun agents_write() str do
+    if asked_agents.answers == 0 do
+        ret ""
+    end
+    ret "{math.round(count.count_tokens(asked_agents) * 100 / math.max(count.count_tokens(asked), 1)) as int}% subagents"
+end
+
+# make the item for a count: the tokens and the cost, and the cached tokens next to them
+# ---
+# id:    its id
+# label: what it is of
+# one:   the count
+# ret:   the item
+fun count_item(id: str, label: str, one: any) any do
+    var value: str = "{count.tokens_write(count.count_tokens(one))} tokens"
+    var cost: str = count.count_cost_write(one)
+    if cost != "" do
+        value = "{cost} · {value}"
+    end
+    var about: str = ""
+    if one.cached > 0 do
+        about = "{count.tokens_write(one.cached)} cached"
+    end
+    ret { id: id, label: label, value: value, about: about, has_details: true }
+end
+
 # list what was used, and the limits that are close
 # ---
 # ret: the items
 fun usage_list() any do
     session_read()
     var items: []any = []
+    var used: any = ledger.ledger_sum(span_hours("recent")).sum
+    if used.answers > 0 or total.answers > 0 do
+        items.push(count_item("recent", span_title("recent"), used))
+    end
+    if (is_running or helpers.len > 0) and asked.answers > 0 do
+        items.push({ id: "turn", label: "This turn", value: "{count.tokens_write(count.count_tokens(asked))} tokens", about: agents_write() })
+    end
     if total.answers > 0 do
-        var about: str = ""
-        if total.cached > 0 and total.input > 0 do
-            about = "{math.round(total.cached * 100 / total.input) as int}% cached"
-        end
-        items.push({ id: "session", label: "This session", value: count.count_write(total), about: about, has_details: true })
-    end
-    var used: any = ledger.ledger_sum(SPANS.month as int).sum
-    if used.answers > 0 do
-        items.push({ id: "month", label: SPAN_TITLES.month, value: count.count_write(used), has_details: true })
-    end
-    var rate: any = rate_find()
-    if is_running and rate != nil do
-        items.push({ label: "Rate", value: rate_write(rate) })
+        items.push(count_item("session", "This session", total))
     end
     for one in limit_list() do
         if one.used == nil or one.used * 100 < session.setting("warn_at") do
@@ -292,7 +407,7 @@ fun model_items(models: rec) []any do
         for i, name in names do
             var one: any = models[name]
             var best: any = models[names[most]]
-            if one.cost > best.cost or one.cost == best.cost and one.input + one.output > best.input + best.output do
+            if one.cost > best.cost or one.cost == best.cost and count.count_tokens(one) > count.count_tokens(best) do
                 most = i
             end
         end
@@ -338,8 +453,12 @@ end
 # ret: the details
 fun session_details() any do
     var items: []any = []
-    if turn.answers > 0 do
-        items.push({ kind: "fact", label: "Last turn", value: "{count.count_write(turn)}, {count.answers_write(turn.answers)}" })
+    if asked.answers > 0 do
+        var said: []str = [count.count_write(asked), count.answers_write(asked.answers)]
+        if asked_agents.answers > 0 do
+            said.push(agents_write())
+        end
+        items.push({ kind: "fact", label: "Last turn", value: text.join(said, ", ") })
     end
     items.push({ kind: "fact", label: "Tokens", value: count.count_parts_write(total) })
     items.push({ kind: "fact", label: "Cost", value: count.count_cost_write(total) })
@@ -368,8 +487,8 @@ fun session_details() any do
         end
     end
     items.push({ kind: "title", label: "All sessions" })
-    for name in ["hour", "day", "week", "month"] do
-        items.push({ kind: "link", id: name, label: SPAN_TITLES[name], value: count.count_write(ledger.ledger_sum(SPANS[name] as int).sum) })
+    for item in span_items("") do
+        items.push(item)
     end
     ret { title: "Usage of this session", items: items }
 end
@@ -382,7 +501,7 @@ fun usage_details(id: str) any do
     if id == "session" do
         ret session_details()
     end
-    var used: any = ledger.ledger_sum(SPANS[id] as int)
+    var used: any = ledger.ledger_sum(span_hours(id))
     var items: []any = [
         { kind: "fact", label: "Tokens", value: count.count_parts_write(used.sum) },
         { kind: "fact", label: "Cost", value: count.count_cost_write(used.sum) },
@@ -395,16 +514,25 @@ fun usage_details(id: str) any do
         items.push(item)
     end
     items.push({ kind: "title", label: "Other periods" })
-    for name in ["hour", "day", "week", "month"] do
-        if name != id do
-            items.push({ kind: "link", id: name, label: SPAN_TITLES[name], value: count.count_write(ledger.ledger_sum(SPANS[name] as int).sum) })
-        end
+    for item in span_items(id) do
+        items.push(item)
     end
-    ret { title: "{SPAN_TITLES[id]}, all sessions and projects", items: items }
+    ret { title: "{span_title(id)}, all sessions and projects", items: items }
 end
 
 # the view with it
 var shown: view.view = view.view{ name: "usage", list: usage_list, details: usage_details }
+
+# tells the view again while somebody can see it
+var clock: int = timer.make(fun() do
+    if shown.is_shown do
+        shown.tell()
+        timer.set(clock, AGE_SECONDS)
+    end
+end)
+shown.shown = fun() do
+    timer.set(clock, AGE_SECONDS)
+end
 
 # tell what each provider took, for the page of the providers
 fun total_tell() do
@@ -425,13 +553,19 @@ end
 # ---
 # entry: the entry
 fun answer_take(entry: any) do
+    # what a turn is told first says whether it is a new one for the person
+    if entry.kind == "message" and entry.data.role == "user" do
+        shown.tell()
+        ret
+    end
     if entry.data == nil or entry.data.usage == nil or (entry.kind != "message" and entry.kind != "usage") do
         ret
     end
 
     # an agent has this extension too, and adds its own
     if entry.data.agent == nil do
-        ledger.ledger_add("{entry.data.provider or "other"}/{entry.data.model or "unknown"}", count.answer_count(entry.data))
+        provider_name = entry.data.provider or ""
+        ledger.ledger_add("{entry.data.provider or "other"}/{entry.data.model or "unknown"}", count.answer_count(entry.data), entry.at / 1000)
     end
     session_read()
     shown.tell()
@@ -469,9 +603,38 @@ end
 # entry: the entry
 fun turn_take(entry: any) do
     is_running = entry.kind == "turn.start"
-    if entry.kind == "turn.start" or entry.kind == "turn.end" do
+    if entry.kind == "turn.end" do
         shown.tell()
     end
+end
+
+# take in that an agent began or ended to work, which can be after the turn that started it
+# ---
+# entry: a work.start or work.end entry
+fun helper_take(entry: any) do
+    if entry.data.kind != "agent" do
+        ret
+    end
+    if entry.kind == "work.start" do
+        helpers.push(entry.id as int)
+    end
+    or list.find(helpers, entry.data.work) != 0 do
+        list.remove(helpers, list.find(helpers, entry.data.work))
+    end
+
+    # an agent has written down all it used once it ended
+    shown.tell()
+end
+
+# take in which model is used from now on
+# ---
+# entry: a model entry, or one of another kind that starts with that
+fun model_take(entry: any) do
+    if entry.kind != "model" do
+        ret
+    end
+    provider_name = entry.data.provider or ""
+    shown.tell()
 end
 
 journal.on("message", answer_take)
@@ -479,6 +642,9 @@ journal.on("usage", answer_take)
 journal.on("agent.entry", agent_take)
 journal.on("limits", limit_take)
 journal.on("turn", turn_take)
+journal.on("work.start", helper_take)
+journal.on("work.end", helper_take)
+journal.on("model", model_take)
 journal.on("setting", fun(entry: any) do
     if entry.data.extension == "usage" do
         shown.tell()
