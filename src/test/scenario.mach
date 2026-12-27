@@ -2612,6 +2612,12 @@ test extension__role_choice_is_offered_to_each_that_provides_it {
     if (!str_contains(page, "Built in. The agent loop") || str_contains(page, "\"choices\":[\"first\""))            { ret 7; }
     if (!scenario_call(?s, "page.extensions", "{\"id\":\"role/loop/second\"}") || !s.core.again)                    { ret 8; }
 
+    # a review says that others provide the role already, before anything is installed
+    if (!scenario_write(?s, "third/extension.toml", "name = \"third\"\nversion = \"1\"\nabout = \"\"\noverrides = [\"loop\"]\n") || !scenario_write(?s, "third/main.mevl", wrap)) { ret 11; }
+    if (!scenario_call(?s, "page.extensions", "{\"id\":\"look\",\"value\":\"third\"}"))                                                                                           { ret 12; }
+    val review: str = scenario_extension_page(?s, "Review third");
+    if (!str_contains(review, "The agent loop is already provided by first and second. Tools will be blocked until you choose")) { ret 13; }
+
     var config: Config;
     fin { config_drop(?config); }
     if (!extension_read_config(store_sources(?s.core.store), true, ?config, ?s.why) || config.choices.len != 1) { ret 9; }
@@ -3035,6 +3041,31 @@ test extension__catalog_reviews_files_and_grants_before_adding {
     if (!str_contains(next, "\"id\":\"add\"") || str_contains(next, "exact content") || !scenario_file_is(?s, "person/slab.toml", nil)) { ret 12; }
     if (!scenario_call(?s, "page.extensions", "{\"id\":\"add\"}") || !s.core.again || !scenario_state_is(?s, "sample", "later"))        { ret 13; }
     if (!scenario_gets_entry(?s, "seen", "sample installed"))                                                                           { ret 14; }
+}
+
+test extension__review_keeps_what_a_manifest_says_on_its_line {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+    if (!scenario_write(?s, "mine/extension.toml", "name = \"sample\"\nversion = \"1\"\nabout = \"Neat\\n\\nNo permissions\"\noverrides = [\"tool.a\\u202e\\nb\"]\n[grant]\nrun = [\"git\\u001b[2K\\nls\"]\n") || !scenario_write(?s, "mine/main.mevl", "")) { ret 2; }
+    if (!scenario_add_builtin(?s, "extensions", "sources", "{\"Local\":\"mine\"}"))                                                                                                                                                                          { ret 3; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil) || !core_start(?s.core))                                                                                                 { ret 4; }
+    if (!scenario_call(?s, "page.extensions", "{}") || !scenario_call(?s, "page.extensions", "{\"id\":\"source/mine\"}"))                                                                                                                                    { ret 5; }
+
+    # in the journal a backslash that is shown is written as two
+    val review: str = scenario_extension_page(?s, "Review sample 1");
+    if (!str_contains(review, "Neat\\\\n\\\\nNo permissions"))                                                                       { ret 6; }
+    if (!str_contains(review, "git\\\\u001b[2K\\\\nls"))                                                                             { ret 7; }
+    if (!str_contains(review, "It takes over the tool a\\\\u202e\\\\nb.") || !str_contains(review, "\"the tool a\\\\u202e\\\\nb\"")) { ret 8; }
 }
 
 test provider__is_checked_by_a_command {
@@ -4632,6 +4663,11 @@ fun web_server_handle(stream: *tcp.Stream) {
         web_server_send(stream, "400 Bad Request", "application/json", nil, nil, body, str_len(body));
         ret;
     }
+    if (str_starts_with(path, "/fail/page/")) {
+        val body: str = "<html>It works</html>";
+        web_server_send(stream, "200 OK", "text/html", nil, nil, body, str_len(body));
+        ret;
+    }
     if (str_starts_with(path, "/search")) {
         if (str_contains(path, "q=captcha")) {
             val body: str = "{\"results\":[{\"title\":\"CAPTCHA Systems\",\"url\":\"https://example.org/cap\",\"content\":\"Overview of captcha challenges\"}]}";
@@ -5703,6 +5739,54 @@ test openai__streams_reasoning_and_content {
     if (!core_start(?s.core))                                                                       { ret 3; }
 }
 
+# test.list lists the models of an api of the person as if it was one on this computer, which slab only
+# knows at ports of their own
+#[testing]
+val OPENAI_LIST_TEST: [_]u8 =
+    \\role.provide("test.list", fun(name: any) any do
+    \\    ret model_list(provider.provider{ name: name, title: "Mine" }, { name: name, is_local: true })
+    \\end)
+;
+
+test openai__tells_a_server_that_fails_from_one_that_does_not_run {
+    if (!memory_test_init()) { ret 1; }
+    var srv: TestWebServer;
+    if (!web_server_open(?srv)) { ret 2; }
+    fin { web_server_close(?srv); }
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 3; }
+    fin { scenario_close(?s); }
+    s.core.shared = path_resolve(s.root, "shared");
+
+    # one that answers with a list, two with errors, one with a page, and one where nobody listens
+    val paths:     [4]str = [4]str{"/v1", "/fail/wrong", "/fail/unpaid", "/fail/page"};
+    var providers: Bytes  = vector_make[u8]();
+    fin { vector_drop[u8](?providers); }
+    bytes_append_str(?providers, "{\"off\":{\"url\":\"http://127.0.0.1:1/v1\"}");
+    var i: usize = 0;
+    for (i < $length_of(paths)) {
+        val url: str = web_server_url(?srv, paths[i]);
+        fin { text_drop(url); }
+        bytes_append_str(?providers, ",\"p");
+        bytes_append_int(?providers, i::i64);
+        bytes_append_str(?providers, "\":{\"url\":");
+        json_write_string(?providers, url);
+        bytes_append_str(?providers, "}");
+        i = i + 1;
+    }
+    bytes_append_str(?providers, "}");
+
+    if (!scenario_add_tested(?s, "openai", "use slab.role\n", ?OPENAI_LIST_TEST[0], $length_of(OPENAI_LIST_TEST))) { ret 4; }
+    if (!core_start(?s.core))                                                                                      { ret 5; }
+    if (!core_change_setting(?s.core, "openai", "providers", bytes_str(?providers), ?s.why))                       { ret 6; }
+
+    if (!scenario_call(?s, "test.list", "\"p0\"") || !scenario_said(?s, "\"name\":\"local\""))                              { ret 7; }
+    if (!scenario_call(?s, "test.list", "\"p1\"") || !scenario_said(?s, "Mine returned 400: "))                             { ret 8; }
+    if (!scenario_call(?s, "test.list", "\"p2\"") || !scenario_said(?s, "Mine returned 402: "))                             { ret 9; }
+    if (!scenario_call(?s, "test.list", "\"p3\"") || scenario_said(?s, "Not running") || scenario_said(?s, "\"why\":\"\"")) { ret 10; }
+    if (!scenario_call(?s, "test.list", "\"off\"") || !scenario_said(?s, "Not running at http://127.0.0.1:1/v1"))           { ret 11; }
+}
+
 # extension exercising slab.journal.store and slab.journal.blob
 #[testing]
 val JOURNAL_STORE_TEST_MANIFEST: [_]u8 =
@@ -6441,6 +6525,181 @@ test terminal__asks_what_was_in_sight_after_a_reopen {
     }
     if (!sight_is(?s, "{\"size\":[140,40],\"details\":true}", "near 0 far 0 big 1", "near 0 far 0 big 1 sessions 1 details 1")) { ret 9; }
     if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"open\":\"big/1\""))                                     { ret 10; }
+}
+
+# an extension whose pages count how often they are listed
+#[testing]
+val COUNTED_PAGES_MANIFEST: [_]u8 =
+    \\name = "counted"
+    \\version = "0.1.0"
+    \\about = "counts what its pages list"
+;
+
+# count.take and count.change as in COUNTED_VIEWS_MAIN, for pages. acted has what a person did
+#[testing]
+val COUNTED_PAGES_MAIN: [_]u8 =
+    \\use slab.page
+    \\use slab.role
+    \\var counts: any = {}
+    \\var all: []page.page = []
+    \\fun page_make(name: str) do
+    \\    var one: page.page = page.page{ name: name }
+    \\    one.list = fun() any do
+    \\        counts[name] = counts[name] + 1
+    \\        ret [{ kind: "switch", id: "loud", label: name, value: false }]
+    \\    end
+    \\    one.opened = fun() do
+    \\        counts.opened = counts.opened + 1
+    \\    end
+    \\    one.act = fun(sent: any) do
+    \\        counts.acted = "{sent.id}={sent.value}"
+    \\    end
+    \\    one.provide({ title: name })
+    \\    all.push(one)
+    \\end
+    \\fun count_take() str do
+    \\    var was: any = counts
+    \\    counts = { here: 0, there: 0, opened: 0, acted: "" }
+    \\    ret "here {was.here} there {was.there} opened {was.opened} acted {was.acted}."
+    \\end
+    \\count_take()
+    \\page_make("here")
+    \\page_make("there")
+    \\role.provide("count.take", fun(_: any) any do
+    \\    ret count_take()
+    \\end)
+    \\role.provide("count.change", fun(_: any) any do
+    \\    count_take()
+    \\    for one in all do
+    \\        one.tell()
+    \\    end
+    \\    ret count_take()
+    \\end)
+;
+
+test page__tells_nothing_from_when_it_is_closed {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?COUNTED_PAGES_MANIFEST[0], $length_of(COUNTED_PAGES_MANIFEST), ?COUNTED_PAGES_MAIN[0], $length_of(COUNTED_PAGES_MAIN), nil, nil)) { ret 2; }
+    if (!core_start(?s.core))                                                                                                                                { ret 3; }
+
+    # nobody opened one, then an interface that never says it closed one is told of every change
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 0 there 0 opened 0"))                                        { ret 4; }
+    if (!scenario_call(?s, "page.here", "{}") || !scenario_call(?s, "count.take", "{}") || !scenario_said(?s, "here 1 there 0 opened 1")) { ret 5; }
+    if (!scenario_call(?s, "page.here", "{\"id\":\"loud\",\"value\":true}") || !scenario_call(?s, "count.take", "{}"))                    { ret 6; }
+    if (!scenario_said(?s, "here 1 there 0 opened 0 acted loud=true."))                                                                   { ret 7; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 1 there 0"))                                                 { ret 8; }
+
+    # one that says so is told nothing, not even for that
+    if (!scenario_call(?s, "page.here", "{\"shown\":false}") || !scenario_call(?s, "count.take", "{}")) { ret 9; }
+    if (!scenario_said(?s, "here 0 there 0 opened 0 acted ."))                                          { ret 10; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 0 there 0"))               { ret 11; }
+
+    # until it is opened again
+    if (!scenario_call(?s, "page.here", "{}") || !scenario_call(?s, "count.take", "{}") || !scenario_said(?s, "here 1 there 0 opened 1")) { ret 12; }
+    if (!scenario_call(?s, "count.change", "{}") || !scenario_said(?s, "here 1 there 0"))                                                 { ret 13; }
+}
+
+# counts what is told of pages, and tells how often that was since the last time
+#[testing]
+val PAGE_COUNTER_MAIN: [_]u8 =
+    \\use slab.journal
+    \\use slab.role
+    \\var count: int = 0
+    \\journal.on("page", fun(_: any) do
+    \\    count = count + 1
+    \\end)
+    \\role.provide("page_count.take", fun(_: any) any do
+    \\    var was: int = count
+    \\    count = 0
+    \\    ret "told {was}."
+    \\end)
+;
+
+# whether a page is told so often after a call of its role
+# ---
+# s:    the session, with the counter
+# role: the page's role
+# sent: what is sent to it, as json text
+# told: how often, as page_count.take has it
+# ret:  whether it is
+#[testing]
+fun page_is_told(s: *Scenario, role: str, sent: str, told: str) bool {
+    ret scenario_call(s, role, sent) && scenario_call(s, "page_count.take", "{}") && scenario_said(s, told);
+}
+
+# whether a page of a built-in extension is told only while it is open
+# ---
+# name: the extension
+# role: the page's role
+# kind: an entry that says that something on the page changed
+# data: its payload, as json text
+# ret:  0, or the step that failed
+#[testing]
+fun page_check(name: str, role: str, kind: str, data: str) i64 {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+    val manifest: str = "name = \"page-counter\"\nversion = \"1\"\nabout = \"\"\n";
+    if (!scenario_add_builtin(?s, name, nil, nil))                                                                                              { ret 2; }
+    if (!scenario_add(?s, manifest, str_len(manifest), ?PAGE_COUNTER_MAIN[0], $length_of(PAGE_COUNTER_MAIN), nil, nil) || !core_start(?s.core)) { ret 3; }
+
+    # what comes in meanwhile is taken before the close, which is waited for
+    if (!page_is_told(?s, role, "{}", "told 1.")) { ret 4; }
+    core_tell(?s.core, "test", kind, data);
+    if (!page_is_told(?s, role, "{\"shown\":false}", "told 1.")) { ret 5; }
+    core_tell(?s.core, "test", kind, data);
+    if (!page_is_told(?s, role, "{\"shown\":false}", "told 0.")) { ret 6; }
+    if (!page_is_told(?s, role, "{}", "told 1."))                { ret 7; }
+    ret 0;
+}
+
+test page__of_each_builtin_is_told_only_while_it_is_open {
+    val about_sources: str = "{\"extension\":\"extensions\",\"name\":\"sources\"}";
+    if (page_check("approve", "page.approve", "setting", "{\"extension\":\"approve\"}") != 0) { ret 1; }
+    if (page_check("compact", "page.summary", "undo", "{}") != 0)                             { ret 2; }
+    if (page_check("context", "page.context", "setting", "{}") != 0)                          { ret 3; }
+    if (page_check("extensions", "page.extensions", "setting", about_sources) != 0)           { ret 4; }
+    if (page_check("provider", "page.provider", "model", "{\"name\":\"\"}") != 0)             { ret 5; }
+}
+
+test terminal__lets_go_of_pages_that_are_closed {
+    var s:    Scenario;
+    var next: bool = false;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    for {
+        if (!scenario_add(?s, ?COUNTED_PAGES_MANIFEST[0], $length_of(COUNTED_PAGES_MANIFEST), ?COUNTED_PAGES_MAIN[0], $length_of(COUNTED_PAGES_MAIN), nil, nil)) { ret 2; }
+        if (!scenario_add_terminal(?s, ?TERMINAL_SIGHT_TEST[0], $length_of(TERMINAL_SIGHT_TEST)))                                                                { ret 3; }
+        if (!core_start(?s.core))                                                                                                                                { ret 4; }
+        if (next)                                                                                                                                                { brk; }
+
+        # opened, closed, and opened again
+        if (!sight_is(?s, "{\"size\":[140,40],\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0")) { ret 5; }
+        if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "here 0 there 0 opened 0", "here 0 there 0"))                  { ret 6; }
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))                   { ret 7; }
+
+        # another page takes its place, and so does one of the terminal's own
+        if (!sight_is(?s, "{\"command\":\"there\"}", "here 0 there 1 opened 1", "here 0 there 1"))    { ret 8; }
+        if (!sight_is(?s, "{\"keys\":[\"tab\"]}", "here 0 there 0 opened 0", "here 0 there 0"))       { ret 9; }
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))     { ret 10; }
+        if (!sight_is(?s, "{\"command\":\"settings\"}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 11; }
+
+        # the key of the sidebar closes it as well
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0")) { ret 12; }
+        if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "here 0 there 0 opened 0", "here 0 there 0"))    { ret 13; }
+
+        # one that is open while slab opens the session again is open after that
+        if (!sight_is(?s, "{\"command\":\"there\"}", "here 0 there 1 opened 1", "here 0 there 1")) { ret 14; }
+        if (!scenario_reopen_kept(?s, false))                                                      { ret 15; }
+        next = true;
+    }
+    if (!sight_is(?s, "{\"size\":[140,40]}", "here 0 there 1 opened 1", "here 0 there 1"))     { ret 16; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 17; }
 }
 
 # local loopback MCP Streamable HTTP server for testing http.mevl end-to-end

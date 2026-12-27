@@ -1,6 +1,9 @@
 # journal entries as lines of text
 
 use slab.core.journal.journal.JournalEntry;
+use slab.util.hidden.hidden_reveal;
+use slab.util.hidden.hidden_reveal_line;
+use slab.util.hidden.hidden_reveal_str;
 use slab.util.json.JsonDoc;
 use slab.util.json.JsonValue;
 use slab.util.json.json_doc_drop;
@@ -31,19 +34,21 @@ use std.types.string.str_len;
 # the most bytes of a value shown on a line
 val LINE_LENGTH_MAX: usize = 160;
 
-# append the start of a text on one line, control characters replaced by spaces
+# append the start of a text on one line, hidden characters spelled out
 # ---
 # out:  receives the text, appended
 # text: the text
 # n:    its byte length
 fun line_append_brief(out: *Bytes, text: *u8, n: usize) {
-    var i: usize = 0;
-    for (i < n && (i < LINE_LENGTH_MAX || (text[i] & 0xC0) == 0x80)) {
-        if (text[i] < ' ' || text[i] == 0x7F) { bytes_append_byte(out, ' '); }
-        or                                    { bytes_append_byte(out, text[i]); }
-        i = i + 1;
+    # a character is not cut in two
+    var end: usize = n;
+    if (n > LINE_LENGTH_MAX) {
+        end = LINE_LENGTH_MAX;
+        for (end < n && (text[end] & 0xC0) == 0x80) { end = end + 1; }
     }
-    if (i < n) { bytes_append_str(out, "..."); }
+
+    hidden_reveal_line(out, text, end);
+    if (end < n) { bytes_append_str(out, "..."); }
 }
 
 # append the start of a string member of an object
@@ -125,12 +130,16 @@ pub fun line_append_progress(entry: *JournalEntry, out: *Bytes) {
 # append the whole text of a note, for when it is what was asked for
 # ---
 # entry: the journal entry, a note
-# out:   receives its text as it is and the end of the line, appended
+# out:   receives its text, hidden characters spelled out, and the end of the line, appended
 pub fun line_append_note(entry: *JournalEntry, out: *Bytes) {
     var doc: JsonDoc;
     if (!json_doc_parse(entry.data, str_len(entry.data), ?doc)) { ret; }
     fin { json_doc_drop(?doc); }
-    json_value_append_text(json_value_get(json_doc_root(?doc), "text"), out);
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    json_value_append_text(json_value_get(json_doc_root(?doc), "text"), ?said);
+    hidden_reveal(out, said.data, said.len);
     bytes_append_byte(out, '\n');
 }
 
@@ -153,10 +162,10 @@ fun line_append_labeled(out: *Bytes, head: str, value: *JsonValue, key: str) {
 pub fun line_append_entry(entry: *JournalEntry, out: *Bytes) {
     bytes_append_int(out, entry.id);
     bytes_append_byte(out, '\t');
-    bytes_append_str(out, entry.by);
+    hidden_reveal_str(out, entry.by);
     bytes_append_byte(out, '\t');
 
-    bytes_append_str(out, entry.kind);
+    hidden_reveal_str(out, entry.kind);
     bytes_append_byte(out, '\t');
     line_append_brief(out, entry.data, str_len(entry.data));
     bytes_append_byte(out, '\n');
@@ -166,12 +175,12 @@ test line_append_note__keeps_the_whole_text {
     if (!memory_test_init()) { ret 1; }
     var out: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?out); }
-    var entry: JournalEntry = JournalEntry{id: 1, at: 1, by: "a", kind: "note", data: "{\"text\":\"one\\ntwo\"}"};
+    var entry: JournalEntry = JournalEntry{id: 1, at: 1, by: "a", kind: "note", data: "{\"text\":\"one\\ntwo\\u001b[2K\"}"};
     line_append_note(?entry, ?out);
-    if (!str_equals(bytes_str(?out), "one\ntwo\n")) { ret 2; }
+    if (!str_equals(bytes_str(?out), "one\ntwo\\u001b[2K\n")) { ret 2; }
 
     # as progress it is one line
     out.len = 0;
     line_append_progress(?entry, ?out);
-    if (!str_equals(bytes_str(?out), "one two\n")) { ret 3; }
+    if (!str_equals(bytes_str(?out), "one\\ntwo\\u001b[2K\n")) { ret 3; }
 }
