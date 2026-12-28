@@ -7183,8 +7183,9 @@ test agent__folder_isolates_edits_and_rejects_escape {
     if (!scenario_add_builtin(?s, "agents", nil, nil))                                                                                                                       { ret 2; }
     if (!scenario_add(?s, ?AGENT_FOLDER_TEST_MANIFEST[0], $length_of(AGENT_FOLDER_TEST_MANIFEST), ?AGENT_FOLDER_TEST_MAIN[0], $length_of(AGENT_FOLDER_TEST_MAIN), nil, nil)) { ret 3; }
     s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
-    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"child\"}}]},{\"text\":\"done\"}]", SETTING_FROM_RUN);
-    if (!core_start(?s.core)) { ret 4; }
+    val agent_steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"child\"}},{\"id\":\"2\",\"name\":\"mkdir\",\"input\":{\"path\":\"made\"}}]},{\"text\":\"done\"}]";
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", agent_steps, SETTING_FROM_RUN);
+    if (!scenario_start_picker(?s)) { ret 4; }
 
     if (!scenario_write(?s, "a.txt", "parent") || !scenario_mkdir(?s, "sub")) { ret 5; }
 
@@ -7199,7 +7200,7 @@ test agent__folder_isolates_edits_and_rejects_escape {
         if (scenario_call(?s, "test.agent_folder", "{\"id\":14,\"folder\":\"sub-escape\"}") || !scenario_said(?s, "strictly inside")) { ret 11; }
     }
 
-    # valid subfolder isolates writes from parent workspace and keeps undo clean
+    # a change before the first turn does not belong to it
     if (!scenario_call(?s, "test.agent_folder", "{\"id\":1,\"folder\":\"sub\"}") || !scenario_said(?s, "started")) { ret 12; }
     if (!scenario_gets_entry(?s, "agent.done", "\"agent\":1"))                                                     { ret 13; }
     if (!scenario_file_is(?s, "sub/a.txt", "child") || !scenario_file_is(?s, "a.txt", "parent"))                   { ret 14; }
@@ -7207,6 +7208,20 @@ test agent__folder_isolates_edits_and_rejects_escape {
 
     if (!scenario_call(?s, "loop", "{\"text\":\"after\"}") || !scenario_call(?s, "command.undo", "{}")) { ret 16; }
     if (!scenario_file_is(?s, "a.txt", "parent") || !scenario_file_is(?s, "sub/a.txt", "child"))        { ret 17; }
+
+    # a plain folder even under .wt belongs to the project. a late change counts to the last turn
+    if (!scenario_write(?s, ".wt/plain/a.txt", "before") || !scenario_mkdir(?s, "made"))                                                         { ret 18; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                                                         { ret 19; }
+    if (!scenario_call(?s, "test.agent_folder", "{\"id\":2,\"folder\":\".wt/plain\"}") || !scenario_gets_entry(?s, "agent.done", "\"agent\":2")) { ret 20; }
+    if (!scenario_file_is(?s, ".wt/plain/a.txt", "child") || !scenario_dir_exists(?s, ".wt/plain/made"))                                         { ret 21; }
+
+    # an older entry has no indication whether the agent had its own worktree
+    val old: str = "{\"agent\":3,\"folder\":\"sub\",\"path\":\"made\",\"before\":false,\"after\":true}";
+    if (journal_append(?s.core.journal, "files", "effect.dir", old) == 0)                                                                            { ret 26; }
+    if (!scenario_call(?s, "view.changes", "{}") || !scenario_call(?s, "test.changes", "{}"))                                                        { ret 22; }
+    if (!scenario_said(?s, "\"id\":\".wt/plain/a.txt\"") || scenario_said(?s, "\"id\":\"a.txt\""))                                                   { ret 23; }
+    if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, ".wt/plain/a.txt", "before") || scenario_dir_exists(?s, ".wt/plain/made")) { ret 24; }
+    if (!scenario_file_is(?s, "a.txt", "parent") || !scenario_dir_exists(?s, "made") || !scenario_dir_exists(?s, "sub/made"))                        { ret 25; }
 }
 
 test agent__worktree_creates_isolates_and_cleans_up {
@@ -7314,8 +7329,12 @@ test agent__worktree_files_are_not_those_of_undo {
     var s:           Scenario;
     val steps:       str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"edit\",\"title\":\"wt\",\"worktree\":true}},{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"tracked.txt\",\"text\":\"mine\"}}]},{\"text\":\"waiting\"},{\"text\":\"all done\"}]";
     val agent_steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"tracked.txt\",\"text\":\"from-worktree\"}},{\"id\":\"2\",\"name\":\"mkdir\",\"input\":{\"path\":\"made\"}}]},{\"text\":\"wt done\"}]";
-    if (!scenario_open_agents(?s, "\"allow\"", steps, agent_steps)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "agents", nil, nil)) { ret 10; }
+    s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", agent_steps, SETTING_FROM_RUN);
+    if (!scenario_start_picker(?s)) { ret 11; }
 
     if (!scenario_write(?s, "tracked.txt", "base"))                                                                                                                                         { ret 2; }
     if (!scenario_call(?s, "tool.shell", "{\"command\":\"git init && git config user.name test && git config user.email test@example.com && git add tracked.txt && git commit -m init\"}")) { ret 3; }
@@ -7323,8 +7342,25 @@ test agent__worktree_files_are_not_those_of_undo {
     if (!scenario_has_entry(?s, "effect.write", "\"folder\":\".wt/") || !scenario_has_entry(?s, "effect.dir", "\"folder\":\".wt/"))                                                         { ret 5; }
     if (!scenario_file_is(?s, "tracked.txt", "mine"))                                                                                                                                       { ret 6; }
 
-    # both changed a file of the same name, and only the one of the project is put back
+    if (!scenario_has_entry(?s, "effect.write", "\"worktree\":true") || !scenario_has_entry(?s, "effect.dir", "\"worktree\":true")) { ret 8; }
+
+    # both changed a file of the same name, and only the one of the project is shown and put back
+    if (!scenario_call(?s, "view.changes", "{}") || !scenario_call(?s, "test.changes", "{}"))     { ret 12; }
+    if (!scenario_said(?s, "\"id\":\"tracked.txt\"") || scenario_said(?s, ".wt/"))                { ret 13; }
     if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, "tracked.txt", "base")) { ret 7; }
+
+    var folder: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?folder); }
+    bytes_append_str(?folder, s.root);
+    bytes_append_str(?folder, "/.wt/agent-");
+    bytes_append_int(?folder, scenario_find_last(?s, "work.start"));
+    val tracked: str = path_resolve(bytes_str(?folder), "tracked.txt");
+    val made:    str = path_resolve(bytes_str(?folder), "made");
+    fin {
+        text_drop(tracked);
+        text_drop(made);
+    }
+    if (!scenario_file_is(?s, tracked, "from-worktree") || !scenario_dir_exists(?s, made)) { ret 9; }
 }
 
 test agent__worktree_rolls_back_on_start_failure {

@@ -108,7 +108,7 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 
 ## Undo, retry and rewind
 
-`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of zunk. Changes made by shell commands cannot be reverted. After a failed turn, `/retry` restores your prompt and attachments to the input box so you can review or edit them before sending again.
+`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. All three commands include changes made by subagents in plain project subfolders, but not in separate Git worktrees. Reverts are refused while a turn or subagent is running, or when a file was modified outside of zunk. Changes made by shell commands cannot be reverted. After a failed turn, `/retry` restores your prompt and attachments to the input box so you can review or edit them before sending again.
 
 ## Working modes
 
