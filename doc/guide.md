@@ -173,7 +173,7 @@ Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the
 
 ### Skills
 
-zunk discovers local `SKILL.md` skills under project (`.zunk/skills`, `.agents/skills`) and user (`~/.zunk/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. Without an enabled skill, the model is not offered the `skill` tool either. See [skills.md](skills.md).
+zunk discovers local `SKILL.md` skills under project (`.zunk/skills`, `.agents/skills`) and user (`~/.zunk/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills`. Approval covers `SKILL.md` and every file beside it, including scripts and hidden files, in every worktree. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. Without an enabled skill, the model is not offered the `skill` tool either. See [skills.md](skills.md).
 
 ### Notes
 
