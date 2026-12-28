@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-28
+
 ### Added
 
 - Tools can tell what a call would do before it is allowed, with a function passed to `role.provide`. Gates read it with `role.preview`.
