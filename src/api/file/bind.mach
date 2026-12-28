@@ -21,14 +21,14 @@ use std.types.string.str_compare;
 use std.types.string.str_equals;
 use std.types.view.View;
 use zunk.api.call.call_copy_text;
-use zunk.api.call.call_fail;
 use zunk.api.call.call_is_granted;
 use zunk.api.call.effect_add_text;
 use zunk.api.call.effect_begin;
 use zunk.api.call.effect_record;
+use zunk.api.file.reach.reach_allow_path;
 use zunk.api.file.reach.reach_allow_read;
 use zunk.api.file.reach.reach_can_read;
-use zunk.api.file.reach.reach_is_secret;
+use zunk.api.file.refuse.file_api_refuse;
 use zunk.api.file.search.search_find;
 use zunk.api.file.search.search_lines;
 use zunk.core.core.ExtensionHost;
@@ -40,19 +40,20 @@ use zunk.core.journal.blob.blob_store;
 use zunk.util.json.json_write_bool;
 use zunk.util.json.json_write_key;
 use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_byte;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
 use zunk.util.memory.memory_refuse;
 use zunk.util.memory.text_copy;
+use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
 use zunk.util.path.path_follow_links;
 use zunk.util.path.path_is_inside;
-use zunk.util.path.path_is_plain;
 use zunk.util.path.path_relative;
 use zunk.util.path.path_resolve;
 use zunk.util.path.path_resolve_written;
@@ -188,16 +189,9 @@ fun file_api_append_rel(prefix: str, name: str) str {
 # ret:  whether it may
 fun file_api_allow_change(call: *vm.Call, p: str) bool {
     val host: *ExtensionHost = vm.host(call);
-    if (!path_is_plain(p)) {
-        vm.fail(call, "this path resolves to a different file, use its real path");
-        ret false;
-    }
 
     # zunk's own files are refused before any grant is looked at
-    if (reach_is_secret(host.core, p)) {
-        vm.fail(call, "access denied, this is where zunk stores secrets");
-        ret false;
-    }
+    if (!reach_allow_path(call, p)) { ret false; }
     var i: usize = 0;
     for (i < 2) {
         val own: str  = path_resolve(host.core.workspace, FILE_PROTECTED_NAMES[i]);
@@ -205,29 +199,12 @@ fun file_api_allow_change(call: *vm.Call, p: str) bool {
         text_drop(own);
         i = i + 1;
         if (hit) {
-            vm.fail(call, "access denied, this file is managed by zunk");
+            file_api_refuse(call, p, " is managed by zunk, access denied");
             ret false;
         }
     }
 
     ret call_is_granted(call, GRANT_WRITE, p);
-}
-
-# fail a call with a reason that names a file
-# ---
-# call: the native call
-# p:    the file's real path
-# why:  the rest of the sentence, from the space after the name
-# ret:  what the native function returns
-fun file_api_refuse(call: *vm.Call, p: str, why: str) vm.Value {
-    val host: *ExtensionHost = vm.host(call);
-    var line: Bytes          = vector_make[u8]();
-    val name: str            = path_relative(host.core.workspace, p);
-
-    bytes_append_str(?line, name);
-    text_drop(name);
-    bytes_append_str(?line, why);
-    ret call_fail(call, ?line);
 }
 
 # zunk.file.read
@@ -422,14 +399,230 @@ fun file_api_write(call: *vm.Call) vm.Value {
     if (before.len > 0 && str_equals(bytes_str(?before), bytes_str(?after))) { ret vm.NIL; }
     if (!file_api_record_dirs(call, ?missing_dirs, false, true))             { ret vm.NIL; }
     if (!file_api_record_write(call, p, ?before, ?after))                    { ret vm.NIL; }
+    if (!file_api_put(p, text))                                              { ret file_api_refuse(call, p, " could not be written"); }
+    ret vm.NIL;
+}
 
-    # an existing file keeps its mode, so a script stays executable
+# replace a file's contents in one step, keeping its mode, so a script stays executable
+# ---
+# p:    the file's real path
+# text: its new contents
+# ret:  whether they are there. when not, the file can still hold them if only the last flush failed
+fun file_api_put(p: str, text: View) bool {
     var mode: i32                              = 0o644;
     val had:  res[fs.Metadata, io_error.Error] = fs.metadata(p);
     if (sel had.ok) { mode = (had.ok.mode & 0o777)::i32; }
 
     val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, p, text.data, text.len, mode, 0o755);
-    if (sel wrote.err) { ret file_api_refuse(call, p, " could not be written"); }
+    ret !sel wrote.err;
+}
+
+# hash what a file holds now
+# ---
+# p:   the file's real path
+# out: receives the hash, appended
+# ret: false when it could not be read
+fun file_api_hash_now(p: str, out: *Bytes) bool {
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
+    if (sel got.err) { ret false; }
+    blob_hash(got.ok.data, got.ok.len, out);
+    vector_drop[u8](?got.ok);
+    ret true;
+}
+
+# one of the files zunk.file.replace changes together
+# ---
+# path:       the file's real path, owned
+# before:     the text it has to hold, which belongs to the call
+# after:      the text it is to hold, which belongs to the call
+# hash:       the hash of before
+# hash_after: the hash of after
+# is_begun:   whether the change is in the journal, so the file may hold either text
+rec FileSwap {
+    path:       str;
+    before:     View;
+    after:      View;
+    hash:       Bytes;
+    hash_after: Bytes;
+    is_begun:   bool;
+}
+
+# release a vector of FileSwap values
+# ---
+# swaps: the vector
+fun file_api_drop_swaps(swaps: *Vector[FileSwap]) {
+    var i: usize = 0;
+    for (i < swaps.len) {
+        text_drop(swaps.data[i].path);
+        vector_drop[u8](?swaps.data[i].hash);
+        vector_drop[u8](?swaps.data[i].hash_after);
+        i = i + 1;
+    }
+    vector_drop[FileSwap](swaps);
+}
+
+# read which files are to be changed together, and check that all of them may be
+# ---
+# call:  the native call
+# swaps: receives the files, in order
+# ret:   false when the call failed
+fun file_api_read_swaps(call: *vm.Call, swaps: *Vector[FileSwap]) bool {
+    val host:  *ExtensionHost = vm.host(call);
+    val given: vm.Value       = vm.arg(call, 0);
+    var i:     u64            = 0;
+    for (i < vm.len(given)) {
+        val one:    vm.Value = vm.item(call.vm, given, i);
+        val named:  vm.Value = vm.at(call.vm, one, "path");
+        val before: vm.Value = vm.at(call.vm, one, "before");
+        val after:  vm.Value = vm.at(call.vm, one, "text");
+        i = i + 1;
+        if (!vm.is_str(named) || !vm.is_str(before) || !vm.is_str(after)) {
+            vm.fail(call, "each file must be { path, before, text }");
+            ret false;
+        }
+
+        val said:  str = text_copy_n(vm.as_str(named).data, vm.as_str(named).len);
+        val whole: str = path_resolve_written(host.core.workspace, said);
+        val p:     str = path_follow_links(whole);
+        text_drop(said);
+        text_drop(whole);
+
+        # the second change to a file would undo the first, as both begin with the same text
+        var k: usize = 0;
+        for (k < swaps.len && !str_equals(swaps.data[k].path, p)) { k = k + 1; }
+        val is_twice: bool = k < swaps.len;
+        vector_push[FileSwap](swaps, FileSwap{path: p, before: vm.as_str(before), after: vm.as_str(after), hash: vector_make[u8](), hash_after: vector_make[u8]()});
+        if (is_twice) {
+            file_api_refuse(call, p, " is given twice, use one path for all changes to it");
+            ret false;
+        }
+        if (!reach_allow_read(call, p) || !file_api_allow_change(call, p)) { ret false; }
+    }
+    ret true;
+}
+
+# check that a file still holds what was read of it, and back up both of its texts
+# ---
+# call: the native call
+# swap: the file, which receives its hashes
+# ret:  false when the call failed
+fun file_api_check_swap(call: *vm.Call, swap: *FileSwap) bool {
+    val host: *ExtensionHost = vm.host(call);
+    var held: Bytes          = vector_make[u8]();
+    fin { vector_drop[u8](?held); }
+
+    if (!file_api_hash_now(swap.path, ?held)) {
+        file_api_refuse(call, swap.path, " could not be read");
+        ret false;
+    }
+    blob_hash(swap.before.data, swap.before.len, ?swap.hash);
+    if (!str_equals(bytes_str(?held), bytes_str(?swap.hash))) {
+        file_api_refuse(call, swap.path, " was changed by something else, no file was changed");
+        ret false;
+    }
+
+    held.len = 0;
+    if (!blob_store(host.core.journal.blobs, swap.before.data, swap.before.len, ?held) || !blob_store(host.core.journal.blobs, swap.after.data, swap.after.len, ?swap.hash_after)) {
+        file_api_refuse(call, swap.path, " was not changed, its backup could not be written");
+        ret false;
+    }
+    ret true;
+}
+
+# journal and make the change of one file
+# ---
+# call: the native call
+# swap: the file, once checked
+# ret:  nil, or why it failed, as file_api_refuse takes it
+fun file_api_make_swap(call: *vm.Call, swap: *FileSwap) str {
+    if (str_equals(bytes_str(?swap.hash), bytes_str(?swap.hash_after))) { ret nil; }
+
+    # the files before it took their time
+    var held: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?held); }
+    if (!file_api_hash_now(swap.path, ?held) || !str_equals(bytes_str(?held), bytes_str(?swap.hash))) { ret " was changed by something else"; }
+
+    if (!file_api_record_write(call, swap.path, ?swap.hash, ?swap.hash_after)) { ret " could not be journaled"; }
+    swap.is_begun = true;
+    if (!file_api_put(swap.path, swap.after)) { ret " could not be written"; }
+    ret nil;
+}
+
+# put a file back to what it held before, unless something else changed it since
+# ---
+# call: the native call
+# swap: the file, whose change was begun
+# ret:  whether it holds that
+fun file_api_revert_swap(call: *vm.Call, swap: *FileSwap) bool {
+    var held: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?held); }
+    if (!file_api_hash_now(swap.path, ?held)) { ret false; }
+    if (!str_equals(bytes_str(?held), bytes_str(?swap.hash))) {
+        if (!str_equals(bytes_str(?held), bytes_str(?swap.hash_after))) { ret false; }
+        if (!file_api_put(swap.path, swap.before))                      { ret false; }
+    }
+
+    # journaled last, so the journal never says that a file is back while it is not. without the entry
+    # undo still finds that there is nothing to put back
+    file_api_record_write(call, swap.path, ?swap.hash_after, ?swap.hash);
+    ret true;
+}
+
+# put back every file that was changed so far, and fail the call
+# ---
+# call:  the native call
+# swaps: the files
+# at:    the one that failed
+# why:   why it did, as file_api_refuse takes it
+# ret:   what the native function returns
+fun file_api_revert_swaps(call: *vm.Call, swaps: *Vector[FileSwap], at: usize, why: str) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    var lost: Bytes          = vector_make[u8]();
+    fin { vector_drop[u8](?lost); }
+    var i: usize = at + 1;
+    for (i > 0) {
+        i = i - 1;
+        val swap: *FileSwap = ?swaps.data[i];
+        if (!swap.is_begun || file_api_revert_swap(call, swap)) { cnt; }
+        if (lost.len > 0)                                       { bytes_append_str(?lost, ", "); }
+        val name: str = path_relative(host.core.workspace, swap.path);
+        bytes_append_str(?lost, name);
+        text_drop(name);
+    }
+
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    bytes_append_str(?said, why);
+    if (lost.len == 0) { bytes_append_str(?said, ", no change was kept"); }
+    or {
+        bytes_append_str(?said, ", and these files could not be put back: ");
+        bytes_append(?said, lost.data, lost.len);
+    }
+    ret file_api_refuse(call, swaps.data[at].path, bytes_str(?said));
+}
+
+# zunk.file.replace
+# ---
+# call: the native call
+# ret:  nil
+fun file_api_replace(call: *vm.Call) vm.Value {
+    var swaps: Vector[FileSwap] = vector_make[FileSwap]();
+    fin { file_api_drop_swaps(?swaps); }
+    if (!file_api_read_swaps(call, ?swaps)) { ret vm.NIL; }
+
+    # no file is written until all of them were checked
+    var i: usize = 0;
+    for (i < swaps.len) {
+        if (!file_api_check_swap(call, ?swaps.data[i])) { ret vm.NIL; }
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < swaps.len) {
+        val why: str = file_api_make_swap(call, ?swaps.data[i]);
+        if (why != nil) { ret file_api_revert_swaps(call, ?swaps, i, why); }
+        i = i + 1;
+    }
     ret vm.NIL;
 }
 
@@ -1091,16 +1284,10 @@ fun file_api_hash(call: *vm.Call) vm.Value {
     fin { text_drop(p); }
     if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
-    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
-    if (sel got.err) { ret vm.NIL; }
-
     var out: Bytes = vector_make[u8]();
-    blob_hash(got.ok.data, got.ok.len, ?out);
-    val v: vm.Value = value_from_text(call.vm, out.data, out.len);
-
-    vector_drop[u8](?out);
-    vector_drop[u8](?got.ok);
-    ret v;
+    fin { vector_drop[u8](?out); }
+    if (!file_api_hash_now(p, ?out)) { ret vm.NIL; }
+    ret value_from_text(call.vm, out.data, out.len);
 }
 
 # zunk.file.find
@@ -1130,6 +1317,7 @@ pub fun file_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.file.read", file_api_read);
     vm.native(program, "zunk.file.look", file_api_look);
     vm.native(program, "zunk.file.write", file_api_write);
+    vm.native(program, "zunk.file.replace", file_api_replace);
     vm.native(program, "zunk.file.remove", file_api_remove);
     vm.native(program, "zunk.file.mkdir", file_api_mkdir);
     vm.native(program, "zunk.file.move", file_api_move);

@@ -13,6 +13,8 @@
 - `diff.around_drop` drops the unchanged lines from a written diff (#241).
 - `/context` shows how many tools each extension offers and how many bytes their definitions add to every request, with the size of each tool (#257).
 - The session details in `/usage` show the tool calls by extension: how many were made, failed or had invalid arguments, and the approximate size of their input and output (#257).
+- `edit` can change several files in one call, all of them or none. The approval prompt and the conversation show the lines of each file under its name, and `/undo` takes them back together (#259).
+- `file.replace` changes several files after checking all of them, and puts them back if one cannot be written. `diff.change_join` tells the changes of several files as one (#259).
 
 ### Changed
 
@@ -23,6 +25,7 @@
 - `mcp_servers` lists MCP tools, resources and prompts with short descriptions and without schemas, in pages that continue with `from` (#244).
 - The row of a `move` shows its direction, as in `NOTES.md -> AGENTS.md`, and the options of any call are dimmer than what it is called on (#241).
 - A long diff in the conversation is cut by dropping the lines around the changes first, and neither these nor the changed lines are cut to hide fewer than four rows (#241).
+- In the normal tool feed, the line of a file change keeps its line counts when the path is too long for it, and the path is cut instead (#259).
 
 ### Fixed
 
@@ -38,6 +41,7 @@
 - Text you scrolled back to read stays in place while a reply streams, when the draft or the window changes size, and when something above it changes (#250).
 - A selection in the conversation stays on its text when something above it changes (#250).
 - The number of new lines below no longer counts rows that only come from resizing the window or expanding output (#250).
+- The message about a file that zunk manages or keeps secrets in names the file (#259).
 
 ## [0.1.1] - 2026-12-28
 

@@ -360,54 +360,31 @@ fun content_lay(columns: int) any do
     # what it does, and to how many lines
     if told != nil and told.text != nil do
         change = told.diff
-        for line in text_reveal(content, told.text, columns) do
-            headline.push([look.part(line, "", true)])
-        end
-        if change != nil and change.added != nil do
-            var count: []any = look.row_join([look.quiet("  ")], diff.count_show(change))
-            if look.row_width(headline[headline.len]) + look.row_width(count) > columns do
-                headline.push([])
-                count = diff.count_show(change)
-            end
-            headline[headline.len] = look.row_join(headline[headline.len], count)
+        for row in diff.title_lay(text_reveal(content, told.text), change, columns) do
+            headline.push(row)
         end
     end
 
     # allowing a call that would fail does no harm, but whoever decides should know
     if told != nil and told.fails != nil do
-        for line in text_reveal(content, "This would fail: {told.fails}", columns) do
+        for line in terminal.wrap(text_reveal(content, "This would fail: {told.fails}"), columns) do
             rows.push([look.part(line, look.color.warn)])
         end
     end
 
     # why there is less to see than there could be
-    var missing: str = ""
     if told != nil and told.why != nil do
-        missing = "No preview: {told.why}"
-    end
-    or change != nil and change.why != nil do
-        missing = "The changed lines are not shown: {change.why}"
-    end
-    if missing != "" do
-        for line in text_reveal(content, missing, columns) do
+        for line in terminal.wrap(text_reveal(content, "No preview: {told.why}"), columns) do
             rows.push([look.dim(line)])
         end
     end
-    if rows.len > 0 and (change == nil or change.text != "") do
-        rows.push("")
-    end
 
-    # characters a terminal would hide are spelled out, and pointed out
-    if change != nil and change.text != nil do
-        var said: str = diff.endings_drop(change.text)
-        var shown: str = plain.hidden_reveal(said)
-        content.is_hiding = content.is_hiding or shown != said
-        if said != "" do
-            for row in diff.diff_lay(shown, columns) do
-                rows.push(row)
-            end
-        end
+    # with the lines of every file there is nothing more in the input
+    if change != nil and change_lay(content, change, columns) do
         ret content
+    end
+    if rows.len > 0 do
+        rows.push("")
     end
     var value: str = ""
     if asked.value is rec and asked.value.command is str do
@@ -416,22 +393,55 @@ fun content_lay(columns: int) any do
     or do
         value = value_describe(asked.value)
     end
-    for line in text_reveal(content, value, columns) do
+    for line in terminal.wrap(text_reveal(content, value), columns) do
         rows.push(line)
     end
     ret content
 end
 
-# break a text into lines, with every hidden character spelled out
+# lay out the lines a call would change, those of several files each below the name of the file
+# ---
+# content: what content_lay makes, whose rows receive them
+# change:  the change, as its tool tells it
+# columns: how wide a row may be
+# ret:     whether the lines of every file are there
+fun change_lay(content: any, change: any, columns: int) bool do
+    var rows: []any = content.rows
+    var is_whole: bool = true
+    for one in diff.file_list(change) do
+        if rows.len > 0 and (change.files != nil or one.text != nil and one.text != "") do
+            rows.push("")
+        end
+        if change.files != nil do
+            for row in diff.title_lay(text_reveal(content, one.path), one, columns) do
+                rows.push(row)
+            end
+        end
+
+        if one.text == nil do
+            is_whole = false
+            for line in terminal.wrap(text_reveal(content, "The changed lines are not shown: {one.why}"), columns) do
+                rows.push([look.dim(line)])
+            end
+        end
+        or one.text != "" do
+            for row in diff.diff_lay(text_reveal(content, diff.endings_drop(one.text)), columns) do
+                rows.push(row)
+            end
+        end
+    end
+    ret is_whole
+end
+
+# spell out the characters of a text that a terminal would hide, and point out that there are some
 # ---
 # content: is told when there is one
 # said:    the text
-# columns: how wide a line may be
-# ret:     the lines
-fun text_reveal(content: any, said: str, columns: int) []any do
+# ret:     the text with nothing hidden
+fun text_reveal(content: any, said: str) str do
     var shown: str = plain.hidden_reveal(said)
     content.is_hiding = content.is_hiding or shown != said
-    ret terminal.wrap(shown, columns)
+    ret shown
 end
 
 # lay out the question: what would run in full, or a part of it that says so, and the

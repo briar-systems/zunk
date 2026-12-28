@@ -3,9 +3,11 @@
 use mevl.vm;
 use std.types.bool.bool;
 use std.types.bool.false;
+use std.types.bool.true;
 use std.types.string.str;
 use zunk.api.call.call_has_grant;
 use zunk.api.call.call_is_granted;
+use zunk.api.file.refuse.file_api_refuse;
 use zunk.core.core.Core;
 use zunk.core.core.ExtensionHost;
 use zunk.core.grant.GRANT_READ;
@@ -42,20 +44,31 @@ pub fun reach_can_read(call: *vm.Call, p: str) bool {
     ret call_has_grant(call, GRANT_READ, p) && !reach_is_secret(host.core, p);
 }
 
+# check that a path is the real one of its file and does not lead to a secret, whatever is done with it.
+# the call fails when it is not
+# ---
+# call: the native call
+# p:    the real path
+# ret:  whether it is
+pub fun reach_allow_path(call: *vm.Call, p: str) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (!path_is_plain(p)) {
+        file_api_refuse(call, p, " resolves to a different file, use its real path");
+        ret false;
+    }
+    if (reach_is_secret(host.core, p)) {
+        file_api_refuse(call, p, " is where zunk stores secrets, access denied");
+        ret false;
+    }
+    ret true;
+}
+
 # check that the calling extension may read a path. the call fails when it may not
 # ---
 # call: the native call
 # p:    the real path
 # ret:  whether it may
 pub fun reach_allow_read(call: *vm.Call, p: str) bool {
-    val host: *ExtensionHost = vm.host(call);
-    if (!path_is_plain(p)) {
-        vm.fail(call, "this path resolves to a different file, use its real path");
-        ret false;
-    }
-    if (reach_is_secret(host.core, p)) {
-        vm.fail(call, "access denied, this is where zunk stores secrets");
-        ret false;
-    }
+    if (!reach_allow_path(call, p)) { ret false; }
     ret call_is_granted(call, GRANT_READ, p);
 }
