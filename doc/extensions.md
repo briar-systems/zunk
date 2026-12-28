@@ -445,6 +445,7 @@ The metadata passed to `provide` can have:
 | `title` | Heading, with an `about` text on the right |
 | `text` | Long text in `value`. `format` is `markdown`, `diff`, or not set for plain text |
 | `link` | Row that opens the details with its `id` |
+| `talk` | The conversation of the subagent `agent`, shown like that of the session and continued while the details are open. `is_over` if the agent does not run any more. Details have at most one |
 
 Details are only loaded when they are opened, so `details` can read files or call other roles. While it waits, the extension takes no other messages. For something slow, return what is known and call `details_tell(id)` when the rest arrives.
 

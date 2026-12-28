@@ -37,7 +37,7 @@ end
 
 fun test_block_start(target: transcript.block) int do
     var at: int = 0
-    for b in transcript.blocks do
+    for b in transcript.main.blocks do
         at = at + b.space
         if b == target or (b.call != nil and b.call == target.call) do
             ret at + 1
@@ -48,17 +48,17 @@ fun test_block_start(target: transcript.block) int do
 end
 
 fun test_add_call(id: str, name: str, input: any, result: any = nil) transcript.block do
-    transcript.entry_take({
+    transcript.main.entry_take({
         kind: "message",
         data: { role: "assistant", text: "", calls: [{ id: id, name: name, input: input }] }
     })
     if result != nil do
-        transcript.entry_take({
+        transcript.main.entry_take({
             kind: "message",
-            data: { role: "tool", call: id, ok: result.ok, text: result.text or "", attachments: result.attachments }
+            data: { role: "tool", call: id, ok: result.ok, text: result.text or "", attachments: result.attachments, diff: result.diff }
         })
     end
-    ret transcript.blocks[transcript.blocks.len]
+    ret transcript.main.blocks[transcript.main.blocks.len]
 end
 
 event_take({ kind: "size", width: 100, height: 40 })
@@ -75,19 +75,19 @@ test_expect(text.find(test_block_text(b_other), "running") != 0, "the other one 
 question_answer("yes")
 screen_draw()
 test_expect(text.find(test_block_text(b_ask), "running") != 0, "allowed, it runs: {test_block_text(b_ask)}")
-for transcript.blocks.len > 1 do
-    transcript.blocks.pop()
+for transcript.main.blocks.len > 1 do
+    transcript.main.blocks.pop()
 end
 test_expect(transcript.feed_mode == "compact", "default feed_mode is compact: {transcript.feed_mode}")
 
 # populate every kind of tool call and a background work block
 var b_edit: transcript.block = test_add_call("c1", "edit", {
-    path: "a.mevl", old: "old1\nold2", new: "new1\nnew2\nnew3"
-}, { ok: true, text: "edited a.mevl" })
+    path: "a.mevl", old: "kept\nold1", new: "kept\nnew1\nnew2"
+}, { ok: true, text: "edited a.mevl", diff: { added: 2, removed: 1, text: "@@ line 4 @@\n kept\n-old1\n+new1\n+new2\n after" } })
 
 var b_edits: transcript.block = test_add_call("c2", "edit", {
     path: "b.mevl", edits: [{ old: "a", new: "b\nc" }, { old: "d\ne", new: "f" }]
-}, { ok: true, text: "edited b.mevl" })
+}, { ok: true, text: "edited b.mevl", diff: { added: 3, removed: 3, text: "@@ line 1 @@\n-a\n+b\n+c\n@@ line 8 @@\n-d\n-e\n+f" } })
 
 var b_write: transcript.block = test_add_call("c3", "write", {
     path: "c.mevl", text: "1\n2\n3\n4"
@@ -124,15 +124,15 @@ var b_fail: transcript.block = test_add_call("c10", "shell", {
 var b_run: transcript.block = test_add_call("c11", "shell", {
     command: "sleep 5"
 })
-transcript.entry_take({ kind: "process.part", data: { text: "step 1\nbuilding" } })
+transcript.main.entry_take({ kind: "process.part", data: { text: "step 1\nbuilding" } })
 
-transcript.entry_take({
+transcript.main.entry_take({
     kind: "work.end",
     data: { work: 1, kind: "job", title: "build", ok: true, ended: "done", output: "out1\nout2" }
 })
-var b_work: transcript.block = transcript.blocks[transcript.blocks.len]
+var b_work: transcript.block = transcript.main.blocks[transcript.main.blocks.len]
 
-transcript.row_count(100)
+transcript.main.row_count(100)
 
 # compact mode: every call and work block is strictly 1 row with 0 space between consecutive calls
 for b in [b_edit, b_edits, b_write, b_read, b_read_img, b_list, b_find, b_shell_one, b_shell_many, b_fail, b_run, b_work] do
@@ -140,7 +140,7 @@ for b in [b_edit, b_edits, b_write, b_read, b_read_img, b_list, b_find, b_shell_
 end
 test_expect(b_edits.space == 0 and b_work.space == 0, "compact consecutive lines have space 0")
 
-test_expect(text.find(test_block_text(b_edit), "+3 -2") != 0, "compact edit summary: {test_block_text(b_edit)}")
+test_expect(text.find(test_block_text(b_edit), "+2 -1") != 0, "compact edit summary: {test_block_text(b_edit)}")
 test_expect(text.find(test_block_text(b_edits), "+3 -3 (2 edits)") != 0, "compact multi-edit summary: {test_block_text(b_edits)}")
 test_expect(text.find(test_block_text(b_write), "+4 lines") != 0, "compact write summary: {test_block_text(b_write)}")
 test_expect(text.find(test_block_text(b_read), "5 lines") != 0, "compact read summary: {test_block_text(b_read)}")
@@ -156,28 +156,28 @@ test_expect(((b_run.rows[1] as []any)[2] as rec).bg == look.color.warn, "compact
 test_expect(text.find(test_block_text(b_work), "done") != 0, "compact work summary: {test_block_text(b_work)}")
 
 # narrow column width never overflows
-transcript.row_count(40)
+transcript.main.row_count(40)
 for b in [b_edit, b_edits, b_shell_many, b_fail, b_run] do
     test_expect(b.rows.len == 1, "narrow compact stays 1 row")
     test_expect(look.row_width(b.rows[1]) <= 40, "narrow compact fits width: {look.row_width(b.rows[1])}")
 end
-transcript.row_count(100)
+transcript.main.row_count(100)
 
 # click in compact toggles a single block to verbose and back without changing neighbors
 var at_many: int = test_block_start(b_shell_many)
-transcript.block_toggle_at(at_many)
-transcript.row_count(100)
+transcript.main.block_toggle_at(at_many)
+transcript.main.row_count(100)
 test_expect(b_shell_many.rows.len > 10, "click in compact expands clicked block to verbose: {b_shell_many.rows.len}")
 test_expect(b_shell_many.space == 1, "expanded block gets space above it")
 test_expect(b_edit.rows.len == 1 and b_fail.rows.len == 1, "neighbors remain compact")
 test_expect(text.find(test_block_text(b_shell_many), "more lines") == 0, "clicked block shows full output")
 
-transcript.block_toggle_at(test_block_start(b_shell_many))
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.row_count(100)
 test_expect(b_shell_many.rows.len == 1 and b_shell_many.space == 0, "second click restores compact")
 
 # leave a per-block override active to verify ctrl+o clears it
-transcript.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
 test_expect(b_shell_many.override_mode == "verbose", "override set before cycle")
 
 # ctrl+o: compact -> normal
@@ -185,49 +185,50 @@ test_press("ctrl+o")
 test_expect(transcript.feed_mode == "normal", "cycle 1 is normal: {transcript.feed_mode}")
 test_expect(notice == "Tool feed: normal", "notice after cycle 1: {notice}")
 test_expect(b_shell_many.override_mode == "", "cycle clears per-block overrides")
-transcript.row_count(100)
-test_expect(b_edit.rows.len > 1, "normal mode shows edit diff well")
+transcript.main.row_count(100)
+test_expect(text.find(test_block_text(b_edit), " kept") != 0 and text.find(test_block_text(b_edit), "-old1") != 0 and text.find(test_block_text(b_edit), "+new1") != 0, "normal mode shows what the tool compared: {test_block_text(b_edit)}")
+test_expect(text.find(test_block_text(b_edit), "-kept") == 0 and text.find(test_block_text(b_edit), "+kept") == 0, "a line that stays is not marked")
 test_expect(text.find(test_block_text(b_edits), "@@") != 0, "normal mode shows multi-edit hunks")
 test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "normal mode bounds long shell output")
 test_expect(b_read.rows.len == 1, "normal mode counts read lines on title line")
 test_expect(b_work.rows.len > 1, "normal mode shows work well")
 
 # click in normal toggles to verbose and back to normal
-transcript.block_toggle_at(test_block_start(b_shell_many))
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_shell_many), "more lines") == 0, "click in normal expands to verbose")
-transcript.block_toggle_at(test_block_start(b_shell_many))
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "second click in normal returns to normal")
 
 # ctrl+o: normal -> verbose
 test_press("ctrl+o")
 test_expect(transcript.feed_mode == "verbose", "cycle 2 is verbose: {transcript.feed_mode}")
 test_expect(notice == "Tool feed: verbose", "notice after cycle 2: {notice}")
-transcript.row_count(100)
+transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_shell_many), "more lines") == 0, "verbose shows full shell output")
 test_expect(text.find(test_block_text(b_shell_many), "easily-here") != 0, "verbose wraps full long command")
 test_expect(b_read.rows.len > 1 and text.find(test_block_text(b_read), "r5") != 0, "verbose shows full read output")
 
 # click in verbose toggles to compact (1 line) and back to verbose
-transcript.block_toggle_at(test_block_start(b_shell_many))
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.row_count(100)
 test_expect(b_shell_many.rows.len == 1, "click in verbose collapses to compact")
-transcript.block_toggle_at(test_block_start(b_shell_many))
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_block_start(b_shell_many))
+transcript.main.row_count(100)
 test_expect(b_shell_many.rows.len > 10, "second click in verbose returns to verbose")
 
 # ctrl+o: verbose -> compact
 test_press("ctrl+o")
 test_expect(transcript.feed_mode == "compact", "cycle 3 is compact: {transcript.feed_mode}")
 test_expect(notice == "Tool feed: compact", "notice after cycle 3: {notice}")
-transcript.row_count(100)
+transcript.main.row_count(100)
 test_expect(b_shell_many.rows.len == 1 and b_edit.rows.len == 1, "back to compact 1 row")
 
 # click on a work block toggles it to verbose and back to compact
 fun test_work_start() int do
     var row_at: int = 0
-    for b in transcript.blocks do
+    for b in transcript.main.blocks do
         row_at = row_at + b.space
         if b.kind == "work" do
             ret row_at + 1
@@ -239,12 +240,23 @@ end
 
 var work_row: int = test_work_start()
 test_expect(work_row > 0, "found work row")
-transcript.block_toggle_at(work_row)
-transcript.row_count(100)
+transcript.main.block_toggle_at(work_row)
+transcript.main.row_count(100)
 test_expect(b_work.rows.len > 1, "click on work expands in compact: {b_work.rows.len}")
-transcript.block_toggle_at(test_work_start())
-transcript.row_count(100)
+transcript.main.block_toggle_at(test_work_start())
+transcript.main.row_count(100)
 test_expect(b_work.rows.len == 1, "second click on work collapses back to compact")
+
+# a call of any other tool says what it is about in words, without what says nothing
+for one in [
+    { input: { action: "set", items: [{ title: "a" }, { title: "b" }] }, said: "set  2 items" },
+    { input: { action: "update", id: 3, state: "done" }, said: "update  #3  done" },
+    { input: { title: "Test\nit", depends_on: [1, 2], is_quiet: true, is_last: false, note: "" }, said: "Test  depends on 1, 2  is quiet" },
+    { input: { wait_ms: 50, at: { row: 2 } }, said: "wait ms 50  row 2" },
+    { input: {}, said: "" }
+] do
+    test_expect(transcript.input_describe(one.input) == one.said, "{one.said}: {transcript.input_describe(one.input)}")
+end
 
 # role hook for verifying setting journal updates and thinking blocks
 role.provide("test.feed", fun(asked: any) any do
@@ -253,33 +265,33 @@ role.provide("test.feed", fun(asked: any) any do
     end
     or asked.op == "thought_cycle" do
         # in a turn, stream a thought piece, finalize into a tool-calling message (empty text), and test layout
-        transcript.entry_take({ kind: "message.part", data: { text: "outside of a turn" } })
-        transcript.row_count(100)
-        test_expect(text.find(test_block_text(transcript.blocks[transcript.blocks.len]), "outside of a turn") == 0, "what a model says outside of a turn is not shown")
-        transcript.entry_take({ kind: "turn.start", id: 1, data: {} })
-        transcript.entry_take({ kind: "thought.part", data: { text: "Line one\nLine two" } })
-        transcript.row_count(100)
-        var b_thought: transcript.block = transcript.blocks[transcript.blocks.len]
+        transcript.main.entry_take({ kind: "message.part", data: { text: "outside of a turn" } })
+        transcript.main.row_count(100)
+        test_expect(text.find(test_block_text(transcript.main.blocks[transcript.main.blocks.len]), "outside of a turn") == 0, "what a model says outside of a turn is not shown")
+        transcript.main.entry_take({ kind: "turn.start", id: 1, data: {} })
+        transcript.main.entry_take({ kind: "thought.part", data: { text: "Line one\nLine two" } })
+        transcript.main.row_count(100)
+        var b_thought: transcript.block = transcript.main.blocks[transcript.main.blocks.len]
         test_expect(b_thought.kind == "thought" and b_thought.rows.len == 1, "streaming thought is 1 row in compact")
         test_expect(text.find(test_block_text(b_thought), "Line two") != 0, "streaming thought preview shows latest line")
 
-        transcript.entry_take({
+        transcript.main.entry_take({
             kind: "message",
             data: { role: "assistant", text: "", thought: "First point\nSecond point\nThird point", calls: [{ id: "ct", name: "read", input: { path: "t.mevl" } }] }
         })
-        transcript.row_count(100)
+        transcript.main.row_count(100)
         test_expect(b_thought.rows.len == 1 and b_thought.space == 0, "settled thought compact 1 row stacks with work")
         test_expect(text.find(test_block_text(b_thought), "First point") != 0, "settled thought preview shows opening line")
 
-        var b_call: transcript.block = transcript.blocks[transcript.blocks.len]
+        var b_call: transcript.block = transcript.main.blocks[transcript.main.blocks.len]
         test_expect(b_call.kind == "call" and b_call.space == 0, "call directly below compact thought has no gap")
 
         # click toggle on thought expands to well and second click collapses
-        transcript.block_toggle_at(test_block_start(b_thought))
-        transcript.row_count(100)
+        transcript.main.block_toggle_at(test_block_start(b_thought))
+        transcript.main.row_count(100)
         test_expect(b_thought.rows.len > 1 and b_thought.space == 1 and text.find(test_block_text(b_thought), "think") != 0 and text.find(test_block_text(b_thought), "Third point") != 0, "clicked thought expands to well")
-        transcript.block_toggle_at(test_block_start(b_thought))
-        transcript.row_count(100)
+        transcript.main.block_toggle_at(test_block_start(b_thought))
+        transcript.main.row_count(100)
         test_expect(b_thought.rows.len == 1 and b_thought.space == 0, "second click restores compact thought")
 
         # check italic style flag on compact thought preview
@@ -294,19 +306,19 @@ role.provide("test.feed", fun(asked: any) any do
 
         # normal and verbose show thought well
         test_press("ctrl+o")
-        transcript.row_count(100)
+        transcript.main.row_count(100)
         test_expect(b_thought.rows.len > 1, "normal mode shows thought well")
         test_press("ctrl+o")
-        transcript.row_count(100)
+        transcript.main.row_count(100)
         test_expect(b_thought.rows.len > 1, "verbose mode shows thought well")
         test_press("ctrl+o")
 
         ret { rows: b_thought.rows.len, call_space: b_call.space }
     end
     or asked.op == "thought_rows" do
-        transcript.row_count(100)
-        transcript.row_slice(1, 200)
-        for b in transcript.blocks do
+        transcript.main.row_count(100)
+        transcript.main.row_slice(1, 200)
+        for b in transcript.main.blocks do
             if b.kind == "thought" do
                 ret { rows: b.rows.len, space: b.space }
             end

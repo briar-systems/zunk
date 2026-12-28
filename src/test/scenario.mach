@@ -369,7 +369,7 @@ val TERMINAL_FEED_TEST: [_]u8;
 #[testing]
 val TERMINAL_CALL_TEST: [_]u8 =
     \\role.provide("test.call", fun(_: any) any do
-    \\    for b in transcript.blocks do
+    \\    for b in transcript.main.blocks do
     \\        if b.kind == "call" do
     \\            var said: str = ""
     \\            for part in transcript.compact_summary(b) do
@@ -381,6 +381,38 @@ val TERMINAL_CALL_TEST: [_]u8 =
     \\    ret "no call"
     \\end)
 ;
+# shows the conversation of an agent as details, as it is and with what was clicked, appended to it
+#[testing]
+val TERMINAL_TALK_TEST: [_]u8 =
+    \\fun test_shown() str do
+    \\    var said: str = ""
+    \\    details.details_lay(100, 40, true, screen_draw)
+    \\    for row in details.row_slice(1, 40) do
+    \\        for one in look.row_join([], row) do
+    \\            if one is str do
+    \\                said = said + one
+    \\            end
+    \\            or do
+    \\                said = said + one.text
+    \\            end
+    \\        end
+    \\        said = said + "\n"
+    \\    end
+    \\    ret said
+    \\end
+    \\role.provide("test.talk", fun(asked: any) any do
+    \\    details.details_open("agents", "1", "one")
+    \\    details.details_take({ view: "agents", id: "1", title: "one", items: [{ kind: "fact", label: "Type", value: "general" }, { kind: "talk", agent: asked.id, is_over: true }], actions: [] })
+    \\    var cut: str = test_shown()
+    \\    for i, line in text.split(cut, "\n") do
+    \\        if text.find(line, "a.txt") != 0 do
+    \\            details.details_click(i, 4)
+    \\        end
+    \\    end
+    \\    ret { cut: cut, full: test_shown() }
+    \\end)
+;
+
 # tests of the /effort command and pickers, appended to it
 #[testing]
 #[embed("../../test/terminal/effort.mevl")]
@@ -3823,6 +3855,25 @@ test terminal__goes_through_views_with_keys {
     if (!scenario_call(?s, "test.views", "{}")) { ret 4; }
 }
 
+test terminal__shows_an_agent_like_the_conversation {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"alpha\",\"title\":\"one\"}}]}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "agents", nil, nil))                                      { ret 2; }
+    if (!scenario_add_terminal(?s, ?TERMINAL_TALK_TEST[0], $length_of(TERMINAL_TALK_TEST))) { ret 3; }
+    s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"first\\nsecond\"}}]},{\"text\":\"It is **done**.\"}]", SETTING_FROM_RUN);
+    if (!core_start(?s.core)) { ret 4; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))                                     { ret 5; }
+    if (!scenario_call_about(?s, "test.talk", scenario_find_entry(?s, "work.start", ""), "\"open\":true")) { ret 6; }
+
+    # markdown is laid out, and a call says in a row what it did until it is clicked
+    if (!scenario_said(?s, "It is done.") || !scenario_said(?s, "+2 lines")) { ret 7; }
+    if (scenario_said(?s, "**done**") || scenario_said(?s, "{\\\"path"))     { ret 8; }
+    if (!scenario_said(?s, "+second"))                                       { ret 9; }
+}
+
 test terminal__guards_a_question_and_draws_again_when_it_counts {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -4256,6 +4307,12 @@ test file__enforces_boundaries_and_edit_atomicity {
     if (scenario_call(?s, "tool.edit", "{\"path\":\"b.txt\",\"edits\":[{\"old\":\"one\",\"new\":\"ONE\"},{\"old\":\"missing\",\"new\":\"X\"}]}")) { ret 22; }
     if (!scenario_said(?s, "edit 2") || !scenario_file_is(?s, "b.txt", "one\ntwo\n"))                                                             { ret 23; }
 
+    # an edit tells which lines it changed, without those that are only in the text it was given
+    if (!scenario_write(?s, "c.txt", "one\ntwo\nthree\nfour\n"))                                                                   { ret 47; }
+    if (!scenario_call(?s, "tool.edit", "{\"path\":\"c.txt\",\"old\":\"one\\ntwo\\nth\",\"new\":\"one\\n2\\nth\"}"))               { ret 48; }
+    if (!scenario_said(?s, "\"added\":1") || !scenario_said(?s, "\"removed\":1"))                                                  { ret 49; }
+    if (!scenario_said(?s, "@@ line 1 @@\\n one\\n-two\\n+2\\n three") || !scenario_file_is(?s, "c.txt", "one\n2\nthree\nfour\n")) { ret 50; }
+
     # symlinks inside a directory cannot be deleted or moved
     $if ($mach.build.sys != $mach.sys.windows) {
         val target: str = path_resolve(s.root, "a.txt");
@@ -4307,12 +4364,6 @@ fun scenario_reopen(scenario: *Scenario) bool {
 # scenario: the session, on a screen
 # is_other: whether it is another one, which nothing kept so far goes along to
 # ret:      whether it reopened, with what extensions kept
-    # an edit tells which lines it changed, without those that are only in the text it was given
-    if (!scenario_write(?s, "c.txt", "one\ntwo\nthree\nfour\n"))                                                                   { ret 47; }
-    if (!scenario_call(?s, "tool.edit", "{\"path\":\"c.txt\",\"old\":\"one\\ntwo\\nth\",\"new\":\"one\\n2\\nth\"}"))               { ret 48; }
-    if (!scenario_said(?s, "\"added\":1") || !scenario_said(?s, "\"removed\":1"))                                                  { ret 49; }
-    if (!scenario_said(?s, "@@ line 1 @@\\n one\\n-two\\n+2\\n three") || !scenario_file_is(?s, "c.txt", "one\n2\nthree\nfour\n")) { ret 50; }
-
 #[testing]
 fun scenario_reopen_kept(scenario: *Scenario, is_other: bool) bool {
     if (is_other) {

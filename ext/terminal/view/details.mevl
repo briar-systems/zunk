@@ -15,8 +15,10 @@ use std.math
 use std.text
 use std.time
 use talk.markdown
+use talk.transcript
 use view.board
 use view.views
+use zunk.agent
 use zunk.terminal
 use zunk.timer
 
@@ -26,6 +28,9 @@ var REST_SECONDS: num = 0.15
 
 # how wide the names of facts are at least
 var LABEL_COLUMNS: int = 12
+
+# how much of the head is left for where it leads back to
+var BACK_COLUMNS: int = 12
 
 # the most rows a title takes
 var TITLE_ROWS: int = 3
@@ -43,15 +48,15 @@ var TITLE_ROWS: int = 3
 # rows:     the rows as last laid out, nil when they have to be again
 # width:    how wide these are
 # is_timed: whether something in them says for how long it goes on
+# agent:    the agent whose conversation is among them, 0 for none
+# talk:     that conversation
+# talk_id:  the last entry of its journal that is in it
+# talk_row: the row it starts in, as last laid out, 0 when it is not
 def details as {
     view:     str
     id:       str
     title:    str
     from:     str
-# agent:    the agent whose conversation is among them, 0 for none
-# talk:     that conversation
-# talk_id:  the last entry of its journal that is in it
-# talk_row: the row it starts in, as last laid out, 0 when it is not
     told:     any
     is_asked: bool
     top:      int
@@ -59,6 +64,10 @@ def details as {
     rows:     any
     width:    int
     is_timed: bool
+    agent:    int
+    talk:     transcript.conversation = nil
+    talk_id:  int
+    talk_row: int
 }
 
 # what is open, each opened from the one before
@@ -152,13 +161,89 @@ fun details_take(told: any) do
             on.told = told
             on.title = told.title or on.title
             on.rows = nil
+            for one in told.items as []any do
+                if one.kind == "talk" do
+                    talk_open(on, one)
+                end
+            end
         end
     end
 end
 
-# have them laid out again, after a color or a margin has changed
-fun details_refresh() do
+# take in the conversation that is among details
+# ---
+# on:  the details
+# one: the item, { agent, is_over }
+fun talk_open(on: details, one: any) do
+    if on.agent != one.agent do
+        on.agent = one.agent as int
+        on.talk = transcript.conversation{}
+        on.talk_id = 0
+    end
+    talk_read(on)
+
+    # what an agent did as zunk was closed has no end in its journal
+    if one.is_over == true do
+        on.talk.call_close_all()
+    end
+end
+
+# read what is new in the conversation among details
+# ---
+# on: the details
+fun talk_read(on: details) do
+    for entry in agent.read(on.agent, on.talk_id + 1) do
+        on.talk_id = entry.id as int
+        on.talk.entry_take(entry)
+    end
+    on.rows = nil
+end
+
+# take in that something came into the journal of an agent
+# ---
+# id:    the agent's number
+# entry: the entry's id, 0 for one that is not stored
+# ret:   whether it is in details that are open
+fun talk_take(id: int, entry: int) bool do
+    var is_shown: bool = false
     for on in opened do
+        if on.agent == id and entry > on.talk_id do
+            talk_read(on)
+            is_shown = true
+        end
+    end
+    ret is_shown
+end
+
+# have them laid out again, after a color, a margin or the mode of the feed has changed
+# ---
+# is_feed: whether it was the mode of the feed
+fun details_refresh(is_feed: bool = false) do
+    for on in opened do
+        on.rows = nil
+        if on.talk != nil and is_feed do
+            on.talk.feed_follow()
+        end
+        or on.talk != nil do
+            on.talk.block_refresh()
+        end
+    end
+end
+
+# take a click: a link opens what it leads to, and a call in a conversation is shown in full, or cut
+# again
+# ---
+# row:    the row, from 1
+# column: the column, from 0
+fun details_click(row: int, column: int) do
+    for one in row_slice(row, row) do
+        if look.row_click(one, column) do
+            ret
+        end
+    end
+    var on: details = details_find()
+    if on != nil and on.talk_row > 0 and row >= on.talk_row do
+        on.talk.block_toggle_at(row - on.talk_row + 1)
         on.rows = nil
     end
 end
@@ -275,6 +360,7 @@ fun rows_lay(on: details, columns: int) []any do
 
     var rows: []any = []
     var above: str = ""
+    on.talk_row = 0
     for one in on.told.items as []any do
         # what is of another kind than what is above it stands apart, and what is below a name does not
         if above != "" and above != "title" and (one.kind != above or one.kind == "text" or one.kind == "title") do
@@ -291,6 +377,12 @@ fun rows_lay(on: details, columns: int) []any do
         end
         or one.kind == "link" do
             link_lay(rows, one, columns)
+        end
+        or one.kind == "talk" do
+            on.talk_row = rows.len + 1
+            for row in on.talk.row_slice(1, on.talk.row_count(columns)) do
+                rows.push(row)
+            end
         end
         or do
             body_lay(rows, one, columns)
@@ -343,6 +435,19 @@ fun actions_lay(on: details, columns: int) []any do
         end
         row.push(chip)
     end
+    ret row
+end
+
+# lay out the head: where this leads back to, what can be done, and the title
+# ---
+# on:      the details
+# columns: how wide the screen is
+# fg:      the color of the title, "" for that of text
+# leave:   closes them, for a click
+# ret:     the rows
+fun head_lay(on: details, columns: int, fg: str, leave: fun()) []any do
+    var room: int = look.band_room(columns)
+    var right: []any = actions_lay(on, room - BACK_COLUMNS)
     var back: any = look.dim("‹ " + plain.line_cut(on.from, math.max(room - look.row_width(right) - 4, 6) as int))
     back.act = fun(_: int) do
         leave()
@@ -431,16 +536,3 @@ fun part_describe() str do
     end
     ret "Lines {on.top}-{on.top + page_rows - 1} of {(on.rows as []any).len}"
 end
-    ret row
-end
-
-# lay out the head: where this leads back to, what can be done, and the title
-# ---
-# on:      the details
-# columns: how wide the screen is
-# fg:      the color of the title, "" for that of text
-# leave:   closes them, for a click
-# ret:     the rows
-fun head_lay(on: details, columns: int, fg: str, leave: fun()) []any do
-    var room: int = look.band_room(columns)
-    var right: []any = actions_lay(on, room - BACK_COLUMNS)
