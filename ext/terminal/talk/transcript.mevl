@@ -53,7 +53,7 @@ var CHIP_STEP: int = 6
 
 # a piece of the conversation
 # ---
-# kind:   title, user, peer, answer, call, work, note, warn or bad
+# kind:   title, user, peer, answer, call, work, note, warning, warn or bad
 # text:   its text. for a call, the tool's name
 # detail: more text below it, which can be cut
 # call:   the id of a call
@@ -166,6 +166,21 @@ fun conversation.title_refresh() do
     end
 end
 
+# whether the title has only startup warnings below it
+# ---
+# ret: whether the conversation has yet to start
+fun conversation.is_new() bool do
+    if this.blocks.len == 0 or this.blocks[1].kind != "title" do
+        ret false
+    end
+    for i in 2..this.blocks.len do
+        if this.blocks[i].kind != "warning" do
+            ret false
+        end
+    end
+    ret true
+end
+
 # add a block
 # ---
 # kind:   its kind
@@ -173,7 +188,7 @@ end
 # detail: more text below it
 # ret:    the block
 fun conversation.block_add(kind: str, said: str, detail: str = "") block do
-    if this.blocks.len == 1 and this.blocks[1].kind == "title" do
+    if this.is_new() do
         this.blocks[1].rows = nil
     end
     var b: block = block{ kind: kind, text: said, detail: detail, turn: this.turn_now }
@@ -332,7 +347,7 @@ fun conversation.turn_remove(turn: int) do
         kept.push(b)
     end
     this.blocks = kept
-    if this.blocks.len == 1 and this.blocks[1].kind == "title" do
+    if this.is_new() do
         this.blocks[1].rows = nil
     end
     this.streaming = nil
@@ -591,7 +606,7 @@ fun conversation.entry_take(entry: any) do
         this.block_add("warn", "Permission denied: {entry.by} may not {data.grant} {data.subject}")
     end
     or entry.kind == "warning" do
-        this.block_add("warn", "Warning: " + data.text)
+        this.block_add("warning", "Warning: " + data.text)
     end
     or entry.kind == "fault" do
         this.fault_take(data)
@@ -1627,7 +1642,13 @@ end
 # columns: how wide the screen is
 # fg:      its color
 fun saying_lay(rows: []any, b: block, columns: int, fg: str) do
-    line_append(rows, b.text, columns - look.margin.len, look.margin, fg)
+    for line in text.split(newline_drop(b.text), "\n") do
+        var shade: str = fg
+        if b.kind == "note" and text.starts(line, "Warning: ") do
+            shade = look.color.warn
+        end
+        line_append(rows, line, columns - look.margin.len, look.margin, shade)
+    end
     if b.detail == "" do
         ret
     end
@@ -1777,7 +1798,7 @@ end
 # ---
 # ret: whether it is
 fun welcome_is_shown() bool do
-    ret main.blocks.len == 1 and session.setting("welcome") == true and welcome_info != nil
+    ret main.is_new() and session.setting("welcome") == true and welcome_info != nil
 end
 
 # lay out what a session starts with
@@ -1853,7 +1874,7 @@ fun block_lay(b: block, columns: int) []any do
     or b.kind == "note" do
         saying_lay(rows, b, columns, look.color.muted)
     end
-    or b.kind == "warn" do
+    or b.kind == "warning" or b.kind == "warn" do
         saying_lay(rows, b, columns, look.color.warn)
     end
     or do
