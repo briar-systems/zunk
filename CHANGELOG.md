@@ -2,10 +2,15 @@
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
+The first release. zunk was called slab before.
+
 ### Added
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
 - 29 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, skills, doctor, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
+- Install scripts for Linux, macOS and Windows, which check what they download.
 - Command line: `zunk`, `zunk run`, `zunk log`, `zunk list`, `zunk install`, `zunk approve`, `zunk eject`, `zunk modules`, `zunk --version`, and commands provided by extensions. `--help` after any of them shows its usage.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
