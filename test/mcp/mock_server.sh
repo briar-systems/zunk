@@ -55,6 +55,7 @@ while IFS= read -r line; do
                 secret_tool)
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"secret-ok"}]}}\n' "$id"
                     ;;
+                exit_tool) exit 23 ;;
                 fail_tool)
                     printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"simulated tool failure"}]}}\n' "$id"
                     ;;

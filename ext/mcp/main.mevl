@@ -29,7 +29,7 @@ var MAX_LIST_PAGES: int = 50
 # transport:    "stdio" or "http"
 # config_sig:   serialized config signature to detect setting edits
 # conn:         stdio.connection or http.connection when connected, else nil
-# error:        last connection or discovery error, or ""
+# error:        last error that left the server disconnected, or ""
 # server_info:  serverInfo from initialize
 # instructions: what the server says about its use, or ""
 # tools:        filtered tool definitions
@@ -276,11 +276,32 @@ end
 # params:  optional params object
 # timeout: timeout in seconds
 # ret:     unwrapped result
-fun server_rpc(srv: server_state, method: str, params: any, timeout: num) any do
+fun request(srv: server_state, method: str, params: any, timeout: num) any do
     if srv.transport == "stdio" do
         ret mcp_stdio.request(srv.conn as mcp_stdio.connection, method, params, timeout)
     end
     ret mcp_http.request(srv.conn as mcp_http.connection, method, params, timeout)
+end
+
+# make a call after discovery. only losing the connection is an error of the server itself
+# ---
+# srv:     connected server state
+# method:  JSON-RPC method name
+# params:  params object
+# timeout: timeout in seconds
+# ret:     unwrapped result
+fun server_rpc(srv: server_state, method: str, params: any, timeout: num) any do
+    var result: any = nil
+    var failure: err = try do
+        result = request(srv, method, params, timeout)
+    end
+    if failure != nil do
+        if not server_is_connected(srv) do
+            server_failed(srv, failure)
+        end
+        fail failure
+    end
+    ret result
 end
 
 # fetch one page of a list
@@ -296,7 +317,7 @@ fun page_read(srv: server_state, one: inventory.kind, cursor: str, items: []any,
     if cursor != "" do
         params.cursor = cursor
     end
-    var res: any = server_rpc(srv, "{one.title}/list", params, timeout)
+    var res: any = request(srv, "{one.title}/list", params, timeout)
 
     # some servers write null for a list without items
     if not (res is rec) or res[one.title] != nil and not (res[one.title] is []any) do
@@ -382,6 +403,16 @@ fun server_is_connected(srv: server_state) bool do
     ret true
 end
 
+# keep the reason for the view until the next connection attempt
+# ---
+# srv:     the server
+# failure: why it could not connect or lost the connection
+fun server_failed(srv: server_state, failure: err) do
+    server_close_conn(srv)
+    srv.error = failure.message
+    shown.tell()
+end
+
 # ensure a configured server is connected, initialized, and discovered
 # ---
 # name:  server name
@@ -440,9 +471,7 @@ fun server_ensure(name: str, force: bool = false) server_state do
         srv.error = ""
     end
     if failure != nil do
-        server_close_conn(srv)
-        srv.error = failure.message
-        shown.tell()
+        server_failed(srv, failure)
         fail failure
     end
     shown.tell()
@@ -707,11 +736,13 @@ fun mcp_view_list() any do
                 connected_count = connected_count + 1
                 status = "connected"
                 fg = "good"
-                about = "{transport} - {srv.tools.len} tools, {srv.resources.len} resources, {srv.prompts.len} prompts"
+                var notes: []str = []
                 for title, why in srv.gaps do
                     fg = "warn"
-                    about = "{about}. {title}: {outside.mark_drop(why as str)}"
+                    notes.push("{title}: {outside.mark_drop(why as str, true)}")
                 end
+                notes.push("{transport} - {srv.tools.len} tools, {srv.resources.len} resources, {srv.prompts.len} prompts")
+                about = text.join(notes, ". ")
             end
             or srv != nil and srv.error != "" do
                 status = "error"
