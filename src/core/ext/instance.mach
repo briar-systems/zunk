@@ -17,6 +17,7 @@ use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
@@ -35,6 +36,7 @@ use zunk.core.role.mailbox.mailbox_cancel;
 use zunk.core.role.mailbox.mailbox_close;
 use zunk.core.role.mailbox.mailbox_finish;
 use zunk.core.role.mailbox.mailbox_make;
+use zunk.core.role.mailbox.mailbox_put_back;
 use zunk.core.role.mailbox.mailbox_stop;
 use zunk.core.role.mailbox.mailbox_take;
 use zunk.core.role.mailbox.mailbox_target;
@@ -139,6 +141,9 @@ pub rec Instance {
 
 # how long a program's top level may run
 val INSTANCE_LOAD_SECONDS: f64 = 5.0;
+
+# the reason a call fails with that was asked to end between two steps
+val INSTANCE_STOPPED: str = "stopped";
 
 # the stack of an extension's thread. a TLS handshake keeps large buffers on it
 val INSTANCE_STACK_SIZE: usize = 8 << 20;
@@ -361,10 +366,12 @@ fun instance_run(arg: *u8) {
     val instance: *Instance = arg::*Instance;
     var message:  Message;
     for (mailbox_take(?instance.mailbox, ?message)) {
-        instance_handle(instance, ?message);
+        val is_done: bool = instance_handle(instance, ?message);
         instance_drop_resources(instance);
-        mailbox_finish(?instance.mailbox);
-        text_drop(message.data);
+        if (is_done || !instance_continue(instance, ?message)) {
+            mailbox_finish(?instance.mailbox);
+            text_drop(message.data);
+        }
     }
 }
 
@@ -425,42 +432,90 @@ pub fun instance_failure_reason(instance: *Instance) View {
     ret vm.as_str(vm.at(p, thrown, "message"));
 }
 
-# run the function a message is for, and answer whoever waits
+# have a message wait for its next step, behind the messages that came in the meantime
 # ---
 # instance: the extension instance
-# message:  the message
-fun instance_handle(instance: *Instance, message: *Message) {
-    val p:    *vm.Vm   = ?instance.program;
+# message:  the message, with what is left to do
+# ret:      false when it was asked to end, whoever waits being refused then
+fun instance_continue(instance: *Instance, message: *Message) bool {
+    if (mailbox_put_back(?instance.mailbox, message)) { ret true; }
+    if (sel message.next.some)                        { vm.drop(?instance.program, message.next.some); }
+    if (message.request != nil)                       { request_refuse(message.request, INSTANCE_STOPPED); }
+    ret false;
+}
+
+# call the function a message is for, or the one a step before left for this one
+# ---
+# instance: the extension instance
+# message:  the message, which has no next step from here on
+# gave:     receives what the function returned
+# ret:      whether it did not fail
+fun instance_step(instance: *Instance, message: *Message, gave: *vm.Value) bool {
+    val p: *vm.Vm = ?instance.program;
+    if (sel message.next.some) {
+        val next: vm.Value = message.next.some;
+        fin { vm.drop(p, next); }
+        ret vm.call(p, next, gave);
+    }
+
     val size: usize    = str_len(message.data);
     val arg:  vm.Value = value_read(p, message.data, size);
+    if (size == 0) { ret vm.call(p, instance.hooks.data[message.hook], nil); }
+    ret vm.call(p, instance.hooks.data[message.hook], gave, arg);
+}
+
+# take the next step of a message, and answer whoever waits once it was the last
+# ---
+# instance: the extension instance
+# message:  the message, which receives the step after this one
+# ret:      whether it was the last
+fun instance_handle(instance: *Instance, message: *Message) bool {
+    val p:    *vm.Vm   = ?instance.program;
     var gave: vm.Value = vm.NIL;
-
-    if (size == 0) {
-        if (!vm.call(p, instance.hooks.data[message.hook], nil)) { instance.fault(instance); }
-        ret;
+    if (message.dropped) {
+        if (sel message.next.some) { vm.drop(p, message.next.some); }
+        ret true;
     }
 
-    # nobody waits, so a failure goes to the fault listener
-    if (message.request == nil) {
-        if (!vm.call(p, instance.hooks.data[message.hook], nil, arg)) { instance.fault(instance); }
-        ret;
+    # one that is stopped between two steps does not take the next
+    if (message.stopped) {
+        if (sel message.next.some) {
+            vm.drop(p, message.next.some);
+            if (message.request != nil) { request_refuse(message.request, INSTANCE_STOPPED); }
+            ret true;
+        }
     }
 
-    # the caller is told the reason without the stack trace
-    if (!vm.call(p, instance.hooks.data[message.hook], ?gave, arg)) {
+    if (!instance_step(instance, message, ?gave)) {
+        # nobody waits, so a failure goes to the fault listener
+        if (message.request == nil) {
+            instance.fault(instance);
+            ret true;
+        }
+
+        # the caller is told the reason without the stack trace
         val said: View = instance_failure_reason(instance);
         message.request.reply.len = 0;
         bytes_append(?message.request.reply, said.data, said.len);
         request_answer(message.request, false);
-        ret;
+        ret true;
     }
+
+    # a function is what is left to do
+    if (vm.is_fun(gave)) {
+        vm.hold(p, gave);
+        message.next = opt[vm.Value].some{gave};
+        ret false;
+    }
+    if (message.request == nil) { ret true; }
 
     val why: str = value_write(p, gave, ?message.request.reply);
     if (why != nil) {
         request_refuse(message.request, why);
-        ret;
+        ret true;
     }
     request_answer(message.request, true);
+    ret true;
 }
 
 # tell an extension to end what it is doing. the first time whatever it waits for fails, so it

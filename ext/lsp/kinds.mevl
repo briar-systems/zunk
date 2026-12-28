@@ -25,17 +25,25 @@ var REST_TIMES: num = 50
 # what is in a project but not of it, also where no .gitignore says so
 var PASSED_OVER: []str = [".git", "node_modules", "__pycache__", ".venv"]
 
-# the kinds that were seen, each as a name with true
+# a file of each kind that was seen, by the kind, "" once that file is gone
 var seen: rec = {}
 # the kinds that were asked for last. there is no need to look further once one of them was seen
 var wanted: []str = []
 
-# whether the project is being gone through, and where the next step goes on, or nil for the start
-var is_looking: bool = false
-var next: str = nil
-# how many seconds the steps took so far
-var took: num = 0
-# when the project may be gone through again, on the clock of std.time
+# a way through the project, a step at a time. whoever takes one adds to what is known of the kinds
+# ---
+# next:    where the next step goes on, or nil for the start
+# is_over: whether all of the project was gone through
+# took:    how many seconds the steps took so far
+def walk as {
+    next:    str = nil
+    is_over: bool
+    took:    num
+}
+
+# the way on which the wanted kinds are looked for, or nil while nobody looks
+var looking: walk = nil
+# when the project may be gone through again for them, on the clock of std.time
 var rest_until: num = 0
 # whether all of the project was gone through before
 var is_known: bool = false
@@ -58,37 +66,41 @@ end
 # whether a wanted kind was seen
 fun wanted_is_seen() bool do
     for kind in wanted do
-        if seen[kind] == true do
+        if seen[kind] != nil do
             ret true
         end
     end
     ret false
 end
 
-# look at the next files. a step that fails or is stopped is taken again the next time
-fun step_take() do
-    is_looking = true
+# look at the next files. a step that fails or is stopped can be taken again
+# ---
+# most: how many files are enough
+# ret:  their paths
+fun walk.step(most: int) []any do
     var began: num = time.clock()
-    var got: any = file.find(".", { git: true, skip: PASSED_OVER, most: STEP_FILES, seconds: step_seconds, from: next })
+    var got: any = file.find(".", { git: true, skip: PASSED_OVER, most: most, seconds: step_seconds, from: this.next })
     for path in got.files do
-        seen[path_kind(path)] = true
+        file_seen(path)
     end
-    took = took + time.clock() - began
+    this.took = this.took + time.clock() - began
 
-    next = got.next
-    if got.more do
-        ret
+    this.next = got.next
+    if not got.more do
+        this.is_over = true
+
+        # whoever looks for a kind has nothing left to look at either
+        looking = nil
+        is_known = true
+        rest_until = time.clock() + this.took * REST_TIMES
     end
-    is_looking = false
-    is_known = true
-    rest_until = time.clock() + took * REST_TIMES
-    took = 0
+    ret got.files
 end
 
 var background: int = timer.make(fun() do
     is_behind = false
-    if is_looking and not wanted_is_seen() do
-        step_take()
+    if looking != nil and not wanted_is_seen() do
+        looking.step(STEP_FILES)
         rest_leave()
     end
 end)
@@ -115,20 +127,38 @@ fun project_has(kinds: []str) bool do
     end
 
     # the background goes on even if this is stopped because it took too long
-    is_looking = true
+    if looking == nil do
+        looking = walk{}
+    end
     rest_leave()
 
     var until: num = time.clock() + wait_seconds
-    step_take()
-    for is_looking and not wanted_is_seen() and time.clock() < until do
-        step_take()
+    looking.step(STEP_FILES)
+    for looking != nil and not wanted_is_seen() and time.clock() < until do
+        looking.step(STEP_FILES)
     end
     ret wanted_is_seen()
 end
 
-# take note of a file that was written, without looking for it
+# find a file of a kind among those that were seen
+# ---
+# kind: the kind, as path_kind gives it
+# ret:  its path, or "" when none was seen that is still there
+fun kind_file(kind: str) str do
+    var path: str = seen[kind] or ""
+    if path != "" and file.look(path).kind == "none" do
+        seen[kind] = ""
+        ret ""
+    end
+    ret path
+end
+
+# take note of a file that is there, without looking for it
 # ---
 # path: its path
 fun file_seen(path: str) do
-    seen[path_kind(path)] = true
+    var kind: str = path_kind(path)
+    if (seen[kind] or "") == "" do
+        seen[kind] = path
+    end
 end

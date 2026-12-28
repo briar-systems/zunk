@@ -3,7 +3,11 @@
 # an extension handles its messages in order, one at a time. a message names the function to
 # call and carries its argument as json text. when somebody waits for the answer it carries
 # their request too.
+#
+# a message can be handled in steps. after each but the last it goes to the end of the queue with what
+# is left to do, so the others get their turn in between, and whoever waits goes on waiting.
 
+use mevl.vm;
 use std.collections.vector.Vector;
 use std.sync.atomic;
 use std.sync.condition;
@@ -11,6 +15,7 @@ use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use zunk.util.clock.clock_after;
@@ -52,11 +57,15 @@ pub rec Request {
 # data:    its argument as json text, owned by the message
 # request: who waits for the answer, or nil
 # stopped: a stop arrived before this message was taken
+# next:    the function to call for the next step, held in the vm, once a step was taken
+# dropped: its request was refused between two steps, so all that is left is to let go of next
 pub rec Message {
     hook:    usize;
     data:    str;
     request: *Request;
     stopped: bool;
+    next:    opt[vm.Value];
+    dropped: bool;
 }
 
 # the messages of one extension
@@ -222,6 +231,23 @@ pub fun mailbox_finish(mailbox: *Mailbox) {
     mutex.unlock(?mailbox.lock);
 }
 
+# put the message taken last back behind the others, for its next step
+# ---
+# mailbox: the mailbox
+# message: the message
+# ret:     false when it was asked to end or the mailbox is closed. it is still to be finished then
+pub fun mailbox_put_back(mailbox: *Mailbox, message: *Message) bool {
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+    if (mailbox.closed || atomic.load(?mailbox.stop) != 0) { ret false; }
+
+    message.stopped = false;
+    vector_push[Message](?mailbox.queue, @message);
+    mailbox.asked = nil;
+    atomic.store(?mailbox.busy, 0);
+    ret true;
+}
+
 # whether any messages are waiting in the mailbox
 # ---
 # mailbox: the mailbox
@@ -253,7 +279,8 @@ pub fun mailbox_target(mailbox: *Mailbox, hook: usize) bool {
     if (atomic.load(?mailbox.busy) != 0 && mailbox.hook == hook) { ret true; }
     var i: usize = 0;
     for (i < mailbox.queue.len) {
-        if (mailbox.queue.data[i].hook == hook) {
+        # one that was given up is only there to be cleaned up
+        if (mailbox.queue.data[i].hook == hook && !mailbox.queue.data[i].dropped) {
             mailbox.queue.data[i].stopped = true;
             brk;
         }
@@ -283,9 +310,17 @@ pub fun mailbox_cancel(mailbox: *Mailbox, request: *Request, why: str) bool {
 
     var i: usize = 0;
     for (i < mailbox.queue.len) {
-        if (mailbox.queue.data[i].request == request) {
-            text_drop(mailbox.queue.data[i].data);
-            vector_remove[Message](?mailbox.queue, i, 1);
+        val message: *Message = ?mailbox.queue.data[i];
+        if (message.request == request) {
+            # only the thread of the extension lets go of what its vm holds
+            if (sel message.next.some) {
+                message.request = nil;
+                message.dropped = true;
+            }
+            or {
+                text_drop(message.data);
+                vector_remove[Message](?mailbox.queue, i, 1);
+            }
             request_refuse(request, why);
             ret false;
         }
@@ -317,6 +352,15 @@ test mailbox_cancel__refuses_only_what_waits {
     if (!mailbox_cancel(?mailbox, ?first, "no") || first.done)                { ret 4; }
     if (mailbox_cancel(?mailbox, ?second, "no") || !second.done || second.ok) { ret 5; }
     if (mailbox.queue.len != 0)                                               { ret 6; }
+}
+
+test mailbox_target__passes_over_what_was_given_up {
+    if (!memory_test_init()) { ret 1; }
+    var mailbox: Mailbox = mailbox_make();
+    if (!mailbox_post(?mailbox, 1, "1", nil) || !mailbox_post(?mailbox, 1, "2", nil)) { ret 2; }
+    mailbox.queue.data[0].dropped = true;
+    if (mailbox_target(?mailbox, 1))                                     { ret 3; }
+    if (mailbox.queue.data[0].stopped || !mailbox.queue.data[1].stopped) { ret 4; }
 }
 
 test mailbox_take__gives_messages_in_order_then_ends {

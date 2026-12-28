@@ -235,6 +235,29 @@ The other tools of such an extension can keep state, since they always run in th
 
 `zunk.role.stopped` lets a tool check between blocking steps whether it was stopped.
 
+### Answers in steps
+
+An extension handles one message at a time, so while a role works on an answer, every other call of the extension waits, and so do its view and its commands. If an answer can take long, work on it in steps. Return a function without parameters that returns `any` in place of the answer. zunk handles the messages that arrived in the meantime and then calls the function for the next step. It can return another function, and anything else is the answer:
+
+```
+fun count_from(next: str, count: int) any do
+    var got: rec = file.find(".", { git: true, seconds: 0.1, from: next })
+    count = count + got.files.len
+    if got.more do
+        ret fun() any do
+            ret count_from(got.next, count)
+        end
+    end
+    ret "{count} files"
+end
+
+role.provide("tool.count_files", fun(_: any) any do
+    ret count_from(nil, 0)
+end, { is_read_only: true, about: "Count the files of the project.", input: { type: "object", properties: {} } })
+```
+
+The caller waits for the answer and does not notice the steps. A time limit counts for all of them together. If the call is stopped, there is no next step. Keep in mind that other messages can change the variables of your extension between two steps, and that a connection or anything else opened in a step is closed after it. The `act` function of a `zunk.view` can work in steps too.
+
 ### Previews
 
 A tool can tell the user what a call would do before they allow it. Pass a function for that to `role.provide` after the metadata:
@@ -317,7 +340,7 @@ This is from [example/recipes](../example/recipes/main.mevl). Any number of tool
 
 **Keep it stable.** Each change of the tool list makes the provider process the whole conversation again instead of reading it from its cache. If a fact can come and go without the user meaning anything by it, keep the first yes, as `found` does above. If the user turned something off, follow at once.
 
-**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. Or take the steps with `zunk.timer`, one per call so that your extension can answer in between, and return a text until something was found. Remember what a finished look found until the next one has finished.
+**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. To answer others between the steps, return a function for the next one, see [Answers in steps](#answers-in-steps). For a look that can take longer than two seconds, take the steps with `zunk.timer`, one per call, and return a text until something was found. Remember what a finished look found until the next one has finished.
 
 If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` shows what went wrong.
 
