@@ -32,7 +32,6 @@ var MAX_SIBLING_FILES: int = 100
 # sha256:      SKILL.md sha256 hex digest
 # raw:         full SKILL.md contents
 # body:        markdown body after frontmatter
-# siblings:    sorted relative paths of sibling files in dir
 # status:      "enabled", "disabled", or "changed"
 # is_enabled:  whether this entry is currently enabled
 # is_active:   whether this entry is the winning active entry for name
@@ -49,7 +48,6 @@ def skill_entry as {
     sha256:      str
     raw:         str
     body:        str
-    siblings:    []str = []
     status:      str = "disabled"
     is_enabled:  bool = false
     is_active:   bool = false
@@ -272,7 +270,6 @@ fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool
             sha256: sha,
             raw: raw as str,
             body: parsed.body as str,
-            siblings: list_siblings(skill_dir),
             status: status,
             is_enabled: status == "enabled"
         })
@@ -326,12 +323,36 @@ fun discover_all() []skill_entry do
     ret discover_roots(DEFAULT_ROOTS)
 end
 
-# find the active enabled skill by name, or explain why it cannot be loaded
+# the skills that can be loaded, which is what the model is told of, what decides whether it is
+# offered the tool, and what the tool and /skill load
+# ---
+# all: discovered skill_entry list
+# ret: the active entries, sorted by name
+fun list_loadable(all: []skill_entry) []skill_entry do
+    var out: []skill_entry = []
+    for s in all do
+        if s.is_active do
+            out.push(s)
+        end
+    end
+    list.sort(out, fun(a: any, b: any) bool do
+        ret (a as skill_entry).name < (b as skill_entry).name
+    end)
+    ret out
+end
+
+# find a loadable skill by name, or explain why it cannot be loaded
 # ---
 # all:  discovered skill_entry list
 # name: requested skill name
-# ret:  active enabled skill_entry (fails with clear message if unavailable)
+# ret:  loadable skill_entry (fails with clear message if unavailable)
 fun require_enabled(all: []skill_entry, name: str) skill_entry do
+    for s in list_loadable(all) do
+        if s.name == name do
+            ret s
+        end
+    end
+
     var changed_match: skill_entry = nil
     var proj_disabled: skill_entry = nil
     var user_disabled: skill_entry = nil
@@ -339,9 +360,6 @@ fun require_enabled(all: []skill_entry, name: str) skill_entry do
     for s in all do
         if s.name != name do
             cnt
-        end
-        if s.is_active do
-            ret s
         end
         if s.source == "project" and s.status == "changed" and changed_match == nil do
             changed_match = s
@@ -380,9 +398,10 @@ fun format_skill_output(s: skill_entry, max_chars: int, note: str = "") str do
     if s.description != "" do
         lines.push("Description: {text.replace(s.description, "\n", " ")}")
     end
-    if s.siblings.len > 0 do
+    var siblings: []str = list_siblings(s.dir)
+    if siblings.len > 0 do
         lines.push("Sibling files:")
-        for rel in s.siblings do
+        for rel in siblings do
             lines.push("- {rel}")
         end
     end
@@ -410,31 +429,51 @@ fun format_skill_output(s: skill_entry, max_chars: int, note: str = "") str do
     ret fit_within(assembled, max_chars - suffix.len) + suffix
 end
 
-# context.section.skills: emit concise sorted listing of enabled skills, or nil when none
+# applies.skills: whether there is a skill the tool could load
 # ---
-# _:   { folder, model, tools }
-# ret: markdown section record, or nil when zero skills are enabled
-fun section_build(_: any) any do
+# _:   not used
+# ret: nil when there is, or what the model is told that calls the tool anyway
+fun skills_apply(_: any) any do
     var all: []skill_entry = discover_all()
-    var active: []skill_entry = []
-    for s in all do
-        if s.is_active do
-            active.push(s)
-        end
-    end
-    if active.len == 0 do
+    if list_loadable(all).len > 0 do
         ret nil
     end
 
-    list.sort(active, fun(a: any, b: any) bool do
-        ret (a as skill_entry).name < (b as skill_entry).name
-    end)
+    # one that was loaded before may be gone because its approval no longer holds. two folders can
+    # have a skill of the same name, which is one approval
+    var changed: []str = []
+    for s in all do
+        if s.status == "changed" and list.find(changed, s.name) == 0 do
+            changed.push(s.name)
+        end
+    end
+
+    var said: str = "No skill is enabled, so there is none to load."
+    for name in changed do
+        said = "{said} Project skill \"{name}\" changed on disk since approval, so the user has to review it again."
+    end
+    ret "{said} Do without, or ask the user to enable one in /skills."
+end
+
+# context.section.skills: emit concise sorted listing of loadable skills, or nil when none
+# ---
+# asked: { folder, model, tools }
+# ret:   markdown section record, or nil when no skill can be loaded or the model is not offered the
+#        tool that loads them
+fun section_build(asked: any) any do
+    if list.find(asked.tools as []any, "skill") == 0 do
+        ret nil
+    end
+    var loadable: []skill_entry = list_loadable(discover_all())
+    if loadable.len == 0 do
+        ret nil
+    end
 
     var lines: []str = [
         "The following skills are enabled. When a task matches a skill's description, call `skill` with its `name` to load full instructions before proceeding.",
         ""
     ]
-    for s in active do
+    for s in loadable do
         var desc: str = text.trim(text.replace(s.description, "\n", " "))
         if desc != "" do
             lines.push("- {s.name}: {desc}")
@@ -621,8 +660,9 @@ fun skills_list() any do
         if s.description != "" do
             about_parts.push(text.replace(s.description, "\n", " "))
         end
-        if s.siblings.len > 0 do
-            about_parts.push("{s.siblings.len} sibling file(s)")
+        var siblings: []str = list_siblings(s.dir)
+        if siblings.len > 0 do
+            about_parts.push("{siblings.len} sibling file(s)")
         end
         if s.shadowed_by != "" do
             about_parts.push("shadowed by {s.shadowed_by}")
@@ -691,12 +731,13 @@ fun skills_details(id: str) any do
         items.push({ kind: "fact", label: "Precedence", value: "Shadowed by {found.shadowed_by}", fg: "warn" })
     end
 
-    items.push({ kind: "title", label: "Sibling files", about: "{found.siblings.len} file(s)" })
-    if found.siblings.len == 0 do
+    var siblings: []str = list_siblings(found.dir)
+    items.push({ kind: "title", label: "Sibling files", about: "{siblings.len} file(s)" })
+    if siblings.len == 0 do
         items.push({ kind: "fact", label: "", value: "None" })
     end
     or do
-        items.push({ kind: "text", value: text.join(found.siblings, "\n") })
+        items.push({ kind: "text", value: text.join(siblings, "\n") })
     end
 
     items.push({ kind: "title", label: "SKILL.md" })
@@ -774,7 +815,9 @@ end
 store.replay_journal()
 
 role.provide("context.section.skills", section_build)
+role.provide("applies.skills", skills_apply)
 role.provide("tool.skill", skill_tool, {
+    applies: "skills",
     is_read_only: true,
     is_parallel: true,
     about: "Load the full instructions and sibling file list for an enabled local skill on demand.",

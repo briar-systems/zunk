@@ -13,6 +13,7 @@
 - A turn may ask the model as often as it needs. `loop.max_steps` is 0 by default, which leaves it unlimited, where it used to end a turn after 100 requests. Set it to a positive number to keep a limit, for example for unattended work (#249).
 - `/context` shows tools that are left out because of Plan mode or because they do not apply as "Not offered", with the reason. "Off" now only means turned off in the settings (#255).
 - The MCP tools are only offered to the model when at least one MCP server is configured and enabled. `/mcp`, the MCP view and the settings stay available, and `/context` shows why the tools are left out (#247).
+- The model is offered the `skill` tool only while at least one enabled skill can be loaded, and the Skills section of the prompt is left out when the tool is not offered (#256).
 
 ### Fixed
 
