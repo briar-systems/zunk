@@ -9,6 +9,8 @@
 - `role.call` takes an optional time limit in seconds (#255).
 - `zunk.file.find` can stop after some `seconds` and continue later: pass `next` of its result as `from`. An extension can go through a large project in steps this way (#238).
 - `mcp_servers` describes one tool, resource or prompt of an MCP server in full with `tool`, `resource` or `prompt`, without the schemas of the others (#244).
+- `diff.change_tell` and `diff.diff_write` take `is_ahead`, which numbers the lines as they are before the change, for previews of tools (#241).
+- `diff.around_drop` drops the unchanged lines from a written diff (#241).
 
 ### Changed
 
@@ -17,6 +19,8 @@
 - The MCP tools are only offered to the model when at least one MCP server is configured and enabled. `/mcp`, the MCP view and the settings stay available, and `/context` shows why the tools are left out (#247).
 - The model is offered the `skill` tool only while at least one enabled skill can be loaded, and the Skills section of the prompt is left out when the tool is not offered (#256).
 - `mcp_servers` lists MCP tools, resources and prompts with short descriptions and without schemas, in pages that continue with `from` (#244).
+- The row of a `move` shows its direction, as in `NOTES.md -> AGENTS.md`, and the options of any call are dimmer than what it is called on (#241).
+- A long diff in the conversation is cut by dropping the lines around the changes first, and neither these nor the changed lines are cut to hide fewer than four rows (#241).
 
 ### Fixed
 
@@ -27,6 +31,8 @@
 - The `lsp` tools are only sent to the model once the project has a file for a language server that is set up. `/context` shows why they are left out (#238).
 - `mcp_servers` shows the instructions an MCP server gives for its use when that server is named, and so do its details in the MCP view. They are labeled as the server's own words, bounded, and read again on refresh (#243).
 - `mcp_servers` says when an MCP server has more tools, resources or prompts than were read, and one malformed resource or prompt no longer makes it fail for all servers (#244).
+- The diff in an approval prompt has the line numbers of the file as it is, and not of the file after the change (#241).
+- Rows of tools with six letters, such as `delete` and `search`, line up with the others, and so do those with longer names among each other (#241).
 
 ## [0.1.1] - 2026-12-28
 

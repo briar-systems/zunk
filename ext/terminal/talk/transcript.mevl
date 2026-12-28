@@ -14,6 +14,7 @@ use std.text
 use std.time
 use talk.markdown
 use zunk.attachment
+use zunk.diff as comparison
 use zunk.json
 use zunk.session
 use zunk.terminal
@@ -23,6 +24,9 @@ use zunk.terminal
 var lines_shown: int = session.setting("output_lines")
 var lines_live: int = session.setting("live_output_lines")
 
+# how many rows of a change a cut has to hide at least, as fewer are not worth another look
+var CHANGE_CUT_LEAST: int = 4
+
 # how much of a running program's output is kept
 var LIVE_BYTES: int = 4000
 
@@ -31,6 +35,10 @@ var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
 
 # the tool feed modes in cycle order
 var FEED_MODES: []str = ["compact", "normal", "verbose"]
+
+# the chips that rows start with are as wide as their name needs, in steps of this many columns. so what
+# comes after them lines up for names of a like length, however long others are
+var CHIP_STEP: int = 6
 
 # a piece of the conversation
 # ---
@@ -613,14 +621,15 @@ end
 # say what a call is about on one line
 # ---
 # input: the call's input
-# ret:   the first line of its command, or what it looks for and where, or whom it writes to and
-#        what, or else all of it in a few words
-fun input_describe(input: any) str do
+# ret:   { said, options }: the first line of its command, or what it looks for and where, or whom it
+#        writes to and what, or else all of it in a few words, with what it is told beside its texts
+#        in options
+fun input_describe(input: any) any do
     if not (input is rec) do
-        ret ""
+        ret { said: "", options: "" }
     end
     if input_find_text(input) != "" do
-        ret plain.hidden_reveal(text.split(input_find_text(input), "\n")[1])
+        ret { said: plain.hidden_reveal(text.split(input_find_text(input), "\n")[1]), options: "" }
     end
     var said: []str = []
     for part in [input.pattern, input.name, input.path] do
@@ -629,48 +638,71 @@ fun input_describe(input: any) str do
         end
     end
     if said.len == 0 do
-        ret plain.hidden_reveal(fields_describe(input))
+        var fields: any = fields_describe(input)
+        ret { said: plain.hidden_reveal(fields.said), options: plain.hidden_reveal(fields.options) }
     end
-    ret plain.hidden_reveal(text.join(said, "  "))
+    ret { said: plain.hidden_reveal(text.join(said, "  ")), options: "" }
 end
 
-# say what an input has in it that no other rule knows. a text and an id say enough by themselves, so
-# they come first. everything else needs its name
+# say what an input has in it that no other rule knows. a text and an id say enough by themselves.
+# everything else needs its name, and is told apart from the texts
 # ---
 # input: the input, or a part of it
-# ret:   its fields, without those that are empty or false
-fun fields_describe(input: rec) str do
+# ret:   its fields as { said, options }, without those that are empty or false
+fun fields_describe(input: rec) any do
     var said: []str = []
-    var named: []str = []
+    var options: []str = []
+
+    # two ends belong together, whatever they are of
+    var has_ends: bool = input.from is str and input.to is str and input.from != "" and input.to != ""
+    if has_ends do
+        said.push("{line_shorten(input.from)} -> {line_shorten(input.to)}")
+    end
     for name, one in input do
         var label: str = text.replace("{name}", "_", " ")
         if one is str do
-            said.push(path_shorten(text.split(text.trim(one), "\n")[1]))
+            if not has_ends or name != "from" and name != "to" do
+                said.push(line_shorten(one))
+            end
         end
         or (one is int or one is num) and name == "id" do
             said.push("#{one}")
         end
         or one is int or one is num do
-            named.push("{label} {one}")
+            options.push("{label} {one}")
         end
         or one == true do
-            named.push(label)
+            options.push(label)
         end
         or one is rec do
-            named.push(fields_describe(one))
+            var inner: any = fields_describe(one)
+            options.push(inner.said)
+            options.push(inner.options)
         end
         or one is []any do
-            named.push(list_describe(label, one))
+            options.push(list_describe(label, one))
         end
     end
-    for part in named do
-        said.push(part)
-    end
+    ret { said: words_join(said), options: words_join(options) }
+end
 
+# shorten a text to its first line, with the paths in it relative to the project
+# ---
+# said: the text
+# ret:  the line
+fun line_shorten(said: str) str do
+    ret path_shorten(text.split(text.trim(said), "\n")[1])
+end
+
+# put words beside each other
+# ---
+# words: the words
+# ret:   those that are not empty, as far apart as the parts of a row are
+fun words_join(words: []str) str do
     var shown: []str = []
-    for part in said do
-        if part != "" do
-            shown.push(part)
+    for one in words do
+        if one != "" do
+            shown.push(one)
         end
     end
     ret text.join(shown, "  ")
@@ -706,6 +738,14 @@ fun newline_drop(said: str) str do
     ret said
 end
 
+# say that a part of something is hidden
+# ---
+# hidden: how many rows are
+# ret:    the row that stands for them
+fun hidden_lay(hidden: int) []any do
+    ret [look.quiet("... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)]
+end
+
 # add rows, and only a part of them when there are many
 # ---
 # rows:  receives the rows
@@ -725,7 +765,7 @@ fun cut_append(rows: []any, lines: []any, cut: str) do
     end
     for i, line in lines do
         if hidden > 0 and i == before + 1 do
-            rows.push([look.quiet("... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)])
+            rows.push(hidden_lay(hidden))
         end
         if hidden == 0 or i <= before or i > before + hidden do
             rows.push(line)
@@ -777,7 +817,8 @@ fun change_count(told: any) []any do
     ret diff.count_show(told)
 end
 
-# lay out what a call changed in a file
+# lay out what a call changed in a file. when there is too much of it, the lines around the changes go
+# first, and then the end when a lot is still left
 # ---
 # told:    the change, as diff.change_tell gives it
 # columns: how wide a row may be
@@ -789,8 +830,27 @@ fun change_lay(told: any, columns: int) []any do
         line_append(rows, plain.hidden_reveal(said), columns, "", look.color.muted)
         ret rows
     end
-    cut_append(rows, diff.diff_lay(plain.hidden_reveal(text.replace(told.text, "\r", "")), columns), "end")
-    ret rows
+
+    var change: str = plain.hidden_reveal(text.replace(told.text, "\r", ""))
+    var whole: []any = diff.diff_lay(change, columns)
+    if is_expanded or whole.len - lines_shown < CHANGE_CUT_LEAST do
+        ret whole
+    end
+    var changed: []any = diff.diff_lay(comparison.around_drop(change), columns)
+    if changed.len - lines_shown >= CHANGE_CUT_LEAST do
+        changed = changed[..lines_shown]
+
+        # the start of a part says nothing without a line of it. a row that goes on from the last is none
+        var last: any = (changed[changed.len] as []any)[1]
+        if text.starts(last.text, "@@") and last.join == nil do
+            changed = changed[..(changed.len - 1)]
+        end
+    end
+    if whole.len - changed.len < CHANGE_CUT_LEAST do
+        ret whole
+    end
+    changed.push(hidden_lay(whole.len - changed.len))
+    ret changed
 end
 
 # lay out why a call failed. a command says so in its exit code, which comes first, and at
@@ -989,19 +1049,59 @@ fun compact_summary(b: block) []any do
     ret [look.dim(plain.hidden_reveal(said))]
 end
 
+# lay out what a call is about, its options dimmer than what it is called on
+# ---
+# about:   as input_describe gives it
+# columns: how wide the parts may be
+# ret:     the parts, none when there is nothing to say. it is cut with a sign when it does not fit
+fun about_lay(about: any, columns: int) []any do
+    var whole: str = words_join([about.said, about.options])
+    var shown: str = plain.line_cut(whole, columns)
+
+    # the sign of a cut belongs to the part that was cut
+    var kept: int = shown.len
+    if shown != whole do
+        kept = kept - 3
+    end
+    if about.said == "" and shown != "" do
+        ret [look.dim(shown)]
+    end
+    if kept <= about.said.len do
+        ret [look.part(shown)]
+    end
+    ret [look.part(about.said), look.dim(shown[(about.said.len + 1)..])]
+end
+
+# make the chip that a row starts with
+# ---
+# name:    what it is of, such as the tool of a call
+# columns: how wide the screen is. a name that would take more than half of it is not made wider, since
+#          the text beside it needs the room more
+# shade:   its shade, as look.chip takes it
+# ret:     the part, which is left out when the row is copied
+fun name_chip(name: str, columns: int, shade: str = "") any do
+    var steps: int = math.max(math.ceil(terminal.width(name) / CHIP_STEP), 1) as int
+    var wide: int = steps * CHIP_STEP
+    if wide > columns // 2 do
+        wide = terminal.width(name)
+    end
+    var said: str = name + text.repeat(" ", wide - terminal.width(name))
+    ret look.part_with(look.chip(said, shade), "quiet", true)
+end
+
 # lay out a call on a single line for compact mode
 # ---
 # rows:  receives the single row
 # b:     the call
 # chip:  the tool chip
-# about: single-line input summary
+# about: what it is about, as input_describe gives it
 # room:  available columns after the chip and its gap
-fun call_lay_compact(rows: []any, b: block, chip: any, about: str, room: int) do
+fun call_lay_compact(rows: []any, b: block, chip: any, about: any, room: int) do
     var summary: []any = compact_summary(b)
     var summary_width: int = look.row_width(summary)
-    var row: []any = [look.quiet(look.margin), look.part_with(chip, "quiet", true)]
+    var row: []any = [look.quiet(look.margin), chip]
 
-    if about == "" do
+    if about.said == "" and about.options == "" do
         if summary_width > 0 and room >= 4 do
             var cut: []any = parts_cut(summary, room)
             if cut.len > 0 do
@@ -1018,12 +1118,12 @@ fun call_lay_compact(rows: []any, b: block, chip: any, about: str, room: int) do
         var reserved: int = math.min(summary_width, math.max(room // 2, 12)) as int
         title_room = math.max(room - reserved - 2, 8) as int
     end
-    var title: str = plain.line_cut(about, title_room)
+    var title: []any = about_lay(about, title_room)
     row.push(look.quiet("  "))
-    row.push(title)
+    row = look.row_join(row, title)
 
     if summary_width > 0 do
-        var avail: int = room - terminal.width(title) - 2
+        var avail: int = room - look.row_width(title) - 2
         if avail >= 4 do
             var cut: []any = parts_cut(summary, avail)
             if cut.len > 0 do
@@ -1049,10 +1149,9 @@ fun call_lay(rows: []any, b: block, columns: int) do
     or not b.result.ok do
         shade = look.color.bad
     end
-    # names of up to five letters line up with each other
-    var chip: any = look.chip("{b.text:<5}", shade)
+    var chip: any = name_chip(b.text, columns, shade)
     var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
-    var about: str = input_describe(b.input)
+    var about: any = input_describe(b.input)
 
     if block_mode == "compact" do
         call_lay_compact(rows, b, chip, about, room)
@@ -1069,15 +1168,25 @@ fun call_lay(rows: []any, b: block, columns: int) do
     end
 
     # a title that does not fit is cut with a sign, and shown in full with everything else
-    var title: str = plain.line_cut(about, math.max(room - more.len, 8) as int)
-    var full_input: str = command
-    if full_input == "" and title != about do
-        full_input = about
-    end
-    if is_expanded and full_input != "" and (more != "" or title != about) do
-        for i, line in terminal.wrap(plain.hidden_reveal(full_input), room) do
+    var title: []any = about_lay(about, math.max(room - more.len, 8) as int)
+    var wide: int = look.row_width(title) + more.len
+    var is_cut: bool = more != "" or look.row_width(title) < terminal.width(words_join([about.said, about.options]))
+    if is_expanded and is_cut do
+        var full: str = command
+        if full == "" do
+            full = about.said
+        end
+        var lines: []any = []
+        for one in [look.part(full), look.dim(about.options)] do
+            if one.text != "" do
+                for line in terminal.wrap(plain.hidden_reveal(one.text), room) do
+                    lines.push(look.part_with(one, "text", line))
+                end
+            end
+        end
+        for i, line in lines do
             if i == 1 do
-                rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), line])
+                rows.push([look.quiet(look.margin), chip, look.quiet("  "), line])
             end
             or do
                 rows.push([look.quiet(look.margin + text.repeat(" ", terminal.width(chip.text) + 2)), line])
@@ -1085,20 +1194,21 @@ fun call_lay(rows: []any, b: block, columns: int) do
         end
     end
     or do
-        rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), title, look.dim(more)])
+        rows.push(look.row_join([look.quiet(look.margin), chip, look.quiet("  ")], title))
+        (rows[1] as []any).push(look.dim(more))
     end
 
     # the lines of a change can be cut, so its title says how many there are
     if b.result != nil and b.result.ok and b.result.diff != nil do
         var count: []any = change_count(b.result.diff)
-        if rows.len == 1 and count.len > 0 and terminal.width(title + more) + look.row_width(count) + 2 <= room do
+        if rows.len == 1 and count.len > 0 and wide + look.row_width(count) + 2 <= room do
             rows[1] = look.row_join(look.row_join(rows[1], [look.dim("  ")]), count)
         end
     end
 
     # a short result fits on the line of the title
     var said: str = result_describe(b)
-    if rows.len == 1 and said != "" and terminal.width(title + more + said) + 2 <= room do
+    if rows.len == 1 and said != "" and wide + terminal.width(said) + 2 <= room do
         (rows[1] as []any).push(look.dim("  " + said))
         ret
     end
@@ -1140,11 +1250,11 @@ fun work_lay(rows: []any, b: block, columns: int) do
     if not b.result.ok do
         shade = look.color.bad
     end
-    var chip: any = look.chip("{b.result.kind:<5}", shade)
+    var chip: any = name_chip(b.result.kind, columns, shade)
     var ended: str = "  {b.result.ended}"
     var room: int = look.band_room(columns) - terminal.width(chip.text) - terminal.width(ended) - 2
     var title: str = plain.line_cut(plain.hidden_reveal(text.split(b.result.title, "\n")[1]), math.max(room, 8) as int)
-    rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), title, look.dim(ended)])
+    rows.push([look.quiet(look.margin), chip, look.quiet("  "), title, look.dim(ended)])
     if block_mode == "compact" do
         ret
     end
@@ -1191,7 +1301,7 @@ fun thought_lay(rows: []any, b: block, columns: int) do
         ret
     end
 
-    var chip: any = look.chip("think", "")
+    var chip: any = name_chip("think", columns)
     var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
     if block_mode == "compact" do
         var lines: []str = text.split(clean, "\n")
@@ -1204,11 +1314,11 @@ fun thought_lay(rows: []any, b: block, columns: int) do
         end
         var preview: str = plain.line_cut(line, math.max(room, 8) as int)
         var shown: any = look.part_with(look.dim(preview), "italic", true)
-        rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), shown])
+        rows.push([look.quiet(look.margin), chip, look.quiet("  "), shown])
         ret
     end
 
-    var header: []any = [look.quiet(look.margin), look.part_with(chip, "quiet", true)]
+    var header: []any = [look.quiet(look.margin), chip]
     if b.is_growing do
         header.push(look.quiet("  "))
         header.push(look.part_with(look.dim("thinking..."), "italic", true))

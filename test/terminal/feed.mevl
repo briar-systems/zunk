@@ -219,6 +219,25 @@ test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "normal
 test_expect(b_read.rows.len == 1, "normal mode counts read lines on title line")
 test_expect(b_work.rows.len > 1, "normal mode shows work well")
 
+# a change that is a few lines too long is shown whole. in a longer one the lines around the changes go
+# first, where a part then starts further down, and the end only when a lot is left
+for one in [
+    { said: "@@ line 4 @@\n a\n-b\n+c\n d\n@@ line 9 @@\n-e\n+f\n g", shown: "@@ line 4 @@\n a\n-b\n+c\n d\n@@ line 9 @@\n-e\n+f\n g" },
+    { said: "@@ line 4 @@\n a\n-b\n+c\n d\n@@ line 9 @@\n e\n-f\n+g\n h", shown: "@@ line 5 @@\n-b\n+c\n@@ line 10 @@\n-f\n+g\n... 4 more lines (ctrl+o to expand)" },
+    { said: "@@ line 4 @@\n a\n+b\n c\n-d\n e\n f\n+g\n h\n i", shown: "@@ line 5 @@\n+b\n c\n-d\n@@ line 9 @@\n+g\n... 4 more lines (ctrl+o to expand)" },
+    { said: "@@ line 7 @@\n a\n-b\n+1\n+2\n+3\n c\n@@ line 21 @@\n d\n-e\n f", shown: "@@ line 8 @@\n-b\n+1\n+2\n+3\n@@ line 22 @@\n-e\n... 4 more lines (ctrl+o to expand)" },
+    { said: "@@ line 1 @@\n a\n-1\n-2\n-3\n-4\n-5\n-6\n+7\n b", shown: "@@ line 1 @@\n a\n-1\n-2\n-3\n-4\n-5\n-6\n+7\n b" },
+    { said: "@@ line 1 @@\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-8\n-9", shown: "@@ line 1 @@\n-1\n-2\n-3\n-4\n-5\n... 4 more lines (ctrl+o to expand)" },
+    { said: "@@ line 1 @@\n-1\n-2\n-3\n-4\n@@ line 9 @@\n-5\n-6\n-7\n-8", shown: "@@ line 1 @@\n-1\n-2\n-3\n-4\n... 5 more lines (ctrl+o to expand)" }
+] do
+    var lines: []str = []
+    for row in transcript.change_lay({ state: "modified", text: one.said }, 80) do
+        # a changed line is shaded up to the edge
+        lines.push(text.trim("|" + test_row_text(row))[2..])
+    end
+    test_expect(text.join(lines, "\n") == one.shown, "a long change: {text.join(lines, "\n")}")
+end
+
 # click in normal toggles to verbose and back to normal
 transcript.main.block_toggle_at(test_block_start(b_shell_many))
 transcript.main.row_count(100)
@@ -275,14 +294,38 @@ test_expect(b_work.rows.len == 1, "second click on work collapses back to compac
 
 # a call of any other tool says what it is about in words, without what says nothing
 for one in [
-    { input: { action: "set", items: [{ title: "a" }, { title: "b" }] }, said: "set  2 items" },
-    { input: { action: "update", id: 3, state: "done" }, said: "update  #3  done" },
-    { input: { title: "Test\nit", depends_on: [1, 2], is_quiet: true, is_last: false, note: "" }, said: "Test  depends on 1, 2  is quiet" },
-    { input: { wait_ms: 50, at: { row: 2 } }, said: "wait ms 50  row 2" },
-    { input: {}, said: "" }
+    { input: { action: "set", items: [{ title: "a" }, { title: "b" }] }, said: "set", options: "2 items" },
+    { input: { action: "update", id: 3, state: "done" }, said: "update  #3  done", options: "" },
+    { input: { title: "Test\nit", depends_on: [1, 2], is_quiet: true, is_last: false, note: "" }, said: "Test", options: "depends on 1, 2  is quiet" },
+    { input: { wait_ms: 50, at: { row: 2 } }, said: "", options: "wait ms 50  row 2" },
+    { input: { from: "NOTES.md", to: "AGENTS.md", overwrite: true }, said: "NOTES.md -> AGENTS.md", options: "overwrite" },
+    { input: { from: "a.md", overwrite: false }, said: "a.md", options: "" },
+    { input: {}, said: "", options: "" }
 ] do
-    test_expect(transcript.input_describe(one.input) == one.said, "{one.said}: {transcript.input_describe(one.input)}")
+    var about: any = transcript.input_describe(one.input)
+    test_expect(about.said == one.said and about.options == one.options, "{one.said}, {one.options}: {about}")
 end
+
+# what a call is told beside its texts is dimmer than them, also where it is cut
+for one in [{ columns: 40, bright: "a -> b", dim: "  overwrite" }, { columns: 14, bright: "a -> b", dim: "  ove..." }, { columns: 8, bright: "a -> ...", dim: "" }] do
+    var parts: []any = transcript.about_lay(transcript.input_describe({ from: "a", to: "b", overwrite: true }), one.columns as int)
+    var dim: str = ""
+    if parts.len > 1 and parts[2].fg == look.color.muted do
+        dim = parts[2].text
+    end
+    test_expect(parts[1].text == one.bright and dim == one.dim, "in {one.columns} columns: {parts}")
+end
+
+# names of a like length line up with what is beside them, and a longer one is never cut
+for one in [{ names: ["ci", "read", "delete"], wide: 8 }, { names: ["history", "web_search", "pull_request"], wide: 14 }, { names: ["lsp_rename_preview"], wide: 20 }] do
+    for name in one.names as []any do
+        var said: str = transcript.name_chip(name, 80).text
+        test_expect(said.len == one.wide and text.starts(said, " {name} "), "the chip of {name}: {said}")
+    end
+end
+
+# in a narrow terminal the text beside a long name needs the room more
+test_expect(transcript.name_chip("github__create_pull_request_abc", 48).text == " github__create_pull_request_abc ", "the chip of a long name takes no more room than it needs")
 
 # role hook for verifying setting journal updates and thinking blocks
 role.provide("test.feed", fun(asked: any) any do

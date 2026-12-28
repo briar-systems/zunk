@@ -253,7 +253,7 @@ end, {
     about: "Put a title above the notes.",
     input: { type: "object", properties: { title: { type: "string" } }, required: ["title"] }
 }, fun(input: any) any do
-    ret { text: "Adds a title to NOTES.md", diff: diff.change_tell(file.read("NOTES.md"), title_after(input), diff.AROUND) }
+    ret { text: "Adds a title to NOTES.md", diff: diff.change_tell(file.read("NOTES.md"), title_after(input), diff.AROUND, true) }
 end)
 ```
 
@@ -262,7 +262,7 @@ It gets the same input as the tool and returns a record, or nil if there is noth
 | Field | Meaning |
 |---|---|
 | `text` | One sentence for the user on what the call would do. It should say if something is replaced or lost. It stays in sight while the rest of the question scrolls, so keep it short |
-| `diff` | Optional, as in the result of a tool. The question shows the changed lines in place of the input, so it has to cover everything the call would do. Without it, the input is shown |
+| `diff` | Optional, as in the result of a tool. The question shows the changed lines in place of the input, so it has to cover everything the call would do. Pass `true` as the last argument of `diff.change_tell`, so the lines have the numbers of the file as it is now and not of the one after the call. Without `diff`, the input is shown |
 | `fails` | Optional. Why the call would fail as things stand, for example because a text to replace is not there. The question shows it as a warning below `text`. The user can still allow the call |
 
 Return `fails` only for what the tool has found out about the call. If the preview itself fails, that says nothing about the call, and the question shows it as a missing preview.
