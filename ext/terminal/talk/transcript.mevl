@@ -664,7 +664,7 @@ end
 # ret:   { said, options, ends }: the first line of its command, or what it looks for and where, or
 #        whom it writes to and what, or else all of it in a few words, with what it is told beside its
 #        texts in options. when it goes from one end to another, said starts with both, and ends has
-#        them as [from, to]
+#        them as [from, to]. is_path says that said names just one file
 fun input_describe(tool: str, input: any) any do
     if not (input is rec) do
         ret { said: "", options: "" }
@@ -672,32 +672,39 @@ fun input_describe(tool: str, input: any) any do
     if input_find_text(input) != "" do
         ret { said: plain.hidden_reveal(text.split(input_find_text(input), "\n")[1]), options: "" }
     end
-    var said: []str = []
-    for part in [input.pattern, input.name, paths_describe(input)] do
-        if part is str do
-            said.push(path_shorten(part))
+    var paths: []str = paths_list(input)
+    var schema: any = fields.schema_find(tool)
+    if paths.len > 0 and input.pattern == nil and input.name == nil do
+        # keep options beside the paths, not the contents to write or replace
+        var flags: rec = {}
+        for name, value in input do
+            if value is bool or value is int or value is num do
+                flags[name] = value
+            end
         end
+        var said: str = plain.hidden_reveal(path_shorten(text.join(paths, ", ")))
+        ret { said: said, is_path: paths.len == 1, options: plain.hidden_reveal(fields_describe(flags, schema).options) }
     end
-    if said.len == 0 do
-        var about: any = fields_describe(input, fields.schema_find(tool))
-        about.said = plain.hidden_reveal(about.said)
-        about.options = plain.hidden_reveal(about.options)
-        if about.ends != nil do
-            about.ends = [plain.hidden_reveal(about.ends[1]), plain.hidden_reveal(about.ends[2])]
-        end
-        ret about
+    var about: any = fields_describe(input, schema)
+    about.said = plain.hidden_reveal(about.said)
+    about.options = plain.hidden_reveal(about.options)
+    if about.ends != nil do
+        about.ends = [plain.hidden_reveal(about.ends[1]), plain.hidden_reveal(about.ends[2])]
     end
-    ret { said: plain.hidden_reveal(text.join(said, "  ")), options: "" }
+    ret about
 end
 
 # name the files a call is about. each of its edits can be for another one than its path
 # ---
 # input: the call's input
-# ret:   their paths, or nil when it names none
-fun paths_describe(input: rec) any do
+# ret:   their distinct paths
+fun paths_list(input: rec) []str do
     var edits: any = input.edits
     if not (edits is []any) or (edits as []any).len == 0 do
-        ret input.path
+        if input.path is str do
+            ret [input.path]
+        end
+        ret []
     end
     var paths: []str = []
     for one in edits as []any do
@@ -709,10 +716,7 @@ fun paths_describe(input: rec) any do
             paths.push(path)
         end
     end
-    if paths.len == 0 do
-        ret nil
-    end
-    ret text.join(paths, ", ")
+    ret paths
 end
 
 # say what an input has in it that no other rule knows. a text and an id say enough by themselves.
@@ -989,12 +993,13 @@ end
 # its metadata, and as its call tells whom it asked, the marks are left out. those in the result of any
 # other tool are part of what the model reads, and stay
 # ---
-# b:   the call, which has a result
+# b:        the call, which has a result
+# is_brief: leave out framing on a single row
 # ret: the text, or why it failed
-fun result_find_text(b: block) str do
+fun result_find_text(b: block, is_brief: bool = false) str do
     var said: str = b.result.text
     if fields.metadata_find(b.text).is_marked == true do
-        said = outside.mark_drop(said)
+        said = outside.mark_drop(said, is_brief)
     end
     ret path_shorten(text.trim(said))
 end
@@ -1174,7 +1179,20 @@ fun compact_summary(b: block) []any do
     end
 
     if not b.result.ok do
-        var said: str = result_find_text(b)
+        var said: str = result_find_text(b, true)
+        # the call already names the file or server
+        if b.input is rec do
+            var subject: str = ""
+            if b.input.path is str do
+                subject = path_shorten(b.input.path)
+            end
+            or b.input.server is str do
+                subject = "MCP stdio server \"{b.input.server}\""
+            end
+            if subject != "" and text.starts(said, subject + " ") do
+                said = said[(subject.len + 2)..]
+            end
+        end
         var first: str = plain.hidden_reveal(text.split(said, "\n")[1])
         if first == "" do
             first = "failed"
@@ -1230,49 +1248,48 @@ fun name_find(path: str) str do
     ret parts[parts.len]
 end
 
-# shorten one of two ends, so that it can still be told from the other
+# shorten a path, keeping the name or what tells it from the other end of a move
 # ---
-# said:     the end, often a path, without the folders both ends are in
-# is_below: whether it is in such a folder, which is said when there is room for that
-# core:     the part of it that tells it from the other one: its name, or all of it
-# alike:    how many bytes the cores of both start with that are the same
+# said:     the path without any shared folders
+# is_below: whether shared folders have already been left out
+# core:     the name, or the whole path when both names are the same
+# alike:    how many bytes both cores start with that are the same
 # columns:  how wide it may be
-# ret:      the end, with ... where it was cut. its name stays, with as much of the start as there is
-#           room for, and else as much of the core as fits. a name that only just fits has no sign that
-#           its folders are missing
+# ret:      the path, with .../ for omitted folders and ... for a cut name
 fun end_cut(said: str, is_below: bool, core: str, alike: int, columns: int) str do
-    if is_below and terminal.width(said) + 4 <= columns do
-        ret ".../" + said
+    var prefix: str = ""
+    if is_below do
+        prefix = ".../"
+        columns = columns - prefix.len
     end
     if terminal.width(said) <= columns do
-        ret said
+        ret prefix + said
     end
 
     # the slash before the name shows that it is whole
     var name: str = name_find(said)
     var ending: int = terminal.width(name) + 1
-    if is_below and name.len < said.len and ending + 13 <= columns do
-        ret ".../" + plain.middle_cut(said, columns - 4, ending)
-    end
     if name.len < said.len and ending + 5 <= columns do
-        ret plain.middle_cut(said, columns, ending)
+        ret prefix + plain.middle_cut(said, columns, ending)
     end
-    if core.len < said.len and ending + 3 <= columns do
-        ret ".../" + core
+    if core.len < said.len and not is_below do
+        prefix = ".../"
+        columns = columns - prefix.len
     end
     if terminal.width(core) <= columns do
-        ret core
+        ret prefix + core
+    end
+    if columns <= 3 do
+        ret prefix + core[..plain.start_measure(core, columns)]
     end
     if alike >= columns - 3 do
-        ret plain.middle_cut(core, columns, columns - 3)
+        ret prefix + plain.middle_cut(core, columns, columns - 3)
     end
-
-    # less than this many columns of the end are hardly more than what kind of file it is
     ending = (columns - 3) // 3
     if ending < 6 do
         ending = 0
     end
-    ret plain.middle_cut(core, columns, ending)
+    ret prefix + plain.middle_cut(core, columns, ending)
 end
 
 # lay two ends beside each other, shortened when there is no room for both
@@ -1342,6 +1359,14 @@ end
 #          of two ends some of each stays, and all of the options as long as there is room for that
 fun about_lay(about: any, columns: int) []any do
     var whole: str = words_join([about.said, about.options])
+    if about.is_path and terminal.width(whole) > columns and columns >= 5 do
+        var options: str = ""
+        if about.options != "" and terminal.width(about.options) + 10 <= columns do
+            options = "  " + about.options
+        end
+        var room: int = columns - terminal.width(options)
+        ret [look.part(end_cut(about.said, false, name_find(about.said), 0, room)), look.dim(options)]
+    end
     if about.ends != nil and terminal.width(whole) > columns and columns >= ENDS_LEAST do
         var said: str = about.ends[1] + ENDS_SIGN + about.ends[2]
         var options: str = ""
@@ -1431,6 +1456,9 @@ fun call_lay_compact(rows: []any, b: block, chip: any, about: any, room: int) do
     var title_room: int = room
     if summary_width > 0 do
         var reserved: int = math.min(summary_width, math.max(room // 2, 12)) as int
+        if b.result != nil and not b.result.ok do
+            reserved = summary_width
+        end
         title_room = math.max(room - reserved - 2, math.min(least, room)) as int
     end
     var title: []any = about_lay(about, title_room)
