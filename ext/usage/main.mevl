@@ -35,8 +35,9 @@ var AGE_SECONDS: num = 300
 # the provider of the model in use, "" until it is known
 var provider_name: str = ""
 
-# what the last turn took
+# what the last turn took, and the models that answered in it at a cost nobody can say
 var turn: any = count.count_make()
+var unpriced: []str = []
 
 # what was used since the person's last message, and how much of that by agents. an agent that ends can
 # start another turn, which still belongs to that message and is shown as a part of the one turn
@@ -92,6 +93,20 @@ fun agent_record(entry: any, one: any) do
     end
 end
 
+# note the model of an answer whose cost nobody can say
+# ---
+# entry: a message or a usage entry
+fun unpriced_add(entry: any) do
+    var said: any = entry.data
+    if said == nil or said.usage == nil and said.role != "assistant" or not count.is_unpriced(said) do
+        ret
+    end
+    var name: str = said.model or "the model"
+    if list.find(unpriced, name) == 0 do
+        unpriced.push(name)
+    end
+end
+
 # count an entry for this session
 # ---
 # entry: a message or a usage entry
@@ -116,6 +131,7 @@ fun session_read() do
         last_read = entry.id as int
         if entry.kind == "turn.start" do
             turn = count.count_make()
+            unpriced = []
             is_beginning = true
         end
         if is_beginning and entry.kind == "message" and entry.data.role != "user" do
@@ -126,6 +142,7 @@ fun session_read() do
             asked_agents = count.count_make()
         end
         if entry.kind == "message" or entry.kind == "usage" do
+            unpriced_add(entry)
             session_add(entry)
         end
     end
@@ -654,7 +671,8 @@ end)
 # the usage.status role: report session and last-turn usage, rate, and limits
 # ---
 # _:   not used
-# ret: { session, turn, rate, limits, text }
+# ret: { session, turn, unpriced, rate, limits, text }, unpriced being the models that answered in the
+#      last turn at a cost nobody can say
 fun usage_status(_: any) any do
     session_read()
     var rate: any = rate_find()
@@ -681,6 +699,7 @@ fun usage_status(_: any) any do
     ret {
         session: total,
         turn: turn,
+        unpriced: unpriced,
         rate: rate,
         limits: limits_out,
         warn_at: session.setting("warn_at"),

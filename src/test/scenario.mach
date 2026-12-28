@@ -4098,6 +4098,8 @@ test status__reports_model_context_usage_and_compaction {
     if (!scenario_call(?s, "loop", "{\"text\":\"alpha\"}"))                                                                                                          { ret 10; }
     if (!scenario_call(?s, "tool.status", "{}") || !scenario_said(?s, "34000 / 200000 tokens (17%, 166000 remaining)"))                                              { ret 11; }
     if (!scenario_said(?s, "30000 in, 15000 cached (50%), 4000 out (1 response, unknown cost)"))                                                                     { ret 12; }
+    if (!scenario_call(?s, "usage.status", "{}") || !scenario_said(?s, "\"unpriced\":[\"x\"]"))                                                                      { ret 33; }
+    if (!scenario_call(?s, "tool.status", "{}"))                                                                                                                     { ret 34; }
     if (!scenario_said(?s, "Last turn: 30000 in, 15000 cached (50%), 4000 out"))                                                                                     { ret 13; }
 
     # with prices and budget set, status reports known minimum cost and budget limit
@@ -4127,6 +4129,7 @@ test status__reports_model_context_usage_and_compaction {
     if (!core_change_setting(?p.core, "provider-test", "usage", "\"{\\\"input\\\":2000,\\\"output\\\":100}\"", ?p.why)) { ret 29; }
     if (!scenario_call(?p, "loop", "{\"text\":\"hi\"}"))                                                                { ret 30; }
     if (!scenario_call(?p, "usage.status", "{}") || !scenario_said(?p, "free or included in plan"))                     { ret 31; }
+    if (!scenario_said(?p, "\"unpriced\":[]"))                                                                          { ret 32; }
 }
 
 test history__reads_summary_turns_and_messages {
@@ -7844,6 +7847,31 @@ test loop__enforces_token_cost_and_time_budgets {
     if (!core_change_setting(?c.core, "usage", "prices", "{\"script*\":{\"input\":10,\"output\":10}}", ?c.why)) { ret 13; }
     if (!core_change_setting(?c.core, "loop", "max_cost", "0.5", ?c.why))                                       { ret 14; }
     if (!scenario_call(?c, "loop", "{\"text\":\"costly\"}") || !scenario_said(?c, "limit of $0.50"))            { ret 15; }
+
+    # one whose price nobody knows ends the turn before anything runs, as the limit could not be kept
+    var unpriced: Scenario;
+    if (!scenario_open_turns(?unpriced, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}],\"usage\":{\"input\":100,\"output\":1}},{\"text\":\"never\"}]")) { ret 20; }
+    fin { scenario_close(?unpriced); }
+    unpriced.core.shared = path_resolve(unpriced.root, "shared");
+    if (!scenario_add_builtin(?unpriced, "usage", nil, nil) || !core_start(?unpriced.core))                            { ret 21; }
+    if (!core_change_setting(?unpriced.core, "loop", "max_cost", "2.5", ?unpriced.why))                                { ret 22; }
+    if (!scenario_call(?unpriced, "loop", "{\"text\":\"go\"}") || !scenario_said(?unpriced, "set it in usage.prices")) { ret 23; }
+    if (scenario_file_is(?unpriced, "a.txt", "one"))                                                                   { ret 24; }
+
+    # without the extension that knows what things cost, the model is not even asked
+    var unknown: Scenario;
+    if (!scenario_open_turns(?unknown, "\"allow\"", "[{\"text\":\"never\"}]")) { ret 25; }
+    fin { scenario_close(?unknown); }
+    if (!core_start(?unknown.core) || !core_change_setting(?unknown.core, "loop", "max_cost", "2.5", ?unknown.why))     { ret 29; }
+    if (!scenario_call(?unknown, "loop", "{\"text\":\"go\"}") || !scenario_said(?unknown, "needs the usage extension")) { ret 30; }
+    if (scenario_has_entry(?unknown, "message", "never"))                                                               { ret 31; }
+
+    # nor can tokens be limited that are not reported
+    var uncounted: Scenario;
+    if (!scenario_open_turns(?uncounted, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"list\",\"input\":{\"path\":\".\"}}]},{\"text\":\"never\"}]")) { ret 26; }
+    fin { scenario_close(?uncounted); }
+    if (!core_start(?uncounted.core) || !core_change_setting(?uncounted.core, "loop", "max_tokens", "1000", ?uncounted.why)) { ret 27; }
+    if (!scenario_call(?uncounted, "loop", "{\"text\":\"go\"}") || !scenario_said(?uncounted, "does not report its tokens")) { ret 28; }
 
     # time cap stops turn once elapsed >= max_seconds
     var t: Scenario;
