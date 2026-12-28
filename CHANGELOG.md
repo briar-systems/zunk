@@ -78,6 +78,7 @@
 - The details of a skill list hidden files beside `SKILL.md` too, and an approval is refused when any file changed since they were shown. (#270)
 - The approval question shows all fields of a call that has a `command`, not only the command. What fits on one row stands above a long command, and the command is set in below its name. (#286)
 - `/undo` and `/changes` no longer take the files of an agent in its own worktree for those of the project. (#287)
+- A call with a time limit that is late always says `it took too long`. It could say `stopped` instead (#309).
 
 ## [0.1.1] - 2026-12-28
 
