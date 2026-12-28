@@ -100,7 +100,7 @@ def main() -> int:
     sys.stderr.write("mock-lsp booting\n")
     sys.stderr.flush()
 
-    # how it behaves: "pull" answers for diagnostics and never sends them, "mute" says nothing of them,
+    # how it behaves: "pull" answers for diagnostics and never sends them, and knows no symbols of a project, "mute" says nothing of them,
     # "load" works on something first, "stuck" does so without an end, and "alone" takes no folders
     modes = set(sys.argv[1:])
     folders = []
@@ -133,7 +133,7 @@ def main() -> int:
                             "definitionProvider": True,
                             "referencesProvider": True,
                             "documentSymbolProvider": True,
-                            "workspaceSymbolProvider": True,
+                            **({} if "pull" in modes else {"workspaceSymbolProvider": True}),
                             "renameProvider": True,
                             **({"diagnosticProvider": {"interFileDependencies": True}} if "pull" in modes else {}),
                             **({} if "alone" in modes else {"workspace": {"workspaceFolders": {"supported": True, "changeNotifications": True}}}),
