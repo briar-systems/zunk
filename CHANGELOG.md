@@ -72,6 +72,7 @@
 - Approval prompts show nested input, such as the edits of a call that would fail, as text with line breaks instead of JSON. (#276)
 - In the normal feed, a `read` with a long path keeps its number of lines. (#276)
 - The number of new lines below stays visible in narrow windows, and one is no longer `1 new lines`. (#276)
+- A file or folder change that failed no longer counts as changed in `/changes`, `/undo`, `/rewind` and the project check. If a delete or move fails half way, only what was really changed is listed and undone. (#269)
 
 ## [0.1.1] - 2026-12-28
 

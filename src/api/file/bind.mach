@@ -1,7 +1,8 @@
 # native functions of zunk.file, which file.mevl documents
 #
 # paths are followed to where they really lead before a grant is checked. a change stores the
-# file's old and new contents by hash and journals both, which is what undo restores from.
+# file's old and new contents by hash and journals both, which is what undo restores from. it is
+# journaled before it is made, and when it is not made after all, that is journaled too.
 
 use mevl.vm;
 use A: std.allocator;
@@ -156,6 +157,21 @@ fun file_api_drop_tree(entries: *Vector[FileTreeEntry]) {
     vector_drop[FileTreeEntry](entries);
 }
 
+# a change to a file or folder that is journaled, and that the call goes on to make
+# ---
+# path:     the real path, owned
+# is_dir:   whether it is a folder
+# before:   the hash of what a file held, empty when it was not there
+# after:    the hash of what a file is to hold, empty when it is removed
+# is_there: whether a folder is to be there. it was not before then, and the other way round
+rec FileStep {
+    path:     str;
+    is_dir:   bool;
+    before:   Bytes;
+    after:    Bytes;
+    is_there: bool;
+}
+
 # join a relative path below a base, returning a copy when rel is empty
 # ---
 # base: the base path
@@ -256,8 +272,9 @@ fun file_api_hash_or_nil(b: *Bytes) str {
 # p:      the file's real path
 # before: the hash of what it held, empty when it was not there
 # after:  the hash of what it will hold, empty when it is removed
+# failed: whether this takes back the entry of a change that was not made or not kept
 # ret:    whether it was journaled. the call failed when not
-fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes) bool {
+fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes, failed: bool) bool {
     val host: *ExtensionHost = vm.host(call);
     var data: Bytes          = effect_begin();
     val name: str            = path_relative(host.core.workspace, p);
@@ -266,6 +283,7 @@ fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes)
 
     effect_add_text(?data, "before", file_api_hash_or_nil(before));
     effect_add_text(?data, "after", file_api_hash_or_nil(after));
+    if (failed) { file_api_add_failed(?data); }
     ret effect_record(call, "effect.write", ?data) != 0;
 }
 
@@ -275,8 +293,9 @@ fun file_api_record_write(call: *vm.Call, p: str, before: *Bytes, after: *Bytes)
 # p:      the folder's real path
 # before: whether it existed before
 # after:  whether it exists after
+# failed: whether this takes back the entry of a change that was not made
 # ret:    whether it was journaled. the call failed when not
-fun file_api_record_dir(call: *vm.Call, p: str, before: bool, after: bool) bool {
+fun file_api_record_dir(call: *vm.Call, p: str, before: bool, after: bool, failed: bool) bool {
     val host: *ExtensionHost = vm.host(call);
     var data: Bytes          = effect_begin();
     val name: str            = path_relative(host.core.workspace, p);
@@ -287,7 +306,85 @@ fun file_api_record_dir(call: *vm.Call, p: str, before: bool, after: bool) bool 
     json_write_bool(?data, before);
     json_write_key(?data, "after");
     json_write_bool(?data, after);
+    if (failed) { file_api_add_failed(?data); }
     ret effect_record(call, "effect.dir", ?data) != 0;
+}
+
+# mark an entry as the one that takes back another
+# ---
+# data: the entry's payload
+fun file_api_add_failed(data: *Bytes) {
+    json_write_key(data, "failed");
+    json_write_bool(data, true);
+}
+
+# journal a change to a file that the call is about to make
+# ---
+# call:   the native call
+# steps:  receives the change
+# p:      the file's real path
+# before: the hash of what it held, empty when it was not there
+# after:  the hash of what it will hold, empty when it is removed
+# ret:    whether it was journaled. the call failed when not
+fun file_api_begin_write(call: *vm.Call, steps: *Vector[FileStep], p: str, before: *Bytes, after: *Bytes) bool {
+    if (!file_api_record_write(call, p, before, after, false)) { ret false; }
+    var step: FileStep = FileStep{path: text_copy(p), before: vector_make[u8](), after: vector_make[u8]()};
+    bytes_append(?step.before, before.data, before.len);
+    bytes_append(?step.after, after.data, after.len);
+    vector_push[FileStep](steps, step);
+    ret true;
+}
+
+# journal that the call is about to create or remove a folder
+# ---
+# call:     the native call
+# steps:    receives the change
+# p:        the folder's real path
+# is_there: whether it is there afterwards
+# ret:      whether it was journaled. the call failed when not
+fun file_api_begin_dir(call: *vm.Call, steps: *Vector[FileStep], p: str, is_there: bool) bool {
+    if (!file_api_record_dir(call, p, !is_there, is_there, false)) { ret false; }
+    vector_push[FileStep](steps, FileStep{path: text_copy(p), is_dir: true, before: vector_make[u8](), after: vector_make[u8](), is_there: is_there});
+    ret true;
+}
+
+# whether a journaled change is there to see. one that failed can still have been made, when only
+# its last flush was refused
+# ---
+# step: the change
+# ret:  whether its path is what the change makes of it
+fun file_api_is_made(step: *FileStep) bool {
+    if (!step.is_dir && step.after.len > 0) {
+        var held: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?held); }
+        ret file_api_hash_now(step.path, ?held) && str_equals(bytes_str(?held), bytes_str(?step.after));
+    }
+
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(step.path);
+    if (sel seen.err) { ret !step.is_there && (seen.err.kind == io_error.NOT_FOUND || seen.err.kind == io_error.NOT_DIRECTORY); }
+    ret step.is_there && seen.ok.kind == fs.KIND_DIR;
+}
+
+# end the changes of a call, once it returns. when it failed, some of them may not have been made,
+# and each of those is taken back in the journal
+# ---
+# call:  the native call
+# steps: its changes, in the order they were journaled, released here
+fun file_api_end_steps(call: *vm.Call, steps: *Vector[FileStep]) {
+    val has_failed: bool  = call.failed != 0;
+    var i:          usize = steps.len;
+    for (i > 0) {
+        i = i - 1;
+        val step: *FileStep = ?steps.data[i];
+        if (has_failed && !file_api_is_made(step)) {
+            if (step.is_dir) { file_api_record_dir(call, step.path, step.is_there, !step.is_there, true); }
+            or               { file_api_record_write(call, step.path, ?step.after, ?step.before, true); }
+        }
+        text_drop(step.path);
+        vector_drop[u8](?step.before);
+        vector_drop[u8](?step.after);
+    }
+    vector_drop[FileStep](steps);
 }
 
 # collect every missing directory from the nearest existing ancestor down to dir_path
@@ -352,17 +449,16 @@ fun file_api_allow_dirs(call: *vm.Call, dirs: *Vector[str]) bool {
     ret true;
 }
 
-# journal a list of directory state changes in order
+# journal that the call is about to create folders, in order
 # ---
-# call:   the native call
-# dirs:   the directory paths
-# before: whether each existed before
-# after:  whether each exists after
-# ret:    whether every one was journaled
-fun file_api_record_dirs(call: *vm.Call, dirs: *Vector[str], before: bool, after: bool) bool {
+# call:  the native call
+# steps: receives the changes
+# dirs:  the directory paths
+# ret:   whether every one was journaled
+fun file_api_begin_dirs(call: *vm.Call, steps: *Vector[FileStep], dirs: *Vector[str]) bool {
     var i: usize = 0;
     for (i < dirs.len) {
-        if (!file_api_record_dir(call, dirs.data[i], before, after)) { ret false; }
+        if (!file_api_begin_dir(call, steps, dirs.data[i], true)) { ret false; }
         i = i + 1;
     }
     ret true;
@@ -397,9 +493,12 @@ fun file_api_write(call: *vm.Call) vm.Value {
 
     # a write that changes nothing is no effect
     if (before.len > 0 && str_equals(bytes_str(?before), bytes_str(?after))) { ret vm.NIL; }
-    if (!file_api_record_dirs(call, ?missing_dirs, false, true))             { ret vm.NIL; }
-    if (!file_api_record_write(call, p, ?before, ?after))                    { ret vm.NIL; }
-    if (!file_api_put(p, text))                                              { ret file_api_refuse(call, p, " could not be written"); }
+
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_dirs(call, ?steps, ?missing_dirs))       { ret vm.NIL; }
+    if (!file_api_begin_write(call, ?steps, p, ?before, ?after)) { ret vm.NIL; }
+    if (!file_api_put(p, text))                                  { ret file_api_refuse(call, p, " could not be written"); }
     ret vm.NIL;
 }
 
@@ -542,7 +641,7 @@ fun file_api_make_swap(call: *vm.Call, swap: *FileSwap) str {
     fin { vector_drop[u8](?held); }
     if (!file_api_hash_now(swap.path, ?held) || !str_equals(bytes_str(?held), bytes_str(?swap.hash))) { ret " was changed by something else"; }
 
-    if (!file_api_record_write(call, swap.path, ?swap.hash, ?swap.hash_after)) { ret " could not be journaled"; }
+    if (!file_api_record_write(call, swap.path, ?swap.hash, ?swap.hash_after, false)) { ret " could not be journaled"; }
     swap.is_begun = true;
     if (!file_api_put(swap.path, swap.after)) { ret " could not be written"; }
     ret nil;
@@ -564,7 +663,7 @@ fun file_api_revert_swap(call: *vm.Call, swap: *FileSwap) bool {
 
     # journaled last, so the journal never says that a file is back while it is not. without the entry
     # undo still finds that there is nothing to put back
-    file_api_record_write(call, swap.path, ?swap.hash_after, ?swap.hash);
+    file_api_record_write(call, swap.path, ?swap.hash_after, ?swap.hash, true);
     ret true;
 }
 
@@ -778,13 +877,29 @@ fun file_api_remove_file(call: *vm.Call, p: str) vm.Value {
     fin { vector_drop[u8](?before); }
     var after: Bytes = vector_make[u8]();
 
-    if (!file_api_store_blob(host, p, ?before))           { ret file_api_refuse(call, p, " was not removed, its backup could not be written"); }
-    if (before.len == 0)                                  { ret file_api_refuse(call, p, " does not exist"); }
-    if (!file_api_record_write(call, p, ?before, ?after)) { ret vm.NIL; }
+    if (!file_api_store_blob(host, p, ?before)) { ret file_api_refuse(call, p, " was not removed, its backup could not be written"); }
+    if (before.len == 0)                        { ret file_api_refuse(call, p, " does not exist"); }
 
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_write(call, ?steps, p, ?before, ?after)) { ret vm.NIL; }
     val gone: err[io_error.Error] = fs.remove_file(p);
     if (sel gone.err) { ret file_api_refuse(call, p, " could not be removed"); }
     ret vm.NIL;
+}
+
+# remove an empty folder after journaling it
+# ---
+# call: the native call
+# p:    the folder's real path
+# ret:  whether it is gone. the call failed when not
+fun file_api_remove_empty_dir(call: *vm.Call, p: str) bool {
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_dir(call, ?steps, p, false)) { ret false; }
+    val gone: err[io_error.Error] = fs.remove_dir(p);
+    if (sel gone.err) { file_api_refuse(call, p, " could not be removed"); }
+    ret sel gone.ok;
 }
 
 # remove an empty or recursive folder after validating, backing up and journaling everything
@@ -803,10 +918,8 @@ fun file_api_remove_dir(call: *vm.Call, p: str, recursive: bool) vm.Value {
         val count: usize = listed.ok.len;
         fs.entries_dnit(?listed.ok);
 
-        if (count > 0)                                  { ret file_api_refuse(call, p, " is not empty; pass recursive: true to remove it"); }
-        if (!file_api_record_dir(call, p, true, false)) { ret vm.NIL; }
-        val gone: err[io_error.Error] = fs.remove_dir(p);
-        if (sel gone.err) { ret file_api_refuse(call, p, " could not be removed"); }
+        if (count > 0) { ret file_api_refuse(call, p, " is not empty; pass recursive: true to remove it"); }
+        file_api_remove_empty_dir(call, p);
         ret vm.NIL;
     }
 
@@ -816,16 +929,18 @@ fun file_api_remove_dir(call: *vm.Call, p: str, recursive: bool) vm.Value {
     if (!file_api_store_tree_blobs(host, call, ?entries))         { ret vm.NIL; }
 
     # journal and delete in reverse pre-order so children precede parents
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
     var empty: Bytes = vector_make[u8]();
     var i:     usize = entries.len;
     for (i > 0) {
         i = i - 1;
         val item: *FileTreeEntry = ?entries.data[i];
         if (item.is_dir) {
-            if (!file_api_record_dir(call, item.src, true, false)) { ret vm.NIL; }
+            if (!file_api_begin_dir(call, ?steps, item.src, false)) { ret vm.NIL; }
         }
         or {
-            if (!file_api_record_write(call, item.src, ?item.blob, ?empty)) { ret vm.NIL; }
+            if (!file_api_begin_write(call, ?steps, item.src, ?item.blob, ?empty)) { ret vm.NIL; }
         }
     }
 
@@ -901,10 +1016,12 @@ fun file_api_mkdir(call: *vm.Call) vm.Value {
 
     var missing: Vector[str] = vector_make[str]();
     fin { file_api_drop_paths(?missing); }
-    if (!file_api_collect_missing_dirs(call, p, ?missing))  { ret vm.NIL; }
-    if (!file_api_allow_dirs(call, ?missing))               { ret vm.NIL; }
-    if (!file_api_record_dirs(call, ?missing, false, true)) { ret vm.NIL; }
+    if (!file_api_collect_missing_dirs(call, p, ?missing)) { ret vm.NIL; }
+    if (!file_api_allow_dirs(call, ?missing))              { ret vm.NIL; }
 
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_dirs(call, ?steps, ?missing)) { ret vm.NIL; }
     val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, p, 0o755);
     if (sel made.err) { ret file_api_refuse(call, p, " could not be created"); }
     ret vm.NIL;
@@ -966,9 +1083,11 @@ fun file_api_move_file(call: *vm.Call, from: str, to: str, to_exists: bool, miss
         ret file_api_refuse(call, to, " could not be backed up");
     }
 
-    if (!file_api_record_dirs(call, missing_dirs, false, true)) { ret vm.NIL; }
-    if (!file_api_record_write(call, from, ?from_hash, ?empty)) { ret vm.NIL; }
-    if (!file_api_record_write(call, to, ?to_hash, ?from_hash)) { ret vm.NIL; }
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_dirs(call, ?steps, missing_dirs))              { ret vm.NIL; }
+    if (!file_api_begin_write(call, ?steps, from, ?from_hash, ?empty)) { ret vm.NIL; }
+    if (!file_api_begin_write(call, ?steps, to, ?to_hash, ?from_hash)) { ret vm.NIL; }
 
     if (missing_dirs.len > 0) {
         val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, to_parent, 0o755);
@@ -1064,17 +1183,21 @@ fun file_api_move_dir(call: *vm.Call, from: str, to: str, to_was_empty_dir: bool
     if (!file_api_walk_dir(call, from, "", to, true, 0, ?entries)) { ret vm.NIL; }
     if (!file_api_store_tree_blobs(host, call, ?entries))          { ret vm.NIL; }
 
+    # the empty folder makes way first, as a change of its own
+    if (to_was_empty_dir && !file_api_remove_empty_dir(call, to)) { ret vm.NIL; }
+
     # journal missing parents, then dest dirs (parent before child), files, and source dirs (child before parent)
-    if (!file_api_record_dirs(call, missing_dirs, false, true)) { ret vm.NIL; }
+    var steps: Vector[FileStep] = vector_make[FileStep]();
+    fin { file_api_end_steps(call, ?steps); }
+    if (!file_api_begin_dirs(call, ?steps, missing_dirs)) { ret vm.NIL; }
 
     var i: usize = 0;
     for (i < entries.len) {
         val item: *FileTreeEntry = ?entries.data[i];
         i = i + 1;
-        if (!item.is_dir)                         { cnt; }
-        if (item.rel[0] == 0 && to_was_empty_dir) { cnt; }
+        if (!item.is_dir) { cnt; }
         val dst: str  = file_api_join_rel(to, item.rel);
-        val ok:  bool = file_api_record_dir(call, dst, false, true);
+        val ok:  bool = file_api_begin_dir(call, ?steps, dst, true);
         text_drop(dst);
         if (!ok) { ret vm.NIL; }
     }
@@ -1086,8 +1209,8 @@ fun file_api_move_dir(call: *vm.Call, from: str, to: str, to_was_empty_dir: bool
         i = i + 1;
         if (item.is_dir) { cnt; }
         val dst:    str  = file_api_join_rel(to, item.rel);
-        val ok_src: bool = file_api_record_write(call, item.src, ?item.blob, ?empty);
-        val ok_dst: bool = ok_src && file_api_record_write(call, dst, ?empty, ?item.blob);
+        val ok_src: bool = file_api_begin_write(call, ?steps, item.src, ?item.blob, ?empty);
+        val ok_dst: bool = ok_src && file_api_begin_write(call, ?steps, dst, ?empty, ?item.blob);
         text_drop(dst);
         if (!ok_dst) { ret vm.NIL; }
     }
@@ -1096,19 +1219,14 @@ fun file_api_move_dir(call: *vm.Call, from: str, to: str, to_was_empty_dir: bool
     for (i > 0) {
         i = i - 1;
         val item: *FileTreeEntry = ?entries.data[i];
-        if (!item.is_dir)                                      { cnt; }
-        if (!file_api_record_dir(call, item.src, true, false)) { ret vm.NIL; }
+        if (!item.is_dir)                                       { cnt; }
+        if (!file_api_begin_dir(call, ?steps, item.src, false)) { ret vm.NIL; }
     }
 
     if (missing_dirs.len > 0) {
         val made: err[fs.FsError] = fs.create_dir_all(memory_allocator, to_parent, 0o755);
         if (sel made.err) { ret file_api_refuse(call, to, " parent folder could not be created"); }
     }
-    if (to_was_empty_dir) {
-        val gone: err[io_error.Error] = fs.remove_dir(to);
-        if (sel gone.err) { ret file_api_refuse(call, to, " could not be replaced"); }
-    }
-
     val moved: err[io_error.Error] = fs.rename(from, to);
     if (sel moved.err) {
         if (moved.err.kind != io_error.OTHER) { ret file_api_refuse(call, to, " could not be moved"); }

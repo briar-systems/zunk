@@ -5241,6 +5241,58 @@ test edit__several_files_are_put_back_when_one_cannot_be_written {
     if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, "a", "one"))                                         { ret 9; }
 }
 
+test effect__of_a_write_that_failed_is_no_change {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 77; }
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"locked/a\",\"text\":\"one\"}},{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"locked/sub/b\",\"text\":\"one\"}}]},{},{\"calls\":[{\"id\":\"3\",\"name\":\"write\",\"input\":{\"path\":\"locked/a\",\"text\":\"two\"}}]},{}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "locked/a", "old") || !scenario_start_picker(?s)) { ret 2; }
+
+    # nothing can be written into a folder without the permission, except by root
+    if (!scenario_call(?s, "tool.shell", "{\"command\":\"chmod 555 locked\"}")) { ret 3; }
+    fin { scenario_call(?s, "tool.shell", "{\"command\":\"chmod 755 locked\"}"); }
+    if (scenario_write(?s, "locked/x", "")) { ret 77; }
+
+    if (!scenario_call(?s, "loop", "{\"text\":\"first\"}") || !scenario_has_entry(?s, "message", "locked/a could not be written")) { ret 4; }
+    if (!scenario_call(?s, "view.changes", "{}") || !scenario_call(?s, "test.changes", "{}") || scenario_said(?s, "locked"))       { ret 5; }
+
+    # what a person makes of the file afterwards is theirs, and what the next write replaces
+    if (!scenario_call(?s, "tool.shell", "{\"command\":\"chmod 755 locked; mkdir locked/sub\"}"))                                 { ret 6; }
+    if (!scenario_write(?s, "locked/a", "mine") || !scenario_call(?s, "loop", "{\"text\":\"second\"}"))                           { ret 7; }
+    if (!scenario_file_is(?s, "locked/a", "two") || !scenario_call(?s, "view.changes", "{}"))                                     { ret 8; }
+    if (!scenario_call(?s, "test.pick", "{\"id\":\"locked/a\",\"act\":\"revert\"}") || !scenario_file_is(?s, "locked/a", "mine")) { ret 9; }
+    if (!scenario_rewind(?s, "files", 1) || !scenario_file_is(?s, "locked/a", "mine") || !scenario_dir_exists(?s, "locked/sub"))  { ret 10; }
+}
+
+test effect__of_a_change_made_half_way_is_what_was_made {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 77; }
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"delete\",\"input\":{\"path\":\"tree\",\"recursive\":true}},{\"id\":\"2\",\"name\":\"move\",\"input\":{\"from\":\"c\",\"to\":\"tree/locked/c\"}},{\"id\":\"3\",\"name\":\"delete\",\"input\":{\"path\":\"tree/locked/b\"}},{\"id\":\"4\",\"name\":\"move\",\"input\":{\"from\":\"box\",\"to\":\"spare\",\"overwrite\":true}}]},{}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "tree/a", "one") || !scenario_write(?s, "tree/locked/b", "two") || !scenario_write(?s, "tree/z", "three") || !scenario_write(?s, "c", "four")) { ret 2; }
+    if (!scenario_write(?s, "box/in", "five") || !scenario_mkdir(?s, "spare"))                                                                                             { ret 11; }
+    if (!scenario_start_picker(?s) || !scenario_call(?s, "tool.shell", "{\"command\":\"chmod 555 tree/locked\"}"))                                                         { ret 3; }
+    fin { scenario_call(?s, "tool.shell", "{\"command\":\"chmod 755 tree/locked\"}"); }
+    if (scenario_write(?s, "tree/locked/x", "")) { ret 77; }
+
+    # the last file of the folder is gone before the locked one is reached, and the rest is untouched
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "tree/locked/b could not be removed"))     { ret 4; }
+    if (!scenario_has_entry(?s, "message", "tree/locked/c could not be moved"))                                                          { ret 5; }
+    if (!scenario_file_is(?s, "tree/z", nil) || !scenario_file_is(?s, "tree/a", "one") || !scenario_file_is(?s, "c", "four"))            { ret 6; }
+    if (!scenario_call(?s, "view.changes", "{}") || !scenario_call(?s, "test.changes", "{}") || !scenario_said(?s, "\"id\":\"tree/z\"")) { ret 7; }
+    if (scenario_said(?s, "tree/a") || scenario_said(?s, "locked") || scenario_said(?s, "\"id\":\"c\""))                                 { ret 8; }
+
+    if (!scenario_file_is(?s, "spare/in", "five") || scenario_dir_exists(?s, "box")) { ret 13; }
+
+    if (!scenario_write(?s, "tree/a", "mine") || !scenario_write(?s, "c", "mine") || !scenario_call(?s, "command.undo", "{}"))     { ret 9; }
+    if (!scenario_file_is(?s, "tree/z", "three") || !scenario_file_is(?s, "tree/a", "mine") || !scenario_file_is(?s, "c", "mine")) { ret 10; }
+
+    # a folder that made way for another is back too
+    if (!scenario_file_is(?s, "box/in", "five") || !scenario_file_is(?s, "spare/in", nil) || !scenario_dir_exists(?s, "spare")) { ret 12; }
+}
+
 test file__replace_keeps_what_came_since_it_was_read_in_several_files {
     var s:    Scenario;
     val role: str = "\nrole.provide(\"test.replace\", fun(files: any) any do\n    file.replace(files as []any)\n    ret nil\nend)\n";
