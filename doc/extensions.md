@@ -221,6 +221,8 @@ When a tool fails, its error message is returned to the model. A message is `{ r
 
 You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
 
+`zunk.role.call_many(names, value, seconds)` asks several roles the same question with one positive time limit. It returns one `{ ok, value }` or `{ ok, why }` per name, in order. Calls to different extensions can run together. Each extension still handles one message at a time. Like `call` with a time limit, this cannot call a tool or a gate.
+
 ### Tools that run together
 
 `zunk.role.call_tools`, which the loop uses, runs up to four tool calls together and returns their results in order. The metadata of a tool tells what it can run beside:
@@ -342,7 +344,7 @@ This is from [example/recipes](../example/recipes/main.mevl). Any number of tool
 
 **Keep it stable.** Each change of the tool list makes the provider process the whole conversation again instead of reading it from its cache. If a fact can come and go without the user meaning anything by it, keep the first yes, as `found` does above. If the user turned something off, follow at once.
 
-**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. To answer others between the steps, return a function for the next one, see [Answers in steps](#answers-in-steps). For a look that can take longer than two seconds, take the steps with `zunk.timer`, one per call, and return a text until something was found. Remember what a finished look found until the next one has finished.
+**Keep it fast.** All groups are asked together and have two seconds in total, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. To answer others between the steps, return a function for the next one, see [Answers in steps](#answers-in-steps). For a look that can take longer than two seconds, take the steps with `zunk.timer`, one per call, and return a text until something was found. Remember what a finished look found until the next one has finished.
 
 If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` and `/doctor` show what went wrong.
 
@@ -354,7 +356,7 @@ If an extension overrides a tool, its own metadata counts. It can name the same 
 
 ### Sections of the system prompt
 
-A role that starts with `context.section.` adds text to the system prompt. `context` asks each of them whenever it builds a request. An answer may take two seconds, including the time your extension is busy with something else, and is stopped after that.
+A role that starts with `context.section.` adds text to the system prompt. Once it knows which tools to offer, `context` asks all sections together on every request. They share a separate two seconds, including the time your extension is busy with something else. A late answer is stopped.
 
 The system prompt comes before the conversation, so each change of it makes the provider process all of the conversation again instead of reading it from its cache. Keep the text the same as long as nothing changed that matters to the model, and leave out times, counters and the like.
 

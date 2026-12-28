@@ -55,6 +55,7 @@ use zunk.core.role.mailbox.request_make;
 use zunk.core.role.mailbox.request_make_shared;
 use zunk.core.role.mailbox.request_wait;
 use zunk.core.role.mailbox.request_wait_for;
+use zunk.util.clock.clock_now;
 use zunk.util.json.JsonDoc;
 use zunk.util.json.JsonValue;
 use zunk.util.json.json_doc_drop;
@@ -784,16 +785,17 @@ fun role_put(from: *Instance, to: *Instance, hook: usize, name: str, data: str, 
 # data:    the argument as json text
 # request: receives the answer, or nil when nobody waits
 # why:     receives the reason on failure, appended
-# ret:     whether it was accepted
-fun role_post(table: *RoleTable, from: *Instance, seat: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
+# ret:     the instance that accepted it, or nil
+fun role_post(table: *RoleTable, from: *Instance, seat: *Instance, name: str, data: str, request: *Request, why: *Bytes) *Instance {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
     val by: *RoleProvider = role_find_answerer(table, from, name, why);
-    if (by == nil) { ret false; }
+    if (by == nil) { ret nil; }
 
     var to: *Instance = by.owner;
-    if (seat != nil) { to = seat; }
-    ret role_put(from, to, by.hook, name, data, request, why);
+    if (seat != nil)                                            { to = seat; }
+    if (!role_put(from, to, by.hook, name, data, request, why)) { ret nil; }
+    ret to;
 }
 
 # what the names of tools start with
@@ -879,33 +881,57 @@ pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out:
     ret role_deliver(table, from, name, data, topic, out);
 }
 
-# call a role and wait for its answer, but not for longer than some time. a tool or a gate may wait for
-# a person, so neither can be called like this
+# one role asked with a time limit
 # ---
-# table: the role table
-# from:  the extension that calls
-# name:  the role's name
-# ms:    how long it may take, in milliseconds, with the time its provider needs to get to it
-# data:  the argument as json text
-# out:   receives the result as json text, or the reason it failed, appended
-# ret:   whether it succeeded
-pub fun role_call_within(table: *RoleTable, from: *Instance, name: str, ms: i64, data: str, out: *Bytes) bool {
-    if (str_starts_with(name, ROLE_TOOL_PREFIX) || str_starts_with(name, ROLE_GATE_PREFIX)) {
-        bytes_append_str(out, "a tool or a gate cannot be called with a time limit");
-        ret false;
+# name:  the role's name, or nil for a call already refused
+# wait:  the outstanding call, only between posting and joining
+# ok:    whether it succeeded
+# reply: receives the result as json text, or the reason it failed
+pub rec RoleQuery {
+    name:  str;
+    wait:  RoleWait;
+    ok:    bool;
+    reply: Bytes;
+}
+
+# ask one or more roles the same question. post them all before waiting, so even a provider that
+# takes the whole time leaves the others their chance to answer
+# ---
+# table:   the role table
+# from:    the extension that calls
+# queries: the roles and their answers, in caller order
+# count:   how many there are
+# ms:      how long they have together, in milliseconds, including time in the mailboxes
+# data:    the argument as json text
+pub fun role_call_within(table: *RoleTable, from: *Instance, queries: *RoleQuery, count: usize, ms: i64, data: str) {
+    val until: i64   = clock_now() + ms;
+    var i:     usize = 0;
+    for (i < count) {
+        val one: *RoleQuery = ?queries[i];
+        i = i + 1;
+        if (one.name == nil) { cnt; }
+
+        # tools and gates may wait for a person
+        if (str_starts_with(one.name, ROLE_TOOL_PREFIX) || str_starts_with(one.name, ROLE_GATE_PREFIX)) {
+            bytes_append_str(?one.reply, "a tool or a gate cannot be called with a time limit");
+            cnt;
+        }
+
+        val request: *Request  = request_make_shared();
+        val to:      *Instance = role_post(table, from, nil, one.name, data, request, ?one.reply);
+        if (to == nil) { request_drop(request); }
+        or             { one.wait = RoleWait{to: to, request: request}; }
     }
 
-    val request: *Request  = request_make_shared();
-    var to:      *Instance = nil;
-    mutex.lock(?role_lock);
-    val by: *RoleProvider = role_find_answerer(table, from, name, out);
-    if (by != nil && role_put(from, by.owner, by.hook, name, data, request, out)) { to = by.owner; }
-    mutex.unlock(?role_lock);
-    if (to == nil) {
-        request_drop(request);
-        ret false;
+    # leave queued calls before stopping the one ahead of them in the same mailbox
+    for (i > 0) {
+        i = i - 1;
+        val one:  *RoleQuery = ?queries[i];
+        val wait: RoleWait   = one.wait;
+        if (wait.request == nil) { cnt; }
+        one.ok   = role_join_within(from, wait.to, wait.request, until - clock_now(), ?one.reply);
+        one.wait = RoleWait{};
     }
-    ret role_join_within(from, to, request, ms, out);
 }
 
 # single and grouped calls share the same tool bar and gates
@@ -937,7 +963,7 @@ fun role_allowed(table: *RoleTable, from: *Instance, name: str, data: str, out: 
 fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, topic: *RoleTopic, out: *Bytes) bool {
     var request: Request = request_make();
     request.topic = topic;
-    if (!role_post(table, from, nil, name, data, ?request, out)) { ret false; }
+    if (role_post(table, from, nil, name, data, ?request, out) == nil) { ret false; }
     role_join(from, ?request);
     bytes_append(out, request.reply.data, request.reply.len);
     vector_drop[u8](?request.reply);
@@ -990,9 +1016,15 @@ fun role_join_within(from: *Instance, to: *Instance, request: *Request, ms: i64,
 # from:    the instance
 # request: the request
 fun role_wait_drop(from: *Instance, request: *Request) {
-    var i: usize = 0;
-    for (i < from.waiting.len && from.waiting.data[i].request != request) { i = i + 1; }
-    if (i < from.waiting.len) { vector_remove[RoleWait](?from.waiting, i, 1); }
+    # timed calls join from the end, so a whole batch takes one pass
+    var i: usize = from.waiting.len;
+    for (i > 0) {
+        i = i - 1;
+        if (from.waiting.data[i].request == request) {
+            vector_remove[RoleWait](?from.waiting, i, 1);
+            ret;
+        }
+    }
 }
 
 # what came of asking for a preview
@@ -1206,7 +1238,7 @@ pub fun role_call_tools(table: *RoleTable, from: *Instance, tools: *RoleTool, co
     for (i < n) {
         val tool: *RoleTool = ?tools[i];
         if (pending[i]) {
-            pending[i] = role_post(table, from, seats[i], bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request, ?tool.request.reply);
+            pending[i] = role_post(table, from, seats[i], bytes_str(?tool.name), bytes_str(?tool.input), ?tool.request, ?tool.request.reply) != nil;
         }
         i = i + 1;
     }
@@ -1232,7 +1264,7 @@ pub fun role_send(table: *RoleTable, name: str, data: str, why: *Bytes) bool {
         bytes_append_str(why, "tools must be called with call, not send");
         ret false;
     }
-    ret role_post(table, nil, nil, name, data, nil, why);
+    ret role_post(table, nil, nil, name, data, nil, why) != nil;
 }
 
 # copy what the extension that answers a role says about it

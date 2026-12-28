@@ -1,6 +1,7 @@
 # native functions of zunk.role, which role.mevl documents
 
 use mevl.vm;
+use std.collections.vector.Vector;
 use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.true;
@@ -22,6 +23,7 @@ use zunk.core.role.mailbox.request_make;
 use zunk.core.role.role.ROLE_TOOL_LIMIT;
 use zunk.core.role.role.ROLE_TOOL_PREFIX;
 use zunk.core.role.role.RolePreview;
+use zunk.core.role.role.RoleQuery;
 use zunk.core.role.role.RoleTool;
 use zunk.core.role.role.role_call;
 use zunk.core.role.role.role_call_tools;
@@ -36,9 +38,11 @@ use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
+use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+use zunk.util.memory.vector_push;
 
 # the module's declarations
 #[embed("role.mevl")]
@@ -97,14 +101,75 @@ fun role_api_call(call: *vm.Call) vm.Value {
     val seconds: f64 = vm.arg_num(call, 2);
     if (call.failed) { ret vm.NIL; }
 
-    var out: Bytes = vector_make[u8]();
-    var ok:  bool;
-    if (seconds > 0.0) { ok = role_call_within(?host.core.roles, host.instance, name, (seconds * 1000.0)::i64, bytes_str(?arg), ?out); }
-    or                 { ok = role_call(?host.core.roles, host.instance, name, bytes_str(?arg), ?out); }
-    if (!ok)           { ret call_fail(call, ?out); }
-    val gave: vm.Value = value_read(call.vm, out.data, out.len);
-    vector_drop[u8](?out);
-    ret gave;
+    var one: RoleQuery = RoleQuery{name: name, reply: vector_make[u8]()};
+    if (seconds > 0.0) { role_call_within(?host.core.roles, host.instance, ?one, 1, (seconds * 1000.0)::i64, bytes_str(?arg)); }
+    or                 { one.ok = role_call(?host.core.roles, host.instance, name, bytes_str(?arg), ?one.reply); }
+    if (!one.ok)       { ret call_fail(call, ?one.reply); }
+    fin { vector_drop[u8](?one.reply); }
+    ret value_read(call.vm, one.reply.data, one.reply.len);
+}
+
+# put one answer in a list of results
+# ---
+# program: the calling vm
+# results: the list
+# ok:      whether the call succeeded
+# reply:   the result as json text or the reason it failed
+fun role_api_result(program: *vm.Vm, results: vm.Value, ok: bool, reply: *Bytes) {
+    val result: vm.Value = vm.record(program);
+    vm.put(program, result, "ok", vm.bool(ok));
+    if (ok) { vm.put(program, result, "value", value_read(program, reply.data, reply.len)); }
+    or      { vm.put(program, result, "why", value_from_text(program, reply.data, reply.len)); }
+    vm.push(program, results, result);
+}
+
+# zunk.role.call_many. serialize the shared argument once and read answers only after all waits end
+# ---
+# call: the native call
+# ret:  one result per name in the same order, including failures
+fun role_api_call_many(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (!host.core.started) { ret vm.fail(call, "roles cannot be called while extensions are loading"); }
+
+    val names:   vm.Value = vm.arg_some(call, 0);
+    val seconds: f64      = vm.arg_num(call, 2);
+    if (call.failed)         { ret vm.NIL; }
+    if (!vm.is_array(names)) { ret vm.fail(call, "role names must be an array"); }
+    if (!(seconds > 0.0))    { ret vm.fail(call, "calls need a positive time limit"); }
+    var arg: Bytes;
+    fin { vector_drop[u8](?arg); }
+    if (!call_write_value(call, 1, ?arg)) { ret vm.NIL; }
+
+    var queries: Vector[RoleQuery] = vector_make[RoleQuery]();
+    fin {
+        var i: usize = 0;
+        for (i < queries.len) {
+            text_drop(queries.data[i].name);
+            vector_drop[u8](?queries.data[i].reply);
+            i = i + 1;
+        }
+        vector_drop[RoleQuery](?queries);
+    }
+    for (queries.len < vm.len(names)) {
+        val item: vm.Value = vm.item(call.vm, names, queries.len);
+        if (!vm.is_str(item)) { ret vm.fail(call, "role names must be strings"); }
+        val name: View      = vm.as_str(item);
+        var one:  RoleQuery = RoleQuery{reply: vector_make[u8]()};
+        var n:    usize     = 0;
+        for (n < name.len && name.data[n] != 0) { n = n + 1; }
+        if (n != name.len) { bytes_append_str(?one.reply, "role name must not contain NUL bytes"); }
+        or                 { one.name = text_copy_n(name.data, name.len); }
+        vector_push[RoleQuery](?queries, one);
+    }
+
+    role_call_within(?host.core.roles, host.instance, queries.data, queries.len, (seconds * 1000.0)::i64, bytes_str(?arg));
+    val results: vm.Value = vm.array(call.vm);
+    var i:       usize    = 0;
+    for (i < queries.len) {
+        role_api_result(call.vm, results, queries.data[i].ok, ?queries.data[i].reply);
+        i = i + 1;
+    }
+    ret results;
 }
 
 # zunk.role.call_tools. only this thread touches the calling vm. request addresses must
@@ -180,12 +245,7 @@ fun role_api_call_tools(call: *vm.Call) vm.Value {
     val results: vm.Value = vm.array(call.vm);
     var i:       usize    = 0;
     for (i < n) {
-        val result: vm.Value = vm.record(call.vm);
-        val reply:  *Bytes   = ?tools[i].request.reply;
-        vm.put(call.vm, result, "ok", vm.bool(tools[i].request.ok));
-        if (tools[i].request.ok) { vm.put(call.vm, result, "value", value_read(call.vm, reply.data, reply.len)); }
-        or                       { vm.put(call.vm, result, "why", value_from_text(call.vm, reply.data, reply.len)); }
-        vm.push(call.vm, results, result);
+        role_api_result(call.vm, results, tools[i].request.ok, ?tools[i].request.reply);
         i = i + 1;
     }
     ret results;
@@ -274,6 +334,7 @@ fun role_api_stop(call: *vm.Call) vm.Value {
 pub fun role_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.role.provide", role_api_provide);
     vm.native(program, "zunk.role.call", role_api_call);
+    vm.native(program, "zunk.role.call_many", role_api_call_many);
     vm.native(program, "zunk.role.call_tools", role_api_call_tools);
     vm.native(program, "zunk.role.preview", role_api_preview);
     vm.native(program, "zunk.role.stopped", role_api_stopped);

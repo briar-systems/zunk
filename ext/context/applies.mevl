@@ -12,38 +12,44 @@
 use std.text
 use zunk.role
 
-# how many seconds an extension has to answer, with what it is busy with
+# how many seconds the groups have together, then the sections with the tools that apply
 var ANSWER_SECONDS: num = 2
 
 # what each group answered last, by its name: why it does not apply, or "" when it does. nil when it
 # has not answered since a setting of its extension changed
 var answers: rec = {}
 
-# ask whether a group applies
+# ask all groups with at least one allowed tool, once each
 # ---
-# group: its name
-# ret:   { why, trouble }: why it does not apply, "" when it does, and why it gave no answer now, ""
-#        when it did
-fun group_ask(group: any) any do
-    var said: any = nil
-    var trouble: str = ""
-    var failure: err = try do
-        said = role.call("applies.{group}", nil, ANSWER_SECONDS)
+# wanted: the group names as keys
+# ret:    by group, { why, trouble }: why it does not apply, "" when it does, and why it gave no
+#         answer now, "" when it did
+fun groups_ask(wanted: rec) rec do
+    var names: []str = []
+    for group, _ in wanted do
+        names.push("applies.{group}")
     end
 
-    if failure != nil do
-        trouble = failure.message
+    var groups: rec = {}
+    for i, result in role.call_many(names, nil, ANSWER_SECONDS) do
+        var group:   str = names[i][9..]
+        var said:    any = result.value
+        var trouble: str = ""
+        if not result.ok do
+            trouble = result.why
+        end
+        or said == nil do
+            answers[group] = ""
+        end
+        or said is str and text.trim(said) != "" do
+            answers[group] = text.trim(said)
+        end
+        or do
+            trouble = "applies.{group} returned neither nil nor a text"
+        end
+        groups[group] = { why: answers[group] or "", trouble: trouble }
     end
-    or said == nil do
-        answers["{group}"] = ""
-    end
-    or said is str and text.trim(said) != "" do
-        answers["{group}"] = text.trim(said)
-    end
-    or do
-        trouble = "applies.{group} returned neither nil nor a text"
-    end
-    ret { why: answers["{group}"] or "", trouble: trouble }
+    ret groups
 end
 
 # forget what the groups of an extension answered, so that nothing from before a change stands
