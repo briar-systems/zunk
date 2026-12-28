@@ -10,15 +10,17 @@ Install an extension for your language, which enables `lsp` and brings the confi
 slab install https://github.com/briar-systems/slab-ext-rust
 ```
 
+There are extensions for [C and C++](https://github.com/briar-systems/slab-ext-c), [C#](https://github.com/briar-systems/slab-ext-csharp), [Go](https://github.com/briar-systems/slab-ext-go), [Java](https://github.com/briar-systems/slab-ext-java), [Mach](https://github.com/briar-systems/slab-ext-mach), [mevl](https://github.com/briar-systems/slab-ext-mevl), [Python](https://github.com/briar-systems/slab-ext-python), [Rust](https://github.com/briar-systems/slab-ext-rust), [TypeScript and JavaScript](https://github.com/briar-systems/slab-ext-typescript) and [Zig](https://github.com/briar-systems/slab-ext-zig). Each says how to get its language server.
+
 For a language without one, enable `lsp` in `slab.toml` (user or project) and configure the server under `[setting.lsp.servers.<name>]`:
 
 ```toml
 [ext]
 lsp = true
 
-[setting.lsp.servers.mach]
-command    = ["mach", "lsp"]
-extensions = [".mach"]
+[setting.lsp.servers.lua]
+command    = ["lua-language-server"]
+extensions = [".lua"]
 ```
 
 Any project `slab.toml` change requires `slab approve` before slab applies it.
@@ -32,7 +34,7 @@ Language servers are external processes running with your user permissions, so `
 
 Approvals are bound to the exact `(workspace, server, command)` tuple. Changing a server's `command` invalidates any prior approval and prompts again. You can also revoke approvals at any time from `/lsp`.
 
-## Server Configuration Examples
+## Server Configuration
 
 All fields under `[setting.lsp.servers.<name>]`:
 
@@ -43,21 +45,10 @@ All fields under `[setting.lsp.servers.<name>]`:
 | `language_ids` | `table` | `{}` | Optional extension-to-`languageId` overrides (for example `{ ".h" = "cpp" }`). |
 | `projects` | `[]str` | none | Files that mark the folder of a project, such as `["Cargo.toml"]`. The server works on the outermost such folder a file is in, and on several when there are more. |
 | `root_uri` | `str` | none | Root URI or path for `initialize`, in place of the project of a file. Without either it is the workspace folder. |
-| `initialization_options` | `table` | `{}` | Optional JSON object sent as `initializationOptions`. |
+| `initialization_options` | `table` | `{}` | Sent as `initializationOptions`, and the answer when the server asks for its settings, by section, such as `{ python = { pythonPath = ".venv/bin/python" } }`. |
 | `enabled` | `bool` | `true` | Set `false` to disable a server without deleting its configuration. |
 | `timeout` | `number` | `15` | How many seconds an answer may take (`1` to `300`), including the time the server takes to load the project. |
 | `runs` | `str` | none | What the server runs of a project by itself. It is shown when you are asked whether it may start. |
-
-### Mach (`mach lsp`)
-
-```toml
-[ext]
-lsp = true
-
-[setting.lsp.servers.mach]
-command    = ["mach", "lsp"]
-extensions = [".mach"]
-```
 
 ## Languages as Extensions
 
@@ -68,7 +59,7 @@ An extension can bring a server without `lsp` getting any more permissions. [Lan
 timeout = 300
 ```
 
-With a `command` of your own, `lsp` runs the server itself.
+With a `command` of your own, `lsp` runs the server itself. The question whether it may start then says that it is not known what the server runs, unless you set `runs` as well.
 
 ## Coordinates
 

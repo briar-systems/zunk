@@ -525,6 +525,17 @@ The `state` of runs, jobs and checks is `queued`, `running`, `passed`, `failed`,
 
 `is_writer` states whether the author can write to the repository. `git` uses it to decide whose text reaches the model unmarked, so verify it with the forge, and leave it false if that is not possible.
 
+## Checking an extension
+
+`mevl check` and the language server of mevl find the mistakes of an extension without starting slab, once they know slab's modules. slab writes those into a folder:
+
+```sh
+slab modules ~/.cache/slab/modules
+mevl check --use ~/.cache/slab/modules main.mevl
+```
+
+With [slab-ext-mevl](https://github.com/briar-systems/slab-ext-mevl), slab does this by itself in a workspace with an extension. An extension gets the same folder from `extension.modules()` in `slab.extension`, without a permission.
+
 ## Languages
 
 An extension for a programming language says what there is to know of it, and `slab.language` does the rest. This is all of one for Rust:
