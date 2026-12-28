@@ -147,7 +147,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.session` | Settings, project folder, the path a project is known by over sessions and worktrees, making a path a person wrote absolute, sleep, quit, switching sessions, and keeping state across reloads |
 | `zunk.peer` | List and message other open sessions on this machine |
 | `zunk.history` | List, read (`zunk.history.read`), create (`zunk.history.create`), change and delete the sessions of this project |
-| `zunk.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
+| `zunk.agent` | Start, message, read and stop subagents, optionally in a subfolder or linked Git worktree inside the workspace |
 | `zunk.setting` | Read and change the settings of all extensions |
 | `zunk.extension` | List, install and manage extensions, and tell what is wrong with them and what zunk.toml says in vain |
 | `zunk.file` | Read, write, move, remove, create, find and search files and folders. `replace` changes several files, all of them or none. All changes are journaled |
@@ -485,8 +485,10 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by zunk |
 | `extension` | Result of `zunk.extension.look`. Sent by zunk. Transient |
 | `reopen` | `{ is_other }`. zunk is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
-| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside zunk, written by zunk. `effect.write` is `{ path, before, after }`, with the hashes of the file (nil when absent), and `effect.dir` records folder creation and removal in the same way, with booleans. Both are written before the change is made. If it is then not made, or is put back because the call failed, a second entry with `before` and `after` swapped and `failed` set to `true` takes the first one back. `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any, and `folder` its workspace-relative subfolder when isolated |
+| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside zunk, written by zunk. `effect.write` is `{ path, before, after }`, with the hashes of the file (nil when absent), and `effect.dir` records folder creation and removal in the same way, with booleans. Both are written before the change is made. If it is then not made, or is put back because the call failed, a second entry with `before` and `after` swapped and `failed` set to `true` takes the first one back. `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the direct subagent responsible for the action, if any |
 | `refused`, `fault` | A denied permission, and an extension error. Written by zunk |
+
+When an effect comes from a subfolder, `folder` names the workspace it came from and `worktree` says whether it is in a separate linked Git worktree. Both `folder` and the `path` of a file or directory change are relative to the workspace of the session whose journal you read. For example, an agent in `src` editing `main.mach` records `main.mach` in its own journal and `src/main.mach` in yours. Paths outside the workspace stay absolute. Older entries with `folder` but no `worktree` have agent-relative paths. Undo and changes skip them because they may belong to a worktree.
 
 ## Interface
 

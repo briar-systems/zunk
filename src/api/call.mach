@@ -18,6 +18,7 @@ use zunk.core.core.core_tell;
 use zunk.core.ext.value.value_write;
 use zunk.core.grant.grant_list_allows;
 use zunk.core.journal.journal.journal_append;
+use zunk.util.json.json_write_bool;
 use zunk.util.json.json_write_close;
 use zunk.util.json.json_write_int;
 use zunk.util.json.json_write_key;
@@ -104,12 +105,24 @@ pub fun effect_add_text(data: *Bytes, key: str, text: str) {
 # data: the payload from effect_begin, released here
 # ret:  the entry's id, or 0 when the call failed
 pub fun effect_record(call: *vm.Call, kind: str, data: *Bytes) i64 {
+    ret effect_record_at(call, kind, data, nil);
+}
+
+# journal an effect with a path relative to each session that records it
+# ---
+# call: the native call
+# kind: the entry's kind
+# data: the payload from effect_begin, released here
+# p:    the real path of the file or folder, or nil for an effect without one
+# ret:  the entry's id, or 0 when the call failed
+pub fun effect_record_at(call: *vm.Call, kind: str, data: *Bytes, p: str) i64 {
     val host: *ExtensionHost = vm.host(call);
     fin { vector_drop[u8](data); }
-    if (!effect_record_owners(host, kind, data)) {
+    if (!effect_record_owners(host, kind, data, p)) {
         vm.fail(call, "could not write to the journal, operation aborted");
         ret 0;
     }
+    if (p != nil) { effect_add_path(data, "path", host.core.workspace, p); }
     json_write_close(data, '}');
     val id: i64 = journal_append(?host.core.journal, host.instance.about.name, kind, bytes_str(data));
     if (id == 0) { vm.fail(call, "could not write to the journal, operation aborted"); }
@@ -128,25 +141,42 @@ pub fun effect_tell(call: *vm.Call, kind: str, data: *Bytes) {
     vector_drop[u8](data);
 }
 
+# name a path from the workspace of the session that reads it
+# ---
+# data:      the effect's payload
+# key:       the member's key
+# workspace: the session's folder
+# p:         the real path
+fun effect_add_path(data: *Bytes, key: str, workspace: str, p: str) {
+    val name: str = path_relative(workspace, p);
+    effect_add_text(data, key, name);
+    text_drop(name);
+}
+
 # journal what an agent does with everyone it works for too, since they answer for it
 # ---
 # host: the extension that does it
 # kind: the entry's kind
 # data: the payload, not closed yet
+# p:    the real path of the file or folder, or nil
 # ret:  whether all of them could write it
-fun effect_record_owners(host: *ExtensionHost, kind: str, data: *Bytes) bool {
-    var at: *Core = host.core;
+fun effect_record_owners(host: *ExtensionHost, kind: str, data: *Bytes, p: str) bool {
+    var at:       *Core = host.core;
+    var worktree: bool  = false;
     for (at.owner != nil) {
         var said: Bytes = vector_make[u8]();
         fin { vector_drop[u8](?said); }
         bytes_append(?said, data.data, data.len);
+        if (p != nil) { effect_add_path(?said, "path", at.owner.workspace, p); }
         json_write_key(?said, "agent");
         json_write_int(?said, at.agent.id);
-        if (!str_equals(at.workspace, at.owner.workspace)) {
-            val rel: str = path_relative(at.owner.workspace, at.workspace);
-            json_write_key(?said, "folder");
-            json_write_string(?said, rel);
-            text_drop(rel);
+
+        # the id is that of the direct agent, but the folder is where the effect originated
+        worktree = worktree || at.worktree;
+        if (!str_equals(host.core.workspace, at.owner.workspace)) {
+            effect_add_path(?said, "folder", at.owner.workspace, host.core.workspace);
+            json_write_key(?said, "worktree");
+            json_write_bool(?said, worktree);
         }
         json_write_close(?said, '}');
         if (journal_append(?at.owner.journal, host.instance.about.name, kind, bytes_str(?said)) == 0) { ret false; }
