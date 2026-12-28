@@ -8219,6 +8219,60 @@ test loop__steps_stop_at_a_limit_that_is_set {
     if (scenario_has_entry(?s, "message", "never"))                                                { ret 7; }
 }
 
+test loop__final_response_is_announced_with_the_last_step {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"text":"a1","seek":"final response","calls":[{"id":"1","name":"list","input":{}},{"id":"2","name":"list","input":{}},{"id":"3","name":"list","input":{}}]},
+        \\{"text":"a2","seek":"final response","calls":[{"id":"4","name":"list","input":{}}]},
+        \\{"text":"a3","seek":"final response","calls":[{"id":"5","name":"write","input":{"path":"a.txt","text":"one"}}]},
+        \\{"text":"b1","seek":"final response","calls":[{"id":"6","name":"list","input":{}}]},
+        \\{"text":"b2","seek":"final response"},
+        \\{"text":"c1","seek":"final response"},
+        \\{"text":"d1","seek":"final response"}]
+    ;
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core) || !core_change_setting(?s.core, "loop", "max_steps", "3", ?s.why)) { ret 2; }
+
+    # three calls made together are one step of three, and the limit holds for who calls a tool all the same
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "limit of 3 steps")) { ret 3; }
+    if (!scenario_has_entry(?s, "message", "a1 told=0 last=false system=false"))                   { ret 4; }
+    if (!scenario_has_entry(?s, "message", "a2 told=0 last=false system=false"))                   { ret 5; }
+    if (!scenario_has_entry(?s, "message", "a3 told=1 last=true system=false"))                    { ret 6; }
+    if (!scenario_file_is(?s, "a.txt", "one"))                                                     { ret 7; }
+
+    # the next turn begins without it, and nothing of it is kept
+    if (!scenario_call(?s, "loop", "{\"text\":\"again\"}") || !scenario_said(?s, "b2 told=0 last=false system=false")) { ret 8; }
+    if (!scenario_has_entry(?s, "message", "b1 told=0 last=false system=false"))                                       { ret 9; }
+    if (scenario_has_entry(?s, "message", "[zunk status]"))                                                            { ret 10; }
+
+    # a turn of one step has it from the start, and it goes with the status when that is told
+    if (!core_change_setting(?s.core, "loop", "max_steps", "1", ?s.why))                                              { ret 11; }
+    if (!core_change_setting(?s.core, "context", "inject_status", "\"always\"", ?s.why))                              { ret 12; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"once\"}") || !scenario_said(?s, "c1 told=1 last=true system=false"))  { ret 13; }
+    if (!core_change_setting(?s.core, "loop", "max_steps", nil, ?s.why))                                              { ret 14; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"free\"}") || !scenario_said(?s, "d1 told=0 last=false system=false")) { ret 15; }
+}
+
+test compact__final_response_is_not_announced_to_the_summary {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"1","name":"write","input":{"path":"a.txt","text":"this is long enough to be worth a summary, since what is won has to be an eighth of all the room there is, which with a window of four hundred tokens comes to about two hundred characters"}}],"usage":{"input":100,"output":10,"window":400}},
+        \\{"calls":[{"id":"2","name":"write","input":{"path":"b.txt","text":"two"}}],"usage":{"input":390,"output":10,"window":400}},
+        \\{"text":"the gist","seek":"final response"},
+        \\{"text":"done it","seek":"final response"}]
+    ;
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", "keep_recent", "0") || !scenario_add_builtin(?s, "compact", nil, nil)) { ret 2; }
+    if (!core_start(?s.core) || !core_change_setting(?s.core, "loop", "max_steps", "3", ?s.why))                    { ret 3; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "done it told=1 last=true"))          { ret 4; }
+    if (!scenario_has_entry(?s, "compact", "the gist told=0"))                                                      { ret 5; }
+
+    # the newest call is still told, as without the note
+    if (!scenario_call(?s, "context", "null") || !scenario_said(?s, "b.txt")) { ret 6; }
+}
+
 test context__inject_status_off_warn_and_always {
     var s: Scenario;
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"first\",\"usage\":{\"input\":1000,\"output\":100,\"window\":200000}},{\"text\":\"second\",\"usage\":{\"input\":160000,\"output\":1000,\"window\":200000}}]")) { ret 1; }

@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- With `loop.max_steps` set, the model is told when only the final response of the turn is left, so it can answer with what it has before the limit ends the turn (#246).
+
 ### Changed
 
 - A turn may ask the model as often as it needs. `loop.max_steps` is 0 by default, which leaves it unlimited, where it used to end a turn after 100 requests. Set it to a positive number to keep a limit, for example for unattended work (#249).
+
+### Fixed
+
+- Compacting in the middle of a turn no longer puts the status note of `context.inject_status` into the summary request, and keeps the newest messages as it does without the note (#246).
 
 ## [0.1.1] - 2026-12-28
 

@@ -2,9 +2,11 @@
 #
 # context returns { system, messages, tools, size, limit, tokens, window, is_cut }, built from the
 # journal on every call, so it always matches what happened. a message is { id, role, text, calls,
-# call, name, attachments }, id being that of its entry, attachments as zunk.attachment has them, and the tools are the roles that start with tool. size is
-# about how many characters all of it has, limit how many the person allows, tokens about what that
-# is for the model, window how many it can take, and is_cut whether earlier turns had to be left out.
+# call, name, attachments, is_ephemeral }, id being that of its entry, attachments as zunk.attachment
+# has them, and is_ephemeral set for what is told with this request alone and has no entry. the tools
+# are the roles that start with tool. size is about how many characters all of it has, limit how many
+# the person allows, tokens about what that is for the model, window how many it can take, and is_cut
+# whether earlier turns had to be left out.
 # of limit and window at least one is there, and the one that is not is not known.
 #
 # a compact entry has a text in the place of everything up to some entry. whoever appends one
@@ -838,6 +840,18 @@ fun loop_budget_warn(ls: any) bool do
     ret false
 end
 
+# tell the model that what it says next is all the turn has room for. requests are what is counted, so
+# the calls of an answer still run, but no request is left to tell it their results
+# ---
+# ls:  loop.status record
+# ret: the text, or "" when the steps are not limited or more than one is left
+fun loop_last_text(ls: any) str do
+    if ls == nil or not ls.active or (ls.max_steps or 0) <= 0 or ls.step < ls.max_steps do
+        ret ""
+    end
+    ret "This is your final response in this turn, as its limit of model requests is reached. Do not call tools, since you would not see their results. Answer now with what you have, and say what is left to do."
+end
+
 # latest loop.status snapshot broadcast by ext/loop
 var loop_state: any = nil
 
@@ -864,15 +878,21 @@ fun loop_state_read() any do
     ret loop_state
 end
 
-# build the ephemeral [zunk status] note according to context.inject_status ("off", "warn", "always")
+# build the ephemeral [zunk status] note according to context.inject_status ("off", "warn", "always").
+# that only the final response is left is told in each of them, as only a limit somebody set causes it
 # ---
 # found:  result of context_find
 # tokens: estimated context token count
 # ret:    status note text, or "" when nothing should be injected
 fun status_inject_text(found: any, tokens: int) str do
     var mode: str = session.setting("inject_status") or "off"
+    var ls: any = loop_state_read()
+    var last_said: str = loop_last_text(ls)
     if mode == "off" do
-        ret ""
+        if last_said == "" do
+            ret ""
+        end
+        ret "[zunk status] {last_said}"
     end
 
     var usage: any = nil
@@ -881,7 +901,6 @@ fun status_inject_text(found: any, tokens: int) str do
             usage = role.call("usage.status")
         end
     end
-    var ls: any = loop_state_read()
 
     var is_warn: bool = found.is_cut == true
     if found.window != nil and found.window > 0 and tokens * 100 >= (found.window as num) * 75 do
@@ -939,6 +958,9 @@ fun status_inject_text(found: any, tokens: int) str do
     end
     if found.is_cut do
         parts.push("older turns truncated")
+    end
+    if last_said != "" do
+        parts.push(last_said)
     end
     ret "[zunk status] " + text.join(parts, " | ")
 end

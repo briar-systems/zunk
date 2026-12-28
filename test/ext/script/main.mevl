@@ -4,16 +4,37 @@ use zunk.agent
 use zunk.journal
 use zunk.role
 use zunk.session
+use std.text
 
 # how many answers were given
 var step_count: int = 0
 
+# count where the model was told a text, so that a test can check what one request had in it
+# ---
+# shown: what context built
+# words: the text to find
+# ret:   how many messages have it, whether the last is one of them and only for this request, and
+#        whether the system prompt has it
+fun text_seek(shown: any, words: str) str do
+    var messages: []any = shown.messages
+    var count: int = 0
+    for message in messages do
+        if text.find(message.text or "", words) != 0 do
+            count = count + 1
+        end
+    end
+    var last: any = messages[messages.len]
+    var is_last: bool = last.is_ephemeral == true and text.find(last.text, words) != 0
+    ret "told={count} last={is_last} system={text.find(shown.system, words) != 0}"
+end
+
 # the model role
 # ---
-# shown: what context built, not looked at
+# shown: what context built, only looked at for echo and seek
 # ret:   the next step of the steps setting, or of agent_steps in an agent, as an answer. one with fail
 #        fails with that, one with failed is what a provider got in place of an answer, and what is
-#        in hush is said quietly in the background while it answers
+#        in hush is said quietly in the background while it answers. with seek it also says where it
+#        was told that text
 fun model_answer(shown: any) any do
     var steps: []any = session.setting("steps") as []any
     if agent.depth() > 0 do
@@ -41,6 +62,9 @@ fun model_answer(shown: any) any do
     var reply: str = step.text or ""
     if step.echo == "meta" do
         reply = "model={model_name} effort={session.setting("effort")} msgs={(shown.messages as []any).len}"
+    end
+    if step.seek != nil do
+        reply = "{reply} {text_seek(shown, step.seek)}"
     end
     ret { text: reply, calls: step.calls or [], usage: step.usage, model: model_name, provider: step.provider }
 end
