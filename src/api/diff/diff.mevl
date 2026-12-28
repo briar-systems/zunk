@@ -2,6 +2,7 @@
 
 use std.list
 use std.math
+use std.parse
 use std.text
 use zunk.attachment
 
@@ -132,8 +133,10 @@ end
 # ---
 # compared: what text_compare gave
 # around:   how many lines around a change are shown with it
+# is_ahead: whether the change is still to be made. then the lines are numbered as in the text before,
+#           the only one there is, and else as in the one after
 # ret:      the text, as diff writes it
-fun diff_write(compared: any, around: num = AROUND) str do
+fun diff_write(compared: any, around: num = AROUND, is_ahead: bool = false) str do
     var lines: []any = compared.lines
     var is_near: []bool = []
     for _ in lines do
@@ -147,6 +150,12 @@ fun diff_write(compared: any, around: num = AROUND) str do
         end
     end
 
+    # a line that is only in the other text has no number
+    var unnumbered: str = "-"
+    if is_ahead do
+        unnumbered = "+"
+    end
+
     var said: []str = []
     var number: int = 1
     var was_near: bool = false
@@ -158,7 +167,7 @@ fun diff_write(compared: any, around: num = AROUND) str do
             said.push(one.mark + one.line)
         end
         was_near = is_near[i]
-        if one.mark != "-" do
+        if one.mark != unnumbered do
             number = number + 1
         end
     end
@@ -174,15 +183,76 @@ fun diff_write(compared: any, around: num = AROUND) str do
     ret text.join(said, "\n")
 end
 
+# read the line that a part of written changes starts at
+# ---
+# header: the line above the part
+# ret:    the number, or nil when diff_write did not write the line
+fun header_read(header: str) any do
+    var words: []str = text.split(header, " ")
+    if words.len != 4 or words[1] != "@@" or words[2] != "line" or words[4] != "@@" do
+        ret nil
+    end
+    ret parse.int(words[3])
+end
+
+# drop the lines around the changes, where there is no room for them
+# ---
+# said: the text, as diff_write wrote it for a change that was made
+# ret:  the text with only what changed, each part under the line it starts at now, or the same when
+#       it was written by something else. a single line between two changes stays, since the start of
+#       a part would take its place
+fun around_drop(said: str) str do
+    var kept: []str = []
+    var number: int = 0
+
+    # the lines since the last change, and whether there was one in this part
+    var between: []str = []
+    var is_going_on: bool = false
+    for line in text.split(said, "\n") do
+        if text.starts(line, "@@") do
+            var start: any = header_read(line)
+            if start == nil do
+                ret said
+            end
+            number = start as int
+            between = []
+            is_going_on = false
+        end
+        or text.starts(line, "+") or text.starts(line, "-") do
+            if is_going_on and between.len == 1 do
+                kept.push(between[1])
+            end
+            or not is_going_on or between.len > 1 do
+                kept.push("@@ line {number} @@")
+            end
+            between = []
+            is_going_on = true
+            kept.push(line)
+            if text.starts(line, "+") do
+                number = number + 1
+            end
+        end
+        or text.starts(line, "\\") do
+            kept.push(line)
+        end
+        or do
+            between.push(line)
+            number = number + 1
+        end
+    end
+    ret text.join(kept, "\n")
+end
+
 # say what changes in a file, as a tool returns it beside its text or as its preview
 # ---
-# before: the text before, or nil for no file
-# after:  the text after, or nil
-# around: how many lines around a change are shown with it
-# ret:    { state, added, removed, text }: "new", "modified" or "deleted", how many lines come and go,
-#         and the changes as diff writes them. when these cannot be shown there is why instead of
-#         text, and the numbers may be missing
-fun change_tell(before: any, after: any, around: num = TOLD_AROUND) any do
+# before:   the text before, or nil for no file
+# after:    the text after, or nil
+# around:   how many lines around a change are shown with it
+# is_ahead: whether the change is still to be made, as diff_write takes it
+# ret:      { state, added, removed, text }: "new", "modified" or "deleted", how many lines come and go,
+#           and the changes as diff writes them. when these cannot be shown there is why instead of
+#           text, and the numbers may be missing
+fun change_tell(before: any, after: any, around: num = TOLD_AROUND, is_ahead: bool = false) any do
     var told: any = { state: "modified" }
     if before == nil do
         told.state = "new"
@@ -205,7 +275,7 @@ fun change_tell(before: any, after: any, around: num = TOLD_AROUND) any do
     var compared: any = text_compare(before, after)
     told.added = compared.added
     told.removed = compared.removed
-    var said: str = diff_write(compared, around)
+    var said: str = diff_write(compared, around, is_ahead)
     if said.len > TOLD_BYTES do
         told.why = "the change is too long"
         ret told
