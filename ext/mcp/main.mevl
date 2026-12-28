@@ -13,6 +13,7 @@ use zunk.journal
 use zunk.json
 use zunk.role
 use zunk.session
+use zunk.utf8
 use zunk.view
 
 # maximum pagination pages fetched per discovery list request
@@ -20,25 +21,27 @@ var MAX_LIST_PAGES: int = 50
 
 # live state of one configured MCP server
 # ---
-# name:        server name
-# transport:   "stdio" or "http"
-# config_sig:  serialized config signature to detect setting edits
-# conn:        stdio.connection or http.connection when connected, else nil
-# error:       last connection or discovery error, or ""
-# server_info: serverInfo from initialize
-# tools:       filtered tool definitions
-# resources:   discovered resource descriptors
-# prompts:     discovered prompt descriptors
+# name:         server name
+# transport:    "stdio" or "http"
+# config_sig:   serialized config signature to detect setting edits
+# conn:         stdio.connection or http.connection when connected, else nil
+# error:        last connection or discovery error, or ""
+# server_info:  serverInfo from initialize
+# instructions: what the server says about its use, or ""
+# tools:        filtered tool definitions
+# resources:    discovered resource descriptors
+# prompts:      discovered prompt descriptors
 def server_state as {
-    name:        str
-    transport:   str
-    config_sig:  str = ""
-    conn:        any = nil
-    error:       str = ""
-    server_info: any = nil
-    tools:       []any = []
-    resources:   []any = []
-    prompts:     []any = []
+    name:         str
+    transport:    str
+    config_sig:   str = ""
+    conn:         any = nil
+    error:        str = ""
+    server_info:  any = nil
+    instructions: str = ""
+    tools:        []any = []
+    resources:    []any = []
+    prompts:      []any = []
 }
 
 # live server states keyed by server name
@@ -251,6 +254,7 @@ fun server_disconnect(name: str) do
     end
     server_close_conn(srv)
     srv.server_info = nil
+    srv.instructions = ""
     srv.tools = []
     srv.resources = []
     srv.prompts = []
@@ -395,11 +399,13 @@ fun server_ensure(name: str, force: bool = false) server_state do
             var conn: mcp_stdio.connection = mcp_stdio.connect(name, command, timeout)
             srv.conn = conn
             srv.server_info = conn.server_info
+            srv.instructions = conn.instructions
         end
         or do
             var conn: mcp_http.connection = mcp_http.connect(name, "{cfg_rec.url or ""}", (cfg_rec.headers or {}) as rec, timeout)
             srv.conn = conn
             srv.server_info = conn.server_info
+            srv.instructions = conn.instructions
         end
         server_discover(srv, cfg_rec)
         srv.error = ""
@@ -416,11 +422,12 @@ end
 
 # format one server's status, tools, resources, and prompts for tool.mcp_servers
 # ---
-# name: server name
-# cfg:  server configuration record
-# srv:  connected state or nil
-# ret:  formatted multi-line section
-fun server_describe(name: str, cfg: rec, srv: server_state) str do
+# name:     server name
+# cfg:      server configuration record
+# srv:      connected state or nil
+# is_named: the server was asked for by name, so its instructions are given and not only announced
+# ret:      formatted multi-line section
+fun server_describe(name: str, cfg: rec, srv: server_state, is_named: bool) str do
     var transport: str = resolve_transport(cfg) or "unconfigured"
     var lines: []str = []
     if cfg.enabled == false do
@@ -442,6 +449,15 @@ fun server_describe(name: str, cfg: rec, srv: server_state) str do
 
     if srv == nil or not server_is_connected(srv) do
         ret text.join(lines, "\n")
+    end
+
+    if srv.instructions != "" do
+        if is_named do
+            lines.push(protocol.instructions_format(srv.instructions))
+        end
+        or do
+            lines.push("  instructions: yes, name this server in mcp_servers to read them")
+        end
     end
 
     if srv.tools.len > 0 do
@@ -493,7 +509,8 @@ fun server_describe(name: str, cfg: rec, srv: server_state) str do
     ret text.join(lines, "\n")
 end
 
-# tool.mcp_servers: list configured/connected MCP servers and their tools, resources, and prompts
+# tool.mcp_servers: list configured/connected MCP servers and their tools, resources, and prompts,
+# with the instructions of a server that is named
 # ---
 # input: { server, refresh }
 # ret:   formatted server inventory
@@ -521,7 +538,7 @@ fun mcp_servers_tool(input: any) any do
                 server_ensure(name, refresh)
             end
         end
-        sections.push(server_describe(name, cfg, states[name]))
+        sections.push(server_describe(name, cfg, states[name], only != ""))
     end
     ret text.join(sections, "\n\n")
 end
@@ -629,7 +646,7 @@ fun server_actions(name: str, cfg: rec, connected: bool) []any do
     end
     if connected do
         ret [
-            { id: "refresh", label: "Refresh", about: "Re-fetch tools, resources, and prompts" },
+            { id: "refresh", label: "Refresh", about: "Re-fetch instructions, tools, resources, and prompts" },
             { id: "disconnect", label: "Disconnect", about: "Close the MCP server connection" }
         ]
     end
@@ -727,6 +744,10 @@ fun mcp_view_details(id: str) any do
         items.push({ kind: "fact", label: "Status", value: "connected", fg: "good" })
         if srv.server_info is rec and srv.server_info.name != nil do
             items.push({ kind: "fact", label: "Server", value: "{srv.server_info.name} {srv.server_info.version or ""}" })
+        end
+        if srv.instructions != "" do
+            items.push({ kind: "title", label: "Instructions", about: "written by the server" })
+            items.push({ kind: "text", value: utf8.start_keep(srv.instructions, protocol.INSTRUCTIONS_MAX) })
         end
         if srv.tools.len > 0 do
             items.push({ kind: "title", label: "Tools", about: "{srv.tools.len} available" })
@@ -868,12 +889,12 @@ role.provide("tool.mcp_servers", mcp_servers_tool, {
     applies: "mcp",
     is_harmless: true,
     reads: { input: { server: true, refresh: [nil, false] } },
-    about: "List configured MCP servers and their discovered tools, resources, and prompts.",
+    about: "List configured MCP servers and their discovered tools, resources, and prompts. Name a server to also read the instructions it gives for its use.",
     input: {
         type: "object",
         properties: {
             server: { type: "string", description: "Optional server name to inspect" },
-            refresh: { type: "boolean", description: "Force reconnect and refresh tools, resources, and prompts" }
+            refresh: { type: "boolean", description: "Force reconnect and refresh instructions, tools, resources, and prompts" }
         }
     }
 })

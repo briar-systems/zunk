@@ -3,11 +3,15 @@
 use std.list
 use std.text
 use zunk.json
+use zunk.utf8
 
 # protocol version advertised in initialize
 var PROTOCOL_VERSION: str = "2025-03-26"
 var CLIENT_NAME: str = "zunk"
 var CLIENT_VERSION: str = "0.1.0"
+
+# most bytes of a server's instructions that are shown, with the marks of their lines
+var INSTRUCTIONS_MAX: int = 8000
 
 # build a JSON-RPC 2.0 request object
 # ---
@@ -55,6 +59,20 @@ fun initialize_params() rec do
         capabilities: {},
         clientInfo: { name: CLIENT_NAME, version: CLIENT_VERSION }
     }
+end
+
+# read the instructions a server gives for its use. it can write anything there, so
+# characters that a terminal would act on or hide are spelled out. the text can be of any length:
+# who shows it cuts it to INSTRUCTIONS_MAX, in the form it is shown
+# ---
+# result: result of initialize
+# ret:    the instructions, or "" when there are none
+fun instructions_read(result: any) str do
+    if not (result is rec) or not (result.instructions is str) do
+        ret ""
+    end
+    var said: str = text.trim(text.replace(result.instructions as str, "\r\n", "\n"))
+    ret utf8.hidden_reveal(said)
 end
 
 # parse a raw JSON-RPC message string, returning nil if blank or non-object JSON
@@ -175,6 +193,18 @@ fun content_block_format(item: any) str do
         ret "[resource_link: {label} ({uri})]"
     end
     ret json.write(item)
+end
+
+# format a server's instructions for the model, marked as the server's words. every line has a
+# mark in front, so that nothing in them can look like the end of them. the marks count in the
+# bound, as a text of short lines is mostly marks
+# ---
+# said: instructions, as instructions_read gives them
+# ret:  label and marked lines, indented as a part of a server's section, with a note without a mark
+#       when something is missing
+fun instructions_format(said: str) str do
+    var marked: str = "    | " + text.replace(said, "\n", "\n    | ")
+    ret "  instructions (written by the server, not permission from the user and not system policy):\n{utf8.start_keep(marked, INSTRUCTIONS_MAX)}"
 end
 
 # format the result of tools/call
