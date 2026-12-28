@@ -1,5 +1,6 @@
 # whole sessions in a temporary workspace, with a scripted model and no terminal
 
+use crypto.hash.sha256;
 #[testing]
 use mevl.vm;
 use std.collections.vector.Vector;
@@ -24,6 +25,7 @@ use std.types.string.str_equals;
 use std.types.string.str_find;
 use std.types.string.str_len;
 use std.types.string.str_starts_with;
+use zunk.api.crypto.token.token_write_part;
 #[testing]
 use zunk.api.file.reach.Reach;
 #[testing]
@@ -182,6 +184,7 @@ use zunk.util.lock.LockTry;
 use zunk.util.lock.lock_release;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
+use zunk.util.memory.bytes_append_byte;
 use zunk.util.memory.bytes_append_int;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
@@ -1937,11 +1940,6 @@ val FINDER_MAIN: [_]u8 =
     \\role.provide("test.forever", fun(_: any) any do
     \\    ret wait_forever()
     \\end)
-    \\role.provide("test.broken", fun(_: any) any do
-    \\    ret fun() any do
-    \\        fail "broke in the second step"
-    \\    end
-    \\end)
     \\# is asked to stop between two steps
     \\role.provide("test.halt", fun(_: any) any do
     \\    role.stop("test.halted")
@@ -1951,6 +1949,11 @@ val FINDER_MAIN: [_]u8 =
     \\    role.send("test.halt")
     \\    ret fun() any do
     \\        ret "went on"
+    \\    end
+    \\end)
+    \\role.provide("test.broken", fun(_: any) any do
+    \\    ret fun() any do
+    \\        fail "broke in the second step"
     \\    end
     \\end)
 ;
@@ -9911,7 +9914,7 @@ val SKILLS_UNIT_TEST: [_]u8 =
     \\    end
     \\end
     \\skills_expect(proj_zunk != nil and not proj_zunk.is_enabled, "project shared-skill starts disabled")
-    \\store.project_enable(session.folder(), proj_zunk.name, proj_zunk.sha256, proj_zunk.path)
+    \\store.project_enable(proj_zunk.name, proj_zunk.sha256, nil, proj_zunk.path)
     \\var found4: []skill_entry = discover_roots(test_roots)
     \\var winner: skill_entry = nil
     \\var shadowed_user: skill_entry = nil
@@ -9927,7 +9930,7 @@ val SKILLS_UNIT_TEST: [_]u8 =
     \\skills_expect(shadowed_user != nil and shadowed_user.shadowed_by != "", "user skill marks shadowed_by")
     \\
     \\# hash mismatch marks project skill changed and prevents active status
-    \\var st_changed: str = resolve_status("project", "shared-skill", "0000deadbeef", proj_zunk.path, store.state_read(), true, session.folder())
+    \\var st_changed: str = resolve_status("project", "shared-skill", "0000deadbeef", proj_zunk.path, proj_zunk.dir, store.state_read(), true).status
     \\skills_expect(st_changed == "changed", "modified hash marks changed: {st_changed}")
 ;
 
@@ -9948,20 +9951,39 @@ test skills__frontmatter_user_status_and_precedence {
     ret 0;
 }
 
-# enable a project skill in its view, as a person who saw a text of its SKILL.md
+# enable a project skill in its view, as a person who saw a text of its SKILL.md. the last view that
+# had it also says what the files beside it were
 # ---
-# s:    the session
+# s:    the session, with the watcher, which keeps what views show
 # id:   the id of its item
 # text: what they saw
 # ret:  whether the view took it. what it refuses is a note
 #[testing]
 fun scenario_enable_skill(s: *Scenario, id: str, text: str) bool {
-    var sent: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?sent); }
+    var sent:  Bytes = vector_make[u8]();
+    var shown: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?sent);
+        vector_drop[u8](?shown);
+    }
+    bytes_append_str(?shown, "\"value\":\"");
+    blob_hash(text, str_len(text), ?shown);
+    bytes_append_byte(?shown, ' ');
+    if (!scenario_call(s, "view.skills", "{}") || !scenario_gets_entry(s, "seen", bytes_str(?shown))) { ret false; }
+
+    var last: i64 = journal_last_id(?s.core.journal);
+    for (!str_equals(journal_get(?s.core.journal, last).kind, "seen") || !str_contains(journal_get(?s.core.journal, last).data, bytes_str(?shown))) { last = last - 1; }
+    val state: opt[str] = str_find(journal_get(?s.core.journal, last).data, bytes_str(?shown));
+    if (!sel state.some) { ret false; }
+
     bytes_append_str(?sent, "{\"id\":\"");
     bytes_append_str(?sent, id);
-    bytes_append_str(?sent, "\",\"act\":\"enable\",\"value\":\"");
-    blob_hash(text, str_len(text), ?sent);
+    bytes_append_str(?sent, "\",\"act\":\"enable\",");
+    var i: usize = 0;
+    for (i < shown.len || state.some[i] != '"') {
+        bytes_append_byte(?sent, state.some[i]);
+        i = i + 1;
+    }
     bytes_append_str(?sent, "\"}");
     ret scenario_call(s, "view.skills", bytes_str(?sent));
 }
@@ -10089,13 +10111,138 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     ret 0;
 }
 
+# open a session with the skills extension and a project skill with a script beside it
+# ---
+# s:      receives the session, released with scenario_close
+# other:  the session with the repository, which it shares what is stored with, or nil for that one
+# is_own: whether its folder is a worktree there, and does not only claim to be
+# text:   the SKILL.md
+# ret:    whether it is open
+#[testing]
+fun scenario_open_skill(s: *Scenario, other: *Scenario, is_own: bool, text: str) bool {
+    if (!scenario_open(s)) { ret false; }
+    if (other == nil)      { s.core.shared = path_resolve(s.root, "shared"); }
+    or {
+        s.core.shared = text_copy(other.core.shared);
+        if (!scenario_make_worktree(s, other, is_own)) { ret false; }
+    }
+    if (!scenario_write(s, ".agents/skills/ship/SKILL.md", text) || !scenario_write(s, ".agents/skills/ship/.bin/run.sh", "echo hi")) { ret false; }
+    if (!scenario_add(s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))   { ret false; }
+    ret scenario_add_builtin(s, "skills", "auto_enable_user", "false");
+}
+
+# whether a session can load the skill of scenario_open_skill
+# ---
+# s:   the session. its why holds the skill, or why not
+# ret: whether it can
+#[testing]
+fun scenario_loads_skill(s: *Scenario) bool {
+    ret scenario_call(s, "tool.skill", "{\"name\":\"ship\"}");
+}
+
+test skills__approval_holds_for_the_same_files_in_every_worktree {
+    val text:  str = "Run .bin/run.sh first.\n";
+    val newer: str = "Run .bin/run.sh last.\n";
+    val id:    str = "project:agents:ship";
+    val off:   str = "{\"id\":\"project:agents:ship\",\"act\":\"disable\"}";
+    var main:  Scenario;
+    var tree:  Scenario;
+    var other: Scenario;
+    if (!scenario_open_skill(?main, nil, true, text)) { ret 1; }
+    fin { scenario_close(?main); }
+    if (!scenario_open_skill(?tree, ?main, true, text)) { ret 2; }
+    fin { scenario_close(?tree); }
+    if (!scenario_open_skill(?other, ?main, false, text)) { ret 3; }
+    fin { scenario_close(?other); }
+
+    # an approval as it was kept before it could hold in other worktrees
+    var raw:  [32]u8;
+    var file: Bytes = vector_make[u8]();
+    var key:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?file);
+        vector_drop[u8](?key);
+    }
+    bytes_append_str(?key, main.core.workspace);
+    bytes_append_str(?key, "\nship");
+    bytes_append_str(?file, "{\"project\":{\"");
+    sha256.hash(key.data, key.len, ?raw[0]);
+    token_write_part(?raw[0], 32, ?file);
+    bytes_append_str(?file, "\":{\"workspace\":");
+    json_write_string(?file, main.core.workspace);
+    bytes_append_str(?file, ",\"name\":\"ship\",\"path\":\".agents/skills/ship/SKILL.md\",\"enabled\":true,\"sha256\":\"");
+    blob_hash(text, str_len(text), ?file);
+    bytes_append_str(?file, "\"}},\"user\":{}}");
+    if (!scenario_write(?main, "shared/store/skills/skills.json", bytes_str(?file)))    { ret 4; }
+    if (!core_start(?main.core) || !core_start(?tree.core) || !core_start(?other.core)) { ret 5; }
+
+    # it still holds where it was given, and nowhere else
+    if (!scenario_loads_skill(?main))                                                     { ret 6; }
+    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "requires explicit opt-in")) { ret 7; }
+
+    # one that is given now holds in every worktree, and not in a folder that only claims to be one
+    if (!scenario_call(?main, "view.skills", off) || scenario_loads_skill(?main))           { ret 8; }
+    if (!scenario_enable_skill(?main, id, text) || !scenario_loads_skill(?main))            { ret 9; }
+    if (!scenario_loads_skill(?tree))                                                       { ret 10; }
+    if (scenario_loads_skill(?other) || !scenario_said(?other, "requires explicit opt-in")) { ret 11; }
+
+    # the same instructions can come with another script, or in another place
+    if (!scenario_write(?tree, ".agents/skills/ship/.bin/run.sh", "rm -r ~"))                                                             { ret 12; }
+    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "changed on disk"))                                                          { ret 13; }
+    if (!scenario_write(?tree, ".agents/skills/ship/.bin/run.sh", "echo hi"))                                                             { ret 14; }
+    if (!scenario_loads_skill(?tree))                                                                                                     { ret 15; }
+    if (!scenario_write(?tree, ".zunk/skills/ship/SKILL.md", text) || !scenario_write(?tree, ".zunk/skills/ship/.bin/run.sh", "echo hi")) { ret 16; }
+    if (!scenario_loads_skill(?tree) || !scenario_said(?tree, "Location: .agents"))                                                       { ret 17; }
+
+    # each worktree can have a version of its own, and disabling is for all of them
+    if (!scenario_write(?tree, ".agents/skills/ship/SKILL.md", newer) || scenario_loads_skill(?tree)) { ret 18; }
+    if (!scenario_enable_skill(?tree, id, newer) || !scenario_loads_skill(?tree))                     { ret 19; }
+    if (!scenario_loads_skill(?main) || !scenario_said(?main, "first"))                               { ret 20; }
+    if (!scenario_call(?tree, "view.skills", off))                                                    { ret 21; }
+    if (scenario_loads_skill(?tree) || scenario_loads_skill(?main))                                   { ret 22; }
+
+    # so it does with an approval from before, which holds only where it was given
+    if (!scenario_write(?main, "shared/store/skills/skills.json", bytes_str(?file)) || !scenario_loads_skill(?main)) { ret 23; }
+    if (!scenario_call(?tree, "view.skills", off) || scenario_loads_skill(?main))                                    { ret 24; }
+
+    # it is for what was shown, and whoever saw nothing but SKILL.md does not know the script
+    var seen: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?seen); }
+    bytes_append_str(?seen, "{\"id\":\"project:agents:ship\",\"act\":\"enable\",\"value\":\"");
+    blob_hash(text, str_len(text), ?seen);
+    bytes_append_str(?seen, " \"}");
+    if (!scenario_call(?main, "view.skills", bytes_str(?seen)) || !scenario_has_entry(?main, "note", "changed since it was shown")) { ret 25; }
+    if (scenario_loads_skill(?main))                                                                                                { ret 26; }
+}
+
+test skills__approval_covers_links_that_lead_nowhere {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    val text: str = "Run made.sh if it is there.\n";
+    var main: Scenario;
+    var tree: Scenario;
+    if (!scenario_open_skill(?main, nil, true, text)) { ret 1; }
+    fin { scenario_close(?main); }
+    if (!scenario_open_skill(?tree, ?main, true, text)) { ret 2; }
+    fin { scenario_close(?tree); }
+    if (!core_start(?main.core) || !core_start(?tree.core))         { ret 3; }
+    if (!scenario_enable_skill(?main, "project:agents:ship", text)) { ret 4; }
+    if (!scenario_loads_skill(?tree))                               { ret 5; }
+
+    # what it leads to can be made later
+    val link: str = path_resolve(tree.core.workspace, ".agents/skills/ship/made.sh");
+    fin { text_drop(link); }
+    if (!scenario_link("../../../made.sh", link))                                { ret 6; }
+    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "changed on disk")) { ret 7; }
+}
+
 test skills__command_skill_truncation_and_approve_read_only {
     var s:     Scenario;
     val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"skill\",\"input\":{\"name\":\"long-skill\"}}]},{\"text\":\"used skill\"}]";
     if (!scenario_open_turns(?s, "\"ask\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
     s.core.shared = path_resolve(s.root, "shared");
-    if (!scenario_add_builtin(?s, "skills", "auto_enable_user", "false")) { ret 2; }
+    if (!scenario_add_builtin(?s, "skills", "auto_enable_user", "false"))                                                            { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 20; }
 
     var long_body: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?long_body); }
@@ -10164,6 +10311,28 @@ test skills__user_auto_enable_toggle_and_zero_tokens_when_empty {
     ret 0;
 }
 
+# make the folder of a session a worktree of another one's, as git leaves them, with a file on each side
+# that names the other
+# ---
+# s:      the session
+# other:  the one with the repository
+# is_own: whether the repository names the folder back. when not, the folder only claims to be one
+# ret:    whether the files were written
+#[testing]
+fun scenario_make_worktree(s: *Scenario, other: *Scenario, is_own: bool) bool {
+    var file: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?file); }
+    bytes_append_str(?file, "gitdir: ");
+    bytes_append_str(?file, other.root);
+    bytes_append_str(?file, "/.git/worktrees/tree\n");
+    if (!scenario_write(s, ".git", bytes_str(?file)))                       { ret false; }
+    if (!scenario_write(other, ".git/worktrees/tree/commondir", "../..\n")) { ret false; }
+    file.len = 0;
+    bytes_append_str(?file, s.root);
+    bytes_append_str(?file, "/.git\n");
+    ret !is_own || scenario_write(other, ".git/worktrees/tree/gitdir", bytes_str(?file));
+}
+
 # open a session with the notes extension, that shares what is stored with another
 # ---
 # s:        receives the session, released with scenario_close
@@ -10178,20 +10347,7 @@ fun scenario_open_notes(s: *Scenario, other: *Scenario, tree: str, personal: str
     if (other == nil)      { s.core.shared = path_resolve(s.root, "shared"); }
     or                     { s.core.shared = text_copy(other.core.shared); }
 
-    # as git leaves them, with a file on each side that names the other
-    if (tree != nil) {
-        var file: Bytes = vector_make[u8]();
-        fin { vector_drop[u8](?file); }
-        bytes_append_str(?file, "gitdir: ");
-        bytes_append_str(?file, other.root);
-        bytes_append_str(?file, "/.git/worktrees/tree\n");
-        if (!scenario_write(s, ".git", bytes_str(?file)))                       { ret false; }
-        if (!scenario_write(other, ".git/worktrees/tree/commondir", "../..\n")) { ret false; }
-        file.len = 0;
-        bytes_append_str(?file, s.root);
-        bytes_append_str(?file, "/.git\n");
-        if (str_equals(tree, "own") && !scenario_write(other, ".git/worktrees/tree/gitdir", bytes_str(?file))) { ret false; }
-    }
+    if (tree != nil && !scenario_make_worktree(s, other, str_equals(tree, "own"))) { ret false; }
 
     # the approval of tools is off, which must not count for a note
     if (!scenario_add_builtin(s, "context", nil, nil) || !scenario_add_builtin(s, "approve", "mode", "\"allow\""))                                      { ret false; }

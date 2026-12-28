@@ -1,12 +1,25 @@
 # persistent skill state backed by zunk.store with journal replay fallback
 #
-# project skill opt-in approvals are keyed by (workspace, name) and store the
-# approved SKILL.md sha256 hash so any modification invalidates approval.
+# a project skill opt-in approval is { project, workspace, name, path, sha256, files }, one for each
+# (workspace, name), so worktrees with different versions of a skill each have theirs. sha256 is the
+# hash of the approved SKILL.md, and files that of everything beside it, as files_hash has it. in its
+# own workspace an approval holds for its SKILL.md. in another worktree of the project nobody looked
+# at the skill, so there it holds only when all of its files are the same. one from before there were
+# project and files has neither, and holds in its own workspace alone, until the skill is disabled in
+# any worktree.
+#
 # user skill explicit enable/disable overrides are keyed by skill name.
 
 use zunk.crypto
 use zunk.journal
+use zunk.session
 use zunk.store
+
+# the path all worktrees of this project are known by
+var project: str = session.project()
+
+# the folder this session works in
+var workspace: str = session.folder()
 
 # store key for persisted skill decisions
 var STORE_KEY: str = "skills"
@@ -16,11 +29,20 @@ var mem_state: rec = { project: {}, user: {} }
 
 # build the JSON-safe store key for a project skill
 # ---
-# workspace: project workspace folder
-# name:      skill name
-# ret:       url-safe sha256 digest of (workspace, name)
-fun project_key(workspace: str, name: str) str do
-    ret crypto.sha256("{workspace}\n{name}")
+# folder: the workspace folder of the approval
+# name:   skill name
+# ret:    url-safe sha256 digest of (folder, name)
+fun project_key(folder: str, name: str) str do
+    ret crypto.sha256("{folder}\n{name}")
+end
+
+# build the store key for what says that a project skill was disabled in all worktrees
+# ---
+# folder: the path the worktrees of the project are known by
+# name:   skill name
+# ret:    the key, which is none of project_key
+fun disabled_key(folder: str, name: str) str do
+    ret "off {project_key(folder, name)}"
 end
 
 # normalize raw state loaded from store into { project, user }
@@ -65,11 +87,30 @@ fun apply_entry(state: rec, data: any) do
                 name: data.name,
                 sha256: "{data.sha256 or ""}",
                 path: "{data.path or ""}",
+                project: data.project,
+                files: data.files,
                 enabled: true
             }
         end
         or do
             state.project[pk] = nil
+
+            # one from another worktree would enable it again
+            var others: []str = []
+            for k, one in state.project as rec do
+                if data.project != nil and one.project == data.project and one.name == data.name do
+                    others.push(k)
+                end
+            end
+            for k in others do
+                state.project[k] = nil
+            end
+
+            # one from before approvals had a project cannot be told from one of another project here, so
+            # the worktree it was given in finds this instead
+            if data.project != nil do
+                state.project[disabled_key(data.project, data.name as str)] = { project: data.project, name: data.name, is_disabled: true }
+            end
         end
     end
     or data.scope == "user" and data.name is str do
@@ -128,14 +169,24 @@ fun state_mutate(payload: rec) do
     end
 end
 
-# read stored approval record for a project skill, or nil
+# list the approvals of a project skill that can hold in this workspace
 # ---
-# state:     normalized state from state_read
-# workspace: workspace folder
-# name:      skill name
-# ret:       approval record or nil
-fun project_record(state: rec, workspace: str, name: str) any do
-    ret (state.project as rec)[project_key(workspace, name)]
+# state: normalized state from state_read
+# name:  skill name
+# ret:   the approval given here first, then those given in other worktrees of the project
+fun project_records(state: rec, name: str) []any do
+    var out: []any = []
+    var own: any = (state.project as rec)[project_key(workspace, name)]
+    if own != nil and (own.project != nil or (state.project as rec)[disabled_key(project, name)] == nil) do
+        out.push(own)
+    end
+    for _, one in state.project as rec do
+        # without the hash of its files it holds nowhere else
+        if one.project == project and one.name == name and one.workspace != workspace and one.files != nil do
+            out.push(one)
+        end
+    end
+    ret out
 end
 
 # read stored override record for a user skill, or nil
@@ -147,22 +198,22 @@ fun user_record(state: rec, name: str) any do
     ret (state.user as rec)[name]
 end
 
-# approve and enable a project skill for the given workspace and SKILL.md hash
+# approve and enable a project skill as it is in this workspace
 # ---
-# workspace: workspace folder
-# name:      skill name
-# sha256:    SKILL.md sha256 hex digest
-# path:      SKILL.md path
-fun project_enable(workspace: str, name: str, sha256: str, path: str) do
-    state_mutate({ scope: "project", workspace: workspace, name: name, sha256: sha256, path: path, enabled: true })
+# name:   skill name
+# sha256: SKILL.md sha256 hex digest
+# files:  the hash of the files beside it, or nil when they could not be checked, which keeps the
+#         approval to this workspace
+# path:   SKILL.md path
+fun project_enable(name: str, sha256: str, files: any, path: str) do
+    state_mutate({ scope: "project", project: project, workspace: workspace, name: name, sha256: sha256, files: files, path: path, enabled: true })
 end
 
-# disable a project skill and clear its stored approval
+# disable a project skill in every worktree of the project and clear its stored approvals
 # ---
-# workspace: workspace folder
-# name:      skill name
-fun project_disable(workspace: str, name: str) do
-    state_mutate({ scope: "project", workspace: workspace, name: name, enabled: false })
+# name: skill name
+fun project_disable(name: str) do
+    state_mutate({ scope: "project", project: project, workspace: workspace, name: name, enabled: false })
 end
 
 # explicitly enable or disable a user skill

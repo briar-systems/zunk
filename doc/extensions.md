@@ -470,7 +470,7 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `task.add`, `task.update`, `task.remove`, `task.clear` | Journaled task checklist entries (`{ id, title, state, note, agent, depends_on }`, `{ id }`, `{}`) |
 | `artifact.add` | Journaled stored artifact metadata (`{ id, hash, kind, title, source, chars, lines }`) |
 | `lsp.allow`, `lsp.revoke` | Session approvals for language server commands (`{ server, command }` and `{ server }`), used by the opt-in `lsp` extension (see [doc/lsp.md](lsp.md)) |
-| `skills.state` | Session skill opt-in and disable records (`{ scope, workspace, name, sha256, path, enabled }`), used by the built-in `skills` extension (see [doc/skills.md](skills.md)) |
+| `skills.state` | Session skill opt-in and disable records (`{ scope, project, workspace, name, sha256, files, path, enabled }`), used by the built-in `skills` extension (see [doc/skills.md](skills.md)) |
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `revert` | `{ path, before, after, kept }`. A file or hunk was reverted from `/changes`. `before` and `after` are the file hashes (nil when absent), and `kept` maps turn ids to surviving `{ path, before, after }` writes |
 | `note` | `{ text }`. A message for the user |

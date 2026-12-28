@@ -2,12 +2,14 @@
 #
 # discovers */SKILL.md under project (.zunk/skills, .agents/skills) and user
 # (~/.zunk/skills, ~/.agents/skills) roots. project skills never auto-enable
-# and require explicit confirmation stored with the SKILL.md sha256 hash.
+# and require explicit confirmation stored with the SKILL.md sha256 hash. store
+# says where an approval holds.
 
 use frontmatter
 use std.list
 use std.text
 use store
+use zunk.crypto
 use zunk.file
 use zunk.journal
 use zunk.role
@@ -18,6 +20,9 @@ use zunk.view
 # bounds on sibling file traversal per skill folder
 var MAX_SIBLING_DEPTH: int = 4
 var MAX_SIBLING_FILES: int = 100
+
+# how many bytes the files beside a SKILL.md can have in all to be hashed
+var MAX_HASHED_BYTES: int = 4000000
 
 # discovered skill descriptor
 # ---
@@ -33,6 +38,7 @@ var MAX_SIBLING_FILES: int = 100
 # raw:         full SKILL.md contents
 # body:        markdown body after frontmatter
 # status:      "enabled", "disabled", or "changed"
+# changed:     what is not as it was approved when the status is "changed", or ""
 # is_enabled:  whether this entry is currently enabled
 # is_active:   whether this entry is the winning active entry for name
 # shadowed_by: description of higher-precedence enabled skill, or ""
@@ -49,6 +55,7 @@ def skill_entry as {
     raw:         str
     body:        str
     status:      str = "disabled"
+    changed:     str = ""
     is_enabled:  bool = false
     is_active:   bool = false
     shadowed_by: str = ""
@@ -112,14 +119,15 @@ end
 # cur_dir:    current directory path
 # rel_prefix: relative prefix from the skill root
 # depth:      current depth (0 at skill root)
+# is_whole:   whether to list hidden files and links that lead nowhere too
 # out:        accumulated relative paths
-fun walk_siblings(cur_dir: str, rel_prefix: str, depth: int, out: []str) do
+fun walk_siblings(cur_dir: str, rel_prefix: str, depth: int, is_whole: bool, out: []str) do
     if depth > MAX_SIBLING_DEPTH or out.len >= MAX_SIBLING_FILES do
         ret
     end
     var listed: any = nil
     try do
-        listed = file.list(cur_dir)
+        listed = file.list(cur_dir, is_whole)
     end
     if not (listed is []any) do
         ret
@@ -135,7 +143,7 @@ fun walk_siblings(cur_dir: str, rel_prefix: str, depth: int, out: []str) do
             brk
         end
         var ename: str = "{entry.name or ""}"
-        if ename == "" or text.starts(ename, ".") do
+        if ename == "" or not is_whole and text.starts(ename, ".") do
             cnt
         end
         if rel_prefix == "" and ename == "SKILL.md" do
@@ -147,7 +155,7 @@ fun walk_siblings(cur_dir: str, rel_prefix: str, depth: int, out: []str) do
         end
         var child: str = "{cur_dir}/{ename}"
         if entry.folder == true do
-            walk_siblings(child, rel, depth + 1, out)
+            walk_siblings(child, rel, depth + 1, is_whole, out)
         end
         or do
             out.push(rel)
@@ -158,49 +166,127 @@ end
 # list sorted sibling files inside a skill directory
 # ---
 # skill_dir: skill directory path
+# is_whole:  whether to list hidden files and links that lead nowhere too, which an approval covers
 # ret:       sorted relative sibling file paths
-fun list_siblings(skill_dir: str) []str do
+fun list_siblings(skill_dir: str, is_whole: bool = false) []str do
     var out: []str = []
-    walk_siblings(skill_dir, "", 0, out)
+    walk_siblings(skill_dir, "", 0, is_whole, out)
     ret out
 end
 
-# determine status ("enabled", "disabled", or "changed") for a discovered skill
+# collect the files a skill brings along, hidden ones too, since its instructions can name any of them
+# ---
+# dir:    current directory path
+# prefix: relative prefix from the skill root, "" there and with a / at its end below
+# depth:  current depth (0 at skill root)
+# out:    accumulated { name, path, size }
+# ret:    false when there are too many, or one cannot be read
+fun files_collect(dir: str, prefix: str, depth: int, out: []any) bool do
+    if depth > MAX_SIBLING_DEPTH do
+        ret false
+    end
+    for entry in file.list(dir, true) do
+        var name: str = "{prefix}{entry.name}"
+        if name == "SKILL.md" do
+            cnt
+        end
+
+        # a link can lead to where there is no read grant
+        var path: str = "{dir}/{entry.name}"
+        var kind: str = file.look(path).kind
+        if kind == "folder" do
+            if not files_collect(path, "{name}/", depth + 1, out) do
+                ret false
+            end
+            cnt
+        end
+        if kind != "file" or out.len >= MAX_SIBLING_FILES do
+            ret false
+        end
+        out.push({ name: name, path: path, size: entry.size })
+    end
+    ret true
+end
+
+# hash the files beside a SKILL.md, by their names and contents
+# ---
+# dir: skill directory path
+# ret: the hash, or nil when they are too many or too big, or one cannot be read
+fun files_hash(dir: str) any do
+    var files: []any = []
+    var said: []str = []
+    var size: int = 0
+    var failure: err = try do
+        if not files_collect(dir, "", 0, files) do
+            ret nil
+        end
+        list.sort(files, fun(a: any, b: any) bool do
+            ret a.name < b.name
+        end)
+        for one in files do
+            size = size + (one.size as int)
+            if size > MAX_HASHED_BYTES do
+                ret nil
+            end
+            var hash: any = file.hash(one.path)
+            if hash == nil do
+                ret nil
+            end
+            said.push("{(one.name as str).len} {one.name} {hash}")
+        end
+    end
+    if failure != nil do
+        ret nil
+    end
+    ret crypto.sha256(text.join(said, "\n"))
+end
+
+# determine whether a discovered skill is enabled
 # ---
 # source:    "project" or "user"
 # name:      skill name
 # sha256:    current SKILL.md sha256 hex digest
 # path:      SKILL.md path
+# dir:       skill directory path
 # state:     persisted state from store.state_read
 # auto_user: skills.auto_enable_user setting value
-# workspace: current workspace path
-# ret:       status string
-fun resolve_status(source: str, name: str, sha256: str, path: str, state: rec, auto_user: bool, workspace: str) str do
+# ret:       { status, changed } as skill_entry has them
+fun resolve_status(source: str, name: str, sha256: str, path: str, dir: str, state: rec, auto_user: bool) rec do
     if source == "project" do
-        var saved: any = store.project_record(state, workspace, name)
-        if not (saved is rec) or saved.enabled != true do
-            ret "disabled"
+        var changed: str = ""
+        var files: any = nil
+        for one in store.project_records(state, name) do
+            if one.sha256 != sha256 or sha256 == "" or one.path != path do
+                if changed == "" do
+                    changed = "SKILL.md"
+                end
+                cnt
+            end
+            if one.workspace == store.workspace do
+                ret { status: "enabled", changed: "" }
+            end
+
+            # it was looked at in another worktree, and can come with other files here
+            files = files or files_hash(dir)
+            if files != nil and one.files == files do
+                ret { status: "enabled", changed: "" }
+            end
+            changed = "A file beside SKILL.md"
         end
-        if saved.sha256 != sha256 or sha256 == "" do
-            ret "changed"
+        if changed != "" do
+            ret { status: "changed", changed: changed }
         end
-        if saved.path != nil and saved.path != "" and saved.path != path do
-            ret "changed"
-        end
-        ret "enabled"
+        ret { status: "disabled", changed: "" }
     end
 
     var urec: any = store.user_record(state, name)
     if urec is rec do
-        if urec.enabled == true do
-            ret "enabled"
-        end
-        ret "disabled"
+        auto_user = urec.enabled == true
     end
     if auto_user do
-        ret "enabled"
+        ret { status: "enabled", changed: "" }
     end
-    ret "disabled"
+    ret { status: "disabled", changed: "" }
 end
 
 # scan one root folder for */SKILL.md entries
@@ -210,9 +296,8 @@ end
 # root_tag:  "zunk" or "agents"
 # state:     persisted state from store.state_read
 # auto_user: skills.auto_enable_user setting
-# workspace: workspace path
 # out:       discovered skill_entry list
-fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool, workspace: str, out: []skill_entry) do
+fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool, out: []skill_entry) do
     var listed: any = nil
     try do
         listed = file.list(root)
@@ -256,7 +341,7 @@ fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool
 
         var parsed: rec = frontmatter.parse(raw as str, folder)
         var sname: str = parsed.name as str
-        var status: str = resolve_status(source, sname, sha, skill_path, state, auto_user, workspace)
+        var found: rec = resolve_status(source, sname, sha, skill_path, skill_dir, state, auto_user)
 
         out.push(skill_entry{
             id: "{source}:{root_tag}:{folder}",
@@ -270,8 +355,9 @@ fun scan_root(root: str, source: str, root_tag: str, state: rec, auto_user: bool
             sha256: sha,
             raw: raw as str,
             body: parsed.body as str,
-            status: status,
-            is_enabled: status == "enabled"
+            status: found.status,
+            changed: found.changed,
+            is_enabled: found.status == "enabled"
         })
     end
 end
@@ -291,11 +377,10 @@ var DEFAULT_ROOTS: []rec = [
 fun discover_roots(roots: []rec) []skill_entry do
     var state: rec = store.state_read()
     var auto_user: bool = session.setting("auto_enable_user") == true
-    var workspace: str = session.folder()
 
     var all: []skill_entry = []
     for r in roots do
-        scan_root(r.dir as str, r.source as str, r.tag as str, state, auto_user, workspace, all)
+        scan_root(r.dir as str, r.source as str, r.tag as str, state, auto_user, all)
     end
 
     # settle active winner per name: first enabled entry in precedence order wins
@@ -570,6 +655,14 @@ fun short_sha(sha: str) str do
     ret sha[..12]
 end
 
+# tell apart what a project skill is as a whole, so that an approval is for what the user was shown
+# ---
+# s:   skill_entry
+# ret: a text that is another one once SKILL.md or a file beside it is
+fun skill_state(s: skill_entry) str do
+    ret "{s.sha256} {files_hash(s.dir) or ""}"
+end
+
 # actions offered for one skill in view.skills
 # ---
 # s:   skill_entry
@@ -578,18 +671,18 @@ fun skill_actions(s: skill_entry) []any do
     var actions: []any = []
     if s.status != "enabled" do
         if s.source == "project" do
-            var confirm_text: str = "Enable project skill \"{s.name}\" from {s.dir}? Only enable skills from repositories you trust."
+            var confirm_text: str = "Enable project skill \"{s.name}\" from {s.dir}? Only enable skills from repositories you trust. Other worktrees of this project with the same files have it enabled too."
             var about_text: str = "Approve SKILL.md (sha256 {short_sha(s.sha256)}) and enable this project skill"
             if s.status == "changed" do
-                confirm_text = "Re-enable modified project skill \"{s.name}\" from {s.dir}? Its SKILL.md changed since last approval."
-                about_text = "Approve updated SKILL.md (sha256 {short_sha(s.sha256)}) and re-enable"
+                confirm_text = "Re-enable modified project skill \"{s.name}\" from {s.dir}? {s.changed} is not as it was approved."
+                about_text = "Approve the skill as it is now (SKILL.md sha256 {short_sha(s.sha256)}) and re-enable"
             end
             actions.push({
                 id: "enable",
                 label: "Enable",
                 about: about_text,
                 confirm: confirm_text,
-                value: s.sha256
+                value: skill_state(s)
             })
         end
         or do
@@ -601,10 +694,14 @@ fun skill_actions(s: skill_entry) []any do
         end
     end
     if s.status == "enabled" or s.status == "changed" do
+        var disable_about: str = "Disable this skill so it is not offered to the model"
+        if s.source == "project" do
+            disable_about = "Disable this skill in all worktrees of this project"
+        end
         actions.push({
             id: "disable",
             label: "Disable",
-            about: "Disable this skill so it is not offered to the model"
+            about: disable_about
         })
     end
     ret actions
@@ -725,13 +822,13 @@ fun skills_details(id: str) any do
         items.push({ kind: "fact", label: "Description", value: text.replace(found.description, "\n", " ") })
     end
     if found.status == "changed" do
-        items.push({ kind: "fact", label: "Notice", value: "SKILL.md changed on disk since last approval. Review below and re-enable to approve.", fg: "warn" })
+        items.push({ kind: "fact", label: "Notice", value: "{found.changed} is not as it was approved. Review the skill and re-enable it to approve.", fg: "warn" })
     end
     if found.shadowed_by != "" do
         items.push({ kind: "fact", label: "Precedence", value: "Shadowed by {found.shadowed_by}", fg: "warn" })
     end
 
-    var siblings: []str = list_siblings(found.dir)
+    var siblings: []str = list_siblings(found.dir, true)
     items.push({ kind: "title", label: "Sibling files", about: "{siblings.len} file(s)" })
     if siblings.len == 0 do
         items.push({ kind: "fact", label: "", value: "None" })
@@ -759,7 +856,7 @@ end
 # ---
 # id:       skill_entry.id
 # act:      "enable" or "disable"
-# reviewed: for enabling a project skill, the sha256 of the SKILL.md the user saw
+# reviewed: for enabling a project skill, the skill_state of what the user saw
 fun skills_act(id: str, act: str, reviewed: any) do
     var all: []skill_entry = discover_all()
     var found: skill_entry = nil
@@ -775,10 +872,10 @@ fun skills_act(id: str, act: str, reviewed: any) do
 
     if act == "enable" do
         if found.source == "project" do
-            if found.sha256 == "" or reviewed != found.sha256 do
-                fail "{found.path} changed since it was shown. Review it again before enabling"
+            if found.sha256 == "" or reviewed != skill_state(found) do
+                fail "{found.dir} changed since it was shown. Review it again before enabling"
             end
-            store.project_enable(session.folder(), found.name, found.sha256, found.path)
+            store.project_enable(found.name, found.sha256, files_hash(found.dir), found.path)
         end
         or do
             store.user_set(found.name, true)
@@ -786,7 +883,7 @@ fun skills_act(id: str, act: str, reviewed: any) do
     end
     or act == "disable" do
         if found.source == "project" do
-            store.project_disable(session.folder(), found.name)
+            store.project_disable(found.name)
         end
         or do
             store.user_set(found.name, false)
