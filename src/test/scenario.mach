@@ -9962,7 +9962,8 @@ val SKILLS_UNIT_TEST: [_]u8 =
     \\    end
     \\end
     \\skills_expect(proj_zunk != nil and not proj_zunk.is_enabled, "project shared-skill starts disabled")
-    \\store.project_enable(proj_zunk.name, proj_zunk.sha256, nil, proj_zunk.path)
+    \\check_files(proj_zunk)
+    \\store.project_enable(proj_zunk.name, proj_zunk.sha256, proj_zunk.files, proj_zunk.path)
     \\var found4: []skill_entry = discover_roots(test_roots)
     \\var winner: skill_entry = nil
     \\var shadowed_user: skill_entry = nil
@@ -9978,7 +9979,8 @@ val SKILLS_UNIT_TEST: [_]u8 =
     \\skills_expect(shadowed_user != nil and shadowed_user.shadowed_by != "", "user skill marks shadowed_by")
     \\
     \\# hash mismatch marks project skill changed and prevents active status
-    \\var st_changed: str = resolve_status("project", "shared-skill", "0000deadbeef", proj_zunk.path, proj_zunk.dir, store.state_read(), true).status
+    \\proj_zunk.sha256 = "0000deadbeef"
+    \\var st_changed: str = resolve_status(proj_zunk, store.state_read(), true)
     \\skills_expect(st_changed == "changed", "modified hash marks changed: {st_changed}")
 ;
 
@@ -10102,7 +10104,7 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (!scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}"))                                                                          { ret 32; }
     if (!scenario_said(?s, "Always run mach test . first.") || !scenario_said(?s, "scripts/run.sh") || !scenario_said(?s, "notes.txt"))          { ret 33; }
 
-    # approval persists across reopen via zunk.store keyed by (workspace, name, sha256)
+    # approval persists across reopen via zunk.store
     var s2: Scenario;
     if (memory_allocator == nil && !memory_test_init()) { ret 34; }
     s2.why  = vector_make[u8]();
@@ -10125,6 +10127,15 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (!scenario_call(?s2, "context.section.skills", "{\"tools\":[\"skill\"]}") || !scenario_said(?s2, "build-check"))       { ret 38; }
     if (!scenario_call(?s2, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s2, "Always run mach test"))       { ret 39; }
     if (scenario_call(?s2, "tool.skill", "{\"name\":\"deploy-guide\"}"))                                                      { ret 40; }
+
+    # the script alone can change in the approving workspace, even with the session still open
+    val reason: str = "A file beside SKILL.md changed on disk since approval";
+    if (!scenario_write(?s, ".agents/skills/build-check/scripts/run.sh", "echo changed\n"))                          { ret 62; }
+    if (!scenario_shows_skills(?s, false) || !scenario_said(?s, reason))                                             { ret 63; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, reason))                 { ret 64; }
+    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, reason))              { ret 65; }
+    if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_last(?s, "seen", reason, "\"value\":\"enabled\"")) { ret 66; }
+    if (!scenario_enable_skill(?s, "project:agents:build-check", reviewed) || !scenario_shows_skills(?s, true))      { ret 67; }
 
     # modifying SKILL.md on disk invalidates approval immediately and marks it changed
     if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", changed))                                               { ret 41; }
@@ -10224,9 +10235,9 @@ test skills__approval_holds_for_the_same_files_in_every_worktree {
     if (!scenario_write(?main, "shared/store/skills/skills.json", bytes_str(?file)))    { ret 4; }
     if (!core_start(?main.core) || !core_start(?tree.core) || !core_start(?other.core)) { ret 5; }
 
-    # it still holds where it was given, and nowhere else
-    if (!scenario_loads_skill(?main))                                                     { ret 6; }
-    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "requires explicit opt-in")) { ret 7; }
+    # it cannot vouch for the script, and only the original worktree knows why
+    if (scenario_loads_skill(?main) || !scenario_said(?main, "did not cover the files beside SKILL.md")) { ret 6; }
+    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "requires explicit opt-in"))                { ret 7; }
 
     # one that is given now holds in every worktree, and not in a folder that only claims to be one
     if (!scenario_call(?main, "view.skills", off) || scenario_loads_skill(?main))           { ret 8; }
@@ -10249,9 +10260,10 @@ test skills__approval_holds_for_the_same_files_in_every_worktree {
     if (!scenario_call(?tree, "view.skills", off))                                                    { ret 21; }
     if (scenario_loads_skill(?tree) || scenario_loads_skill(?main))                                   { ret 22; }
 
-    # so it does with an approval from before, which holds only where it was given
-    if (!scenario_write(?main, "shared/store/skills/skills.json", bytes_str(?file)) || !scenario_loads_skill(?main)) { ret 23; }
-    if (!scenario_call(?tree, "view.skills", off) || scenario_loads_skill(?main))                                    { ret 24; }
+    # disabling in another worktree also dismisses the old approval here
+    if (!scenario_write(?main, "shared/store/skills/skills.json", bytes_str(?file)) || scenario_loads_skill(?main)) { ret 23; }
+    if (!scenario_call(?tree, "view.skills", off) || scenario_loads_skill(?main))                                   { ret 24; }
+    if (!scenario_said(?main, "requires explicit opt-in"))                                                          { ret 27; }
 
     # it is for what was shown, and whoever saw nothing but SKILL.md does not know the script
     var seen: Bytes = vector_make[u8]();
@@ -10279,8 +10291,12 @@ test skills__approval_covers_links_that_lead_nowhere {
     # what it leads to can be made later
     val link: str = path_resolve(tree.core.workspace, ".agents/skills/ship/made.sh");
     fin { text_drop(link); }
-    if (!scenario_link("../../../made.sh", link))                                { ret 6; }
-    if (scenario_loads_skill(?tree) || !scenario_said(?tree, "changed on disk")) { ret 7; }
+    val reason: str = "Cannot verify every file beside SKILL.md";
+    if (!scenario_link("../../../made.sh", link))                                                                      { ret 6; }
+    if (scenario_loads_skill(?tree) || !scenario_said(?tree, reason))                                                  { ret 7; }
+    if (!scenario_call(?tree, "view.skills", "{}") || !scenario_gets_last(?tree, "seen", reason, "\"id\":\"enable\"")) { ret 8; }
+    if (!scenario_call(?tree, "view.skills", "{\"id\":\"project:agents:ship\",\"act\":\"enable\"}"))                   { ret 9; }
+    if (!scenario_has_entry(?tree, "note", reason) || scenario_loads_skill(?tree))                                     { ret 10; }
 }
 
 test skills__command_skill_truncation_and_approve_read_only {
