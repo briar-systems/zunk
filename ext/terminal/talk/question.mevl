@@ -14,6 +14,7 @@ use input.key
 use std.math
 use std.text
 use std.time
+use talk.fields
 use zunk.json
 use zunk.terminal
 use zunk.timer
@@ -320,27 +321,98 @@ fun choice_lay(columns: int) []any do
     ret rows
 end
 
-# write down what a tool is called with
+# lay out a text or a number of what a tool is called with
 # ---
-# value: the input
-# ret:   a line for each of its members. more lines of a text are indented, so none looks like
-#        another member
-fun value_describe(value: any) str do
-    if not (value is rec) do
-        ret json.write(value)
+# content: what content_lay makes, whose rows receive it
+# lead:    its name, which has a row of its own unless all of it fits beside that, or none
+# said:    it as text
+# columns: how wide a row may be
+# indent:  how far it is set in. no row of it is further left, so none looks like the next member
+fun text_lay(content: any, lead: []any, said: str, columns: int, indent: int) do
+    var lines: []any = terminal.wrap(text_reveal(content, said), columns - indent)
+    if lead.len > 0 and lines.len == 1 and look.row_width(lead) + 1 + terminal.width(lines[1]) <= columns do
+        content.rows.push(look.row_join(look.row_join([], lead), " " + lines[1]))
+        ret
     end
-    var lines: []str = []
-    for name, held in value as rec do
-        var said: str = ""
-        if held is str do
-            said = text.replace(held, "\n", "\n  ")
+    if lead.len > 0 do
+        content.rows.push(lead)
+    end
+    for line in lines do
+        content.rows.push([look.quiet(text.repeat(" ", indent)), line])
+    end
+end
+
+# whether a value is written in a few words, as a number is or a list of them
+# ---
+# value: the value
+# ret:   whether it is
+fun value_is_short(value: any) bool do
+    if value is rec do
+        for _, _ in value do
+            ret false
+        end
+    end
+    if value is []any do
+        for one in value do
+            if one is str or one is rec or one is []any do
+                ret false
+            end
+        end
+    end
+    ret true
+end
+
+# lay out what a tool is called with, a row or more for each member. what a member has in it is set in
+# below its name, with its own line breaks
+# ---
+# content: what content_lay makes, whose rows receive it
+# value:   the input, or a part of it
+# schema:  its schema, whose order the members are in, or nil
+# columns: how wide a row may be
+# indent:  how far it is set in
+fun value_lay(content: any, value: any, schema: any, columns: int, indent: int = 0) do
+    if value is str do
+        text_lay(content, [], value, columns, indent)
+        ret
+    end
+    if value_is_short(value) do
+        text_lay(content, [], json.write(value), columns, indent)
+        ret
+    end
+
+    # members of a list go by their number
+    var names: []any = []
+    if value is rec do
+        names = fields.name_list(value, schema)
+    end
+    or do
+        for i, _ in value do
+            names.push(i)
+        end
+    end
+
+    # what is nested too deeply for the screen is not set in any further
+    var inner: int = math.min(indent + 2, columns // 2) as int
+    for name in names do
+        var held: any = value[name]
+        var said: str = plain.line_reveal("{name}")
+        content.is_hiding = content.is_hiding or said != "{name}"
+        var lead: []any = [look.quiet(text.repeat(" ", indent)), look.dim(said + ":")]
+        if held is str and held != "" do
+            text_lay(content, lead, held, columns, inner)
+        end
+        or held == "" or value_is_short(held) do
+            text_lay(content, lead, json.write(held), columns, inner)
+        end
+        or value is rec do
+            content.rows.push(lead)
+            value_lay(content, held, fields.schema_part(schema, name), columns, inner)
         end
         or do
-            said = json.write(held)
+            content.rows.push(lead)
+            value_lay(content, held, fields.schema_part(schema), columns, inner)
         end
-        lines.push("{text.replace(name, "\n", "\n  ")}: {said}")
     end
-    ret text.join(lines, "\n")
 end
 
 # lay out what the question is about: what the call would do, as its tool tells it, and what it is
@@ -386,16 +458,11 @@ fun content_lay(columns: int) any do
     if rows.len > 0 do
         rows.push("")
     end
-    var value: str = ""
     if asked.value is rec and asked.value.command is str do
-        value = asked.value.command
+        text_lay(content, [], asked.value.command, columns, 0)
+        ret content
     end
-    or do
-        value = value_describe(asked.value)
-    end
-    for line in terminal.wrap(text_reveal(content, value), columns) do
-        rows.push(line)
-    end
+    value_lay(content, asked.value, fields.schema_find(asked.tool), columns)
     ret content
 end
 
