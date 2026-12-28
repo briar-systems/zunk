@@ -193,7 +193,9 @@ budget = 50                                          # dollars per 30 days, only
 prices = { "qwen*" = { input = 0.3, output = 1.2 } } # per million tokens
 ```
 
-To limit a turn, set `loop.max_cost` in dollars or `loop.max_tokens`. zunk checks the limit after each response, before it runs the tools the model asked for. If it cannot tell what a model costs or how many tokens it used, it ends the turn there and says so, since the limit would do nothing. Models that are free or part of a plan never reach a cost limit.
+A turn has no limit unless you set one. Set one for work nobody watches. `loop.max_steps` limits how often the model is asked, where all the tools it calls in one response count as one step. `loop.max_seconds` limits the time.
+
+To limit what a turn uses, set `loop.max_cost` in dollars or `loop.max_tokens`. zunk checks the limit after each response, before it runs the tools the model asked for. If it cannot tell what a model costs or how many tokens it used, it ends the turn there and says so, since the limit would do nothing. Models that are free or part of a plan never reach a cost limit.
 
 OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
 
