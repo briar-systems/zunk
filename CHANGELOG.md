@@ -26,9 +26,9 @@
 - `ctrl+b` right as a command starts is no longer missed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
 - Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. It has a searchable catalog with examples and your own sources (`extensions.sources`), of which nothing is fetched until you select it.
-- An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `slab approve` and `slab list`.
+- An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `slab approve` and `slab list`. If several take over the same one, you choose which one is used.
 - What an extension says about itself is shown with hidden characters spelled out, so it cannot hide permissions in `slab approve`, `slab list` or on the extensions page.
-- Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, tools are blocked until it is fixed or disabled.
+- Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, or you have to choose between several, tools are blocked until that is solved. The footer, `/doctor`, `slab doctor` and `slab list` say so, and what to do.
 - Providers page with ChatGPT, Ollama, LM Studio, OpenRouter, OpenAI, Gemini, Groq, Mistral, DeepSeek and custom OpenAI-compatible APIs. Supports sign-in with a browser, device code or API key, and multiple accounts.
 - Context page with the complete system prompt, instruction files and tools. Prompts, limits and tools can be overridden per model.
 - Automatic and manual compaction with `/compact`, including in the middle of a turn. User messages are kept verbatim, and `/summary` allows viewing, editing and undoing it. A conversation is also compacted at 100,000 tokens in a larger context window, since every request sends all of it again. `compact.max_tokens` changes that.
