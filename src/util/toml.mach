@@ -1,0 +1,122 @@
+# saying where a toml file is wrong
+
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
+use toml.error.TomlError;
+#[testing]
+use toml.parse;
+#[testing]
+use toml.tree;
+#[testing]
+use toml.value;
+use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append_int;
+use zunk.util.memory.bytes_append_str;
+#[testing]
+use zunk.util.memory.bytes_str;
+#[testing]
+use zunk.util.memory.memory_allocator;
+#[testing]
+use zunk.util.memory.memory_test_init;
+#[testing]
+use zunk.util.memory.vector_drop;
+#[testing]
+use zunk.util.memory.vector_make;
+
+# say why a text could not be read as toml, to go on after the name of its file
+# ---
+# text:  the text
+# n:     its byte length
+# error: what the parser said
+# out:   receives the end of a sentence, without its end, appended
+pub fun toml_describe_error(text: *u8, n: usize, error: TomlError, out: *Bytes) {
+    if (sel error.syntax) { toml_describe_place(text, n, error.syntax, out); }
+    or (sel error.overflow) {
+        toml_describe_place(text, n, error.overflow, out);
+        bytes_append_str(out, ": the number is out of range");
+    }
+    or (sel error.depth) {
+        toml_describe_place(text, n, error.depth, out);
+        bytes_append_str(out, ": the value is nested too deeply");
+    }
+    or (sel error.conflict) {
+        toml_describe_place(text, n, error.conflict, out);
+        bytes_append_str(out, ": the name is already defined");
+    }
+    or (sel error.nul) {
+        toml_describe_place(text, n, error.nul, out);
+        bytes_append_str(out, ": a NUL character is not allowed");
+    }
+    or (sel error.alloc) { bytes_append_str(out, " could not be read, out of memory"); }
+}
+
+# say where a text is not valid toml, with lines and characters counted from 1 as editors do
+# ---
+# text: the text
+# n:    its byte length
+# at:   the byte offset of what is wrong, n when something is missing at the end
+# out:  receives the place, appended
+fun toml_describe_place(text: *u8, n: usize, at: usize, out: *Bytes) {
+    var line:   i64   = 1;
+    var column: i64   = 1;
+    var i:      usize = 0;
+    for (i < at && i < n) {
+        # only the first byte of a character counts
+        if (text[i] == '\n') {
+            line   = line + 1;
+            column = 1;
+        }
+        or ((text[i] & 0xc0) != 0x80) { column = column + 1; }
+        i = i + 1;
+    }
+
+    bytes_append_str(out, " is not valid TOML at line ");
+    bytes_append_int(out, line);
+    bytes_append_str(out, ", column ");
+    bytes_append_int(out, column);
+}
+
+# whether a text is refused with a message
+# ---
+# text: the text
+# said: the message
+# ret:  whether it is
+#[testing]
+fun toml_test_says(text: str, said: str) bool {
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text, str_len(text));
+    if (sel parsed.ok) {
+        tree.dnit(memory_allocator, ?parsed.ok);
+        ret false;
+    }
+
+    var out: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?out); }
+    toml_describe_error(text, str_len(text), parsed.err, ?out);
+    ret str_equals(bytes_str(?out), said);
+}
+
+test toml_describe_error__says_where_and_what {
+    if (!memory_test_init())                                                                                                            { ret 1; }
+    if (!toml_test_says("loop = careful\n", " is not valid TOML at line 1, column 8"))                                                  { ret 2; }
+    if (!toml_test_says("# one\r\n[role]\r\nloop = \"x\r\n", " is not valid TOML at line 3, column 10"))                                { ret 3; }
+    if (!toml_test_says("[ext]\nundo = false\n\nundo = true\n", " is not valid TOML at line 4, column 1: the name is already defined")) { ret 4; }
+    if (!toml_test_says("a = 99999999999999999999\n", " is not valid TOML at line 1, column 5: the number is out of range"))            { ret 5; }
+    if (!toml_test_says("a = \"\\u0000\"\n", " is not valid TOML at line 1, column 6: a NUL character is not allowed"))                 { ret 6; }
+
+    # a character of several bytes is one column
+    if (!toml_test_says("a = \"h\xc3\xa9\" b\n", " is not valid TOML at line 1, column 10")) { ret 7; }
+
+    # something is missing at the end
+    if (!toml_test_says("[ext", " is not valid TOML at line 1, column 5"))          { ret 8; }
+    if (!toml_test_says("a = [\n  1,\n", " is not valid TOML at line 3, column 1")) { ret 9; }
+}

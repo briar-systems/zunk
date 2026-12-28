@@ -33,6 +33,7 @@ use zunk.core.ext.instance.Module;
 use zunk.core.ext.instance.instance_check;
 use zunk.core.journal.journal.journal_is_saved;
 use zunk.core.role.role.RoleChoice;
+use zunk.core.role.role.RoleFlaw;
 use zunk.core.role.role.role_copy_about;
 use zunk.project.config.config.Config;
 use zunk.project.config.config.ConfigSources;
@@ -479,18 +480,17 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
     ret workspace_agent_path(?workspace, session);
 }
 
-# whether an extension is there and not left out
+# why an extension cannot be used for a role, as far as the config tells
 # ---
 # config: the config, with every extension there is
 # name:   the extension
-# ret:    whether it is
-fun assembly_is_enabled(config: *Config, name: str) bool {
+# ret:    the reason, none when it is there and not left out
+fun assembly_find_flaw(config: *Config, name: str) RoleFlaw {
     var i: usize = 0;
-    for (i < config.all.len) {
-        if (str_equals(config.all.data[i].name, name)) { ret !config.all.data[i].off; }
-        i = i + 1;
-    }
-    ret false;
+    for (i < config.all.len && !str_equals(config.all.data[i].name, name)) { i = i + 1; }
+    if (i == config.all.len)    { ret RoleFlaw.absent{}; }
+    if (config.all.data[i].off) { ret RoleFlaw.disabled{}; }
+    ret RoleFlaw.none{};
 }
 
 # what a person does about several extensions that want the same role
@@ -504,13 +504,13 @@ val ASSEMBLY_CHOOSE: str = "Choose one in /extensions, or name it under [role] i
 pub fun assembly_add_extensions(core: *Core, config: *Config) {
     core.roles.describe = extension_describe_role;
 
-    # one that is not enabled cannot answer, and must not keep another from a role either
+    # one that is not enabled cannot answer, and must not keep another from a role either. it goes
+    # along all the same, since a person has to be told when that is not what they meant
     var i: usize = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
         i = i + 1;
-        if (!assembly_is_enabled(config, one.name)) { cnt; }
-        vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name)});
+        vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name), flaw: assembly_find_flaw(config, one.name)});
     }
 
     # built-in extensions load first, so any other finds the roles it takes from them. one that

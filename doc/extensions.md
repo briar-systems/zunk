@@ -696,12 +696,14 @@ Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabl
 
 "Eject" on the extensions page copies an extension to `~/.zunk/ext` and uses that copy. `zunk eject loop my/loop` copies it to a folder of your choice and prints the configuration for zunk.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
 
-If two installed extensions provide the same role, tools are blocked until you choose which one to use on the extensions page. The choice is saved under `[role]` in zunk.toml. Only the chosen extension is used for that role, above the built-in one, and the other one keeps running for whatever else it provides:
+If two installed extensions provide the same role, tools are blocked until you choose which one to use on the extensions page, and the built-in one answers until then. The choice is saved under `[role]` in zunk.toml. Only the chosen extension is used for that role, above the built-in one, and the other one keeps running for whatever else it provides:
 
 ```toml
 [role]
 loop = "careful"
 ```
+
+If the extension you name is not installed, is disabled or does not provide the role, the choice is ignored and zunk says why. Updating the extension keeps the choice, and removing the extension deletes it.
 
 `undo = false` under `[ext]` disables an extension. `clock = { path = "./clock", on = false }` disables one while keeping its path.
 
