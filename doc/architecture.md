@@ -9,10 +9,10 @@ src/core/      the core, which extensions cannot replace
   role/        mailboxes and calls between extensions
   grant.mach   permissions
   core.mach    opens sessions, loads extensions, delivers entries
-  shared.mach  data shared by all slab processes of a user
+  shared.mach  data shared by all zunk processes of a user
 src/api/       modules available to extensions, one folder each
 src/project/   workspace and assembly
-  config/      reads and updates slab.toml
+  config/      reads and updates zunk.toml
   ext/         built-in extensions, and finding, installing and enabling others
 src/cli/       command line
 src/util/      memory, JSON, paths, clocks, processes
@@ -25,17 +25,17 @@ Dependencies only point upward in this list, plus `util`: `cli` uses `project`, 
 
 ## Journal
 
-A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as JSON Lines. It is the single source of truth: the context sent to the model, the interface, undo and `slab -c` are all derived from it.
+A session is an append-only list of entries `{ id, at, by, kind, data }`, stored as JSON Lines. It is the single source of truth: the context sent to the model, the interface, undo and `zunk -c` are all derived from it.
 
-Entries are written to disk before they are delivered. If slab crashes during a write, the incomplete last line is discarded and the session continues from the previous entry.
+Entries are written to disk before they are delivered. If zunk crashes during a write, the incomplete last line is discarded and the session continues from the previous entry.
 
-File changes are journaled before they are applied, with the hash of the content before and after. The contents are stored in `.slab/blob`. This makes every turn a transaction: undo has everything it needs, even if slab was killed in the middle of a write.
+File changes are journaled before they are applied, with the hash of the content before and after. The contents are stored in `.zunk/blob`. This makes every turn a transaction: undo has everything it needs, even if zunk was killed in the middle of a write.
 
 A compaction summary is an ordinary entry that says which entries it replaces, and `context` applies it. Removing it takes one more entry, and undoing a turn it covers restores the original messages.
 
-Only one slab process can have a session open at a time, enforced with a lock in `.slab/lock`.
+Only one zunk process can have a session open at a time, enforced with a lock in `.zunk/lock`.
 
-A command that needs no session, such as `slab doctor`, runs in one that is not saved: its journal is only in memory, and it has neither a lock nor a folder for file contents. File changes are refused there, since they could not be undone.
+A command that needs no session, such as `zunk doctor`, runs in one that is not saved: its journal is only in memory, and it has neither a lock nor a folder for file contents. File changes are refused there, since they could not be undone.
 
 ## Extensions
 
@@ -63,7 +63,7 @@ Extensions provide roles by name, and other extensions call them.
 | `gate.*` | Can deny a tool call | `approve` |
 | `check.*` | Can prevent a turn from ending | `check` |
 | `ask` | Prompts the user | `terminal` |
-| `command.*` | A command, such as `slab undo` and `/undo` | `undo`, `sessions`, `compact` |
+| `command.*` | A command, such as `zunk undo` and `/undo` | `undo`, `sessions`, `compact` |
 | `view.*` | A list in the sidebar or the conversation area, with details and actions | `context`, `usage`, `agents`, `jobs`, `check`, `undo`, `git` |
 | `page.*` | A full-screen page for configuration | `provider`, `compact`, `context`, `extensions`, `github`, and two in `terminal` |
 | `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
@@ -71,55 +71,55 @@ Extensions provide roles by name, and other extensions call them.
 
 An installed extension overrides built-in providers of the same role. Its manifest has to declare this with `overrides`, so the review can show it before any code runs, and the core refuses a built-in role that is not declared. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
 
-If several installed extensions provide the same role, the user has to select one on the extensions page, which saves it under `[role]` in slab.toml. Only the selected one is used for the role, above the built-in ones. The others keep running for everything else they provide. Selecting the built-in one means that no installed extension is used for the role. Until something is selected all tools are blocked, and the installed extension that loaded first answers the role.
+If several installed extensions provide the same role, the user has to select one on the extensions page, which saves it under `[role]` in zunk.toml. Only the selected one is used for the role, above the built-in ones. The others keep running for everything else they provide. Selecting the built-in one means that no installed extension is used for the role. Until something is selected all tools are blocked, and the installed extension that loaded first answers the role.
 
-Who answers is settled once all extensions are loaded, so it does not depend on their order in slab.toml. A choice is ignored if the selected extension is not enabled or does not provide the role. If the selected one fails to load, no other installed extension takes its place.
+Who answers is settled once all extensions are loaded, so it does not depend on their order in zunk.toml. A choice is ignored if the selected extension is not enabled or does not provide the role. If the selected one fails to load, no other installed extension takes its place.
 
-The core keeps everything that blocks tools in one list: extensions that did not load, and roles for which the user has to choose. Each problem has the names of its extensions, the reason and the next step. `extension.problems()` returns the list. `/doctor` and `slab doctor`, the footer, `slab list` and `slab approve` all read it from there. `slab list` and `slab approve` load the extensions for this without starting them. Without a terminal, extensions that need one are not loaded, so these commands only check that they compile.
+The core keeps everything that blocks tools in one list: extensions that did not load, and roles for which the user has to choose. Each problem has the names of its extensions, the reason and the next step. `extension.problems()` returns the list. `/doctor` and `zunk doctor`, the footer, `zunk list` and `zunk approve` all read it from there. `zunk list` and `zunk approve` load the extensions for this without starting them. Without a terminal, extensions that need one are not loaded, so these commands only check that they compile.
 
-`role.list` returns the providers of a role that are used, those that are not, whether the user has to choose between them, and the one selected in slab.toml.
+`role.list` returns the providers of a role that are used, those that are not, whether the user has to choose between them, and the one selected in zunk.toml.
 
 Calls that would create a deadlock between extensions are rejected.
 
 ## Settings
 
-The core manages settings, so any interface for them can be replaced. A manifest declares each setting with a default, a description and its valid values. The user's slab.toml overrides the default, the project's overrides the user's, and the command line overrides both.
+The core manages settings, so any interface for them can be replaced. A manifest declares each setting with a default, a description and its valid values. The user's zunk.toml overrides the default, the project's overrides the user's, and the command line overrides both.
 
 Every change goes through the core: it is validated against the manifest, saved, applied and journaled. Permissions derived from a setting are recomputed, so changing an API URL does not require a restart. Changing settings requires the `setting` permission, since it can widen the permissions of other extensions. Of the built-in extensions, `terminal` can change all settings and `models` its own.
 
-`src/project` saves a change to the slab.toml that currently defines the setting, or to the user's. It edits only that value, verifies the result, and leaves the file untouched if verification fails.
+`src/project` saves a change to the zunk.toml that currently defines the setting, or to the user's. It edits only that value, verifies the result, and leaves the file untouched if verification fails.
 
 ## Changing extensions
 
-slab.toml defines which extensions are used. Approved file hashes are stored next to it, with a copy of the files each extension last loaded with, so a change can be shown as a diff and reverted. `slab.extension` lists, installs, enables, approves and removes them, and requires the `extension` permission, which only the built-in `extensions` has. The core delegates this to a store provided by `src/project`, so it has no knowledge of files itself.
+zunk.toml defines which extensions are used. Approved file hashes are stored next to it, with a copy of the files each extension last loaded with, so a change can be shown as a diff and reverted. `zunk.extension` lists, installs, enables, approves and removes them, and requires the `extension` permission, which only the built-in `extensions` has. The core delegates this to a store provided by `src/project`, so it has no knowledge of files itself.
 
 Extensions are not hot-swapped. Once no turn is running, the core is closed and a new one is opened for the same session, which restores its state from the journal. An extension can save other state, such as an unsent message, with `session.keep` when it receives a `reopen` entry, and get it back with `session.kept`. `session.open` switches sessions the same way.
 
-Installing starts with a review: files are read, or cloned to a staging folder, and shown with their hash. Only that hash can then be installed. slab never deletes extension files. A copy that is replaced or removed is kept as `name.old`, `name.old2` and so on.
+Installing starts with a review: files are read, or cloned to a staging folder, and shown with their hash. Only that hash can then be installed. zunk never deletes extension files. A copy that is replaced or removed is kept as `name.old`, `name.old2` and so on.
 
-An enabled extension that fails to load may have been there to deny something. In the terminal, slab starts without it so the problem can be fixed, but the core blocks all tool calls until then. `slab run` does not start. The same applies if several extensions provide a role and none is selected.
+An enabled extension that fails to load may have been there to deny something. In the terminal, zunk starts without it so the problem can be fixed, but the core blocks all tool calls until then. `zunk run` does not start. The same applies if several extensions provide a role and none is selected.
 
 ## Permissions
 
-Every function that reaches outside slab checks a permission, writes a journal entry and then acts. Permissions come from the manifest, so they are known before any code runs. Paths are checked after resolving symlinks.
+Every function that reaches outside zunk checks a permission, writes a journal entry and then acts. Permissions come from the manifest, so they are known before any code runs. Paths are checked after resolving symlinks.
 
 The core calls the gates, not the loop, so a replaced loop cannot bypass approval.
 
-No extension can write to `.slab` or `slab.toml`, since that would allow it to change its own permissions.
+No extension can write to `.zunk` or `zunk.toml`, since that would allow it to change its own permissions.
 
 ## Secrets
 
-Credentials belong to the user and not to a project, so they are stored in neither settings nor the journal. `slab.secret` stores them in files only the user can read, for extensions with a `secret` permission for that name. No extension can access these files through the file API, whatever its permissions. Only running a program could, since it has the user's full access.
+Credentials belong to the user and not to a project, so they are stored in neither settings nor the journal. `zunk.secret` stores them in files only the user can read, for extensions with a `secret` permission for that name. No extension can access these files through the file API, whatever its permissions. Only running a program could, since it has the user's full access.
 
-Refresh tokens can often be used only once, while several processes and subagents share them. A refresh therefore holds a lock, which the operating system releases if slab dies, and re-reads the token first in case another process already refreshed it.
+Refresh tokens can often be used only once, while several processes and subagents share them. A refresh therefore holds a lock, which the operating system releases if zunk dies, and re-reads the token first in case another process already refreshed it.
 
 ## Usage tracking
 
-Each response reports its usage, which the loop journals with the message, so session totals are derived from the journal. Subagents have their own journals, so their usage is also appended to the parent's as `usage` entries. Totals across sessions are kept in the `slab.store` of `usage`, as one record per day with totals per model for each hour and for each ten minutes, so its size depends on the number of models and not of requests. A total over the last hours adds up full hours, and ten-minute totals for the hour it starts in. This reads one or two of these records and no journals. A subagent records its own usage there and the parent session only its own, so nothing is counted twice.
+Each response reports its usage, which the loop journals with the message, so session totals are derived from the journal. Subagents have their own journals, so their usage is also appended to the parent's as `usage` entries. Totals across sessions are kept in the `zunk.store` of `usage`, as one record per day with totals per model for each hour and for each ten minutes, so its size depends on the number of models and not of requests. A total over the last hours adds up full hours, and ten-minute totals for the hour it starts in. This reads one or two of these records and no journals. A subagent records its own usage there and the parent session only its own, so nothing is counted twice.
 
 Cached input is most of what is sent and costs far less, so it is shown next to the other tokens and never added to them.
 
-Nothing is estimated. Providers omit what the API does not report, `slab.provider` fills in what the model list provides, and `usage` applies prices set by the user.
+Nothing is estimated. Providers omit what the API does not report, `zunk.provider` fills in what the model list provides, and `usage` applies prices set by the user.
 
 ## Models
 
@@ -127,21 +127,21 @@ The loop calls `model` without knowing about providers. `models` resolves the se
 
 Some APIs require parts of a response to be sent back, such as encrypted reasoning. A provider returns these as `kept`, the loop stores them with the message, and `models` passes them back to the same provider for the same model. Other models only receive text and tool calls.
 
-An attachment is copied to `.slab/blob` when it is added, and messages only refer to it by its hash. `models` knows what the chosen model accepts and prepares each request for it: supported attachments are passed on, text files become part of the text, and for anything else the model is told that the file exists. The journal keeps the original, so switching to a model that accepts it makes it available again.
+An attachment is copied to `.zunk/blob` when it is added, and messages only refer to it by its hash. `models` knows what the chosen model accepts and prepares each request for it: supported attachments are passed on, text files become part of the text, and for anything else the model is told that the file exists. The journal keeps the original, so switching to a model that accepts it makes it available again.
 
-Shared provider functionality is in four mevl modules: `slab.account` stores accounts and refreshes tokens, `slab.login` implements the sign-in methods, `slab.service` puts both on a page for any service, and `slab.provider` builds the roles of a provider on top. All of them are optional, since anything that provides the roles is a provider.
+Shared provider functionality is in four mevl modules: `zunk.account` stores accounts and refreshes tokens, `zunk.login` implements the sign-in methods, `zunk.service` puts both on a page for any service, and `zunk.provider` builds the roles of a provider on top. All of them are optional, since anything that provides the roles is a provider.
 
 The providers page is a separate extension, because `models` is blocked while a model responds. It has no knowledge of specific providers and shows the latest status each one sent.
 
 ## Messages between sessions
 
-Running slab processes share a folder, `~/.slab`. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
+Running zunk processes share a folder, `~/.zunk`. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
 
-A `slab.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
+A `zunk.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
 
 ## Git and forges
 
-`git` and `github` are optional built-ins: part of the binary, but disabled until slab.toml or an extension that requires them enables them.
+`git` and `github` are optional built-ins: part of the binary, but disabled until zunk.toml or an extension that requires them enables them.
 
 `git` contains everything that is independent of the host: the views, the tools and watching. It reads the rest through the `forge.*` roles, so supporting another host takes one extension and no change to `git`.
 
@@ -151,9 +151,9 @@ A watch stores the state it saw last in the journal. After reopening a session, 
 
 ## Subagents
 
-A subagent is a second core in the same process, with its own journal in `.slab/agent` and the same extensions as its parent, except for the terminal and anything that requires other sessions. It is opened for a turn, closed afterwards, and resumes from its journal. The core knows its owner, which keeps the same rules in place: its tool calls go through the gates of the user's session at any nesting depth, and its effects are journaled there too, so undo covers them.
+A subagent is a second core in the same process, with its own journal in `.zunk/agent` and the same extensions as its parent, except for the terminal and anything that requires other sessions. It is opened for a turn, closed afterwards, and resumes from its journal. The core knows its owner, which keeps the same rules in place: its tool calls go through the gates of the user's session at any nesting depth, and its effects are journaled there too, so undo covers them.
 
-`slab.agent` runs them. The agent types, their instructions and how results are returned are part of the `agents` extension. It uses the same `say` and `work.end` entries as background jobs, so the loop and the terminal need no knowledge of subagents.
+`zunk.agent` runs them. The agent types, their instructions and how results are returned are part of the `agents` extension. It uses the same `say` and `work.end` entries as background jobs, so the loop and the terminal need no knowledge of subagents.
 
 ## Threads
 

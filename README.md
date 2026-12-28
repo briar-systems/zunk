@@ -1,10 +1,10 @@
-# slab
+# zunk
 
 A small, fully extensible agent harness.
 
-Everything in slab is an extension: the agent loop, the context builder, model providers, tools, approval, undo, and the terminal interface itself. Any of them can be disabled or replaced. The core is deliberately small and does five things: it keeps the session journal, enforces permissions, routes calls between extensions, loads extensions, and manages their settings.
+Everything in zunk is an extension: the agent loop, the context builder, model providers, tools, approval, undo, and the terminal interface itself. Any of them can be disabled or replaced. The core is deliberately small and does five things: it keeps the session journal, enforces permissions, routes calls between extensions, loads extensions, and manages their settings.
 
-The core is written in [Mach](https://github.com/briar-systems/mach) and extensions are written in [mevl](https://github.com/briar-systems/mevl). slab is a single binary of under 3 MB for Linux, macOS and Windows.
+The core is written in [Mach](https://github.com/briar-systems/mach) and extensions are written in [mevl](https://github.com/briar-systems/mevl). zunk is a single binary of under 3 MB for Linux, macOS and Windows.
 
 ## Build
 
@@ -21,14 +21,14 @@ The binary is written to `out/<target>/release/bin/`.
 ## Usage
 
 ```sh
-slab                      # start an interactive session
-slab -c                   # continue the most recent session
-slab run "fix the tests"  # run a single prompt and print the response
-slab undo                 # undo the last turn and its file changes
-slab log                  # show the session journal
-slab doctor               # check the configuration and extensions, also while slab is open
-slab list                 # list extensions, their permissions and what is wrong with them
-slab install ~/my-ext     # review and install an extension, or update it
+zunk                      # start an interactive session
+zunk -c                   # continue the most recent session
+zunk run "fix the tests"  # run a single prompt and print the response
+zunk undo                 # undo the last turn and its file changes
+zunk log                  # show the session journal
+zunk doctor               # check the configuration and extensions, also while zunk is open
+zunk list                 # list extensions, their permissions and what is wrong with them
+zunk install ~/my-ext     # review and install an extension, or update it
 ```
 
 ### Interface
@@ -70,11 +70,11 @@ Empty sessions open with a welcome panel (`terminal.welcome`) showing the active
 
 ### Attachments
 
-A message can have images, PDFs, audio, video and text files attached. Paste a copied image with `ctrl+v`, drop a file on the window, paste its path, or use `/attach path`. A dropped or pasted text file is inserted as its path, use `/attach` to include its content. Attachments are listed above the message. Remove one with a click on its `×`, or the last one with backspace at the start of the message. On the command line, use `slab run -a chart.png "what does this show?"`.
+A message can have images, PDFs, audio, video and text files attached. Paste a copied image with `ctrl+v`, drop a file on the window, paste its path, or use `/attach path`. A dropped or pasted text file is inserted as its path, use `/attach` to include its content. Attachments are listed above the message. Remove one with a click on its `×`, or the last one with backspace at the start of the message. On the command line, use `zunk run -a chart.png "what does this show?"`.
 
-Which types work depends on the model. If the current model does not accept one, slab says so next to the attachment, and the model is only told the file's name. The model can also open images and other files in the project by itself with the `read` tool. If a provider does not report what its models accept, set it under Accepted attachments in the settings.
+Which types work depends on the model. If the current model does not accept one, zunk says so next to the attachment, and the model is only told the file's name. The model can also open images and other files in the project by itself with the `read` tool. If a provider does not report what its models accept, set it under Accepted attachments in the settings.
 
-Attachments are copied to `.slab/blob` in the project, so a session still has them after the original is gone.
+Attachments are copied to `.zunk/blob` in the project, so a session still has them after the original is gone.
 
 ### Commands
 
@@ -111,9 +111,9 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 
 `/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
 
-`/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of slab, each with the way to solve it. It also names the extensions that take over a part of slab. It then checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
+`/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of zunk, each with the way to solve it. It also names the extensions that take over a part of zunk. It then checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
-`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation. `slab doctor` also runs while tools are blocked, when other commands refuse to start, and then exits with status 1. The footer says "tools blocked" instead of "ready" for as long.
+`zunk doctor` and `zunk web` print the same reports on the command line. They need no session, so they also work while zunk is open and are not added to a conversation. `zunk doctor` also runs while tools are blocked, when other commands refuse to start, and then exits with status 1. The footer says "tools blocked" instead of "ready" for as long.
 
 ### Messages during a turn
 
@@ -121,15 +121,15 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 
 ### Undo, retry and rewind
 
-`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of slab. Changes made by shell commands cannot be reverted. After a failed turn, `/retry` restores your prompt and attachments to the input box so you can review or edit them before sending again.
+`/undo` reverts the last turn, including its file changes. `/rewind` goes back to any earlier message, optionally restoring files, and puts that message back in the input box. `/changes` shows the files changed in the session with their diffs and lets you revert a whole file or an individual hunk without rewinding the conversation. Reverts are refused while a turn or subagent is running, or when a file was modified outside of zunk. Changes made by shell commands cannot be reverted. After a failed turn, `/retry` restores your prompt and attachments to the input box so you can review or edit them before sending again.
 
 ### Working modes
 
-`/mode` switches the session between **Plan** (read-only exploration and planning, blocking edits, shell commands, and subagent delegation), **Build** (the default policy configured under `/approve`), and **Autonomous** (skips approval prompts for the current session without altering your saved `/approve` settings, while other gates continue to apply). The mode is kept when slab reloads its extensions, and resets to Build when the session closes or another one is opened.
+`/mode` switches the session between **Plan** (read-only exploration and planning, blocking edits, shell commands, and subagent delegation), **Build** (the default policy configured under `/approve`), and **Autonomous** (skips approval prompts for the current session without altering your saved `/approve` settings, while other gates continue to apply). The mode is kept when zunk reloads its extensions, and resets to Build when the session closes or another one is opened.
 
 ### Background jobs
 
-The model can run commands in the background, such as a dev server or a long build, and `ctrl+b` moves the current command there. The model is notified when a job finishes. Jobs are stopped when slab exits. `slab run` waits up to ten minutes for them, which can be changed with `loop.background_timeout`.
+The model can run commands in the background, such as a dev server or a long build, and `ctrl+b` moves the current command there. The model is notified when a job finishes. Jobs are stopped when zunk exits. `zunk run` waits up to ten minutes for them, which can be changed with `loop.background_timeout`.
 
 ### Subagents
 
@@ -137,7 +137,7 @@ The model can delegate tasks to subagents. Each has its own context window and r
 
 ### Git
 
-The `git` and `github` extensions are included but disabled by default. Enable them on the extensions page, or in `slab.toml`:
+The `git` and `github` extensions are included but disabled by default. Enable them on the extensions page, or in `zunk.toml`:
 
 ```toml
 [ext]
@@ -148,7 +148,7 @@ github = true  # also enables git
 |---|---|
 | `/issues`, `/pulls` | Show issues, and pull requests with their CI checks and logs |
 | `/log` | Show the commit graph |
-| `/github` | Manage the GitHub account. slab uses the account of the GitHub CLI if it is installed, or an access token |
+| `/github` | Manage the GitHub account. zunk uses the account of the GitHub CLI if it is installed, or an access token |
 
 All of them are in the sidebar, together with the current branch, its pull request and CI status. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
 
@@ -164,33 +164,33 @@ Agents in different sessions can message each other, across projects on the same
 
 `/provider` lists all providers and their status:
 
-- **ChatGPT**, with your existing plan. slab uses the [sign-in OpenAI provides](https://developers.openai.com/siwc/token-sharing-open-source) for locally running apps. It receives its own tokens and never sees your password, and usage counts toward your plan.
+- **ChatGPT**, with your existing plan. zunk uses the [sign-in OpenAI provides](https://developers.openai.com/siwc/token-sharing-open-source) for locally running apps. It receives its own tokens and never sees your password, and usage counts toward your plan.
 - **Claude**, with an API key, billed by usage. Anthropic does not let other apps use a Claude plan. The default model, Claude Opus 5.6, requires an account with [30-day data retention](https://platform.claude.com/docs/en/manage-claude/api-and-data-retention).
 - **Ollama** and **LM Studio**, detected automatically when running.
 - **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with an API key. Enter the key, or use one from an environment variable. These are billed by usage.
-- **Any other OpenAI-compatible API**, added under "Custom" or in `slab.toml`. Extensions can add support for other APIs, see [doc/extensions.md](doc/extensions.md#providers).
+- **Any other OpenAI-compatible API**, added under "Custom" or in `zunk.toml`. Extensions can add support for other APIs, see [doc/extensions.md](doc/extensions.md#providers).
 
-Credentials are stored in files only you can read, in `~/.slab/secret`, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
+Credentials are stored in files only you can read, in `~/.zunk/secret`, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
 
-`/model` lists the models of all connected providers. slab never switches providers on its own when one is unavailable or has reached a limit.
+`/model` lists the models of all connected providers. zunk never switches providers on its own when one is unavailable or has reached a limit.
 
-When Claude declines a request, the API retries it on the model Anthropic recommends for that, and slab tells you which one answered. Each attempt is billed. Turn it off with `claude.fallback`.
+When Claude declines a request, the API retries it on the model Anthropic recommends for that, and zunk tells you which one answered. Each attempt is billed. Turn it off with `claude.fallback`.
 
 ## Context
 
 `/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
 
-Personal instructions go into `~/.slab/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
+Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
 
 ### Skills
 
-slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/skills`) and user (`~/.slab/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. See [doc/skills.md](doc/skills.md).
+zunk discovers local `SKILL.md` skills under project (`.zunk/skills`, `.agents/skills`) and user (`~/.zunk/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. See [doc/skills.md](doc/skills.md).
 
 ### Compaction
 
-slab compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
+zunk compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
 
-Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. "Compact at size" in `/summary` changes the size, and 0 turns it off. In slab.toml it is:
+Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. "Compact at size" in `/summary` changes the size, and 0 turns it off. In zunk.toml it is:
 
 ```toml
 [setting.compact]
@@ -201,7 +201,7 @@ max_tokens = 150000
 
 ## Usage and cost
 
-`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The sidebar shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so slab has a list of them. Where a provider does not report them, slab shows them as unknown, and you can set prices yourself:
+`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The sidebar shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so zunk has a list of them. Where a provider does not report them, zunk shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]
@@ -209,13 +209,13 @@ budget = 50                                          # dollars per 30 days, only
 prices = { "qwen*" = { input = 0.3, output = 1.2 } } # per million tokens
 ```
 
-OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what slab used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
+OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
 
 ## Configuration
 
-slab keeps your personal files in `~/.slab` on every platform: settings, instructions, skills, extensions, approvals, credentials, and what your sessions share. Keep this folder private. The conversations of a project are in the project's own `.slab`.
+zunk keeps your personal files in `~/.zunk` on every platform: settings, instructions, skills, extensions, approvals, credentials, and what your sessions share. Keep this folder private. The conversations of a project are in the project's own `.zunk`.
 
-Settings are read from `~/.slab/slab.toml` and from `slab.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
+Settings are read from `~/.zunk/zunk.toml` and from `zunk.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 
 ```toml
 [setting.models]
@@ -233,25 +233,25 @@ theme = "dark"                  # or "light"
 dark  = { accent = "#d98a4e" }
 ```
 
-A project's `slab.toml` may come from someone else's repository, so slab does not start with it until you have reviewed it with `slab approve`. Any later change has to be approved again, except those made on the settings page.
+A project's `zunk.toml` may come from someone else's repository, so zunk does not start with it until you have reviewed it with `zunk approve`. Any later change has to be approved again, except those made on the settings page.
 
 ## Extensions
 
 `/extensions` lists your extensions and installs more. An extension is installed by its address: a folder, or a git repository with `#folder` at the end for a folder in it. The command line does the same:
 
 ```sh
-slab install ~/dev/my-ext
-slab install https://github.com/briar-systems/slab.git#example/clock
+zunk install ~/dev/my-ext
+zunk install https://github.com/briar-systems/zunk.git#example/clock
 ```
 
-For the errors, definitions and symbols of your language, install [its extension](doc/lsp.md), such as `https://github.com/briar-systems/slab-ext-rust`.
+For the errors, definitions and symbols of your language, install [its extension](doc/lsp.md), such as `https://github.com/briar-systems/zunk-ext-rust`.
 
-slab shows what the extension asks for, what it requires and which parts of slab it takes over, and installs it once you agree. The extensions page also shows its files. To update an extension, install it from the same address again, or choose "Check for updates" on the page. If two installed extensions take over the same part, choose one on the page. Tools are blocked until you do, and only the chosen one is used for that part.
+zunk shows what the extension asks for, what it requires and which parts of zunk it takes over, and installs it once you agree. The extensions page also shows its files. To update an extension, install it from the same address again, or choose "Check for updates" on the page. If two installed extensions take over the same part, choose one on the page. Tools are blocked until you do, and only the chosen one is used for that part.
 
 An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop, which its `extension.toml` declares with `overrides = ["loop"]`, and undoes every failed turn:
 
 ```
-use slab.role
+use zunk.role
 
 fun turn_take(request: any) any do
     var result: any = role.call("loop", request)
@@ -265,7 +265,7 @@ role.provide("loop", turn_take)
 ```
 
 ```toml
-# slab.toml
+# zunk.toml
 [ext]
 atomic = "./example/atomic"
 ```
@@ -273,18 +273,18 @@ atomic = "./example/atomic"
 To customize a built-in extension, eject it on the extensions page or from the command line:
 
 ```sh
-slab eject loop my/loop
+zunk eject loop my/loop
 ```
 
-See [doc/extensions.md](doc/extensions.md) for the extension guide and [doc/architecture.md](doc/architecture.md) for how slab works internally.
+See [doc/extensions.md](doc/extensions.md) for the extension guide and [doc/architecture.md](doc/architecture.md) for how zunk works internally.
 
 ## Security
 
-Extensions can only do what their manifest requests, and you approve that before they run. If the files change afterwards, the extensions page shows a diff, and you can approve the new files or restore the old ones. The file tools cannot write outside the project, to `.git`, or to slab's own files, regardless of what the model attempts.
+Extensions can only do what their manifest requests, and you approve that before they run. If the files change afterwards, the extensions page shows a diff, and you can approve the new files or restore the old ones. The file tools cannot write outside the project, to `.git`, or to zunk's own files, regardless of what the model attempts.
 
 Tools that can change something ask first. An approval can cover a single call, commands that start the same way such as `git status`, or the whole tool, for the rest of the session. It is kept when the session is resumed, and `/approve` lists and removes what is allowed. Commands that chain others, use variables or write to files always ask. To allow commands permanently, add them to `approve.allowed_commands`. When you choose No, you can type a reason for the model.
 
-Shell commands are different from file tools. Once approved, a command runs with your full user permissions. slab records that it ran, but cannot undo its effects.
+Shell commands are different from file tools. Once approved, a command runs with your full user permissions. zunk records that it ran, but cannot undo its effects.
 
 ## License
 

@@ -1,8 +1,8 @@
 # Model Context Protocol (MCP)
 
-`slab` includes an opt-in built-in `mcp` extension that connects to external MCP servers over **stdio** (bidirectional piped processes) and **Streamable HTTP** (JSON and `text/event-stream` SSE).
+`zunk` includes an opt-in built-in `mcp` extension that connects to external MCP servers over **stdio** (bidirectional piped processes) and **Streamable HTTP** (JSON and `text/event-stream` SSE).
 
-Because `mcp` is an optional built-in extension, it does not load until you enable it in `slab.toml` (personal `~/.slab/slab.toml` or project `slab.toml`).
+Because `mcp` is an optional built-in extension, it does not load until you enable it in `zunk.toml` (personal `~/.zunk/zunk.toml` or project `zunk.toml`).
 
 ## Enabling MCP
 
@@ -50,15 +50,15 @@ In the terminal interface:
 
 ## Security and stdio approvals
 
-Starting a `stdio` MCP server executes a local command, so `slab` applies two layers of protection:
+Starting a `stdio` MCP server executes a local command, so `zunk` applies two layers of protection:
 
-1. **Project config approval**: Any project `slab.toml` must be explicitly reviewed and approved with `slab approve` before its `[ext]` or `[setting.mcp.servers]` entries take effect.
+1. **Project config approval**: Any project `zunk.toml` must be explicitly reviewed and approved with `zunk approve` before its `[ext]` or `[setting.mcp.servers]` entries take effect.
 2. **Runtime stdio command gate**: `ext/mcp` never auto-executes an unapproved `stdio` command, even when `approve.mode = "allow"` or when read-only `mcp_servers` or `view.mcp` is inspected. Before spawning a `stdio` process:
    - Commands listed verbatim (as joined string or JSON argv array) in `setting.mcp.approved_commands` run without prompting.
    - Otherwise, `mcp` prompts interactively via the `ask` role (`Yes, once`, `Yes, and allow this MCP command for this session`, or `No`).
-   - In non-interactive runs (`slab run`), unapproved `stdio` commands fail unless added to `[setting.mcp] approved_commands`.
+   - In non-interactive runs (`zunk run`), unapproved `stdio` commands fail unless added to `[setting.mcp] approved_commands`.
 
-Keep `approved_commands` in your personal `~/.slab/slab.toml` rather than in shared repository configs when possible, and use `allow_tools` / `deny_tools` to limit exposed tools.
+Keep `approved_commands` in your personal `~/.zunk/zunk.toml` rather than in shared repository configs when possible, and use `allow_tools` / `deny_tools` to limit exposed tools.
 
 ## Browser automation with Playwright MCP
 
@@ -66,7 +66,7 @@ You can drive a real browser (navigation, clicking, form input, accessibility tr
 
 ### Configuration
 
-Add this to `~/.slab/slab.toml` or your project `slab.toml`:
+Add this to `~/.zunk/zunk.toml` or your project `zunk.toml`:
 
 ```toml
 [ext]
@@ -87,7 +87,7 @@ allow_tools = [
 ]
 ```
 
-If you want headless operation without prompting every session once you have reviewed the command, add to `~/.slab/slab.toml`:
+If you want headless operation without prompting every session once you have reviewed the command, add to `~/.zunk/zunk.toml`:
 
 ```toml
 [setting.mcp]
@@ -101,7 +101,7 @@ timeout   = 60
 
 ### Example workflow
 
-1. Start `slab` and check `/mcp` (or ask the model to inspect available tools via `mcp_servers`).
+1. Start `zunk` and check `/mcp` (or ask the model to inspect available tools via `mcp_servers`).
 2. Approve the `npx -y @playwright/mcp@latest` launch prompt when asked.
 3. Ask the model to verify a local web app:
    - Call `mcp_call` on `playwright` with `browser_navigate` (`{ "url": "http://127.0.0.1:3000" }`).
@@ -110,4 +110,4 @@ timeout   = 60
    - Call `mcp_call` with `browser_console_messages` to verify zero runtime console errors.
    - Call `mcp_call` with `browser_take_screenshot` (or pass `filename` to save a PNG in the workspace and inspect it with `read` when debugging visual layout).
 
-Playwright MCP keeps the browser session alive across turns over the persistent `stdio` pipe until you disconnect via `/mcp disconnect playwright` or close `slab`.
+Playwright MCP keeps the browser session alive across turns over the persistent `stdio` pipe until you disconnect via `/mcp disconnect playwright` or close `zunk`.
