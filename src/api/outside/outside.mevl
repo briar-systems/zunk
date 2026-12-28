@@ -1,0 +1,164 @@
+# texts by somebody who must not be taken for the user or for zunk
+#
+# the model reads what a server returns or a stranger comments beside what the user and zunk say, and
+# such a text can hold whatever its writer wants, the end of any mark that they know included. so
+# nothing here looks for marks in it. it is told apart by what the writer cannot reach:
+#
+# - a text on one line has its writer in front, and cannot begin another line
+# - lines_mark puts a mark in front of every line. it is for prose, and costs about a token a line
+# - data_mark ends a text with a code that is made up after it was written, and leaves its lines as
+#   they are. it is for data and code, which are used exactly, and costs the same at any length
+#
+# all of them spell out the characters that a terminal acts on or leaves out, as zunk.utf8 does.
+
+use std.text
+use zunk.crypto
+use zunk.utf8
+
+# how many random bytes are in the code that ends a text
+var CODE_BYTES: int = 6
+
+# what a label ends with, in front of what else there is to say
+var LABEL_END: str = ", not the user or zunk"
+
+# say whose words follow
+# ---
+# who: who wrote them, as the user knows them
+# ret: a few words to go in front of a colon
+fun label(who: str) str do
+    ret "from {utf8.line_reveal(who)}{LABEL_END}"
+end
+
+# read a text of any number of lines, for whoever shows it by themselves
+# ---
+# said: the text, or whatever was sent in its place
+# ret:  the text without the space around it, or "" when it is none
+fun text_clean(said: any) str do
+    if not (said is str) do
+        ret ""
+    end
+    ret utf8.hidden_reveal(text.trim(text.replace(said as str, "\r\n", "\n")))
+end
+
+# put a text on one line
+# ---
+# said: the text, or nil
+# ret:  its words with one space between them
+fun line_clean(said: any) str do
+    var words: []str = []
+    for word in text.split(text.replace("{said or ""}", "\n", " "), " ") do
+        if text.trim(word) != "" do
+            words.push(text.trim(word))
+        end
+    end
+    ret utf8.line_reveal(text.join(words, " "))
+end
+
+# mark a text that belongs on one line, such as a title or an error
+# ---
+# who:  who wrote it
+# said: the text, or nil
+# ret:  the line
+fun line_mark(who: str, said: any) str do
+    ret "{label(who)}: {line_clean(said)}"
+end
+
+# mark every line of a text. it does not say who wrote it, which belongs above it, and cutting the
+# result leaves no line without its mark
+# ---
+# said:   the text
+# before: what a line has in front of its mark
+# ret:    the marked lines, without the space around the text
+fun lines_mark(said: str, before: str = "") str do
+    ret "{before}| " + text.replace(text_clean(said), "\n", "\n{before}| ")
+end
+
+# mark a text that is used as it is, of any length
+# ---
+# who:  who wrote it
+# said: the text
+# ret:  the text below a line that says who wrote it and how it ends, or behind their name when it has
+#       one line. "" when it is empty. a newline at its end is left out, and the first line says so when
+#       its line ends or hidden characters are written in another way
+fun data_mark(who: str, said: str) str do
+    if said == "" do
+        ret ""
+    end
+    var lines: str = text.replace(said, "\r\n", "\n")
+    var shown: str = utf8.hidden_reveal(lines)
+    var head: str = label(who)
+    if lines != said do
+        head = head + ", with \\n for each \\r\\n"
+    end
+    if shown != lines do
+        head = head + ", with hidden characters spelled out as in \\u200b"
+    end
+
+    if text.ends(shown, "\n") do
+        shown = shown[..(shown.len - 1)]
+    end
+    if text.find(shown, "\n") == 0 do
+        ret "{head}: {shown}"
+    end
+    var end_line: str = "[end {crypto.random(CODE_BYTES)}]"
+    ret "{head}, up to the line {end_line}\n{shown}\n{end_line}"
+end
+
+# take the first mark off a text again, for a person who sees beside it whom it came from. only what is
+# known to be marked belongs here, as anybody can write a text that looks like it. whatever a marked text
+# holds comes after its mark, and is left as it is
+# ---
+# said: a text that data_mark or line_mark returned, or one with label and lines_mark in it. zunk may
+#       have words of its own in front, such as what failed
+# ret:  the text without the mark, or said when it has none or its end is missing
+fun mark_drop(said: str) str do
+    var labelled: int = text.find(said, LABEL_END)
+    if labelled == 0 do
+        ret said
+    end
+    var lines: []str = text.split(said, "\n")
+    var at: int = text.split(said[..labelled], "\n").len
+    var line: str = lines[at]
+    var ending: int = text.find(line, LABEL_END)
+    var from: int = 0
+    var next: int = text.find(line, "from ")
+    for next != 0 and next < ending do
+        from = next
+        next = text.find(line, "from ", from + 1)
+    end
+    if from == 0 do
+        ret said
+    end
+    var before: str = ""
+    if from > 1 do
+        before = line[..(from - 1)]
+    end
+
+    # all of it, up to a line that says it is the end
+    if at == 1 and from == 1 and lines.len > 1 and text.ends(line, ", up to the line {lines[lines.len]}") do
+        ret text.join(lines[2..(lines.len - 1)], "\n")
+    end
+
+    if text.ends(before, ", ") do
+        before = before[..(before.len - 2)] + ": "
+    end
+
+    # lines that each have a mark
+    if text.ends(line, "{LABEL_END}:") do
+        lines[at] = text.trim(before)
+        for i in (at + 1)..lines.len do
+            if not text.starts(lines[i], "| ") do
+                brk
+            end
+            lines[i] = lines[i][3..]
+        end
+        ret text.trim(text.join(lines, "\n"))
+    end
+
+    var colon: int = text.find(line, ": ", ending)
+    if colon == 0 do
+        ret said
+    end
+    lines[at] = before + line[(colon + 2)..]
+    ret text.join(lines, "\n")
+end

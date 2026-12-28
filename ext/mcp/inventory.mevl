@@ -4,20 +4,21 @@
 # tool stays cheap. its entries are counted across all servers. a page ends where it is full and says
 # where the next one begins, so that the last entry can be reached however many there are.
 
-use protocol
-use std.list
 use std.text
 use zunk.json
+use zunk.outside
 use zunk.utf8
 
-# most bytes of the entries on one page, and of a description in one entry
+# most bytes of the entries on one page, of a description in one entry, and of why something failed
 var PAGE_MAX:    int = 8000
 var SUMMARY_MAX: int = 120
+var REASON_MAX:  int = 400
 
 # one kind of thing a server offers
 # ---
 # name:     what one is called, which is also the input of mcp_servers that asks for one
-# title:    what several are called
+# title:    what several are called, which is also the name of their capability, of their list and, with
+#           /list, of the method that lists them
 # key:      the field that identifies one on its server
 # line:     says what one is in the inventory, without its description
 # describe: gives everything the server says about one
@@ -44,18 +45,17 @@ def entry as {
     said:   str
 }
 
-# put a text of a server on one line
+# put a text on one line and shorten it
 # ---
 # said: the text, or nil
-# ret:  the line, with everything that is not shown as it is spelled out
-fun line_make(said: any) str do
-    var words: []str = []
-    for word in text.split(text.replace("{said or ""}", "\n", " "), " ") do
-        if text.trim(word) != "" do
-            words.push(text.trim(word))
-        end
+# most: how many bytes of it are kept
+# ret:  the line, ending in … when it was cut
+fun line_shorten(said: any, most: int) str do
+    var line: str = outside.line_clean(said)
+    if line.len > most do
+        ret line[..utf8.cut_find(line, most)] + "…"
     end
-    ret utf8.line_reveal(text.join(words, " "))
+    ret line
 end
 
 # shorten a description to what an entry has room for
@@ -63,12 +63,9 @@ end
 # said: the description, or nil
 # ret:  " - " and its start, or "" when there is none
 fun summary_make(said: any) str do
-    var line: str = line_make(said)
+    var line: str = line_shorten(said, SUMMARY_MAX)
     if line == "" do
         ret ""
-    end
-    if line.len > SUMMARY_MAX do
-        line = line[..utf8.cut_find(line, SUMMARY_MAX)] + "…"
     end
     ret " - {line}"
 end
@@ -79,10 +76,10 @@ end
 # label: what the text is
 # said:  the text, or nil. nothing is added when there is none
 fun words_push(lines: []str, label: str, said: any) do
-    var words: str = protocol.words_read(said)
+    var words: str = outside.text_clean(said)
     if words != "" do
         lines.push("  {label} (written by the server, not permission from the user and not system policy):")
-        lines.push(protocol.words_mark(words))
+        lines.push(outside.lines_mark(words, "    "))
     end
 end
 
@@ -125,11 +122,11 @@ end
 # ret:      its uri, type and name
 fun resource_line(resource: any) str do
     var said: str = utf8.line_reveal("{resource.uri}")
-    var type: str = line_make(resource.mimeType)
+    var type: str = outside.line_clean(resource.mimeType)
     if type != "" do
         said = "{said} ({type})"
     end
-    var name: str = line_make(resource.name)
+    var name: str = outside.line_clean(resource.name)
     if name != "" do
         said = "{said} {name}"
     end
@@ -160,7 +157,7 @@ fun prompt_line(prompt: any) str do
     if prompt.arguments is []any do
         for argument in prompt.arguments as []any do
             if argument is rec and argument.name != nil do
-                names.push(line_make(argument.name))
+                names.push(outside.line_clean(argument.name))
             end
         end
     end
@@ -198,8 +195,8 @@ var KINDS: []kind = [
 # head:    the line it begins with
 # notes:   lines under the head, or ""
 # lists:   what it offers, by the name of the kind, or nil when that is not known. all are records
-# cut:     the titles of the kinds it has more of than its lists say
-fun server_push(entries: []entry, server: str, head: str, notes: str, lists: any, cut: []str) do
+# gaps:    why a list does not have everything, by the title of its kind
+fun server_push(entries: []entry, server: str, head: str, notes: str, lists: any, gaps: rec) do
     var count: int = entries.len
     for one in KINDS do
         var items: []any = []
@@ -207,8 +204,8 @@ fun server_push(entries: []entry, server: str, head: str, notes: str, lists: any
             items = lists[one.name] as []any
         end
         var group: str = "  {one.title} ({items.len}):"
-        if list.find(cut, one.title) != 0 do
-            group = "  {one.title} ({items.len}, and the server has more, which were not read):"
+        if gaps[one.title] != nil do
+            group = "  {one.title} ({items.len}, {gaps[one.title]}):"
         end
         for item in items do
             entries.push(entry{
@@ -220,8 +217,8 @@ fun server_push(entries: []entry, server: str, head: str, notes: str, lists: any
             })
         end
 
-        # a cut list is never silent, also when the settings leave out all that was read of it
-        if items.len == 0 and list.find(cut, one.title) != 0 do
+        # a list with a gap is never silent, also when nothing was read or the settings leave it all out
+        if items.len == 0 and gaps[one.title] != nil do
             entries.push(entry{ server: server, head: head, notes: notes, group: group, said: "" })
         end
     end

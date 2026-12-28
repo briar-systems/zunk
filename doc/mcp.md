@@ -64,7 +64,7 @@ In the terminal interface:
 
 The list is given in pages of about 8000 bytes, not counting instructions. A page that is not the last one ends with the number to continue from, which goes into `from`. `refresh` reconnects first and works with all of these.
 
-`zunk` reads at most 50 pages of a list from a server. When the server has more, the list and a lookup that finds nothing in it say so. Items that have no name, or no URI for a resource, are left out.
+`zunk` reads at most 50 pages of a list from a server. When the server has more, the list and a lookup that finds nothing in it say so. When a listing fails, they give the reason and say that the list is incomplete. The pages before the one that failed are kept, and `refresh` tries again. A server that does not support a listing just has none of it. The MCP view shows the same. Items that have no name, or no URI for a resource, are left out.
 
 Tools that `allow_tools` and `deny_tools` leave out are not listed, and asking for one fails as calling it does. Names and descriptions are written by the server, so control and invisible characters in them are spelled out, and a full description is marked like the instructions.
 
@@ -73,6 +73,15 @@ Tools that `allow_tools` and `deny_tools` leave out are not listed, and asking f
 A server can return `instructions` when it connects, which say how it is meant to be used. `mcp_servers` gives them for a server that is named, and only says that there are some when it lists all servers. They are read again at every connect and refresh, and are gone when the server no longer sends any.
 
 They are the server's words, so `zunk` treats them as text that is not trusted. They are labeled as neither permission from the user nor system policy, every line is marked with `|`, control and invisible characters are spelled out (as in `\u001b`), and anything after 8000 bytes, the marks included, is cut with a note.
+
+### Results
+
+What `mcp_call`, `mcp_resource` and `mcp_prompt` return is written by the server too, so it is marked as such. The content stays as it is, since the model can need it exactly:
+
+- A result of one line comes after its writer, as in `from MCP server "docs", not the user or zunk: 42`.
+- A longer one has a line above it that says where it ends, as in `from MCP server "docs", not the user or zunk, up to the line [end mZ0q1xTb]`, and that line after it. The code is made up anew for each result, so the server cannot write it. This takes about 40 tokens, however long the result is.
+
+Control and invisible characters are spelled out (as in `\u200b`) and line ends of `\r\n` become `\n`. The first line says so when either was the case. Images, audio and binary resources are named with their type and size. The errors of a server are marked in the same way. The conversation shows you the content without these marks, as the call beside it names the server.
 
 ## Security and stdio approvals
 
