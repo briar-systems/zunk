@@ -18,6 +18,8 @@
 - The optional built-in extension `notes` remembers short notes across the sessions of a project. Save one with `/note`, or let the model suggest one, which is only saved after you approved its exact text. `/notes` shows, edits, pins, hides and forgets them. Enable it with `notes = true` under `[ext]` (#245).
 - `session.project` gives extensions the path a project is known by, which all worktrees of a repository share, and `session.path` makes a path that a person wrote absolute (#245).
 - An action of a view can ask for a text with several lines with `kind: "prose"`, and `date.show` writes a time as a date (#245).
+- A manifest can declare that a setting has to be a whole number with `whole = true`. (#262)
+- `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on. (#262)
 
 ### Changed
 
@@ -29,6 +31,7 @@
 - The row of a `move` shows its direction, as in `NOTES.md -> AGENTS.md`, and the options of any call are dimmer than what it is called on (#241).
 - A long diff in the conversation is cut by dropping the lines around the changes first, and neither these nor the changed lines are cut to hide fewer than four rows (#241).
 - In the normal tool feed, the line of a file change keeps its line counts when the path is too long for it, and the path is cut instead (#259).
+- Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools. (#262)
 
 ### Fixed
 
@@ -46,6 +49,9 @@
 - The number of new lines below no longer counts rows that only come from resizing the window or expanding output (#250).
 - The message about a file that zunk manages or keeps secrets in names the file (#259).
 - The conversation and the model get the sentence that a `move` or the `delete` of a folder returns, and not the record around it (#261).
+- Tables, keys and settings in `zunk.toml` that do not exist are reported with their name and file when zunk starts, and by `zunk doctor`, `zunk list` and `zunk approve`. (#262)
+- A fraction is refused where only a whole number makes sense. `loop.max_tokens = 0.5` was cut to 0, which means unlimited. (#262)
+- `on` in an `[ext]` entry has to be true or false. Any other value was ignored and the extension ran. (#262)
 
 ## [0.1.1] - 2026-12-28
 

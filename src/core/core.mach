@@ -427,7 +427,8 @@ pub fun core_find_agent_file(owner: *Core, id: i64) str {
 # ---
 # core:  the core, not started yet
 # files: the extension's files
-# given: settings that override its defaults, or nil
+# given: settings that override its defaults, or nil. one from a file that its manifest does not
+#        declare is left out
 # why:   receives why it was not taken in
 # ret:   whether it was added or skipped
 pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting], why: *Bytes) bool {
@@ -438,31 +439,28 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
         ret false;
     }
 
-    # one the manifest does not declare was renamed or mistyped. in a file that is worth a warning,
-    # and not to go without the extension. on the command line it was typed just now
+    # one the manifest does not declare was renamed or mistyped. in a file that is no reason to go
+    # without the extension, and whoever read the file warns of it. on the command line it was typed
+    # just now
     if (given != nil) {
         var i: usize = 0;
         for (i < given.len) {
-            val setting: *Setting = setting_list_find(?manifest.settings, given.data[i].name);
-            if (setting == nil && given.data[i].origin != SETTING_FROM_RUN) {
-                core_note_unknown(core, manifest.name, given.data[i].name);
-                i = i + 1;
-                cnt;
-            }
+            val one:     *Setting = ?given.data[i];
+            val setting: *Setting = setting_list_find(?manifest.settings, one.name);
+            i = i + 1;
+            if (setting == nil && one.origin != SETTING_FROM_RUN) { cnt; }
 
             var ok: bool = setting != nil;
-            if (ok) { ok = setting_accepts(setting, given.data[i].json, why); }
+            if (ok) { ok = setting_accepts(setting, one.json, why); }
             or {
                 bytes_append_str(why, "unknown setting ");
-                bytes_append_str(why, given.data[i].name);
+                bytes_append_str(why, one.name);
             }
             if (!ok) {
                 manifest_drop(?manifest);
                 ret false;
             }
-
-            setting_list_set(?manifest.settings, given.data[i].name, given.data[i].json, given.data[i].origin);
-            i = i + 1;
+            setting_list_set(?manifest.settings, one.name, one.json, one.origin);
         }
     }
 
@@ -557,19 +555,26 @@ fun core_drop_instance(instance: *Instance) {
     instance_drop(instance);
 }
 
-# keep the warning that a zunk.toml has a setting that does not exist
+# keep what a person should put right though zunk goes on, to be told once the core starts
 # ---
-# core:      the core, not started yet
-# extension: the extension it is for
-# name:      the setting's name
-fun core_note_unknown(core: *Core, extension: str, name: str) {
-    var said: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?said); }
-    bytes_append_str(?said, "ignoring unknown setting in zunk.toml: ");
-    bytes_append_str(?said, extension);
-    bytes_append_byte(?said, '.');
-    bytes_append_str(?said, name);
-    vector_push[str](?core.warnings, text_copy(bytes_str(?said)));
+# core: the core, not started yet
+# text: a sentence that says it, copied, without its end
+pub fun core_note_warning(core: *Core, text: str) {
+    vector_push[str](?core.warnings, text_copy(text));
+}
+
+# write the warnings as a json array of texts
+# ---
+# core: the core
+# out:  receives the array, appended
+pub fun core_write_warnings(core: *Core, out: *Bytes) {
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < core.warnings.len) {
+        json_write_string(out, core.warnings.data[i]);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
 }
 
 # tell everybody of a warning, as a warning entry. it is not stored, as each start tells it again
@@ -784,7 +789,7 @@ fun core_note_flaw(core: *Core, why: str) {
     fin { vector_drop[u8](?said); }
     bytes_append_str(?said, "ignoring a choice under [role]: ");
     bytes_append_str(?said, why);
-    vector_push[str](?core.warnings, text_copy(bytes_str(?said)));
+    core_note_warning(core, bytes_str(?said));
 }
 
 # start the thread of every instance. roles can be called from here on

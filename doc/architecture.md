@@ -77,6 +77,8 @@ Who answers is settled once all extensions are loaded, so it does not depend on 
 
 The core keeps everything that blocks tools in one list: extensions that did not load, and roles for which the user has to choose. Each problem has the names of its extensions, the reason and the next step. `extension.problems()` returns the list. `/doctor` and `zunk doctor`, the footer, `zunk list` and `zunk approve` all read it from there. `zunk list` and `zunk approve` load the extensions for this without starting them. Without a terminal, extensions that need one are not loaded, so these commands only check that they compile.
 
+What a person should put right although zunk goes on is in a second list, the warnings, which `extension.warnings()` returns. `src/project` fills it when it loads the extensions: names in zunk.toml that zunk does not read, settings that their extension does not declare, settings of an extension that is not installed, and choices of a role that do not count. All but the last name the file. A session shows them when it starts, `zunk run` prints them, and `/doctor`, `zunk doctor`, `zunk list` and `zunk approve` list them. Whether a setting exists is only decided with the manifest, so nothing is said about the settings of an extension that is disabled and whose files zunk does not know. A value an extension cannot have is not a warning but a problem, since a limit that does not count is worse than one that has to be corrected.
+
 `role.list` returns the providers of a role that are used, those that are not, whether the user has to choose between them, and the one selected in zunk.toml.
 
 Calls that would create a deadlock between extensions are rejected.
@@ -84,6 +86,8 @@ Calls that would create a deadlock between extensions are rejected.
 ## Settings
 
 The core manages settings, so any interface for them can be replaced. A manifest declares each setting with a default, a description and its valid values. The user's zunk.toml overrides the default, the project's overrides the user's, and the command line overrides both.
+
+A value has one check, `setting_accepts`, which compares it with the shape the manifest declares. Values in zunk.toml and on the command line go through it when an extension loads, and changes while zunk runs before they are saved.
 
 Every change goes through the core: it is validated against the manifest, saved, applied and journaled. Permissions derived from a setting are recomputed, so changing an API URL does not require a restart. Changing settings requires the `setting` permission, since it can widen the permissions of other extensions. Of the built-in extensions, `terminal` can change all settings and `models` its own.
 

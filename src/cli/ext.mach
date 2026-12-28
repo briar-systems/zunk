@@ -52,6 +52,7 @@ use zunk.project.config.config.config_find_extension;
 use zunk.project.config.config.config_sources_drop;
 use zunk.project.ext.builtin.builtin_exists;
 use zunk.project.ext.describe.extension_describe_overrides;
+use zunk.project.ext.describe.extension_is_missing;
 use zunk.project.ext.describe.extension_open_files;
 use zunk.project.ext.describe.extension_read_config;
 use zunk.project.ext.describe.extension_read_manifest;
@@ -270,7 +271,23 @@ pub fun ext_describe_state(core: *Core, name: str, out: *Bytes) {
     }
 }
 
-# print what is wrong with the extensions, or why that is not known
+# say what a person should put right although nothing is blocked
+# ---
+# core: the core
+# out:  receives a heading with a line for each warning, appended, or nothing
+fun ext_describe_warnings(core: *Core, out: *Bytes) {
+    if (core.warnings.len == 0) { ret; }
+    bytes_append_str(out, "Warnings:\n");
+    var i: usize = 0;
+    for (i < core.warnings.len) {
+        bytes_append_str(out, "    ");
+        hidden_reveal_str(out, core.warnings.data[i]);
+        bytes_append_byte(out, '\n');
+        i = i + 1;
+    }
+}
+
+# print what is wrong with the extensions and their settings, or why that is not known
 # ---
 # options: the parsed command line
 fun ext_print_problems(options: *CliOptions) {
@@ -286,9 +303,9 @@ fun ext_print_problems(options: *CliOptions) {
         ret;
     }
     fin { core_close(?core); }
-    if (core.problems.len == 0) { ret; }
+    ext_describe_warnings(?core, ?out);
 
-    bytes_append_str(?out, "Tools are blocked:\n");
+    if (core.problems.len > 0) { bytes_append_str(?out, "Tools are blocked:\n"); }
     var i: usize = 0;
     for (i < core.problems.len) {
         bytes_append_str(?out, "    ");
@@ -328,6 +345,9 @@ pub fun ext_list_main(options: *CliOptions) i64 {
         val extension: *ExtensionConfig = ?config.all.data[i];
         i = i + 1;
 
+        # one that only has settings is told of in the warnings
+        if (extension_is_missing(extension)) { cnt; }
+
         if (extension.off) {
             hidden_reveal_str(?out, extension.name);
             bytes_append_str(?out, "  disabled\n");
@@ -355,6 +375,8 @@ pub fun ext_list_main(options: *CliOptions) i64 {
     }
 
     # the end of a long list is what a person sees
+    if (is_known && core.warnings.len > 0) { bytes_append_byte(?out, '\n'); }
+    if (is_known)                          { ext_describe_warnings(?core, ?out); }
     if (is_known && core.problems.len > 0) { bytes_append_str(?out, "\nTools are blocked. zunk doctor lists the problems\n"); }
     print.print(bytes_str(?out));
     if (!is_known) { failure_print("", bytes_str(?unknown)); }

@@ -67,11 +67,11 @@ env = ["$key"]
 
 ### Settings
 
-Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in zunk.toml or with `zunk -s weather.unit=fahrenheit`. An unknown setting in zunk.toml is ignored with a warning, so renaming one does not break existing setups.
+Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in zunk.toml or with `zunk -s weather.unit=fahrenheit`. An unknown setting in zunk.toml is ignored with a warning, so renaming one does not break existing setups. On the command line it is refused.
 
 Settings can change while zunk is running. Read them with `session.setting` when you need them instead of once at startup. To react to a change, listen for the `setting` entry.
 
-The more a setting declares about its values, the better its editor and validation. zunk rejects values that do not match.
+The more a setting declares about its values, the better its editor and validation. zunk rejects values that do not match, on the settings page as well as in zunk.toml, where the extension does not load until the value is changed.
 
 | Key | Applies to | Description |
 |---|---|---|
@@ -79,6 +79,7 @@ The more a setting declares about its values, the better its editor and validati
 | `label` | settings, `fields` | Name shown to users, if the one from the key, such as "Max tokens" for `max_tokens`, does not say enough. Refer to a setting by it in texts |
 | `choices` | any | Allowed values |
 | `min`, `max`, `step`, `unit` | `number` | Range, increment and unit |
+| `whole` | `number` | `true` if the number cannot have a fraction, such as a number of lines or tokens. Without it, `0.5` is accepted. `1e5` and `2.0` are whole |
 | `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited". If `min` is 0, decreasing the number stops above 0, which has to be entered |
 | `item` | `list`, `table` | Definition of each list item, or of each table value with an arbitrary key |
 | `fields` | `table` | Definitions of known keys |
@@ -147,7 +148,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.history` | List, read (`zunk.history.read`), create (`zunk.history.create`), change and delete the sessions of this project |
 | `zunk.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
 | `zunk.setting` | Read and change the settings of all extensions |
-| `zunk.extension` | List, install and manage extensions, and tell what is wrong with them |
+| `zunk.extension` | List, install and manage extensions, and tell what is wrong with them and what zunk.toml says in vain |
 | `zunk.file` | Read, write, move, remove, create, find and search files and folders. `replace` changes several files, all of them or none. All changes are journaled |
 | `zunk.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
 | `zunk.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
