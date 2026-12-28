@@ -9,6 +9,7 @@ use io_error: std.io.error;
 use std.net.ip;
 use socket_api: std.net.socket;
 use std.net.tcp;
+use std.print;
 use std.sync.atomic;
 use std.sync.thread;
 use std.system.os;
@@ -824,6 +825,20 @@ fun scenario_open(scenario: *Scenario) bool {
     ret core_open(?scenario.core, scenario.root, "test", session, blobs, ?API_MODULES[0], API_MODULE_COUNT);
 }
 
+# add an extension, and print why it could not be. a test at the end of a program fails this way, and
+# what a test printed is shown when it fails
+# ---
+# scenario: the session
+# files:    the extension's files
+# settings: its settings
+# ret:      whether it was added
+#[testing]
+fun scenario_add_files(scenario: *Scenario, files: *Bundle, settings: *Vector[Setting]) bool {
+    if (core_add_extension(?scenario.core, files, settings, ?scenario.why)) { ret true; }
+    print.eprintlnf("an extension was not added: {}", bytes_str(?scenario.why));
+    ret false;
+}
+
 # add an extension of the tests, as one the person added
 # ---
 # scenario: the session
@@ -844,7 +859,7 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
     if (setting != nil) { setting_list_set(?settings, setting, json, SETTING_FROM_RUN); }
-    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+    ret scenario_add_files(scenario, ?files, ?settings);
 }
 
 # add a built-in extension with a test at the end of its program, which fails to load when that does
@@ -872,7 +887,7 @@ fun scenario_add_tested(scenario: *Scenario, name: str, uses: str, test_: *u8, n
 
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
-    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+    ret scenario_add_files(scenario, ?files, ?settings);
 }
 
 # add the terminal extension with a test at the end of its program
@@ -901,7 +916,7 @@ fun scenario_add_builtin(scenario: *Scenario, name: str, setting: str, json: str
     var settings: Vector[Setting] = vector_make[Setting]();
     fin { setting_list_drop(?settings); }
     if (setting != nil) { setting_list_set(?settings, setting, json, SETTING_FROM_RUN); }
-    ret core_add_extension(?scenario.core, ?files, ?settings, ?scenario.why);
+    ret scenario_add_files(scenario, ?files, ?settings);
 }
 
 # open a session that can take turns: the built-in extensions and the scripted model
@@ -923,7 +938,7 @@ fun scenario_open_turns(scenario: *Scenario, mode: str, steps: str) bool {
     ret scenario_add(scenario, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), "steps", steps);
 }
 
-# call a role, keeping its result or the reason it failed in why
+# call a role, keeping its result or the reason it failed in why. the reason is printed too
 # ---
 # scenario: the session, started
 # role:     the role
@@ -932,7 +947,9 @@ fun scenario_open_turns(scenario: *Scenario, mode: str, steps: str) bool {
 #[testing]
 fun scenario_call(scenario: *Scenario, role: str, data: str) bool {
     scenario.why.len = 0;
-    ret role_call(?scenario.core.roles, nil, role, data, ?scenario.why);
+    if (role_call(?scenario.core.roles, nil, role, data, ?scenario.why)) { ret true; }
+    print.eprintlnf("{} failed: {}", role, bytes_str(?scenario.why));
+    ret false;
 }
 
 # go back to before a turn, as the rewind page does
@@ -1152,6 +1169,15 @@ fun scenario_has_entry(scenario: *Scenario, kind: str, part: str) bool {
 # scenario: the session
 #[testing]
 fun scenario_close(scenario: *Scenario) {
+    # an extension that fails while nobody waits for it says so only here
+    val last: i64 = journal_last_id(?scenario.core.journal);
+    var id:   i64 = 1;
+    for (id <= last) {
+        val entry: *JournalEntry = journal_get(?scenario.core.journal, id);
+        if (str_equals(entry.kind, "fault")) { print.eprintlnf("fault: {}", entry.data); }
+        id = id + 1;
+    }
+
     core_close(?scenario.core);
     val gone: err[fs.FsError] = fs.remove_all(memory_allocator, scenario.root);
     text_drop(scenario.root);
@@ -3750,7 +3776,7 @@ test setting__unknown_in_a_file_is_left_out {
 
     # in a file it is left out, and on the command line it is refused
     setting_list_set(?settings, "gone", "1", SETTING_FROM_PERSON);
-    if (!core_add_extension(?s.core, ?files, ?settings, ?s.why))                                      { ret 2; }
+    if (!scenario_add_files(?s, ?files, ?settings))                                                   { ret 2; }
     if (setting_list_find(?s.core.running.data[0].about.settings, "gone") != nil)                     { ret 3; }
     if (scenario_add_builtin(?s, "shell", "gone", "1") || !scenario_said(?s, "unknown setting gone")) { ret 4; }
 }

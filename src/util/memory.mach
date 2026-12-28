@@ -9,16 +9,29 @@ use std.allocator.page;
 use std.collections.slice;
 use std.collections.vector;
 use std.collections.vector.Vector;
+#[testing]
+use fs:       std.filesystem;
+#[testing]
+use io_error: std.io.error;
 use std.memory;
+#[testing]
+use std.process.env;
 use std.system.panic;
 use std.types.bool.bool;
 use std.types.bool.false;
-use std.types.bool.true;
 use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
+#[testing]
+use std.types.string.OwnedString;
 use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
 use std.types.string.str_len;
+#[testing]
+use zunk.util.home.home_dir;
+#[testing]
+use zunk.util.home.home_test_leave;
 
 # a growable byte buffer
 pub def Bytes: Vector[u8];
@@ -241,7 +254,8 @@ pub fun text_drop_n(s: str, n: usize) {
 #[testing]
 var memory_test_allocator: A.Allocator;
 
-# set the process allocator up for a test
+# set the process of a test up: its allocator, and what it sees of the machine. every test that
+# allocates starts here
 # ---
 # ret: whether it could be set up
 #[testing]
@@ -249,5 +263,24 @@ pub fun memory_test_init() bool {
     val made: err[A.Error] = page.make(?memory_test_allocator);
     if (sel made.err) { ret false; }
     memory_allocator = ?memory_test_allocator;
-    ret true;
+    ret home_test_leave(memory_allocator);
+}
+
+test memory_test_init__leaves_the_home_folder_of_the_person {
+    if (!memory_test_init()) { ret 1; }
+    var home: res[OwnedString, env.DirError] = home_dir(memory_allocator);
+    if (sel home.err) { ret 2; }
+    val there: res[bool, io_error.Error] = fs.exists(home.ok.data);
+    if (sel there.err) { ret 3; }
+    if (there.ok)      { ret 4; }
+
+    # what the test starts has the same one, and only programs are still found
+    $if ($mach.build.sys != $mach.sys.windows) {
+        val given: res[OwnedString, env.DirError] = env.home_dir(memory_allocator);
+        if (sel given.err)                            { ret 5; }
+        if (!str_equals(given.ok.data, home.ok.data)) { ret 6; }
+        val all: res[Vector[env.Listed], env.EnvError] = env.environ(memory_allocator);
+        if (sel all.err)    { ret 7; }
+        if (all.ok.len > 4) { ret 8; }
+    }
 }
