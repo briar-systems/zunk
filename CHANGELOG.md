@@ -6,10 +6,10 @@
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
 - 29 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, skills, doctor, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
-- Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab install`, `slab approve`, `slab eject`, `slab modules`, `slab --version`, and commands provided by extensions. `--help` after any of them shows its usage.
+- Command line: `zunk`, `zunk run`, `zunk log`, `zunk list`, `zunk install`, `zunk approve`, `zunk eject`, `zunk modules`, `zunk --version`, and commands provided by extensions. `--help` after any of them shows its usage.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
-- Attachments: images, PDFs, audio, video and text files with a message, by pasting an image, dropping a file, `/attach` or `slab run -a`. slab shows which types the current model accepts.
+- Attachments: images, PDFs, audio, video and text files with a message, by pasting an image, dropping a file, `/attach` or `zunk run -a`. zunk shows which types the current model accepts.
 - The read tool opens images, PDFs, audio and video, and tools of extensions can return attachments.
 - tab types a tab in the input box.
 - Markdown in messages: headings by level, bold, italic, strikethrough, links with their address, lists, quotes, tables, rules, and code blocks with their language.
@@ -24,11 +24,11 @@
 - Claude models with an API key, through the Messages API: reasoning that carries over between requests, prompt caching, images and PDFs, effort, cost and limits.
 - When the files of an approved extension change, the extensions page shows a diff of each and can put the approved ones back.
 - `ctrl+b` right as a command starts is no longer missed.
-- Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
-- Extensions page to install from the address of a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. `slab install` installs and updates them from the command line.
-- An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `slab approve` and `slab list`. If several take over the same one, you choose which one is used.
-- What an extension says about itself is shown with hidden characters spelled out, so it cannot hide permissions in `slab approve`, `slab list` or on the extensions page.
-- Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, or you have to choose between several, tools are blocked until that is solved. The footer, `/doctor`, `slab doctor` and `slab list` say so, and what to do.
+- Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to zunk.toml.
+- Extensions page to install from the address of a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. `zunk install` installs and updates them from the command line.
+- An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `zunk approve` and `zunk list`. If several take over the same one, you choose which one is used.
+- What an extension says about itself is shown with hidden characters spelled out, so it cannot hide permissions in `zunk approve`, `zunk list` or on the extensions page.
+- Unknown settings in zunk.toml are ignored with a warning. If an extension fails to load, or you have to choose between several, tools are blocked until that is solved. The footer, `/doctor`, `zunk doctor` and `zunk list` say so, and what to do.
 - Providers page with ChatGPT, Ollama, LM Studio, OpenRouter, OpenAI, Gemini, Groq, Mistral, DeepSeek and custom OpenAI-compatible APIs. Supports sign-in with a browser, device code or API key, and multiple accounts.
 - Context page with the complete system prompt, instruction files and tools. Prompts, limits and tools can be overridden per model.
 - Automatic and manual compaction with `/compact`, including in the middle of a turn. User messages are kept verbatim, and `/summary` allows viewing, editing and undoing it. A conversation is also compacted at 100,000 tokens in a larger context window, since every request sends all of it again. `compact.max_tokens` changes that.
@@ -45,7 +45,7 @@
 - Queued messages during a turn, which can be edited, sent with the next step, or sent immediately.
 - Background jobs, started by the model or with ctrl+b.
 - The reasoning of a model is shown in the conversation as it arrives, for providers that report it. `terminal.show_thinking` hides it.
-- Subagents with configurable types, instructions, models and tools, plus optional git worktree isolation (`worktree` on `agent` / agent types, `cleanup` on `agents`, and `folder` on `slab.agent.run`).
+- Subagents with configurable types, instructions, models and tools, plus optional git worktree isolation (`worktree` on `agent` / agent types, `cleanup` on `agents`, and `folder` on `zunk.agent.run`).
 - Task checklist (`tasks` tool, `/tasks` command, and Tasks sidebar view) backed by the session journal, surviving compaction, session reopen, `/undo`, and subagent delegation via `task_id`, with `depends_on` task dependencies, cycle validation, and `ready` work filtering.
 - Stored artifacts (`journal.store`, `artifacts.put` / `artifacts.get` roles, `artifacts` / `artifact_read` / `artifact_search` tools, and `/artifacts` sidebar view) with `/undo` rollback and automatic spilling of oversized `shell` and `job` outputs.
 - Messages between agents in different sessions.
@@ -54,19 +54,19 @@
 - Up to four calls of tools that only read run at the same time, and those of the same extension too if it keeps nothing between calls (`is_stateless`).
 - Extensions can require other extensions.
 - File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
-- Personal instructions for all projects in `~/.slab/AGENTS.md`.
+- Personal instructions for all projects in `~/.zunk/AGENTS.md`.
 - Skills from local `SKILL.md` files of the project and the user, which the model loads when it needs them. Those of a project are off until you enable them in `/skills`, and again after every change. `/skill` loads one yourself. See [doc/skills.md](doc/skills.md).
-- `/doctor` checks the configuration without sending anything, and `/doctor model` asks a local model server for its models. `slab doctor` and `slab web` print the same on the command line, also while slab is open.
+- `/doctor` checks the configuration without sending anything, and `/doctor model` asks a local model server for its models. `zunk doctor` and `zunk web` print the same on the command line, also while zunk is open.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.
-- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search`/`search.*` providers, `search_order`, opt-in `failover`, per-provider `Retry-After`/backoff cooldowns, session search cache (`cache_seconds`), `/web` to enter API keys, choose and test a search provider and reset cooldowns, strict `max_chars` budgeting, `article`/`full`/`text`/`raw` extraction modes (`slab.html`), optional `artifacts.put` document caching, and pre-connect/redirect DNS/IP SSRF blocking (`slab.http` `public_only`).
+- Web search (`web_search`) and readable URL fetching (`web_fetch`) tools via the built-in `web` extension, with pluggable `search`/`search.*` providers, `search_order`, opt-in `failover`, per-provider `Retry-After`/backoff cooldowns, session search cache (`cache_seconds`), `/web` to enter API keys, choose and test a search provider and reset cooldowns, strict `max_chars` budgeting, `article`/`full`/`text`/`raw` extraction modes (`zunk.html`), optional `artifacts.put` document caching, and pre-connect/redirect DNS/IP SSRF blocking (`zunk.http` `public_only`).
 - Opt-in interactive pseudo-terminal sessions in `shell` (`pty: true`, `rows`, `cols`, `wait_ms`) and `job` (`input`, `keys`, `rows`, `cols`, `interrupt`, `screen`, `wait_ms`) backed by `std.process.pty` and `mach-vt`, supporting incremental output reading and rendered terminal screen snapshots.
-- Bidirectional piped process sessions in `slab.process` (`start_pipe`, `close_input`, extended `write`, `wait_output`, and `look` returning `stderr` and `is_pipe`) with separate OS pipes for stdin, stdout, and stderr.
+- Bidirectional piped process sessions in `zunk.process` (`start_pipe`, `close_input`, extended `write`, `wait_output`, and `look` returning `stderr` and `is_pipe`) with separate OS pipes for stdin, stdout, and stderr.
 - Opt-in embedded MCP client extension (`ext/mcp`) supporting persistent stdio and Streamable HTTP (JSON and SSE) servers, `allow_tools` / `deny_tools` filtering, `mcp.approved_commands` and interactive `ask` stdio launch gate, `mcp_servers` / `mcp_call` / `mcp_resource` / `mcp_prompt` tools, `/mcp` command, `MCP` sidebar view, and Playwright MCP documentation (`doc/mcp.md`).
-- `slab.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
+- `zunk.http.send` support for redirect following with per-hop grant checks, `max_bytes` response limits, `gzip`/`deflate`/`zstd` decompression, and final `url` reporting via `mach-fetch` 0.7.0.
 - Three-mode tool use feed (`terminal.tool_feed`: `compact`, `normal`, `verbose`, defaulting to `compact`) with `ctrl+o` cycling, single-line tool summaries in `compact`, multi-edit hunks in `normal`/`verbose`, and per-block click toggle.
 - Opt-in embedded LSP client (`ext/lsp`, disabled by default; see [doc/lsp.md](doc/lsp.md)) with `Content-Length` JSON-RPC 2.0 stdio transport, lazy confirmation-gated server launch, file changes told to the server whoever makes them, answers that wait until a project is loaded, `lsp_diagnostics`, `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_symbols`, read-only `lsp_rename_preview`, `/lsp` command, and `LSP` sidebar view. The question whether a server may start is asked for each project and says what the server runs of it.
-- Languages as extensions: the module `slab.language` needs the files, projects and language server of a language, and `/language-check` in `example/language-check` tests one with its real server. `check.command` offers the check commands of installed languages.
-- Extension modules: `slab.account`, `slab.agent`, `slab.attachment`, `slab.browser`, `slab.crypto`, `slab.date`, `slab.diff`, `slab.extension`, `slab.file`, `slab.history`, `slab.html`, `slab.http`, `slab.journal`, `slab.json`, `slab.login`, `slab.page`, `slab.peer`, `slab.process`, `slab.provider`, `slab.reads`, `slab.role`, `slab.secret`, `slab.service`, `slab.session`, `slab.setting`, `slab.store`, `slab.terminal`, `slab.timer`, `slab.turn`, `slab.utf8` and `slab.view`.
+- Languages as extensions: the module `zunk.language` needs the files, projects and language server of a language, and `/language-check` in `example/language-check` tests one with its real server. `check.command` offers the check commands of installed languages.
+- Extension modules: `zunk.account`, `zunk.agent`, `zunk.attachment`, `zunk.browser`, `zunk.crypto`, `zunk.date`, `zunk.diff`, `zunk.extension`, `zunk.file`, `zunk.history`, `zunk.html`, `zunk.http`, `zunk.journal`, `zunk.json`, `zunk.login`, `zunk.page`, `zunk.peer`, `zunk.process`, `zunk.provider`, `zunk.reads`, `zunk.role`, `zunk.secret`, `zunk.service`, `zunk.session`, `zunk.setting`, `zunk.store`, `zunk.terminal`, `zunk.timer`, `zunk.turn`, `zunk.utf8` and `zunk.view`.
 - Examples: `atomic`, `check`, `clock` and `provider`.
 
 ### Fixed

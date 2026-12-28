@@ -2,7 +2,7 @@
 """PTY latency to complete synchronized frames (POSIX, Python 3.11+).
 
 mach build . -p release
-python3 benchmark/terminal.py out/linux-x86_64/release/bin/slab --runs 3
+python3 benchmark/terminal.py out/linux-x86_64/release/bin/zunk --runs 3
 
 Fresh temp home and workspace per process. No credentials or external model.
 The loopback model sends one piece at a time, waiting for each visible update.
@@ -172,7 +172,7 @@ def seed(folder: Path, turns: int, lines: int) -> None:
     message(role='assistant', text='', calls=[dict(id='big', name='edit', input=edit)])
     message(role='tool', call='big', ok=True, text='edited')
 
-    sessions = folder / '.slab/session'
+    sessions = folder / '.zunk/session'
     sessions.mkdir(parents=True)
     (sessions / '20260101-000000.jsonl').write_text('\n'.join(entries) + '\n')
 
@@ -210,12 +210,12 @@ def is_scroll_frame(frame_bytes: bytes) -> bool:
 
 @contextmanager
 def session(args, model, samples, resume: bool):
-    """Launch slab inside an isolated workspace and PTY, yielding (reader, first_frame)."""
+    """Launch zunk inside an isolated workspace and PTY, yielding (reader, first_frame)."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        config_dir = folder / '.slab'
+        config_dir = folder / '.zunk'
         config_dir.mkdir(parents=True)
-        (config_dir / 'slab.toml').write_text(
+        (config_dir / 'zunk.toml').write_text(
             f'[setting.terminal]\n'
             f'sidebar = false\n'
             f'[setting.models]\n'
@@ -253,7 +253,7 @@ def session(args, model, samples, resume: bool):
                 os.close(slave)
 
             reader = PtyReader(master)
-            expected = b'large.diff' if resume else b'slab'
+            expected = b'large.diff' if resume else b'zunk'
             first = reader.read_until(lambda frame: expected in frame)
             samples['resume' if resume else 'startup'].append(perf_counter() - start)
             yield reader, first

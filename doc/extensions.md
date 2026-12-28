@@ -15,8 +15,8 @@ about   = "Tells the time"
 
 ```
 # clock/main.mevl
-use slab.role
 use std.time
+use zunk.role
 
 fun time_read(input: any) any do
     ret "{time.now()} seconds since 1970"
@@ -29,12 +29,12 @@ role.provide("tool.time", time_read, {
 ```
 
 ```toml
-# slab.toml
+# zunk.toml
 [ext]
 clock = "./clock"
 ```
 
-`slab approve` shows the requested permissions and enables the extension, then lists what still keeps tools blocked. Approval applies to the exact files, so every change during development has to be approved again.
+`zunk approve` shows the requested permissions and enables the extension, then lists what still keeps tools blocked. Approval applies to the exact files, so every change during development has to be approved again.
 
 ## Manifest
 
@@ -67,11 +67,11 @@ env = ["$key"]
 
 ### Settings
 
-Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in slab.toml or with `slab -s weather.unit=fahrenheit`. An unknown setting in slab.toml is ignored with a warning, so renaming one does not break existing setups.
+Every setting requires a default, which determines its type, and an `about` text for the settings page. Users override it under `[setting.weather]` in zunk.toml or with `zunk -s weather.unit=fahrenheit`. An unknown setting in zunk.toml is ignored with a warning, so renaming one does not break existing setups.
 
-Settings can change while slab is running. Read them with `session.setting` when you need them instead of once at startup. To react to a change, listen for the `setting` entry.
+Settings can change while zunk is running. Read them with `session.setting` when you need them instead of once at startup. To react to a change, listen for the `setting` entry.
 
-The more a setting declares about its values, the better its editor and validation. slab rejects values that do not match.
+The more a setting declares about its values, the better its editor and validation. zunk rejects values that do not match.
 
 | Key | Applies to | Description |
 |---|---|---|
@@ -117,7 +117,7 @@ If the possible values are only known at runtime, such as the models of an API, 
 
 ### Permissions
 
-`[grant]` lists everything the extension may do outside slab:
+`[grant]` lists everything the extension may do outside zunk:
 
 | Grant | Scope |
 |---|---|
@@ -140,38 +140,38 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 
 | Module | Description |
 |---|---|
-| `slab.role` | Provide and call roles, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
-| `slab.journal` | Read, append and listen to journal entries |
-| `slab.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
-| `slab.peer` | List and message other open sessions on this machine |
-| `slab.history` | List, read (`slab.history.read`), create (`slab.history.create`), change and delete the sessions of this project |
-| `slab.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
-| `slab.setting` | Read and change the settings of all extensions |
-| `slab.extension` | List, install and manage extensions, and tell what is wrong with them |
-| `slab.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
-| `slab.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
-| `slab.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
-| `slab.timer` | Call a function after a delay, without blocking the extension |
-| `slab.turn` | Count turns started by an extension, to limit how many follow each other |
-| `slab.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events, forms, and `public_only` SSRF blocking |
-| `slab.html` | Decode HTML entities and extract readable `article`, `full`, or `text` content and links. No permission required |
-| `slab.browser` | Open a page in the user's browser and receive the callback |
-| `slab.secret` | Store credentials in files only the user can read |
-| `slab.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
-| `slab.crypto` | Random values, hashes and signed tokens |
-| `slab.view` | A list in the sidebar with details and actions |
-| `slab.page` | A page with settings, accounts or actions |
-| `slab.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
-| `slab.diff` | Compare two texts line by line |
-| `slab.date` | Read the ISO 8601 times that APIs return |
-| `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
-| `slab.language` | Add a programming language: its files, its projects and its language server |
-| `slab.service` | A page with accounts for any service, used by `slab.provider` |
-| `slab.login` | Sign-in with a browser, device code or API key |
-| `slab.account` | Accounts and token refresh |
-| `slab.terminal` | Screen, keyboard, mouse, clipboard and colors |
-| `slab.json` | JSON parsing and serialization |
-| `slab.utf8` | Find where characters begin and end, cut a text between them, and spell out characters a terminal would hide. No permission required |
+| `zunk.role` | Provide and call roles, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
+| `zunk.journal` | Read, append and listen to journal entries |
+| `zunk.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
+| `zunk.peer` | List and message other open sessions on this machine |
+| `zunk.history` | List, read (`zunk.history.read`), create (`zunk.history.create`), change and delete the sessions of this project |
+| `zunk.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
+| `zunk.setting` | Read and change the settings of all extensions |
+| `zunk.extension` | List, install and manage extensions, and tell what is wrong with them |
+| `zunk.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
+| `zunk.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
+| `zunk.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
+| `zunk.timer` | Call a function after a delay, without blocking the extension |
+| `zunk.turn` | Count turns started by an extension, to limit how many follow each other |
+| `zunk.http` | HTTP requests, redirects, decompression, response headers, streaming, server-sent events, forms, and `public_only` SSRF blocking |
+| `zunk.html` | Decode HTML entities and extract readable `article`, `full`, or `text` content and links. No permission required |
+| `zunk.browser` | Open a page in the user's browser and receive the callback |
+| `zunk.secret` | Store credentials in files only the user can read |
+| `zunk.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
+| `zunk.crypto` | Random values, hashes and signed tokens |
+| `zunk.view` | A list in the sidebar with details and actions |
+| `zunk.page` | A page with settings, accounts or actions |
+| `zunk.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
+| `zunk.diff` | Compare two texts line by line |
+| `zunk.date` | Read the ISO 8601 times that APIs return |
+| `zunk.provider` | Implement a model provider, including its page, API keys and sign-in |
+| `zunk.language` | Add a programming language: its files, its projects and its language server |
+| `zunk.service` | A page with accounts for any service, used by `zunk.provider` |
+| `zunk.login` | Sign-in with a browser, device code or API key |
+| `zunk.account` | Accounts and token refresh |
+| `zunk.terminal` | Screen, keyboard, mouse, clipboard and colors |
+| `zunk.json` | JSON parsing and serialization |
+| `zunk.utf8` | Find where characters begin and end, cut a text between them, and spell out characters a terminal would hide. No permission required |
 
 Each module is documented in its `.mevl` file under `src/api`. The mevl modules `std.text`, `std.list`, `std.math`, `std.time`, `std.parse` and `std.bits` are available too. `std.file` is not, because it would bypass permissions and the journal. Output of `std.console.print` becomes a `print` entry, since only one extension can own the terminal.
 
@@ -182,8 +182,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
 | `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode, each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
-| `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`). `slab.language` handles this |
-| `language.*` | none | What there is to know of a language: `{ name, title, files, projects }`, `files` being the ends of their names and each project `{ file, check }`. `slab.language` handles this |
+| `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`). `zunk.language` handles this |
+| `language.*` | none | What there is to know of a language: `{ name, title, files, projects }`, `files` being the ends of their names and each project `{ file, check }`. `zunk.language` handles this |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
 | `compact` | `{ instructions, is_all, room, least }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation. `room` is the approximate number of tokens the conversation has room for, which the size of what is kept follows, and without it only the newest message is kept. `least` is how many tokens have to be freed for it to be worth a request. If fewer would be, do nothing | Whether anything was compacted. The result is a `compact` entry. `{ failed }` as returned by the `model` role if the model gave no summary |
 | `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values. If the provider got no answer, the result is only `{ failed: { kind, message, provider, model } }`, see [Failures](#failures). Check for it before reading the rest |
@@ -202,8 +202,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, `is_leaving` if it leaves the session, which prompts the user when something is still running, `is_sessionless` if it needs no session, and `is_diagnostic` if it runs while tools are blocked. See [Commands](#commands) |
-| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
-| `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `slab.page` handles this |
+| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `zunk.view` handles this |
+| `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `zunk.page` handles this |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 | `search`, `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search`. In `auto` mode custom providers run first, then `web.search_order`; failover across providers requires `web.failover = true` |
@@ -212,13 +212,13 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
 
-`attachments` is a list of what `slab.attachment.add` returns for a file: `{ hash, name, path, type, size, width, height }`. The content is stored under `hash`, and the journal only contains this record. A provider only receives attachments the model accepts, and gets their content with `attachment.url` or `attachment.encode`. The others, and text files, are part of the text by then.
+`attachments` is a list of what `zunk.attachment.add` returns for a file: `{ hash, name, path, type, size, width, height }`. The content is stored under `hash`, and the journal only contains this record. A provider only receives attachments the model accepts, and gets their content with `attachment.url` or `attachment.encode`. The others, and text files, are part of the text by then.
 
 You can define your own roles as well. The core has no knowledge of the roles above, only the extensions that call them.
 
 ### Tools that run together
 
-`slab.role.call_tools`, which the loop uses, runs up to four tool calls together and returns their results in order. The metadata of a tool tells what it can run beside:
+`zunk.role.call_tools`, which the loop uses, runs up to four tool calls together and returns their results in order. The metadata of a tool tells what it can run beside:
 
 | Metadata | Runs beside |
 |---|---|
@@ -226,11 +226,11 @@ You can define your own roles as well. The core has no knowledge of the roles ab
 | `is_read_only` and `is_parallel` | Tools of other extensions |
 | `is_read_only`, `is_parallel` and `is_stateless` | Tools of its own extension too, and other calls of itself |
 
-`is_stateless` promises that the tool uses no variable that changes after the program has loaded, such as a cache, a counter or a list of open connections. slab then loads the extension's program four times. The first instance handles everything as usual. The other three share its settings and permissions, receive no journal entries, and only answer calls of stateless tools. The top level of the program runs in each of them, so it should only set variables, provide roles and listen to the journal, and has to do so in the same order each time. If any of the instances fails to load, the extension does not load.
+`is_stateless` promises that the tool uses no variable that changes after the program has loaded, such as a cache, a counter or a list of open connections. zunk then loads the extension's program four times. The first instance handles everything as usual. The other three share its settings and permissions, receive no journal entries, and only answer calls of stateless tools. The top level of the program runs in each of them, so it should only set variables, provide roles and listen to the journal, and has to do so in the same order each time. If any of the instances fails to load, the extension does not load.
 
 The other tools of such an extension can keep state, since they always run in the first instance. To have a stateless tool contribute to that state, send it there with `journal.tell`.
 
-`slab.role.stopped` lets a tool check between blocking steps whether it was stopped.
+`zunk.role.stopped` lets a tool check between blocking steps whether it was stopped.
 
 ### Tools that sometimes only read
 
@@ -266,23 +266,23 @@ In Plan mode the model sees the tool with `reads.about`, if there is one, and wi
 
 If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A declaration that is malformed, names an input the schema does not have, or has a key other than `about` and `input` allows nothing. A tool with `runs` never runs in Plan.
 
-`slab.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
+`zunk.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
 
 ### Commands
 
-A command `command.name` runs as `/name` in the interface and as `slab name` on the command line, where it continues the most recent session of the project, like `slab undo`. It fails if another slab process has that session open.
+A command `command.name` runs as `/name` in the interface and as `zunk name` on the command line, where it continues the most recent session of the project, like `zunk undo`. It fails if another zunk process has that session open.
 
-Set `is_sessionless: true` in the metadata if the command does not depend on a conversation, such as a check or a change of settings. `slab name` then works while slab is open and in a folder without sessions, and leaves nothing behind:
+Set `is_sessionless: true` in the metadata if the command does not depend on a conversation, such as a check or a change of settings. `zunk name` then works while zunk is open and in a folder without sessions, and leaves nothing behind:
 
 - It runs in a session that is not saved. The journal starts empty and is discarded at the end, and `session.id` is `""`.
 - Its `note` entries are printed to stdout in full. For other commands they are part of the progress on stderr.
-- Without a place for backups, it cannot change files with `slab.file`, start subagents or be messaged by other sessions.
+- Without a place for backups, it cannot change files with `zunk.file`, start subagents or be messaged by other sessions.
 
 `/name` runs in the open session either way.
 
-While something is wrong with the extensions, so that all tools are blocked, `slab name` refuses to run and names the first problem. Set `is_diagnostic: true` if the command helps to find or solve such problems, like `doctor`. It then runs with the extensions that did load, gets the problems from `extension.problems()` in `slab.extension`, and exits with status 1 as long as there are any.
+While something is wrong with the extensions, so that all tools are blocked, `zunk name` refuses to run and names the first problem. Set `is_diagnostic: true` if the command helps to find or solve such problems, like `doctor`. It then runs with the extensions that did load, gets the problems from `extension.problems()` in `zunk.extension`, and exits with status 1 as long as there are any.
 
-Extensions restore their state from the session while they load, but the metadata is only known once they have. `slab name` therefore loads them without a session first, and again with one if the command needs it. As with any reload, the top level of a program should not do anything that must happen only once.
+Extensions restore their state from the session while they load, but the metadata is only known once they have. `zunk name` therefore loads them without a session first, and again with one if the command needs it. As with any reload, the top level of a program should not do anything that must happen only once.
 
 ### Failures
 
@@ -291,7 +291,7 @@ A role that fails only passes on a message for the user, and nothing should depe
 | `kind` | Meaning | What to do |
 |---|---|---|
 | `quota` | The plan, the credit or the spending limit of the account is used up | Do not send anything to this provider until the user acts or the limit resets |
-| `rate` | Too many requests at the moment | Trying again later works. `slab.provider` already did so a few times |
+| `rate` | Too many requests at the moment | Trying again later works. `zunk.provider` already did so a few times |
 | `busy` | The API is overloaded or has an error of its own | Same as `rate` |
 | omitted | Anything else, such as an invalid request | Do not retry |
 
@@ -305,20 +305,20 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `message` | A message |
 | `say` | `{ text, attachments, from, by, work, quiet }`. Input for the model, delivered with its next request as a message that has the entry's id in `say`. In the terminal it starts a turn if none is running, unless `quiet` is set, and a running turn makes no additional request just for a `quiet` one. After a turn that failed because of a [`quota`](#failures), only the user starts another one, and entries of extensions and other sessions wait for it. `from` is the sending session, `by` the extension if it is not from the user, and `work` the id of the related `work.start` entry |
 | `say.back` | `{ say }`. Withdraws the `say` entry with this id |
-| `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `slab.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
+| `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `zunk.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
 | `work.held` | Nothing. The running tool can be moved to the background. Transient |
 | `work.detach` | Nothing. The user requested to move it to the background |
-| `mail` | `{ from, data }`. A message from another session, written by slab. `from` is `{ id, folder, about }` |
+| `mail` | `{ from, data }`. A message from another session, written by zunk. `from` is `{ id, folder, about }` |
 | `message.part` | `{ text }`. Streamed response text. The terminal only shows it during a turn. Transient |
 | `process.part` | `{ text }`. Streamed output of a running program. Transient |
-| `process.end` | `{ job }`. A background program exited. Sent by slab. Transient |
+| `process.end` | `{ job }`. A background program exited. Sent by zunk. Transient |
 | `ask`, `answer` | A question and its answer |
 | `ask.end` | `{ ask }`. The question was withdrawn |
 | `approve.allow`, `approve.remove` | `{ kind, tool, value }`, something the user allowed for the session, and `{ allow }`, its removal. Only entries of `approve` count |
 | `mcp.allow` | `{ server, command }`. Stdio MCP command allowed for the session. Used internally by `mcp` |
-| `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by slab. Transient |
-| `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by slab. Transient |
+| `agent.entry` | `{ agent, entry }`. A new entry in a subagent's journal. Sent by zunk. Transient |
+| `agent.end` | `{ agent, result }`. A subagent's turn ended. `result` is the result of its `loop`. Sent by zunk. Transient |
 | `agent.worktree` | `{ agent, worktree, branch }`. Worktree path and branch assigned to or cleared from a subagent by `agents` |
 | `compact` | `{ to, text, was, tokens }`. The model receives `text` in place of everything up to the entry `to`. `was` is the id of the `compact` entry it replaces. An empty `text` only removes that one. Undoing a turn at or before `to` removes it as well. `tokens` is the approximate token count before compaction |
 | `compact.start`, `compact.end` | Nothing. Compaction started, and finished or failed. Model output in between is not a response. Transient |
@@ -327,15 +327,15 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `bookmark` | `{ turn, text }`. Marks a `turn.start` entry id with an optional label, or `nil` for `text` when removed. Written by `sessions` |
 | `provider` | `{ name, said, items }`. A provider's section on the providers page. `said` is its sign-in status. An item `{ kind: "models" }` marks where its models are listed. Transient |
 | `provider.change` | `{ name }`. The provider's models may have changed, for example after sign-in. Transient |
-| `provider.answered` | `{ name }`. The provider returned a response, so its limits may have changed. Used internally by `slab.provider`. Transient |
+| `provider.answered` | `{ name }`. The provider returned a response, so its limits may have changed. Used internally by `zunk.provider`. Transient |
 | `models` | `{ provider, models, why, has_failed }`. Models of a provider. Transient |
 | `model` | `{ name, provider, note, why }`. The current model, or why it is unknown. Transient |
 | `model.inputs` | `{ name, inputs }`. The attachments the current model accepts, without `inputs` if unknown. Transient |
 | `limits` | `{ provider, limits }`. Account limits, each `{ name, used, left, until, about }`: `used` from 0 to 1, `left` as text, `until` the reset time as a Unix timestamp. Omit unknown values. Transient |
 | `usage` | `{ agent, provider, model, usage }`. Usage of a response that is not a `message` in this journal, from a subagent or a compaction summary |
 | `usage.total` | `{ days, providers }`. Usage of each provider over this many days, as text. Transient |
-| `login.wait` | `{ login }`. Waiting for a device code sign-in. Used internally by `slab.login`. Transient |
-| `browser.answer` | `{ id }`. A callback to a `slab.browser` address was received. Sent by slab. Transient |
+| `login.wait` | `{ login }`. Waiting for a device code sign-in. Used internally by `zunk.login`. Transient |
+| `browser.answer` | `{ id }`. A callback to a `zunk.browser` address was received. Sent by zunk. Transient |
 | `watch.start` | `{ kind, ref, forge, repo, until, by, seen }`. Something on a forge is being watched. `seen` is its state at that time. Used internally by `git` |
 | `watch.seen`, `watch.end` | `{ watch, seen }`, `{ watch }`. Its new state, and the end of the watch. Used internally by `git` |
 | `forge.change` | `{ forge }`. The account of a forge changed, so everything read from it is outdated. Transient |
@@ -347,18 +347,18 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `undo` | `{ turn, files, kept }`. This turn and all later ones were undone. `files` is the number of restored files, `kept` is set if files were left unchanged |
 | `revert` | `{ path, before, after, kept }`. A file or hunk was reverted from `/changes`. `before` and `after` are the file hashes (nil when absent), and `kept` maps turn ids to surviving `{ path, before, after }` writes |
 | `note` | `{ text }`. A message for the user |
-| `warning` | `{ text }`. A problem slab continues in spite of, such as an unknown setting. Sent by slab. Transient |
+| `warning` | `{ text }`. A problem zunk continues in spite of, such as an unknown setting. Sent by zunk. Transient |
 | `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
 | `view` | `{ name, sum, items }`. Contents of a view. Transient |
 | `view.show` | `{ name }`. Asks the interface to open a view. Transient |
 | `details` | `{ view, id, title, items, actions, mention, is_tail }`. Details of an item. Transient |
 | `terminal.mode` | `{ name }`. Working mode selected in the terminal (`"plan"`, `"build"`, or `"autonomous"`). Only entries from `terminal` count. Transient |
 | `choice` | `{ setting, choices, why }`. Possible values of a setting, or why they are unknown. Transient |
-| `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by slab |
-| `extension` | Result of `slab.extension.look`. Sent by slab. Transient |
-| `reopen` | `{ is_other }`. slab is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
-| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside slab, written by slab. `effect.dir` records folder creation and removal (`{ path, before, after }`). `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any, and `folder` its workspace-relative subfolder when isolated |
-| `refused`, `fault` | A denied permission, and an extension error. Written by slab |
+| `setting` | `{ extension, name, value, origin }`. A setting was changed. Written by zunk |
+| `extension` | Result of `zunk.extension.look`. Sent by zunk. Transient |
+| `reopen` | `{ is_other }`. zunk is about to reload this session or switch to another one. Save any state that is not in the journal. Transient |
+| `effect.write`, `effect.dir`, `effect.run`, `effect.read`, `effect.send` | An action outside zunk, written by zunk. `effect.dir` records folder creation and removal (`{ path, before, after }`). `effect.read` is a program run only for its output. Repeated `effect.read` entries and repeated GET requests to the same URL are transient, so polling does not fill the journal. `agent` is the id of the subagent that performed it, if any, and `folder` its workspace-relative subfolder when isolated |
+| `refused`, `fault` | A denied permission, and an extension error. Written by zunk |
 
 ## Interface
 
@@ -371,11 +371,11 @@ If a user looks at it while working, make it a view.
 
 ### Views
 
-`slab.view` does most of the work. This is all of [example/clock](../example/clock/main.mevl), without comments:
+`zunk.view` does most of the work. This is all of [example/clock](../example/clock/main.mevl), without comments:
 
 ```
-use slab.view
 use std.time
+use zunk.view
 
 var began: num = time.now()
 
@@ -452,10 +452,10 @@ Users can hide the sidebar, reorder views, and move views out of it. Hidden view
 
 ### Pages
 
-`slab.page` provides the role, which starts with `page.`, and tells the items:
+`zunk.page` provides the role, which starts with `page.`, and tells the items:
 
 ```
-use slab.page
+use zunk.page
 
 var is_loud: bool = false
 
@@ -527,21 +527,21 @@ The `state` of runs, jobs and checks is `queued`, `running`, `passed`, `failed`,
 
 ## Checking an extension
 
-`mevl check` and the language server of mevl find the mistakes of an extension without starting slab, once they know slab's modules. slab writes those into a folder:
+`mevl check` and the language server of mevl find the mistakes of an extension without starting zunk, once they know zunk's modules. zunk writes those into a folder:
 
 ```sh
-slab modules ~/.cache/slab/modules
-mevl check --use ~/.cache/slab/modules main.mevl
+zunk modules ~/.cache/zunk/modules
+mevl check --use ~/.cache/zunk/modules main.mevl
 ```
 
-With [slab-ext-mevl](https://github.com/briar-systems/slab-ext-mevl), slab does this by itself in a workspace with an extension. An extension gets the same folder from `extension.modules()` in `slab.extension`, without a permission.
+With [zunk-ext-mevl](https://github.com/briar-systems/zunk-ext-mevl), zunk does this by itself in a workspace with an extension. An extension gets the same folder from `extension.modules()` in `zunk.extension`, without a permission.
 
 ## Languages
 
-An extension for a programming language says what there is to know of it, and `slab.language` does the rest. This is all of one for Rust:
+An extension for a programming language says what there is to know of it, and `zunk.language` does the rest. This is all of one for Rust:
 
 ```
-use slab.language
+use zunk.language
 
 language.add(language.language{
     name: "rust",
@@ -588,8 +588,8 @@ run = ["$server"]
 A provider adds the models of an API. At minimum it needs a name, a list of models and a function that returns a response. This is [example/provider](../example/provider/main.mevl), which echoes its input:
 
 ```
-use slab.journal
-use slab.provider
+use zunk.journal
+use zunk.provider
 
 fun parrot_answer(asked: any) any do
     var last: any = asked.messages[asked.messages.len]
@@ -646,10 +646,10 @@ There are three sign-in methods, and a provider can offer several:
 | Kind | User action | Required fields |
 |---|---|---|
 | `key` | Enters an API key, or uses one from an environment variable | None. `page` and `variable` are optional |
-| `browser` | Authorizes in the browser, which redirects back to slab, or pastes the redirect URL | `client`, `scope`, `authorize`, `token` |
+| `browser` | Authorizes in the browser, which redirects back to zunk, or pastes the redirect URL | `client`, `scope`, `authorize`, `token` |
 | `code` | Enters a device code on a web page, on any device | `client`, `scope`, `device`, `token` |
 
-The last two use OAuth. Tokens are refreshed before they expire, coordinated across all running slab processes, and `revoke` revokes them on sign-out. API-specific behavior goes into the functions of the method: `read` identifies the account and has to return an `id`, and `begin`, `take`, `refused` and `leave` cover the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
+The last two use OAuth. Tokens are refreshed before they expire, coordinated across all running zunk processes, and `revoke` revokes them on sign-out. API-specific behavior goes into the functions of the method: `read` identifies the account and has to return an `id`, and `begin`, `take`, `refused` and `leave` cover the rest. [ext/chatgpt/signin.mevl](../ext/chatgpt/signin.mevl) uses all of them.
 
 Only use sign-in methods that the service offers to third-party apps. Some services prohibit using their own apps' sign-in elsewhere and may suspend accounts for it.
 
@@ -672,7 +672,7 @@ Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service'
 
 ### Testing a provider
 
-[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it with `slab install https://github.com/briar-systems/slab.git#example/check`, or configure both in slab.toml and select the model:
+[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it with `zunk install https://github.com/briar-systems/zunk.git#example/check`, or configure both in zunk.toml and select the model:
 
 ```toml
 [ext]
@@ -689,13 +689,13 @@ A provider can add items to its page with `items`, handle them with `act`, and e
 
 ## Optional built-in extensions
 
-Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabled until enabled in `slab.toml` under `[ext]` (for example `mcp = true`) or required by another enabled extension. See [doc/mcp.md](mcp.md) for configuring MCP servers and browser automation with Playwright MCP.
+Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabled until enabled in `zunk.toml` under `[ext]` (for example `mcp = true`) or required by another enabled extension. See [doc/mcp.md](mcp.md) for configuring MCP servers and browser automation with Playwright MCP.
 
 ## Replacing built-in extensions
 
-"Eject" on the extensions page copies an extension to `~/.slab/ext` and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
+"Eject" on the extensions page copies an extension to `~/.zunk/ext` and uses that copy. `zunk eject loop my/loop` copies it to a folder of your choice and prints the configuration for zunk.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
 
-If two installed extensions provide the same role, tools are blocked until you choose which one to use on the extensions page. The choice is saved under `[role]` in slab.toml. Only the chosen extension is used for that role, above the built-in one, and the other one keeps running for whatever else it provides:
+If two installed extensions provide the same role, tools are blocked until you choose which one to use on the extensions page. The choice is saved under `[role]` in zunk.toml. Only the chosen extension is used for that role, above the built-in one, and the other one keeps running for whatever else it provides:
 
 ```toml
 [role]
@@ -706,4 +706,4 @@ loop = "careful"
 
 ## Publishing
 
-Push the folder to a git repository. Users install it on the extensions page with the repository URL, adding `#folder` if it is in a subfolder, such as `https://example.com/me/tools#clock`. slab clones the repository, shows the requested permissions and remembers the source, so "Check for updates" can fetch new versions. Updates have to be approved like the initial install.
+Push the folder to a git repository. Users install it on the extensions page with the repository URL, adding `#folder` if it is in a subfolder, such as `https://example.com/me/tools#clock`. zunk clones the repository, shows the requested permissions and remembers the source, so "Check for updates" can fetch new versions. Updates have to be approved like the initial install.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Mock stdio MCP server for slab integration tests.
+# Mock stdio MCP server for zunk integration tests.
 # Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and logs diagnostics to stderr.
 
 printf 'mock-mcp starting\n' >&2

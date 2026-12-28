@@ -8,14 +8,14 @@
 
 | Scope | Folders | Default state |
 |---|---|---|
-| Project | `.slab/skills`, `.agents/skills` | `disabled` until explicitly enabled |
-| User | `~/.slab/skills`, `~/.agents/skills` | `enabled` when `skills.auto_enable_user` is `true` |
+| Project | `.zunk/skills`, `.agents/skills` | `disabled` until explicitly enabled |
+| User | `~/.zunk/skills`, `~/.agents/skills` | `enabled` when `skills.auto_enable_user` is `true` |
 
 When multiple enabled skills share the same `name`, precedence is deterministic:
 
 1. Enabled project skills take precedence over enabled user skills.
-2. Within project folders, `.slab/skills` takes precedence over `.agents/skills`.
-3. Within user folders, `~/.slab/skills` takes precedence over `~/.agents/skills`.
+2. Within project folders, `.zunk/skills` takes precedence over `.agents/skills`.
+3. Within user folders, `~/.zunk/skills` takes precedence over `~/.agents/skills`.
 
 A disabled or changed project skill never shadows an enabled user skill.
 
@@ -43,17 +43,17 @@ Frontmatter scanning is bounded and never executes code.
 Project repositories can contain untrusted `SKILL.md` instructions, so `skills` enforces explicit user approval:
 
 1. **Project skills never auto-enable**: Every project skill starts `disabled` and is excluded from the model's context, `tool.skill`, and `/skill` until you enable it in `/skills` with confirmation.
-2. **Hash-pinned approvals**: Project skill opt-ins are stored in `slab.store` keyed by `(workspace, name)` together with the `SKILL.md` SHA-256 hash. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review it and re-enable it. Enabling approves the version you were shown, and is refused when the file has changed since.
-3. **User skills**: Skills under `~/.agents/skills` and `~/.slab/skills` are enabled automatically when `skills.auto_enable_user` is `true`, and can be toggled individually in `/skills`.
-4. **Minimal grants**: `skills` holds only `read` permission on `.`, `~/.agents/skills`, and `~/.slab/skills`. It has no `run`, `write`, `net`, or `setting` grants.
+2. **Hash-pinned approvals**: Project skill opt-ins are stored in `zunk.store` keyed by `(workspace, name)` together with the `SKILL.md` SHA-256 hash. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review it and re-enable it. Enabling approves the version you were shown, and is refused when the file has changed since.
+3. **User skills**: Skills under `~/.agents/skills` and `~/.zunk/skills` are enabled automatically when `skills.auto_enable_user` is `true`, and can be toggled individually in `/skills`.
+4. **Minimal grants**: `skills` holds only `read` permission on `.`, `~/.agents/skills`, and `~/.zunk/skills`. It has no `run`, `write`, `net`, or `setting` grants.
 
 ## Settings
 
-Configure `skills` under `[setting.skills]` in `slab.toml` or from the settings page:
+Configure `skills` under `[setting.skills]` in `zunk.toml` or from the settings page:
 
 | Setting | Type | Default | Description |
 |---|---|---|---|
-| `auto_enable_user` | `switch` | `true` | Automatically enable skills found under `~/.agents/skills` and `~/.slab/skills`. |
+| `auto_enable_user` | `switch` | `true` | Automatically enable skills found under `~/.agents/skills` and `~/.zunk/skills`. |
 | `max_chars` | `number` | `16000` | Maximum characters returned when loading a skill via `tool.skill` or `/skill` (`500` to `100000`). |
 
 ## Context, tool, and commands

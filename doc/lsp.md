@@ -1,18 +1,18 @@
 # Language Server Protocol (`lsp`)
 
-`lsp` is an opt-in built-in extension that connects slab to stdio language servers for diagnostics, go-to-definition, find-references, hover documentation, document/workspace symbols, and read-only rename previews.
+`lsp` is an opt-in built-in extension that connects zunk to stdio language servers for diagnostics, go-to-definition, find-references, hover documentation, document/workspace symbols, and read-only rename previews.
 
 ## Enabling
 
 Install an extension for your language, which enables `lsp` and brings the configuration of the language server:
 
 ```sh
-slab install https://github.com/briar-systems/slab-ext-rust
+zunk install https://github.com/briar-systems/zunk-ext-rust
 ```
 
-There are extensions for [C and C++](https://github.com/briar-systems/slab-ext-c), [C#](https://github.com/briar-systems/slab-ext-csharp), [Go](https://github.com/briar-systems/slab-ext-go), [Java](https://github.com/briar-systems/slab-ext-java), [Mach](https://github.com/briar-systems/slab-ext-mach), [mevl](https://github.com/briar-systems/slab-ext-mevl), [Python](https://github.com/briar-systems/slab-ext-python), [Rust](https://github.com/briar-systems/slab-ext-rust), [TypeScript and JavaScript](https://github.com/briar-systems/slab-ext-typescript) and [Zig](https://github.com/briar-systems/slab-ext-zig). Each says how to get its language server.
+There are extensions for [C and C++](https://github.com/briar-systems/zunk-ext-c), [C#](https://github.com/briar-systems/zunk-ext-csharp), [Go](https://github.com/briar-systems/zunk-ext-go), [Java](https://github.com/briar-systems/zunk-ext-java), [Mach](https://github.com/briar-systems/zunk-ext-mach), [mevl](https://github.com/briar-systems/zunk-ext-mevl), [Python](https://github.com/briar-systems/zunk-ext-python), [Rust](https://github.com/briar-systems/zunk-ext-rust), [TypeScript and JavaScript](https://github.com/briar-systems/zunk-ext-typescript) and [Zig](https://github.com/briar-systems/zunk-ext-zig). Each says how to get its language server.
 
-For a language without one, enable `lsp` in `slab.toml` (user or project) and configure the server under `[setting.lsp.servers.<name>]`:
+For a language without one, enable `lsp` in `zunk.toml` (user or project) and configure the server under `[setting.lsp.servers.<name>]`:
 
 ```toml
 [ext]
@@ -23,14 +23,14 @@ command    = ["lua-language-server"]
 extensions = [".lua"]
 ```
 
-Any project `slab.toml` change requires `slab approve` before slab applies it.
+Any project `zunk.toml` change requires `zunk approve` before zunk applies it.
 
 ## Safety and Approvals
 
 Language servers are external processes running with your user permissions, so `lsp` enforces two safeguards:
 
 1. **Lazy startup only**: `lsp` never spawns configured language servers on session startup. A server starts only when a tool needs it or when you start it explicitly with `/lsp`.
-2. **Confirmation for each project**: Before a server starts in a project for the first time, `lsp` asks. The question shows the command, the project and what the server runs of it: many servers execute build scripts, macros or build files of a project and download its dependencies, so answer no in a project you do not trust. You can allow it until the session ends or always for this project. The approval mode does not matter, so `allow` does not skip the question. Without anyone to ask, as in `slab run`, the server does not start.
+2. **Confirmation for each project**: Before a server starts in a project for the first time, `lsp` asks. The question shows the command, the project and what the server runs of it: many servers execute build scripts, macros or build files of a project and download its dependencies, so answer no in a project you do not trust. You can allow it until the session ends or always for this project. The approval mode does not matter, so `allow` does not skip the question. Without anyone to ask, as in `zunk run`, the server does not start.
 
 Approvals are bound to the exact `(workspace, server, command)` tuple. Changing a server's `command` invalidates any prior approval and prompts again. You can also revoke approvals at any time from `/lsp`.
 
@@ -79,7 +79,7 @@ All `lsp` tools use **1-based** line and character coordinates matching human ed
 | `lsp_symbols` | List symbols in a file (`path`) or search workspace symbols (`query`) with the servers of the languages in the project. |
 | `lsp_rename_preview` | Request `textDocument/rename` and format a multi-file diff preview without modifying any files on disk. |
 
-Before each answer, `lsp` compares the files of the project with what the server last saw, and tells it what changed, whether slab, a command or an editor changed it. Most servers do not look by themselves. It then waits until the server has loaded the project, up to `timeout`. If the server is still busy by then, the answer says that it may be incomplete.
+Before each answer, `lsp` compares the files of the project with what the server last saw, and tells it what changed, whether zunk, a command or an editor changed it. Most servers do not look by themselves. It then waits until the server has loaded the project, up to `timeout`. If the server is still busy by then, the answer says that it may be incomplete.
 
 ## Interface
 
