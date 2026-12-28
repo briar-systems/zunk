@@ -1,12 +1,15 @@
 # roles: how extensions call each other without knowing each other
 #
 # a role is a name with a function behind it, such as loop, model or tool.read. callers name
-# the role, and which extension answers is settled as slab starts:
+# the role, and which extension answers is settled once all of them are loaded, so the order they
+# load in does not matter:
 #
 # - an extension the person added takes a role from a built-in one, if its manifest says so
-# - two extensions the person added cannot share a role unless slab.toml names one
+# - of several the person added only the one slab.toml names is used. until it names one the role
+#   is contested, and the one that loaded first answers
+# - one that is not used for a role keeps every other role it provides
 #
-# an extension that takes a role keeps the previous provider below it. calling a role it
+# an extension that takes a role keeps the built-in provider below it. calling a role it
 # provides itself reaches the one below, so a loop or model can wrap another.
 #
 # a call waits for its answer. a call that would make extensions wait for each other in a
@@ -39,6 +42,7 @@ use slab.util.json.json_doc_root;
 use slab.util.json.json_value_append_text;
 use slab.util.json.json_value_bool;
 use slab.util.json.json_value_get;
+use slab.util.json.json_write_bool;
 use slab.util.json.json_write_close;
 use slab.util.json.json_write_key;
 use slab.util.json.json_write_open;
@@ -79,12 +83,16 @@ rec RoleProvider {
 
 # a role with its providers
 # ---
-# name:      its name
-# providers: who provides it, never empty. the last one answers, and each one before it is below
-#            the next
+# name:         its name
+# providers:    who provides it, never empty. once the role is settled the last one answers, and each
+#               one before it is below the next. until then they are in the order they loaded
+# unused:       who provides it too, and is not used for it
+# is_contested: whether that is only because nobody chose between them yet
 rec Role {
-    name:      str;
-    providers: Vector[RoleProvider];
+    name:         str;
+    providers:    Vector[RoleProvider];
+    unused:       Vector[RoleProvider];
+    is_contested: bool;
 }
 
 # the provider slab.toml names for a role
@@ -102,21 +110,22 @@ var role_lock: mutex.Mutex;
 
 # every role
 # ---
-# all:     the roles, in the order they were first provided
-# choices: the providers slab.toml names
-# lost:    the extensions that did not get a role, as another one the person added has it and
-#          slab.toml names neither
-# barred:  why no tool may be called, or nil
-# owner:   the table of the session an agent belongs to, whose gates are asked and not its own, or
-#          nil
-# agent:   what a person calls the agent, or nil
+# all:      the roles, in the order they were first provided
+# choices:  the providers slab.toml names
+# describe: says what a person knows a role by, given its name and what receives that, or nil when
+#           its name has to do. the core has no idea what a role is for, so whoever puts slab
+#           together says it
+# barred:   why no tool may be called, or nil
+# owner:    the table of the session an agent belongs to, whose gates are asked and not its own, or
+#           nil
+# agent:    what a person calls the agent, or nil
 pub rec RoleTable {
-    all:     Vector[Role];
-    choices: Vector[RoleChoice];
-    lost:    Vector[RoleChoice];
-    barred:  str;
-    owner:   *RoleTable;
-    agent:   str;
+    all:      Vector[Role];
+    choices:  Vector[RoleChoice];
+    describe: fun(str, *Bytes);
+    barred:   str;
+    owner:    *RoleTable;
+    agent:    str;
 }
 
 # the reason a call fails with when it was told to stop
@@ -126,7 +135,7 @@ pub val ROLE_STOPPED: str = "stopped";
 # ---
 # ret: the table, released with role_table_drop
 pub fun role_table_make() RoleTable {
-    ret RoleTable{all: vector_make[Role](), choices: vector_make[RoleChoice](), lost: vector_make[RoleChoice](), barred: nil};
+    ret RoleTable{all: vector_make[Role](), choices: vector_make[RoleChoice]()};
 }
 
 # release a table
@@ -135,36 +144,40 @@ pub fun role_table_make() RoleTable {
 pub fun role_table_drop(table: *RoleTable) {
     var i: usize = 0;
     for (i < table.all.len) {
-        text_drop(table.all.data[i].name);
-
-        val by: *Vector[RoleProvider] = ?table.all.data[i].providers;
-        var n:  usize                 = 0;
-        for (n < by.len) {
-            text_drop(by.data[n].about);
-            n = n + 1;
-        }
-
-        vector_drop[RoleProvider](by);
+        role_drop(?table.all.data[i]);
         i = i + 1;
     }
     vector_drop[Role](?table.all);
 
-    role_choices_drop(?table.choices);
-    role_choices_drop(?table.lost);
+    i = 0;
+    for (i < table.choices.len) {
+        text_drop(table.choices.data[i].role);
+        text_drop(table.choices.data[i].name);
+        i = i + 1;
+    }
+    vector_drop[RoleChoice](?table.choices);
     text_drop(table.barred);
 }
 
-# release a list of roles with an extension for each
+# release a role
 # ---
-# choices: the list
-fun role_choices_drop(choices: *Vector[RoleChoice]) {
+# role: the role
+fun role_drop(role: *Role) {
+    text_drop(role.name);
+    role_providers_drop(?role.providers);
+    role_providers_drop(?role.unused);
+}
+
+# release a list of providers
+# ---
+# list: the list
+fun role_providers_drop(list: *Vector[RoleProvider]) {
     var i: usize = 0;
-    for (i < choices.len) {
-        text_drop(choices.data[i].role);
-        text_drop(choices.data[i].name);
+    for (i < list.len) {
+        text_drop(list.data[i].about);
         i = i + 1;
     }
-    vector_drop[RoleChoice](choices);
+    vector_drop[RoleProvider](list);
 }
 
 # let no tool be called from here on. only while extensions load
@@ -175,8 +188,7 @@ pub fun role_table_bar(table: *RoleTable, why: str) {
     if (table.barred == nil) { table.barred = text_copy(why); }
 }
 
-# take an extension out of every role. what it lost stays known, so a person can still choose it.
-# only while extensions load
+# take an extension that did not load out of every role. only while extensions load
 # ---
 # table:    the role table
 # instance: the extension
@@ -197,8 +209,7 @@ pub fun role_table_forget(table: *RoleTable, instance: *Instance) {
             i = i + 1;
             cnt;
         }
-        text_drop(role.name);
-        vector_drop[RoleProvider](?role.providers);
+        role_drop(role);
         vector_remove[Role](?table.all, i, 1);
     }
 }
@@ -264,46 +275,192 @@ fun role_is_carried(role: *Role) bool {
     ret false;
 }
 
-# note that an extension did not get a role
+# settle who answers each role, now that all extensions are loaded. it only depends on which there
+# are and on what slab.toml names, and comes to the same when it is done again
 # ---
-# table: the role table
-# role:  the role's name, copied
-# name:  the extension's name, copied
-fun role_table_lose(table: *RoleTable, role: str, name: str) {
-    var i: usize = 0;
-    for (i < table.lost.len) {
-        if (str_equals(table.lost.data[i].role, role) && str_equals(table.lost.data[i].name, name)) { ret; }
-        i = i + 1;
-    }
-    vector_push[RoleChoice](?table.lost, RoleChoice{role: text_copy(role), name: text_copy(name)});
-}
-
-# whether an extension got every role it provides. only while extensions load
-# ---
-# table:    the role table
-# instance: the extension, loaded
-# why:      receives which role it did not get, appended
-# ret:      whether it did
-pub fun role_table_settles(table: *RoleTable, instance: *Instance, why: *Bytes) bool {
+# table:   the role table
+# running: the lead of every extension that loaded, in the order they did
+pub fun role_table_settle(table: *RoleTable, running: *Vector[*Instance]) {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
     var i: usize = 0;
-    for (i < table.lost.len) {
-        val lost: *RoleChoice = ?table.lost.data[i];
-        i = i + 1;
-        if (!str_equals(lost.name, instance.about.name)) { cnt; }
+    for (i < table.all.len) {
+        val role: *Role = ?table.all.data[i];
+        role_settle(role, role_table_choice(table, role.name), running);
 
-        bytes_append_str(why, role_top_provider(role_table_find(table, lost.role)).owner.about.name);
-        bytes_append_str(why, " also provides the role ");
-        bytes_append_str(why, lost.role);
-        bytes_append_str(why, ". choose one in /extensions");
-        ret false;
+        # with only providers that are not used it is a role nobody provides
+        if (role.providers.len > 0) {
+            i = i + 1;
+            cnt;
+        }
+        role_drop(role);
+        vector_remove[Role](?table.all, i, 1);
+    }
+}
+
+# settle who answers a role: the built-in providers stay, and one the person added goes on top
+# ---
+# role:    the role
+# chosen:  the extension slab.toml names for it, or nil
+# running: the lead of every extension that loaded
+fun role_settle(role: *Role, chosen: str, running: *Vector[*Instance]) {
+    var all: Vector[RoleProvider] = role.providers;
+    fin { vector_drop[RoleProvider](?all); }
+    var i: usize = 0;
+    for (i < role.unused.len) {
+        vector_push[RoleProvider](?all, role.unused.data[i]);
+        i = i + 1;
+    }
+    role.providers  = vector_make[RoleProvider]();
+    role.unused.len = 0;
+
+    # a choice says nothing while the extension runs without providing the role. for one that could
+    # not load it still counts, as the person does not want another one in its place
+    var top: usize = role_providers_find(?all, chosen);
+    if (top == all.len && role_runs(running, chosen)) { chosen = nil; }
+    if (chosen == nil) {
+        top = 0;
+        for (top < all.len && all.data[top].owner.dir == nil) { top = top + 1; }
+    }
+
+    i = 0;
+    for (i < all.len) {
+        val one: RoleProvider = all.data[i];
+        if (i != top && one.owner.dir != nil) { vector_push[RoleProvider](?role.unused, one); }
+        or (i != top)                         { vector_push[RoleProvider](?role.providers, one); }
+        i = i + 1;
+    }
+    if (top < all.len) { vector_push[RoleProvider](?role.providers, all.data[top]); }
+    role.is_contested = chosen == nil && role.unused.len > 0;
+}
+
+# find a provider by the name of its extension
+# ---
+# list: the providers
+# name: the extension, or nil
+# ret:  its index, or how many providers there are when it is none of them
+fun role_providers_find(list: *Vector[RoleProvider], name: str) usize {
+    if (name == nil) { ret list.len; }
+    var i: usize = 0;
+    for (i < list.len && !str_equals(list.data[i].owner.about.name, name)) { i = i + 1; }
+    ret i;
+}
+
+# whether an extension runs
+# ---
+# running: the lead of every extension that loaded
+# name:    the extension, or nil
+# ret:     whether it is among them
+fun role_runs(running: *Vector[*Instance], name: str) bool {
+    if (name == nil) { ret false; }
+    var i: usize = 0;
+    for (i < running.len) {
+        if (str_equals(running.data[i].about.name, name)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# find between which extensions a person has to choose for a role
+# ---
+# table: the role table, settled
+# at:    the place of the role in the table
+# names: receives the name of each, copied, none when the role is not contested
+# why:   receives a sentence that says so, without its end, appended
+# ret:   whether there is a role at that place
+pub fun role_table_find_contest(table: *RoleTable, at: usize, names: *Vector[str], why: *Bytes) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    if (at >= table.all.len) { ret false; }
+    val role: *Role = ?table.all.data[at];
+    if (!role.is_contested || role_is_part(table, role)) { ret true; }
+
+    vector_push[str](names, text_copy(role_top_provider(role).owner.about.name));
+    var i: usize = 0;
+    for (i < role.unused.len) {
+        vector_push[str](names, text_copy(role.unused.data[i].owner.about.name));
+        i = i + 1;
+    }
+
+    i = 0;
+    for (i < names.len) {
+        if (i > 0 && i + 1 == names.len) { bytes_append_str(why, " and "); }
+        or (i > 0)                       { bytes_append_str(why, ", "); }
+        bytes_append_str(why, names.data[i]);
+        i = i + 1;
+    }
+    if (names.len == 2) { bytes_append_str(why, " both provide "); }
+    or                  { bytes_append_str(why, " all provide "); }
+    role_table_describe(table, role.name, why);
+    ret true;
+}
+
+# say for which role an extension is not used, as a person chose another one
+# ---
+# table: the role table, settled
+# at:    the place of the role in the table
+# name:  the extension
+# out:   receives a sentence without its end, appended, nothing when it is used for the role or
+#        does not provide it
+# ret:   whether there is a role at that place
+pub fun role_table_find_unused(table: *RoleTable, at: usize, name: str, out: *Bytes) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    if (at >= table.all.len) { ret false; }
+    val role: *Role = ?table.all.data[at];
+    if (role.is_contested || role_providers_find(?role.unused, name) == role.unused.len || role_is_part(table, role)) { ret true; }
+
+    bytes_append_str(out, "Not used for ");
+    role_table_describe(table, role.name, out);
+    bytes_append_str(out, ", ");
+    bytes_append_str(out, role_table_choice(table, role.name));
+    bytes_append_str(out, " is chosen for it");
+    ret true;
+}
+
+# whether a role some are not used for is a part of another one, as model.about is of model. they
+# are chosen together, so one of them says it
+# ---
+# table: the role table
+# role:  the role
+# ret:   whether it is
+fun role_is_part(table: *RoleTable, role: *Role) bool {
+    var i: usize = 0;
+    for (i < table.all.len) {
+        val whole: *Role = ?table.all.data[i];
+        i = i + 1;
+        if (whole.unused.len == 0 || whole.is_contested != role.is_contested)                 { cnt; }
+        if (!str_starts_with(role.name, whole.name) || role.name[str_len(whole.name)] != '.') { cnt; }
+        if (role_providers_match(role, whole))                                                { ret true; }
+    }
+    ret false;
+}
+
+# whether everyone who provides a role and is not used for it is so for another one too
+# ---
+# role:  the role
+# other: the other role
+# ret:   whether they are
+fun role_providers_match(role: *Role, other: *Role) bool {
+    var i: usize = 0;
+    for (i < role.unused.len) {
+        if (role_providers_find(?other.unused, role.unused.data[i].owner.about.name) == other.unused.len) { ret false; }
+        i = i + 1;
     }
     ret true;
 }
 
-# register an extension as a role's provider. one that needs the person to choose is only noted,
-# so all of its roles are known by the time role_table_settles tells
+# say what a person knows a role by
+# ---
+# table: the role table
+# name:  the role's name
+# out:   receives its words, appended
+fun role_table_describe(table: *RoleTable, name: str, out: *Bytes) {
+    if (table.describe != nil) { table.describe(name, out); }
+    or                         { bytes_append_str(out, name); }
+}
+
+# register an extension as a role's provider. who answers is settled once all are loaded
 # ---
 # table:    the role table
 # instance: the extension instance
@@ -330,7 +487,7 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
 
     val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
     if (had == nil) {
-        var role: Role = Role{name: text_copy(name), providers: vector_make[RoleProvider]()};
+        var role: Role = Role{name: text_copy(name), providers: vector_make[RoleProvider](), unused: vector_make[RoleProvider]()};
         vector_push[RoleProvider](?role.providers, one);
         vector_push[Role](?table.all, role);
         ret true;
@@ -344,26 +501,7 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
         ret true;
     }
 
-    # between two extensions the person added only they can choose
-    val over: *Instance = role_top_provider(had).owner;
-    val said: str       = role_table_choice(table, name);
-    if (said == nil && over.dir != nil && instance.dir != nil) {
-        role_table_lose(table, name, instance.about.name);
-        text_drop(one.about);
-        ret true;
-    }
-
-    # it goes on top, or just below the top when the current provider stays
     vector_push[RoleProvider](?had.providers, one);
-    var stays: bool = over.dir != nil;
-    if (said != nil) { stays = !str_equals(said, instance.about.name); }
-
-    if (stays) {
-        val n: usize = had.providers.len;
-        had.providers.data[n - 1] = had.providers.data[n - 2];
-        had.providers.data[n - 2] = one;
-    }
-
     ret true;
 }
 
@@ -847,9 +985,10 @@ fun role_stop_waits(at: *Instance) {
     }
 }
 
-# write the roles below a prefix as a json array of { name, by, about, all, lost, chosen }: all is
-# every extension that provides it, the one that answers first, lost each one that does not run as
-# nobody chose between it and another, and chosen the one slab.toml names
+# write the roles below a prefix as a json array of { name, words, by, about, all, unused,
+# is_contested, chosen }: words is what a person knows it by, all every extension a call can reach,
+# the one that answers first, unused each other one that provides it, is_contested whether a person
+# has to choose between them, and chosen the one slab.toml names
 # ---
 # table:  the role table
 # prefix: what their names start with
@@ -857,6 +996,8 @@ fun role_stop_waits(at: *Instance) {
 pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
+    var words: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?words); }
 
     json_write_open(out, '[');
     var i: usize = 0;
@@ -868,6 +1009,10 @@ pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
         json_write_open(out, '{');
         json_write_key(out, "name");
         json_write_string(out, role.name);
+        words.len = 0;
+        role_table_describe(table, role.name, ?words);
+        json_write_key(out, "words");
+        json_write_string(out, bytes_str(?words));
         json_write_key(out, "by");
         json_write_string(out, role_top_provider(role).owner.about.name);
         json_write_key(out, "about");
@@ -881,14 +1026,16 @@ pub fun role_list(table: *RoleTable, prefix: str, out: *Bytes) {
         }
         json_write_close(out, ']');
 
-        json_write_key(out, "lost");
+        json_write_key(out, "unused");
         json_write_open(out, '[');
         k = 0;
-        for (k < table.lost.len) {
-            if (str_equals(table.lost.data[k].role, role.name)) { json_write_string(out, table.lost.data[k].name); }
+        for (k < role.unused.len) {
+            json_write_string(out, role.unused.data[k].owner.about.name);
             k = k + 1;
         }
         json_write_close(out, ']');
+        json_write_key(out, "is_contested");
+        json_write_bool(out, role.is_contested);
 
         val said: str = role_table_choice(table, role.name);
         json_write_key(out, "chosen");

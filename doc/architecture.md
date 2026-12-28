@@ -69,9 +69,15 @@ Extensions provide roles by name, and other extensions call them.
 | `forge.*` | Reads issues, pull requests and CI of a repository | `github` |
 | `choice.*` | Possible values of a setting | `models`, `chatgpt`, `claude`, `context`, `summary`, `approve`, `terminal` |
 
-An installed extension overrides built-in providers of the same role. Its manifest has to declare this with `overrides`, so the review can show it before any code runs, and the core refuses a built-in role that is not declared. If two installed extensions provide the same role, the user has to select one on the extensions page, which saves it under `[role]` in slab.toml. Until then the second one does not load. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
+An installed extension overrides built-in providers of the same role. Its manifest has to declare this with `overrides`, so the review can show it before any code runs, and the core refuses a built-in role that is not declared. The overridden provider remains available: an extension that calls a role it provides itself reaches the one it overrides.
 
-`role.list` returns all providers of a role, those waiting for such a choice, and the one selected in slab.toml.
+If several installed extensions provide the same role, the user has to select one on the extensions page, which saves it under `[role]` in slab.toml. Only the selected one is used for the role, above the built-in ones. The others keep running for everything else they provide. Selecting the built-in one means that no installed extension is used for the role. Until something is selected all tools are blocked, and the installed extension that loaded first answers the role.
+
+Who answers is settled once all extensions are loaded, so it does not depend on their order in slab.toml. A choice is ignored if the selected extension is not enabled or does not provide the role. If the selected one fails to load, no other installed extension takes its place.
+
+The core keeps everything that blocks tools in one list: extensions that did not load, and roles for which the user has to choose. Each problem has the names of its extensions, the reason and the next step. `extension.problems()` returns the list. `/doctor` and `slab doctor`, the footer, `slab list` and `slab approve` all read it from there. `slab list` and `slab approve` load the extensions for this without starting them. Without a terminal, extensions that need one are not loaded, so these commands only check that they compile.
+
+`role.list` returns the providers of a role that are used, those that are not, whether the user has to choose between them, and the one selected in slab.toml.
 
 Calls that would create a deadlock between extensions are rejected.
 
@@ -91,7 +97,7 @@ Extensions are not hot-swapped. Once no turn is running, the core is closed and 
 
 Installing starts with a review: files are read, or cloned to a staging folder, and shown with their hash. Only that hash can then be installed. slab never deletes extension files. A copy that is replaced or removed is kept as `name.old`, `name.old2` and so on.
 
-An enabled extension that fails to load may have been there to deny something. In the terminal, slab starts without it so the problem can be fixed, but the core blocks all tool calls until then. `slab run` does not start.
+An enabled extension that fails to load may have been there to deny something. In the terminal, slab starts without it so the problem can be fixed, but the core blocks all tool calls until then. `slab run` does not start. The same applies if several extensions provide a role and none is selected.
 
 ## Permissions
 

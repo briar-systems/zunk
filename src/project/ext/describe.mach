@@ -1,7 +1,9 @@
 # telling a person what an extension is and what it may do, before and after it runs
 
 use slab.core.core.Core;
+use slab.core.core.ExtensionProblem;
 use slab.core.core.core_find_instance;
+use slab.core.core.core_find_problem;
 use slab.core.ext.approval.approval_exists;
 use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
@@ -209,6 +211,24 @@ fun role_words_find(role: str, n: usize) str {
     ret nil;
 }
 
+# say what a person knows a role by, for RoleTable.describe
+# ---
+# role: the role's name
+# out:  receives its words, or its name when that says it, appended
+pub fun extension_describe_role(role: str, out: *Bytes) {
+    val words: str = role_words_find(role, str_len(role));
+    if (words != nil) { bytes_append_str(out, words); }
+    or (str_starts_with(role, "tool.")) {
+        bytes_append_str(out, "the tool ");
+        bytes_append_str(out, ?role[5]);
+    }
+    or (str_starts_with(role, "command.")) {
+        bytes_append_str(out, "/");
+        bytes_append_str(out, ?role[8]);
+    }
+    or { bytes_append_str(out, role); }
+}
+
 # say what an extension takes over from slab, for whoever is to approve it
 # ---
 # manifest: its manifest
@@ -231,16 +251,7 @@ pub fun extension_describe_overrides(manifest: *Manifest, out: *Bytes) {
         }
 
         if (out.len > start) { bytes_append_str(out, ", "); }
-        if (words != nil)    { bytes_append_str(out, words); }
-        or (str_starts_with(role, "tool.")) {
-            bytes_append_str(out, "the tool ");
-            bytes_append_str(out, ?role[5]);
-        }
-        or (str_starts_with(role, "command.")) {
-            bytes_append_str(out, "/");
-            bytes_append_str(out, ?role[8]);
-        }
-        or { bytes_append_str(out, role); }
+        extension_describe_role(role, out);
     }
 }
 
@@ -249,8 +260,8 @@ pub fun extension_describe_overrides(manifest: *Manifest, out: *Bytes) {
 # files:     the files
 # extension: what the config says about the extension, or nil
 # root:      the workspace's folder
-# out:       receives version, about, hash, requires, takes, grants, settings and files as members of an open json object.
-#            name is one too when the config does not know the extension
+# out:       receives version, about, hash, requires, overrides, takes, grants, settings and files as
+#            members of an open json object. name is one too when the config does not know the extension
 # why:       receives what is wrong with its manifest
 # ret:       whether the manifest is valid
 pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root: str, out: *Bytes, why: *Bytes) bool {
@@ -278,6 +289,15 @@ pub fun extension_write_files(files: *Bundle, extension: *ExtensionConfig, root:
     var i: usize = 0;
     for (i < manifest.requires.len) {
         json_write_string(out, manifest.requires.data[i]);
+        i = i + 1;
+    }
+    json_write_close(out, ']');
+
+    json_write_key(out, "overrides");
+    json_write_open(out, '[');
+    i = 0;
+    for (i < manifest.overrides.len) {
+        json_write_string(out, manifest.overrides.data[i]);
         i = i + 1;
     }
     json_write_close(out, ']');
@@ -441,18 +461,15 @@ fun extension_write(core: *Core, extension: *ExtensionConfig, out: *Bytes) {
     }
 
     # the reason it did not start, unless what is wrong now says it already
-    if (why.len == 0 && !is_running) {
-        var i: usize = 0;
-        for (i < core.failures.len) {
-            if (str_equals(core.failures.data[i].name, extension.name)) { bytes_append_str(?why, core.failures.data[i].why); }
-            i = i + 1;
-        }
-    }
+    val problem: *ExtensionProblem = core_find_problem(core, extension.name);
+    if (why.len == 0 && !is_running && problem != nil) { bytes_append_str(?why, problem.why); }
 
+    # one that runs only has a problem when a person has to choose between it and another
     var state: str = "running";
     if (extension.off)                        { state = "off"; }
     or (!is_there)                            { state = "broken"; }
     or (!is_approved)                         { state = "new"; }
+    or (is_running && problem != nil)         { state = "contested"; }
     or (is_running && extension.lacks == nil) { state = "running"; }
     or (why.len > 0)                          { state = "broken"; }
     or                                        { state = "later"; }

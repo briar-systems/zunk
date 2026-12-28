@@ -6,9 +6,29 @@ use slab.api.module.API_MODULES;
 #[testing]
 use slab.api.module.API_MODULE_COUNT;
 #[testing]
+use slab.cli.cli.cli_call_extension;
+#[testing]
+use slab.cli.ext.ext_describe_state;
+#[testing]
+use slab.cli.options.CliOptions;
+#[testing]
 use slab.core.core.Core;
 #[testing]
 use slab.core.core.core_close;
+#[testing]
+use slab.core.ext.approval.approval_add;
+#[testing]
+use slab.core.ext.approval.approval_test_keep;
+#[testing]
+use slab.core.ext.bundle.Bundle;
+#[testing]
+use slab.core.ext.bundle.bundle_drop;
+#[testing]
+use slab.core.ext.bundle.bundle_hash;
+#[testing]
+use slab.core.ext.bundle.bundle_open;
+#[testing]
+use slab.core.journal.blob.blob_hash;
 #[testing]
 use slab.core.journal.journal.journal_append;
 #[testing]
@@ -22,6 +42,8 @@ use slab.core.role.role.role_call;
 #[testing]
 use slab.project.assembly.AssemblyOptions;
 #[testing]
+use slab.project.assembly.assembly_look;
+#[testing]
 use slab.project.assembly.assembly_open;
 #[testing]
 use slab.project.assembly.assembly_open_command;
@@ -29,6 +51,8 @@ use slab.project.assembly.assembly_open_command;
 use slab.project.assembly.assembly_test_keep;
 #[testing]
 use slab.util.memory.Bytes;
+#[testing]
+use slab.util.memory.bytes_append_str;
 #[testing]
 use slab.util.memory.bytes_str;
 #[testing]
@@ -60,11 +84,15 @@ use std.types.error.err;
 #[testing]
 use std.types.result.res;
 #[testing]
+use std.types.size.usize;
+#[testing]
 use std.types.string.str;
 #[testing]
 use std.types.string.str_contains;
 #[testing]
 use std.types.string.str_equals;
+#[testing]
+use std.types.string.str_len;
 
 # a project folder that never had a session, and a person without settings
 # ---
@@ -217,4 +245,131 @@ test command__nobody_provides_leaves_no_trace {
     core_close(?core);
     if (is_done || !str_contains(bytes_str(?project.why), "no extension provides role command.nothing")) { ret 3; }
     if (project_has_files(?project))                                                                     { ret 4; }
+}
+
+# add extensions to the person's slab.toml that all wrap the agent loop
+# ---
+# project: the project
+# names:   the extensions
+# count:   how many there are
+# ret:     whether they are there. only those after the first are approved
+#[testing]
+fun project_add_wrappers(project: *Project, names: *str, count: usize) bool {
+    var config: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?config); }
+    bytes_append_str(?config, "[ext]\n");
+
+    var i: usize = 0;
+    for (i < count) {
+        val dir: str = path_resolve(project.shared, names[i]);
+        fin { text_drop(dir); }
+        bytes_append_str(?config, names[i]);
+        bytes_append_str(?config, " = '");
+        bytes_append_str(?config, dir);
+        bytes_append_str(?config, "'\n");
+
+        var about: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?about); }
+        bytes_append_str(?about, "name = \"");
+        bytes_append_str(?about, names[i]);
+        bytes_append_str(?about, "\"\nversion = \"1\"\nabout = \"\"\noverrides = [\"loop\"]\n");
+        if (!project_write(dir, "extension.toml", bytes_str(?about)))                                                          { ret false; }
+        if (!project_write(dir, "main.mevl", "use slab.role\nrole.provide(\"loop\", fun(_: any) any do\n    ret nil\nend)\n")) { ret false; }
+
+        var files: Bundle;
+        var hash:  Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?hash); }
+        if (!bundle_open(dir, ?files, ?project.why)) { ret false; }
+        bundle_hash(?files, ?hash);
+        bundle_drop(?files);
+        if (i > 0 && !approval_add(bytes_str(?hash), names[i])) { ret false; }
+        i = i + 1;
+    }
+    ret project_write(project.root, "person/slab.toml", bytes_str(?config));
+}
+
+# write a file of a project
+# ---
+# dir:  the folder it is from
+# name: its path from there, whose folders are created
+# text: what is in it
+# ret:  whether it is there
+#[testing]
+fun project_write(dir: str, name: str, text: str) bool {
+    val file: str = path_resolve(dir, name);
+    fin { text_drop(file); }
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, text, str_len(text), 0o600, 0o700);
+    ret sel wrote.ok;
+}
+
+test command__only_a_diagnostic_one_runs_while_tools_are_blocked {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+    val approved: str = path_resolve(project.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var names: [3]str = [3]str{"raw", "one", "two"};
+    if (!project_add_wrappers(?project, ?names[0], 3)) { ret 2; }
+
+    # any other names the first problem and where the rest is
+    var core: Core;
+    if (assembly_open_command(?core, ?project.options, "command.undo", ?project.why))                              { ret 3; }
+    if (!str_contains(bytes_str(?project.why), "raw failed to load: new or changed since it was approved. "))      { ret 4; }
+    if (!str_contains(bytes_str(?project.why), "slab doctor lists all 2 problems") || project_has_files(?project)) { ret 5; }
+
+    # the doctor names each of them with the way out
+    project.why.len = 0;
+    if (!assembly_open_command(?core, ?project.options, "command.doctor", ?project.why)) { ret 6; }
+    val is_done: bool = role_call(?core.roles, nil, "command.doctor", "{\"text\":\"\"}", ?project.why);
+    core_close(?core);
+    val said: str = bytes_str(?project.why);
+    if (!is_done || !str_contains(said, "- raw failed to load: new or changed since it was approved. Review it in /extensions or with slab approve")) { ret 7; }
+    if (!str_contains(said, "- one and two both provide the agent loop. Choose one in /extensions") || !str_contains(said, "all blocked"))            { ret 8; }
+
+    # a script sees it by the exit status
+    var options: CliOptions = CliOptions{command: "doctor", slab: project.options};
+    if (cli_call_extension(?options) != 1) { ret 9; }
+}
+
+test ext_describe_state__tells_what_does_not_simply_work {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+    val approved: str = path_resolve(project.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var names: [3]str = [3]str{"raw", "one", "two"};
+    if (!project_add_wrappers(?project, ?names[0], 3)) { ret 2; }
+
+    var core: Core;
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    if (!assembly_look(?core, ?project.options, ?project.why)) { ret 3; }
+    fin { core_close(?core); }
+    ext_describe_state(?core, "raw", ?said);
+    if (!str_contains(bytes_str(?said), "    Failed to load: new or changed since it was approved. ")) { ret 4; }
+    said.len = 0;
+    ext_describe_state(?core, "one", ?said);
+    if (!str_contains(bytes_str(?said), "    Needs a choice: one and two both provide the agent loop. ")) { ret 5; }
+    said.len = 0;
+    ext_describe_state(?core, "undo", ?said);
+    if (said.len > 0) { ret 6; }
+
+    # one that a person did not choose works as they want, and says what it is not used for
+    var chosen: Core;
+    if (!project_write(project.root, "project/slab.toml", "[role]\nloop = \"two\"\n")) { ret 7; }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    blob_hash("[role]\nloop = \"two\"\n", str_len("[role]\nloop = \"two\"\n"), ?hash);
+    if (!approval_add(bytes_str(?hash), "slab.toml") || !assembly_look(?chosen, ?project.options, ?project.why)) { ret 8; }
+    fin { core_close(?chosen); }
+    ext_describe_state(?chosen, "one", ?said);
+    if (!str_equals(bytes_str(?said), "    Not used for the agent loop, two is chosen for it\n")) { ret 9; }
 }

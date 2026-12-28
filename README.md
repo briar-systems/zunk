@@ -26,8 +26,8 @@ slab -c                   # continue the most recent session
 slab run "fix the tests"  # run a single prompt and print the response
 slab undo                 # undo the last turn and its file changes
 slab log                  # show the session journal
-slab doctor               # check the configuration, also while slab is open
-slab list                 # list extensions and their permissions
+slab doctor               # check the configuration and extensions, also while slab is open
+slab list                 # list extensions, their permissions and what is wrong with them
 ```
 
 ### Interface
@@ -110,9 +110,9 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 
 `/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
 
-`/doctor` checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
+`/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of slab, each with the way to solve it. It also names the extensions that take over a part of slab. It then checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
-`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation.
+`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation. `slab doctor` also runs while tools are blocked, when other commands refuse to start, and then exits with status 1. The footer says "tools blocked" instead of "ready" for as long.
 
 ### Messages during a turn
 
@@ -236,7 +236,7 @@ A project's `slab.toml` may come from someone else's repository, so slab does no
 
 `/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`, which adds `/provider-check` to test a model provider), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
 
-To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Built-in extensions can also be ejected to edit them.
+To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Tools are blocked until you do, and only the chosen one is used for that part. Built-in extensions can also be ejected to edit them.
 
 Save frequently used folders or Git URLs under `extensions.sources` using `Edit saved sources` on the extensions page or in `slab.toml`:
 
