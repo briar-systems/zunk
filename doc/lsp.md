@@ -10,6 +10,8 @@ Install an extension for your language, which enables `lsp` and brings the confi
 slab install https://github.com/briar-systems/slab-ext-rust
 ```
 
+There are extensions for [C and C++](https://github.com/briar-systems/slab-ext-c), [C#](https://github.com/briar-systems/slab-ext-csharp), [Go](https://github.com/briar-systems/slab-ext-go), [Java](https://github.com/briar-systems/slab-ext-java), [Mach](https://github.com/briar-systems/slab-ext-mach), [mevl](https://github.com/briar-systems/slab-ext-mevl), [Python](https://github.com/briar-systems/slab-ext-python), [Rust](https://github.com/briar-systems/slab-ext-rust), [TypeScript and JavaScript](https://github.com/briar-systems/slab-ext-typescript) and [Zig](https://github.com/briar-systems/slab-ext-zig). Each says how to get its language server.
+
 For a language without one, enable `lsp` in `slab.toml` (user or project) and configure the server under `[setting.lsp.servers.<name>]`:
 
 ```toml
