@@ -10,8 +10,8 @@ A coding agent for the terminal that you can take apart.
 Everything in zunk is an extension: the agent loop, the context builder, model providers, tools, approval, undo, and the terminal interface itself. Any of them can be disabled or replaced. The core is deliberately small and does five things: it keeps the session journal, enforces permissions, routes calls between extensions, loads extensions, and manages their settings.
 
 - **It shows what it sends.** `/context` has the complete system prompt, the instruction files and every tool, and all of it can be edited.
-- **It asks, and it can undo.** Tools that can change something ask first. `/undo`, `/rewind` and `/changes` revert a turn, a file or a single hunk.
-- **It works with the model you choose.** A ChatGPT plan, an API key, or a model on your own machine, with the tokens and cost of every turn.
+- **It asks, and it can undo.** Shell commands ask first, and file edits can be made to. `/undo`, `/rewind` and `/changes` revert a turn, a file or a single hunk.
+- **It works with the model you choose.** A ChatGPT plan, an API key, or a model on your own machine, with the tokens of every turn, and the cost where the price is known.
 
 The core is written in [Mach](https://github.com/briar-systems/mach) and extensions are written in [mevl](https://github.com/briar-systems/mevl). zunk is a single binary of under 5 MB for Linux, macOS and Windows.
 

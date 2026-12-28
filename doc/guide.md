@@ -172,7 +172,7 @@ zunk discovers local `SKILL.md` skills under project (`.zunk/skills`, `.agents/s
 
 ### Compaction
 
-zunk compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your own messages are kept verbatim alongside it. The full conversation stays visible and in the journal, and undo works across compaction.
+zunk compacts the conversation automatically before the context window is full, including in the middle of a turn. The model writes a summary, which replaces the older messages in its context. Your most recent messages are kept verbatim alongside it, up to a share of the size that `/summary` sets. The full conversation stays visible and in the journal, and undo works across compaction.
 
 Every request sends the whole conversation again, so with a large window it is already compacted at 100,000 tokens to save usage. This applies to subagents too, and to the shares `/summary` keeps of recent and your own messages. A conversation that stays above that, for example because of a long system prompt, is only compacted again when at least a quarter of it can be replaced. "Compact at size" in `/summary` changes the size, and 0 turns it off. In zunk.toml it is:
 
@@ -266,6 +266,6 @@ See [extensions.md](extensions.md) for the extension guide and [architecture.md]
 
 Extensions can only do what their manifest requests, and you approve that before they run. If the files change afterwards, the extensions page shows a diff, and you can approve the new files or restore the old ones. The file tools cannot write outside the project, to `.git`, or to zunk's own files, regardless of what the model attempts.
 
-Tools that can change something ask first. An approval can cover a single call, commands that start the same way such as `git status`, or the whole tool, for the rest of the session. It is kept when the session is resumed, and `/approve` lists and removes what is allowed. Commands that chain others, use variables or write to files always ask. To allow commands permanently, add them to `approve.allowed_commands`. When you choose No, you can type a reason for the model.
+Shell commands ask first, and so do tools of extensions that can change something, unless they declare themselves harmless. File changes, subagents and looking after background jobs do not ask: undo covers file changes, and every shell command asks, whether it runs in the background or for a subagent. `approve.allowed_tools` lists them, and removing one makes it ask. An approval can cover a single call, commands that start the same way such as `git status`, or the whole tool, for the rest of the session. It is kept when the session is resumed, and `/approve` lists and removes what is allowed. Allowing commands by how they start never covers ones that chain others, use variables or write to files. To allow commands permanently, add them to `approve.allowed_commands`. When you choose No, you can type a reason for the model.
 
 Shell commands are different from file tools. Once approved, a command runs with your full user permissions. zunk records that it ran, but cannot undo its effects.
