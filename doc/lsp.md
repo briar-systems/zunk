@@ -68,7 +68,7 @@ An extension can bring a server without `lsp` getting any more permissions. [Lan
 timeout = 300
 ```
 
-With a `command` of your own, `lsp` runs the server itself.
+With a `command` of your own, `lsp` runs the server itself. The question whether it may start then says that it is not known what the server runs, unless you set `runs` as well.
 
 ## Coordinates
 
