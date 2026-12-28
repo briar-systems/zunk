@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-28
+
 ### Added
 
 - With `loop.max_steps` set, the model is told when only the final response of the turn is left, so it can answer with what it has before the limit ends the turn (#246).
@@ -18,13 +20,13 @@
 - The optional built-in extension `notes` remembers short notes across the sessions of a project. Save one with `/note`, or let the model suggest one, which is only saved after you approved its exact text. `/notes` shows, edits, pins, hides and forgets them. Enable it with `notes = true` under `[ext]` (#245).
 - `session.project` gives extensions the path a project is known by, which all worktrees of a repository share, and `session.path` makes a path that a person wrote absolute (#245).
 - An action of a view can ask for a text with several lines with `kind: "prose"`, and `date.show` writes a time as a date (#245).
-- A manifest can declare that a setting has to be a whole number with `whole = true`. (#262)
-- `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on. (#262)
-- `zunk.outside`, a module for extensions that marks text by somebody who must not be taken for the user or for zunk. The terminal leaves the mark out for tools that set `is_marked` in their metadata. (#263)
-- A role of an extension can return a function as its next step, so the extension answers others in between. (#266)
-- `/context` lists the sections that extensions add to the system prompt. (#265)
-- `/doctor` lists tools that are not offered because they do not apply, with the reason. (#265)
-- `file.list` lists links that lead nowhere too when it is called with `broken`. (#270)
+- A manifest can declare that a setting has to be a whole number with `whole = true` (#262).
+- `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on (#262).
+- `zunk.outside`, a module for extensions that marks text by somebody who must not be taken for the user or for zunk. The terminal leaves the mark out for tools that set `is_marked` in their metadata (#263).
+- A role of an extension can return a function as its next step, so the extension answers others in between (#266).
+- `/context` lists the sections that extensions add to the system prompt (#265).
+- `/doctor` lists tools that are not offered because they do not apply, with the reason (#265).
+- `file.list` lists links that lead nowhere too when it is called with `broken` (#270).
 
 ### Changed
 
@@ -36,13 +38,13 @@
 - The row of a `move` shows its direction, as in `NOTES.md -> AGENTS.md`, and the options of any call are dimmer than what it is called on (#241).
 - A long diff in the conversation is cut by dropping the lines around the changes first, and neither these nor the changed lines are cut to hide fewer than four rows (#241).
 - In the normal tool feed, the line of a file change keeps its line counts when the path is too long for it, and the path is cut instead (#259).
-- Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools. (#262)
-- Searching a project for files is several times faster, as the folder of secrets is looked up once per search. (#266)
-- Sizes are written the same way everywhere, such as `3.8 kB`, on `/context`, `/usage`, the extensions page and in diffs. (#268)
-- A `move` with long paths shortens each of them and always says `overwrite`, so the row names both ends. (#276)
-- The conversation and approval prompts show the input of a tool in the order its schema declares the properties. (#276)
-- The normal and verbose tool feeds count the edits when one file has several. (#276)
-- A project skill is approved once for all worktrees of a repository, as long as the skill's folder is the same there. Existing approvals stay valid in the worktree they were given in. Disabling a project skill disables it in all worktrees. (#270)
+- Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools (#262).
+- Searching a project for files is several times faster, as the folder of secrets is looked up once per search (#266).
+- Sizes are written the same way everywhere, such as `3.8 kB`, on `/context`, `/usage`, the extensions page and in diffs (#268).
+- A `move` with long paths shortens each of them and always says `overwrite`, so the row names both ends (#276).
+- The conversation and approval prompts show the input of a tool in the order its schema declares the properties (#276).
+- The normal and verbose tool feeds count the edits when one file has several (#276).
+- A project skill is approved once for all worktrees of a repository, as long as the skill's folder is the same there. Existing approvals stay valid in the worktree they were given in. Disabling a project skill disables it in all worktrees (#270).
 
 ### Fixed
 
@@ -60,24 +62,24 @@
 - The number of new lines below no longer counts rows that only come from resizing the window or expanding output (#250).
 - The message about a file that zunk manages or keeps secrets in names the file (#259).
 - The conversation and the model get the sentence that a `move` or the `delete` of a folder returns, and not the record around it (#261).
-- Tables, keys and settings in `zunk.toml` that do not exist are reported with their name and file when zunk starts, and by `zunk doctor`, `zunk list` and `zunk approve`. (#262)
-- A fraction is refused where only a whole number makes sense. `loop.max_tokens = 0.5` was cut to 0, which means unlimited. (#262)
-- `on` in an `[ext]` entry has to be true or false. Any other value was ignored and the extension ran. (#262)
-- Results and errors of MCP servers are marked as the server's words for the model, and hidden characters in them are spelled out. (#263)
-- A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty. (#263)
-- A comment or description by someone without write access can no longer contain something that looks like the end of its mark. (#264)
-- `lsp_symbols` with a query no longer misses a language whose files come late, and `lsp` answers others while it looks at a large project. (#266)
-- An extension that is busy or hangs no longer holds up a turn with its section of the prompt. (#265)
-- `/context` called the size of a text characters but counted bytes. (#268)
-- The sidebar shows the tags of items, such as where a skill is from. The selected item shows all of them. (#268)
-- `lsp_rename_preview` numbers lines as they are before the rename. (#268)
-- Approval prompts show nested input, such as the edits of a call that would fail, as text with line breaks instead of JSON. (#276)
-- In the normal feed, a `read` with a long path keeps its number of lines. (#276)
-- The number of new lines below stays visible in narrow windows, and one is no longer `1 new lines`. (#276)
-- A file or folder change that failed no longer counts as changed in `/changes`, `/undo`, `/rewind` and the project check. If a delete or move fails half way, only what was really changed is listed and undone. (#269)
-- The details of a skill list hidden files beside `SKILL.md` too, and an approval is refused when any file changed since they were shown. (#270)
-- The approval question shows all fields of a call that has a `command`, not only the command. What fits on one row stands above a long command, and the command is set in below its name. (#286)
-- `/undo` and `/changes` no longer take the files of an agent in its own worktree for those of the project. (#287)
+- Tables, keys and settings in `zunk.toml` that do not exist are reported with their name and file when zunk starts, and by `zunk doctor`, `zunk list` and `zunk approve` (#262).
+- A fraction is refused where only a whole number makes sense. `loop.max_tokens = 0.5` was cut to 0, which means unlimited (#262).
+- `on` in an `[ext]` entry has to be true or false. Any other value was ignored and the extension ran (#262).
+- Results and errors of MCP servers are marked as the server's words for the model, and hidden characters in them are spelled out (#263).
+- A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty (#263).
+- A comment or description by someone without write access can no longer contain something that looks like the end of its mark (#264).
+- `lsp_symbols` with a query no longer misses a language whose files come late, and `lsp` answers others while it looks at a large project (#266).
+- An extension that is busy or hangs no longer holds up a turn with its section of the prompt (#265).
+- `/context` called the size of a text characters but counted bytes (#268).
+- The sidebar shows the tags of items, such as where a skill is from. The selected item shows all of them (#268).
+- `lsp_rename_preview` numbers lines as they are before the rename (#268).
+- Approval prompts show nested input, such as the edits of a call that would fail, as text with line breaks instead of JSON (#276).
+- In the normal feed, a `read` with a long path keeps its number of lines (#276).
+- The number of new lines below stays visible in narrow windows, and one is no longer `1 new lines` (#276).
+- A file or folder change that failed no longer counts as changed in `/changes`, `/undo`, `/rewind` and the project check. If a delete or move fails half way, only what was really changed is listed and undone (#269).
+- The details of a skill list hidden files beside `SKILL.md` too, and an approval is refused when any file changed since they were shown (#270).
+- The approval question shows all fields of a call that has a `command`, not only the command. What fits on one row stands above a long command, and the command is set in below its name (#286).
+- `/undo` and `/changes` no longer take the files of an agent in its own worktree for those of the project (#287).
 - A call with a time limit that is late always says `it took too long`. It could say `stopped` instead (#309).
 
 ## [0.1.1] - 2026-12-28
