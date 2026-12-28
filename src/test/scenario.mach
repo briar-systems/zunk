@@ -3215,6 +3215,15 @@ val CLOCK_MAIN: [_]u8;
 #[embed("../../example/clock/extension.toml")]
 val CLOCK_MANIFEST: [_]u8;
 
+# the tools that doc/extensions.md leads to, which only apply once there is a file for them
+#[testing]
+#[embed("../../example/recipes/main.mevl")]
+val RECIPES_MAIN: [_]u8;
+# its manifest
+#[testing]
+#[embed("../../example/recipes/extension.toml")]
+val RECIPES_MANIFEST: [_]u8;
+
 # the provider that doc/extensions.md leads to
 #[testing]
 #[embed("../../example/provider/main.mevl")]
@@ -4343,6 +4352,122 @@ test terminal__calls_things_by_names_that_say_what_they_are {
     if (!scenario_add_terminal(?s, ?TERMINAL_LAUNCHER_TEST[0], $length_of(TERMINAL_LAUNCHER_TEST)))        { ret 4; }
     if (!core_start(?s.core))                                                                              { ret 5; }
     if (!scenario_call(?s, "test.names", "{}"))                                                            { ret 6; }
+}
+
+test applies__offers_a_group_within_what_the_person_allows {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"ask\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"recipe_list\",\"input\":{}}]},{},{\"calls\":[{\"id\":\"2\",\"name\":\"recipe_list\",\"input\":{}}]}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?RECIPES_MANIFEST[0], $length_of(RECIPES_MANIFEST), ?RECIPES_MAIN[0], $length_of(RECIPES_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                        { ret 4; }
+    if (!core_change_setting(?s.core, "context", "system_prompt", "\"Tools: {tools}.\"", ?s.why))                                    { ret 5; }
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"read\",\"recipe_add\",\"recipe_list\"]", ?s.why))              { ret 6; }
+
+    # without a file for them neither the request nor the prompt has the tools, and a call and the page say why
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "There is no justfile yet"))      { ret 7; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read.\"") || scenario_said(?s, "List the recipes")) { ret 8; }
+    if (!scenario_said(?s, "\"recipe_add\":\"There is no justfile yet"))                                                        { ret 9; }
+    if (!scenario_call(?s, "page.context", "{}") || !scenario_gets_entry(?s, "seen", "it is told: There is no justfile yet"))   { ret 10; }
+
+    # nobody tells of a file that comes from elsewhere, and the next request has the tools all the same
+    if (!scenario_write(?s, "justfile", "test:\n    true\n"))                                                                          { ret 11; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "\"name\":\"recipe_list\",\"ok\":true")) { ret 12; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read, recipe_add, recipe_list.\""))                        { ret 13; }
+    if (!scenario_said(?s, "List the recipes") || scenario_said(?s, "\"recipe_add\":\""))                                              { ret 14; }
+
+    # that it applies allows nothing that approval, Plan mode or the settings do not
+    if (scenario_call(?s, "tool.recipe_add", "{\"name\":\"a\",\"command\":\"b\"}") || !scenario_said(?s, "approval")) { ret 15; }
+    core_tell(?s.core, "terminal", "terminal.mode", "{\"name\":\"plan\"}");
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "Tools: read, recipe_list.")) { ret 16; }
+    if (!scenario_said(?s, "\"recipe_add\":\"recipe_add is not available in Plan mode"))        { ret 17; }
+    core_tell(?s.core, "terminal", "terminal.mode", "{\"name\":\"build\"}");
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"read\",\"recipe_add\"]", ?s.why))              { ret 18; }
+    if (!core_change_setting(?s.core, "context", "tools", "{\"recipe_add\":{\"on\":false}}", ?s.why))                { ret 19; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read.\""))                               { ret 20; }
+    if (!scenario_said(?s, "recipe_add is turned off here") || !scenario_said(?s, "recipe_list is turned off here")) { ret 21; }
+
+    # a setting of its own extension counts from the next request
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"read\",\"recipe_list\"]", ?s.why))                         { ret 22; }
+    if (!core_change_setting(?s.core, "recipes", "file", "\"\"", ?s.why))                                                        { ret 23; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read.\"") || !scenario_said(?s, "Do without them.")) { ret 24; }
+    if (!core_change_setting(?s.core, "recipes", "file", nil, ?s.why))                                                           { ret 25; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read, recipe_list.\""))                              { ret 26; }
+}
+
+# a tool whose group answers as the setting mood says, and one whose group nobody answers for
+#[testing]
+val MOOD_TEST_MANIFEST: [_]u8 =
+    \\name = "moods"
+    \\version = "0.1.0"
+    \\about = "A group that answers in every way there is"
+    \\[setting.mood]
+    \\about = "How it answers."
+    \\default = "odd"
+;
+#[testing]
+val MOOD_TEST_MAIN: [_]u8 =
+    \\use zunk.role
+    \\use zunk.session
+    \\fun ring(_: any) any do
+    \\    ret "ran"
+    \\end
+    \\role.provide("applies.moods", fun(_: any) any do
+    \\    var mood: str = session.setting("mood")
+    \\    if mood == "yes" do
+    \\        ret nil
+    \\    end
+    \\    if mood == "no" do
+    \\        ret "There is no bell."
+    \\    end
+    \\    if mood == "broken" do
+    \\        fail "the bell broke"
+    \\    end
+    \\    if mood == "asleep" do
+    \\        session.sleep(60)
+    \\    end
+    \\    ret false
+    \\end)
+    \\role.provide("tool.ring", ring, { applies: "moods" })
+    \\role.provide("tool.lost", ring, { applies: "nobody" })
+    \\role.provide("test.hurry", fun(name: any) any do
+    \\    ret role.call(name, nil, 1)
+    \\end)
+;
+
+# whether the model is offered the tool ring while its group answers in some way
+# ---
+# s:    the session
+# mood: how it answers, as json text
+# ret:  whether it is. false as well when the context cannot be built
+#[testing]
+fun scenario_offers_ring(s: *Scenario, mood: str) bool {
+    if (!core_change_setting(?s.core, "moods", "mood", mood, ?s.why)) { ret false; }
+    ret scenario_call(s, "context", "{}") && scenario_said(s, "\"name\":\"ring\"");
+}
+
+test applies__keeps_the_last_answer_until_there_is_another {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?MOOD_TEST_MANIFEST[0], $length_of(MOOD_TEST_MANIFEST), ?MOOD_TEST_MAIN[0], $length_of(MOOD_TEST_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))         { ret 3; }
+    if (!core_start(?s.core))                                                                                                                { ret 4; }
+
+    # a tool is offered as before while nobody could say whether it applies, and the page tells of that
+    if (!scenario_offers_ring(?s, "\"odd\"") || !scenario_said(?s, "\"name\":\"lost\""))                                           { ret 5; }
+    if (!scenario_call(?s, "page.context", "{}") || !scenario_gets_entry(?s, "seen", "no extension provides role applies.nobody")) { ret 6; }
+
+    # whatever goes wrong changes nothing, and holds nobody up for long
+    val began: i64 = clock_now();
+    if (scenario_offers_ring(?s, "\"no\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\""))     { ret 7; }
+    if (scenario_offers_ring(?s, "\"broken\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\"")) { ret 8; }
+    if (scenario_offers_ring(?s, "\"asleep\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\"")) { ret 9; }
+    if (!scenario_offers_ring(?s, "\"yes\"") || !scenario_offers_ring(?s, "\"asleep\""))                { ret 10; }
+    if (clock_now() - began > 20000)                                                                    { ret 11; }
+
+    # what may wait for a person has no time limit
+    if (scenario_call(?s, "test.hurry", "\"tool.ring\"") || !scenario_said(?s, "cannot be called with a time limit")) { ret 12; }
 }
 
 test loop__tells_a_withheld_tool_from_one_that_does_not_exist {

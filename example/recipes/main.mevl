@@ -1,0 +1,72 @@
+# two tools that are only offered once there is a file they can work with
+
+use std.text
+use zunk.file
+use zunk.role
+use zunk.session
+
+# the file that was found, or "". once there was one the tools stay, so what the model is offered does
+# not go back and forth with a file that is moved or written anew
+var found: str = ""
+
+# say whether the tools have anything to work with
+# ---
+# _:   not used
+# ret: nil when they do, or what the model is told that calls one of them anyway
+fun recipes_apply(_: any) any do
+    var path: str = session.setting("file")
+    if path == "" do
+        ret "The recipe tools are turned off. Do without them."
+    end
+
+    # one file is quick to look at, so this needs no listener that notices when it is added
+    if found != path and file.look(path).kind == "file" do
+        found = path
+    end
+    if found != path do
+        ret "There is no {path} yet. Create it to use the recipe tools."
+    end
+    ret nil
+end
+
+# list the recipes
+# ---
+# _:   not used
+# ret: the lines that begin one
+fun recipe_list(_: any) any do
+    var heads: []str = []
+    for line in text.split(file.read(session.setting("file")), "\n") do
+        var is_head: bool = text.find(line, ":") != 0 and text.find(line, ":=") == 0
+        if is_head and not text.starts(line, " ") and not text.starts(line, "#") do
+            heads.push(line)
+        end
+    end
+    ret text.join(heads, "\n")
+end
+
+# add a recipe
+# ---
+# input: { name, command }
+# ret:   what was done
+fun recipe_add(input: any) any do
+    var path: str = session.setting("file")
+    file.write(path, "{file.read(path)}\n{input.name}:\n    {input.command}\n")
+    ret "added {input.name}"
+end
+
+role.provide("applies.recipes", recipes_apply)
+role.provide("tool.recipe_list", recipe_list, {
+    applies: "recipes",
+    is_read_only: true,
+    about: "List the recipes of the project.",
+    input: { type: "object", properties: {} }
+})
+role.provide("tool.recipe_add", recipe_add, {
+    applies: "recipes",
+    about: "Add a recipe to the project.",
+    input: {
+        type: "object",
+        properties: { name: { type: "string" }, command: { type: "string" } },
+        required: ["name", "command"]
+    }
+})

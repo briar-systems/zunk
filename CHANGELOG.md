@@ -5,10 +5,13 @@
 ### Added
 
 - With `loop.max_steps` set, the model is told when only the final response of the turn is left, so it can answer with what it has before the limit ends the turn (#246).
+- Extensions can leave tools out of requests while they have nothing to work with. A tool names a group with `applies` in its metadata, and the role `applies.*` says whether that group can work here (#255).
+- `role.call` takes an optional time limit in seconds (#255).
 
 ### Changed
 
 - A turn may ask the model as often as it needs. `loop.max_steps` is 0 by default, which leaves it unlimited, where it used to end a turn after 100 requests. Set it to a positive number to keep a limit, for example for unattended work (#249).
+- `/context` shows tools that are left out because of Plan mode or because they do not apply as "Not offered", with the reason. "Off" now only means turned off in the settings (#255).
 
 ### Fixed
 

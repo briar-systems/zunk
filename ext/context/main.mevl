@@ -12,6 +12,7 @@
 # a compact entry has a text in the place of everything up to some entry. whoever appends one
 # decides how it came to be, and here it is only told.
 
+use applies
 use page
 use used
 use zunk.attachment
@@ -383,42 +384,67 @@ fun note_list(has_place: bool) []any do
     ret notes
 end
 
-# list every tool there is
+# list every tool there is, and decide which of them are offered. what the person set comes first, then
+# whether the tool's group applies, then the working mode. each can only take tools away, so none of
+# them brings back what another one left out
 # ---
 # rule: what is different for the model, as rule_find gives it
-# ret:  the tools, each { name, by, given, about, input, is_on, why, is_changed }: given is what its
-#       extension says about it, about what the model is told, why what it is told when it calls one
-#       that is not on, and is_changed whether somebody chose any of that
+# ret:  the tools by their names, each { name, by, given, about, input, is_on, is_allowed, why, trouble,
+#       is_changed }: given is what its extension says about it, about what the model is told, is_on
+#       whether it is offered, is_allowed whether the person's settings let it be, why what the model
+#       is told when it calls one that is not on, trouble why nobody could say whether it applies, ""
+#       when that is known, and is_changed whether somebody chose any of that
 fun tool_list(rule: any) []any do
     var tools: []any = []
     var changes: any = session.setting("tools")
+    var only: []any = session.setting("enabled_tools")
+
+    # the tools of a group are offered together, so it is asked once for all of them
+    var groups: rec = {}
     for provided in role.list("tool.") do
         var name: str = (provided.name as str)[6..]
         var change: any = changes[name] or {}
-        var is_on: bool = change.on != false
+        var is_allowed: bool = change.on != false
         for other in (rule.disabled_tools or []) as []any do
-            is_on = is_on and other != name
+            is_allowed = is_allowed and other != name
         end
-        var only: []any = session.setting("enabled_tools")
-        is_on = is_on and (only.len == 0 or list.find(only, name) != 0)
+        is_allowed = is_allowed and (only.len == 0 or list.find(only, name) != 0)
         var tool: any = {
             name: name, by: provided.by, given: provided.about.about,
-            about: change.about or provided.about.about, input: provided.about.input, is_on: is_on, is_changed: not is_on or changes[name] != nil
+            about: change.about or provided.about.about, input: provided.about.input,
+            is_on: is_allowed, is_allowed: is_allowed, trouble: "", is_changed: not is_allowed or changes[name] != nil
         }
-        if not is_on do
+        tools.push(tool)
+        if not is_allowed do
             tool.why = "{name} is turned off here. Do without it."
+            cnt
         end
-        if terminal_mode == "plan" and is_on do
-            # the approval gate checks what is called, even if the model ignores the schema
-            var reading: any = reads.offer(provided.about)
-            tool.is_on = reading != nil
-            tool.why = "{name} is not available in Plan mode. Describe what you would do instead."
-            if tool.is_on do
-                tool.about = reading.about or tool.about
-                tool.input = reading.input
+
+        var group: any = provided.about.applies
+        if group != nil do
+            if groups["{group}"] == nil do
+                groups["{group}"] = applies.group_ask(group)
+            end
+            var found: any = groups["{group}"]
+            tool.trouble = found.trouble
+            if found.why != "" do
+                tool.is_on = false
+                tool.why = found.why
+                cnt
             end
         end
-        tools.push(tool)
+
+        if terminal_mode == "plan" do
+            # the approval gate checks what is called, even if the model ignores the schema
+            var reading: any = reads.offer(provided.about)
+            if reading == nil do
+                tool.is_on = false
+                tool.why = "{name} is not available in Plan mode. Describe what you would do instead."
+                cnt
+            end
+            tool.about = reading.about or tool.about
+            tool.input = reading.input
+        end
     end
     list.sort(tools, fun(a: any, b: any) bool do
         ret (a.name as str) < (b.name as str)
@@ -696,9 +722,10 @@ end
 # ret: nil
 fun tool_offer(_: any) any do
     var names: []str = []
-    for tool in tool_list({}) do
-        names.push(tool.name)
+    for provided in role.list("tool.") do
+        names.push((provided.name as str)[6..])
     end
+    list.sort(names)
     journal.tell("choice", { setting: "context.tools", choices: names })
     ret nil
 end
