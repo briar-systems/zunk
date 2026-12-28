@@ -803,16 +803,36 @@ rec Scenario {
 # ret:      whether it is open
 #[testing]
 fun scenario_open(scenario: *Scenario) bool {
-    if (memory_allocator == nil && !memory_test_init()) { ret false; }
-    scenario.why = vector_make[u8]();
+    ret scenario_open_session(scenario, "test");
+}
 
-    # a temporary file has a name nobody else uses, so a folder can take it over
+# open a session with a given id. each opener owns what it sets up until it succeeds
+# ---
+# scenario: receives the session on success, released with scenario_close
+# id:       the session id
+# ret:      whether it is open
+#[testing]
+fun scenario_open_session(scenario: *Scenario, id: str) bool {
+    if (memory_allocator == nil && !memory_test_init()) { ret false; }
+
+    # the temporary file owns its name until the folder takes it over
     var file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-test");
     if (sel file.err) { ret false; }
-    scenario.root = text_copy_n(file.ok.path, str_len(file.ok.path));
     val gone: err[io_error.Error] = fs.temp_close_and_remove(?file.ok);
-    val made: err[io_error.Error] = fs.create_dir(scenario.root, 0o700);
-    if (sel made.err) { ret false; }
+    if (sel gone.err) {
+        print.eprintlnf("could not release {}: {}", file.ok.path, os.message(gone.err));
+        text_drop(file.ok.path);
+        ret false;
+    }
+    val made: err[io_error.Error] = fs.create_dir(file.ok.path, 0o700);
+    if (sel made.err) {
+        text_drop(file.ok.path);
+        ret false;
+    }
+    scenario.root = file.ok.path;
+    scenario.why  = vector_make[u8]();
+    var opened: bool = false;
+    fin { if (!opened) { scenario_remove(scenario); } }
 
     val session: str = path_resolve(scenario.root, "session.jsonl");
     val blobs:   str = path_resolve(scenario.root, "blob");
@@ -822,7 +842,9 @@ fun scenario_open(scenario: *Scenario) bool {
     }
     val stored: err[io_error.Error] = fs.create_dir(blobs, 0o700);
     if (sel stored.err) { ret false; }
-    ret core_open(?scenario.core, scenario.root, "test", session, blobs, ?API_MODULES[0], API_MODULE_COUNT);
+    opened = core_open(?scenario.core, scenario.root, id, session, blobs, ?API_MODULES[0], API_MODULE_COUNT);
+    if (!opened) { core_close(?scenario.core); }
+    ret opened;
 }
 
 # add an extension, and print why it could not be. a test at the end of a program fails this way, and
@@ -927,7 +949,10 @@ fun scenario_add_builtin(scenario: *Scenario, name: str, setting: str, json: str
 # ret:      whether every extension was added
 #[testing]
 fun scenario_open_turns(scenario: *Scenario, mode: str, steps: str) bool {
-    if (!scenario_open(scenario))                                      { ret false; }
+    if (!scenario_open(scenario)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     if (!scenario_add_builtin(scenario, "loop", "check_retries", "0")) { ret false; }
     if (!scenario_add_builtin(scenario, "context", nil, nil))          { ret false; }
     if (!scenario_add_builtin(scenario, "files", nil, nil))            { ret false; }
@@ -935,7 +960,8 @@ fun scenario_open_turns(scenario: *Scenario, mode: str, steps: str) bool {
     if (!scenario_add_builtin(scenario, "jobs", nil, nil))             { ret false; }
     if (!scenario_add_builtin(scenario, "approve", "mode", mode))      { ret false; }
     if (!scenario_add_builtin(scenario, "undo", nil, nil))             { ret false; }
-    ret scenario_add(scenario, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), "steps", steps);
+    opened = scenario_add(scenario, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), "steps", steps);
+    ret opened;
 }
 
 # call a role, keeping its result or the reason it failed in why. the reason is printed too
@@ -1178,8 +1204,21 @@ fun scenario_close(scenario: *Scenario) {
         id = id + 1;
     }
 
+    # core_close joins the extensions, their agents and their programs before the folder goes
     core_close(?scenario.core);
+    scenario_remove(scenario);
+}
+
+# release the workspace once nothing can write to it. a failed cleanup fails the test
+# ---
+# scenario: the session without a live core
+#[testing]
+fun scenario_remove(scenario: *Scenario) {
     val gone: err[fs.FsError] = fs.remove_all(memory_allocator, scenario.root);
+    if (sel gone.err) {
+        print.eprintlnf("could not remove {}: {}", scenario.root, fs.message(gone.err));
+        os.exit(1);
+    }
     text_drop(scenario.root);
     vector_drop[u8](?scenario.why);
 }
@@ -1526,11 +1565,15 @@ fun scenario_gets_last(scenario: *Scenario, kind: str, part: str, without: str) 
 #[testing]
 fun scenario_open_shared(scenario: *Scenario, other: *Scenario, folders: str) bool {
     if (!scenario_open_turns(scenario, "\"allow\"", "[{\"text\":\"heard\"}]")) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     if (other == nil)                                                          { scenario.core.shared = path_resolve(scenario.root, "shared"); }
     or                                                                         { scenario.core.shared = text_copy(other.core.shared); }
     var setting: str = nil;
     if (folders != nil) { setting = "allowed_projects"; }
-    ret scenario_add_builtin(scenario, "sessions", setting, folders) && core_start(?scenario.core);
+    opened = scenario_add_builtin(scenario, "sessions", setting, folders) && core_start(?scenario.core);
+    ret opened;
 }
 
 test turn__is_not_prolonged_by_what_is_quiet {
@@ -1547,40 +1590,42 @@ test turn__is_not_prolonged_by_what_is_quiet {
 
 test sessions__write_to_each_other {
     var a: Scenario;
-    var b: Scenario;
     if (!scenario_open_shared(?a, nil, nil)) { ret 2; }
-    if (!scenario_open_shared(?b, ?a, nil))  { ret 3; }
-    val folder_a: str = scenario_copy_folder(?a);
-    val folder_b: str = scenario_copy_folder(?b);
-    fin {
-        text_drop(folder_a);
-        text_drop(folder_b);
+    fin { scenario_close(?a); }
+    {
+        var b: Scenario;
+        if (!scenario_open_shared(?b, ?a, nil)) { ret 3; }
+        fin { scenario_close(?b); }
+        val folder_a: str = scenario_copy_folder(?a);
+        val folder_b: str = scenario_copy_folder(?b);
+        fin {
+            text_drop(folder_a);
+            text_drop(folder_b);
+        }
+
+        # a session is known by what it was first asked
+        if (!scenario_call(?b, "loop", "{\"text\":\"watch the oven\"}")) { ret 4; }
+        var tries: usize = 0;
+        for (tries < 100) {
+            if (!scenario_call(?a, "tool.sessions", "{}")) { ret 5; }
+            if (scenario_said(?a, "watch the oven"))       { brk; }
+            os.sleep(20000000);
+            tries = tries + 1;
+        }
+        if (!scenario_said(?a, folder_b) || scenario_said(?a, folder_a)) { ret 6; }
+
+        if (scenario_call(?a, "tool.message", "{\"session\":\"nobody\",\"text\":\"hi\"}"))                 { ret 7; }
+        if (!scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"is it hot\"}")) { ret 8; }
+        if (!scenario_gets_entry(?b, "say", "is it hot") || !scenario_has_entry(?b, "say", folder_a))      { ret 9; }
+
+        # the model is told who wrote it
+        if (!scenario_call(?b, "loop", "{\"text\":\"\"}"))                                        { ret 10; }
+        if (!scenario_call(?b, "context", "{}") || !scenario_said(?b, "not written by the user")) { ret 11; }
     }
-
-    # a session is known by what it was first asked
-    if (!scenario_call(?b, "loop", "{\"text\":\"watch the oven\"}")) { ret 4; }
-    var tries: usize = 0;
-    for (tries < 100) {
-        if (!scenario_call(?a, "tool.sessions", "{}")) { ret 5; }
-        if (scenario_said(?a, "watch the oven"))       { brk; }
-        os.sleep(20000000);
-        tries = tries + 1;
-    }
-    if (!scenario_said(?a, folder_b) || scenario_said(?a, folder_a)) { ret 6; }
-
-    if (scenario_call(?a, "tool.message", "{\"session\":\"nobody\",\"text\":\"hi\"}"))                 { ret 7; }
-    if (!scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"is it hot\"}")) { ret 8; }
-    if (!scenario_gets_entry(?b, "say", "is it hot") || !scenario_has_entry(?b, "say", folder_a))      { ret 9; }
-
-    # the model is told who wrote it
-    if (!scenario_call(?b, "loop", "{\"text\":\"\"}"))                                        { ret 10; }
-    if (!scenario_call(?b, "context", "{}") || !scenario_said(?b, "not written by the user")) { ret 11; }
 
     # one that ended is not there any more
-    scenario_close(?b);
     if (scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"hi\"}")) { ret 12; }
     if (!scenario_said(?a, "no other sessions are open"))                                      { ret 13; }
-    scenario_close(?a);
 }
 
 test sessions__are_left_for_a_new_one {
@@ -1839,11 +1884,9 @@ test sessions__only_reach_the_projects_they_may {
 
     # a sees everyone, and b only hears its own project
     if (!scenario_open_shared(?a, nil, nil)) { ret 2; }
+    fin { scenario_close(?a); }
     if (!scenario_open_shared(?b, ?a, "[]")) { ret 3; }
-    fin {
-        scenario_close(?b);
-        scenario_close(?a);
-    }
+    fin { scenario_close(?b); }
     if (!scenario_call(?b, "loop", "{\"text\":\"alone\"}")) { ret 4; }
     var is_sent: bool  = false;
     var tries:   usize = 0;
@@ -2203,6 +2246,8 @@ fun scenario_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *C
 
     val file: str = scenario_find_agent_file(context, owner, start.id);
     fin { text_drop(file); }
+    var opened: bool = false;
+    fin { if (!opened) { core_close(core); } }
     if (!core_open(core, workspace, "agent", file, owner.journal.blobs, owner.modules, owner.count)) { ret false; }
     core_belong(core, owner, start);
 
@@ -2276,7 +2321,8 @@ fun scenario_open_agent(context: ptr, owner: *Core, start: *AgentStart, core: *C
         scenario_collect_agent_settings(start, "script", ?settings);
         if (!core_add_extension(core, ?script, ?settings, why)) { ret false; }
     }
-    ret core_start(core);
+    opened = core_start(core);
+    ret opened;
 }
 
 # find the journal of an agent of a test, for Store.agent_file
@@ -2305,10 +2351,15 @@ fun scenario_find_agent_file(context: ptr, owner: *Core, id: i64) str {
 # ret:         whether it runs
 #[testing]
 fun scenario_open_agents(scenario: *Scenario, mode: str, steps: str, agent_steps: str) bool {
-    if (!scenario_open_turns(scenario, mode, steps) || !scenario_add_builtin(scenario, "agents", nil, nil)) { ret false; }
+    if (!scenario_open_turns(scenario, mode, steps)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
+    if (!scenario_add_builtin(scenario, "agents", nil, nil)) { ret false; }
     scenario.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
     setting_list_set(?core_find_instance(?scenario.core, "script").about.settings, "agent_steps", agent_steps, SETTING_FROM_RUN);
-    ret core_start(?scenario.core);
+    opened = core_start(?scenario.core);
+    ret opened;
 }
 
 test agent__does_a_task_that_undo_takes_back {
@@ -2423,6 +2474,8 @@ test role__needs_a_choice_between_two_added_extensions {
 #[testing]
 fun scenario_open_wrapped(scenario: *Scenario, first: str, second: str, chosen: str) bool {
     if (!scenario_open_turns(scenario, "\"allow\"", "[{\"text\":\"done it\"}]")) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
 
     var names: [2]str = [2]str{first, second};
     var i:     usize  = 0;
@@ -2448,7 +2501,8 @@ fun scenario_open_wrapped(scenario: *Scenario, first: str, second: str, chosen: 
 
     if (chosen != nil) { vector_push[RoleChoice](?scenario.core.roles.choices, RoleChoice{role: text_copy("loop"), name: text_copy(chosen)}); }
     core_settle_roles(?scenario.core, "Choose one");
-    ret core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_said(scenario, "done it");
+    opened = core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_said(scenario, "done it");
+    ret opened;
 }
 
 test role__is_only_answered_by_the_chosen_extension_in_any_order {
@@ -2498,11 +2552,13 @@ test role__is_answered_by_the_built_in_extension_until_a_person_chooses {
 
 test role__choice_says_nothing_when_the_chosen_one_does_not_provide_the_role {
     # script runs and has no loop, so a person has to choose again
-    var s: Scenario;
-    if (!scenario_open_wrapped(?s, "one", "two", "script") || s.core.problems.len != 1 || s.core.warnings.len != 0) { ret 1; }
-    val is_said: bool = str_equals(s.core.problems.data[0].why, "one and two both provide loop, and script, which zunk.toml names for it, does not provide it");
-    scenario_close(?s);
-    if (!is_said) { ret 4; }
+    {
+        var s: Scenario;
+        if (!scenario_open_wrapped(?s, "one", "two", "script")) { ret 1; }
+        fin { scenario_close(?s); }
+        if (s.core.problems.len != 1 || s.core.warnings.len != 0) { ret 1; }
+        if (!str_equals(s.core.problems.data[0].why, "one and two both provide loop, and script, which zunk.toml names for it, does not provide it")) { ret 4; }
+    }
 
     # one that could not load is still what the person wants, and nothing else takes its place
     var t: Scenario;
@@ -2671,9 +2727,9 @@ test builtin__every_extension_loads {
 
 test setting__changes_for_the_run_with_its_grants {
     var s: Scenario;
-    if (!scenario_open_turns(?s, "\"ask\"", "[]"))     { ret 1; }
-    if (!scenario_add_builtin(?s, "openai", nil, nil)) { ret 2; }
+    if (!scenario_open_turns(?s, "\"ask\"", "[]")) { ret 1; }
     fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "openai", nil, nil)) { ret 2; }
     if (!core_start(?s.core)) { ret 3; }
 
     # what a setting cannot be is refused, and says why
@@ -3180,12 +3236,16 @@ test terminal__footer_says_that_tools_are_blocked {
 #[testing]
 fun scenario_open_providers(scenario: *Scenario) bool {
     if (!scenario_open(scenario)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     scenario.core.shared = path_resolve(scenario.root, "shared");
     if (!scenario_add_builtin(scenario, "loop", "check_retries", "0"))                                                                         { ret false; }
     if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                                  { ret false; }
     if (!scenario_add_builtin(scenario, "models", nil, nil))                                                                                   { ret false; }
     if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), nil, nil)) { ret false; }
-    ret core_start(?scenario.core);
+    opened = core_start(?scenario.core);
+    ret opened;
 }
 
 test models__asks_the_one_that_was_chosen {
@@ -3243,6 +3303,9 @@ test provider__reads_limits_and_works_out_costs {
 #[testing]
 fun scenario_open_usage(scenario: *Scenario, billing: str) bool {
     if (!scenario_open(scenario)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     scenario.core.shared = path_resolve(scenario.root, "shared");
     if (!scenario_add_builtin(scenario, "loop", "check_retries", "0"))                                                                                   { ret false; }
     if (!scenario_add_builtin(scenario, "context", nil, nil))                                                                                            { ret false; }
@@ -3250,7 +3313,8 @@ fun scenario_open_usage(scenario: *Scenario, billing: str) bool {
     if (!scenario_add_builtin(scenario, "usage", nil, nil))                                                                                              { ret false; }
     if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), "billing", billing)) { ret false; }
     if (!scenario_add(scenario, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))               { ret false; }
-    ret core_start(?scenario.core);
+    opened = core_start(?scenario.core);
+    ret opened;
 }
 
 test usage__counts_what_is_told_and_guesses_nothing {
@@ -3282,8 +3346,9 @@ test usage__tool_cost_counts_calls_from_the_journal {
         \\{"id":"e","name":"write","input":{"path":"b.txt","text":"b"}},
         \\{"id":"f","name":"missing","input":{}}]}, {"text":"done"}]
     ;
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !scenario_write(?s, "a.txt", "hello")) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!scenario_write(?s, "a.txt", "hello")) { ret 1; }
     s.core.shared = path_resolve(s.root, "shared");
     if (!scenario_add_builtin(?s, "usage", nil, nil))                                                                                { ret 2; }
     if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
@@ -3357,7 +3422,10 @@ val USAGE_LEDGER_TEST: [_]u8 =
 # ret:      whether it runs
 #[testing]
 fun scenario_open_usage_shared(scenario: *Scenario, other: *Scenario, hours: str) bool {
-    if (!scenario_open(scenario))                                                                                                                    { ret false; }
+    if (!scenario_open(scenario)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     if (other == nil)                                                                                                                                { scenario.core.shared = path_resolve(scenario.root, "shared"); }
     or                                                                                                                                               { scenario.core.shared = text_copy(other.core.shared); }
     if (!scenario_add_builtin(scenario, "loop", "check_retries", "0"))                                                                               { ret false; }
@@ -3366,7 +3434,8 @@ fun scenario_open_usage_shared(scenario: *Scenario, other: *Scenario, hours: str
     if (!scenario_add_tested(scenario, "usage", "", ?USAGE_LEDGER_TEST[0], $length_of(USAGE_LEDGER_TEST)))                                           { ret false; }
     if (!scenario_add(scenario, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), ?PROVIDER_MAIN[0], $length_of(PROVIDER_MAIN), "hours", hours)) { ret false; }
     if (!scenario_add(scenario, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))           { ret false; }
-    ret core_start(?scenario.core);
+    opened = core_start(?scenario.core);
+    ret opened;
 }
 
 test usage__sums_the_last_hours_of_all_sessions {
@@ -3400,8 +3469,9 @@ test usage__tells_how_much_of_a_turn_is_from_agents {
     var s:      Scenario;
     val steps:  str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"look\",\"title\":\"one\"}}],\"usage\":{\"input\":1000,\"output\":100,\"cached\":500}},{\"text\":\"wait\"},{\"text\":\"done\"}]";
     val asteps: str = "[{\"text\":\"looked\",\"usage\":{\"input\":3000,\"output\":300,\"cached\":1500}}]";
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !scenario_add_builtin(?s, "agents", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "agents", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil)) { ret 1; }
     if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 2; }
     s.core.shared = path_resolve(s.root, "shared");
     s.core.store  = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
@@ -3845,9 +3915,13 @@ test compact__makes_room_in_the_middle_of_a_turn {
 #[testing]
 fun scenario_compact_in_vain(scenario: *Scenario, provider: str) bool {
     if (!scenario_open_turns(scenario, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}],\"usage\":{\"input\":100,\"output\":10,\"window\":200}},{\"calls\":[{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"b.txt\",\"text\":\"two\"}}],\"usage\":{\"input\":190,\"output\":10,\"window\":200}},{\"failed\":{\"kind\":\"quota\",\"message\":\"nothing is left\",\"provider\":\"one\"}},{\"text\":\"asked again\"}]")) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     setting_list_set(?core_find_instance(?scenario.core, "script").about.settings, "provider", provider, SETTING_FROM_RUN);
     if (!scenario_add_builtin(scenario, "summary", "keep_recent", "0") || !scenario_add_builtin(scenario, "compact", nil, nil)) { ret false; }
-    ret core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go on for a while, as long as there is anything left to do here, and then a little longer\"}");
+    opened = core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go on for a while, as long as there is anything left to do here, and then a little longer\"}");
+    ret opened;
 }
 
 test compact__ends_the_turn_when_the_quota_is_used_up {
@@ -3888,6 +3962,9 @@ test compact__does_not_keep_what_was_long_ago {
 #[testing]
 fun scenario_open_meter(scenario: *Scenario, plan: str, prompt: usize, most: str) bool {
     if (!scenario_open(scenario)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     var added: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?added); }
     bytes_append_str(?added, "\"");
@@ -3905,7 +3982,8 @@ fun scenario_open_meter(scenario: *Scenario, plan: str, prompt: usize, most: str
     if (most != nil && !scenario_add_builtin(scenario, "compact", "max_tokens", most))                                                 { ret false; }
     if (!scenario_add(scenario, ?METER_MANIFEST[0], $length_of(METER_MANIFEST), ?METER_MAIN[0], $length_of(METER_MAIN), "plan", plan)) { ret false; }
     scenario.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
-    ret core_start(?scenario.core);
+    opened = core_start(?scenario.core);
+    ret opened;
 }
 
 # read one of the numbers the counting model ends with
@@ -4399,8 +4477,12 @@ val PREVIEW_TEST_MAIN: [_]u8 =
 #[testing]
 fun scenario_open_asked(scenario: *Scenario, answers: str, steps: str) bool {
     if (!scenario_open_turns(scenario, "\"ask\"", steps)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
     setting_list_set(?core_find_instance(?scenario.core, "approve").about.settings, "allowed_tools", "[]", SETTING_FROM_RUN);
-    ret scenario_add(scenario, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", answers);
+    opened = scenario_add(scenario, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", answers);
+    ret opened;
 }
 
 # whether the last question has a text in it
@@ -4417,8 +4499,9 @@ fun scenario_asked(scenario: *Scenario, part: str) bool {
 test approve__shows_a_file_change_as_it_would_be {
     var s:   Scenario;
     var all: Bytes;
-    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"}]", "[]") || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"}]", "[]")) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
 
     # a new file, and one that is there
     if (!scenario_call(?s, "tool.write", "{\"path\":\"a\",\"text\":\"1\\n2\\n3\\n\"}") || !scenario_file_is(?s, "a", "1\n2\n3\n"))          { ret 2; }
@@ -4466,8 +4549,9 @@ test approve__shows_a_file_change_as_it_would_be {
 
 test approve__numbers_a_file_change_by_the_lines_that_are_there {
     var s: Scenario;
-    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"}]", "[]") || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"}]", "[]")) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
     if (!scenario_write(?s, "a", "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n")) { ret 2; }
 
     # two lines more above the second change. it is told by the old lines before, and by the new ones after
@@ -4507,8 +4591,9 @@ test approve__asks_whatever_becomes_of_a_preview {
 
 test approve__shows_a_file_change_in_the_folder_of_an_agent {
     var s: Scenario;
-    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"}]", "[{\"text\":\"ok\"}]") || !scenario_add_builtin(?s, "agents", nil, nil)) { ret 1; }
+    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"}]", "[{\"text\":\"ok\"}]")) { ret 1; }
     fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "agents", nil, nil)) { ret 1; }
     if (!scenario_add(?s, ?AGENT_FOLDER_TEST_MANIFEST[0], $length_of(AGENT_FOLDER_TEST_MANIFEST), ?AGENT_FOLDER_TEST_MAIN[0], $length_of(AGENT_FOLDER_TEST_MAIN), nil, nil)) { ret 2; }
     s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
     setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"new\"}}]},{\"text\":\"done\"}]", SETTING_FROM_RUN);
@@ -4523,8 +4608,9 @@ test approve__shows_a_file_change_in_the_folder_of_an_agent {
 test file__tells_the_lines_that_went_and_not_the_model {
     var s:     Scenario;
     val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a\",\"text\":\"new\"}}]},{\"calls\":[{\"id\":\"2\",\"name\":\"delete\",\"input\":{\"path\":\"a\"}}]},{\"calls\":[{\"id\":\"3\",\"name\":\"move\",\"input\":{\"from\":\"b\",\"to\":\"c\",\"overwrite\":true}}]},{\"calls\":[{\"id\":\"4\",\"name\":\"write\",\"input\":{\"path\":\"d\",\"text\":\"fresh\"}}]},{\"text\":\"done\"}]";
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
     if (!scenario_write(?s, "a", "gone1\ngone2") || !scenario_write(?s, "b", "kept") || !scenario_write(?s, "c", "gone3")) { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                                   { ret 3; }
 
@@ -5215,8 +5301,9 @@ test file__enforces_boundaries_and_edit_atomicity {
 test edit__several_files_change_together_and_undo {
     var s:     Scenario;
     val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"edit\",\"input\":{\"path\":\"a\",\"edits\":[{\"old\":\"old\",\"new\":\"mid\"},{\"path\":\"sub/b\",\"old\":\"old\",\"new\":\"new\"},{\"old\":\"mid\",\"new\":\"new\"}]}}]},{\"calls\":[{\"id\":\"2\",\"name\":\"edit\",\"input\":{\"edits\":[{\"path\":\"a\",\"old\":\"new\",\"new\":\"x\"},{\"path\":\"sub/b\",\"old\":\"old\",\"new\":\"x\"}]}}]},{\"text\":\"done\"}]";
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
     if (!scenario_write(?s, "a", "1\nold\n3\n") || !scenario_write(?s, "sub/b", "old b"))     { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "done"))        { ret 3; }
     if (!scenario_file_is(?s, "a", "1\nnew\n3\n") || !scenario_file_is(?s, "sub/b", "new b")) { ret 4; }
@@ -5231,8 +5318,9 @@ test edit__several_files_change_together_and_undo {
 
 test edit__several_files_are_asked_about_and_refused_together {
     var s: Scenario;
-    if (!scenario_open_asked(?s, "[{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"yes\"},{\"choice\":\"yes\"},{\"choice\":\"yes\"}]", "[]") || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_asked(?s, "[{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"yes\"},{\"choice\":\"yes\"},{\"choice\":\"yes\"}]", "[]")) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
     if (!scenario_write(?s, "a", "one") || !scenario_write(?s, "b", "two") || !scenario_write(?s, ".git/config", "three") || !scenario_write(?s, "zunk.toml", "# four")) { ret 2; }
 
     if (scenario_call(?s, "tool.edit", "{\"path\":\"a\",\"edits\":[{\"old\":\"one\",\"new\":\"1\"},{\"path\":\"b\",\"old\":\"two\",\"new\":\"2\"}]}")) { ret 3; }
@@ -5257,8 +5345,9 @@ test edit__several_files_are_put_back_when_one_cannot_be_written {
     $if ($mach.build.sys == $mach.sys.windows) { ret 77; }
     var s:     Scenario;
     val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"edit\",\"input\":{\"path\":\"a\",\"edits\":[{\"old\":\"one\",\"new\":\"1\"},{\"path\":\"locked/b\",\"old\":\"two\",\"new\":\"2\"},{\"path\":\"c\",\"old\":\"three\",\"new\":\"3\"}]}}]},{\"text\":\"done\"}]";
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !core_start(?s.core)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
+    if (!core_start(?s.core)) { ret 1; }
     if (!scenario_write(?s, "a", "one") || !scenario_write(?s, "locked/b", "two") || !scenario_write(?s, "c", "three")) { ret 3; }
 
     # nothing can be written into a folder without the permission, except by root
@@ -6720,29 +6809,19 @@ val JSON_CANONICAL_MAIN: [_]u8 =
 ;
 
 # open a scenario with a specific session id and run chatgpt with unit test hooks
+# ---
+# s:          receives the session, released with scenario_close
+# session_id: the session id
+# ret:        whether it runs
 #[testing]
 fun scenario_open_chatgpt_session(s: *Scenario, session_id: str) bool {
-    if (!memory_test_init()) { ret false; }
-    s.why = vector_make[u8]();
+    if (!scenario_open_session(s, session_id)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
 
-    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-test");
-    if (sel file.err) { ret false; }
-    s.root = text_copy_n(file.ok.path, str_len(file.ok.path));
-    val gone: err[io_error.Error] = fs.temp_close_and_remove(?file.ok);
-    val made: err[io_error.Error] = fs.create_dir(s.root, 0o700);
-    if (sel made.err) { ret false; }
-
-    val session: str = path_resolve(s.root, "session.jsonl");
-    val blobs:   str = path_resolve(s.root, "blob");
-    fin {
-        text_drop(session);
-        text_drop(blobs);
-    }
-    val stored: err[io_error.Error] = fs.create_dir(blobs, 0o700);
-    if (sel stored.err)                                                                               { ret false; }
-    if (!core_open(?s.core, s.root, session_id, session, blobs, ?API_MODULES[0], API_MODULE_COUNT))   { ret false; }
     if (!scenario_add_tested(s, "chatgpt", "", ?CHATGPT_WIRE_TEST[0], $length_of(CHATGPT_WIRE_TEST))) { ret false; }
-    ret core_start(?s.core);
+    opened = core_start(?s.core);
+    ret opened;
 }
 
 test json__writes_record_keys_in_sorted_order {
@@ -6759,11 +6838,10 @@ test json__writes_record_keys_in_sorted_order {
 test context__orders_tools_alphabetically {
     var a: Scenario;
     var b: Scenario;
-    if (!scenario_open(?a) || !scenario_open(?b)) { ret 1; }
-    fin {
-        scenario_close(?a);
-        scenario_close(?b);
-    }
+    if (!scenario_open(?a)) { ret 1; }
+    fin { scenario_close(?a); }
+    if (!scenario_open(?b)) { ret 1; }
+    fin { scenario_close(?b); }
 
     # register tools in opposite extension orders
     if (!scenario_add_builtin(?a, "context", "system_prompt", "\"Tools: {tools}\""))                                                                         { ret 2; }
@@ -7358,7 +7436,11 @@ fun scenario_fail_agent(scenario: *Scenario, step: str) bool {
     bytes_append_str(?steps, step);
     bytes_append_str(?steps, "]");
     if (!scenario_open_agents(scenario, "\"allow\"", "[{\"provider\":\"one\",\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"look\",\"title\":\"early\"}}]},{\"provider\":\"one\",\"text\":\"on\"}]", bytes_str(?steps))) { ret false; }
-    ret scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_gets_end(scenario, scenario_find_entry(scenario, "work.start", ""));
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(scenario); } }
+
+    opened = scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_gets_end(scenario, scenario_find_entry(scenario, "work.start", ""));
+    ret opened;
 }
 
 test agent__is_quiet_only_about_a_limit_its_parent_shares {
@@ -7509,7 +7591,10 @@ val SIDEBAR_VIEWS_TEST_MAIN: [_]u8 =
 # ret: whether it is open
 #[testing]
 fun scenario_open_sidebar(s: *Scenario) bool {
-    if (!scenario_open(s))                                                                                                                                                      { ret false; }
+    if (!scenario_open(s)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     if (!scenario_add_builtin(s, "models", nil, nil) || !scenario_add_builtin(s, "provider", nil, nil))                                                                         { ret false; }
     if (!scenario_add_builtin(s, "context", nil, nil) || !scenario_add_builtin(s, "usage", nil, nil))                                                                           { ret false; }
     if (!scenario_add_builtin(s, "tasks", nil, nil) || !scenario_add_builtin(s, "agents", nil, nil))                                                                            { ret false; }
@@ -7517,7 +7602,8 @@ fun scenario_open_sidebar(s: *Scenario) bool {
     if (!scenario_add_builtin(s, "undo", nil, nil))                                                                                                                             { ret false; }
     if (!scenario_add(s, ?SIDEBAR_VIEWS_TEST_MANIFEST[0], $length_of(SIDEBAR_VIEWS_TEST_MANIFEST), ?SIDEBAR_VIEWS_TEST_MAIN[0], $length_of(SIDEBAR_VIEWS_TEST_MAIN), nil, nil)) { ret false; }
     if (!scenario_add_terminal(s, ?TERMINAL_VIEW_TEST[0], $length_of(TERMINAL_VIEW_TEST)))                                                                                      { ret false; }
-    ret core_start(?s.core);
+    opened = core_start(?s.core);
+    ret opened;
 }
 
 test terminal__sidebar_hud_tabs_dense_and_autofold {
@@ -8729,6 +8815,9 @@ val LOOP_PROBE: [_]u8;
 #[testing]
 fun scenario_open_probes(s: *Scenario, steps: str) bool {
     if (!scenario_open_turns(s, "\"allow\"", steps)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     val names: [5]str = [5]str{"alpha", "beta", "gamma", "delta", "omega"};
     var i:     usize  = 0;
     for (i < $length_of(names)) {
@@ -8742,7 +8831,8 @@ fun scenario_open_probes(s: *Scenario, steps: str) bool {
         if (!scenario_add(s, manifest.data, manifest.len, ?LOOP_PROBE[0], $length_of(LOOP_PROBE), nil, nil)) { ret false; }
         i = i + 1;
     }
-    ret core_start(?s.core);
+    opened = core_start(?s.core);
+    ret opened;
 }
 
 #[testing]
@@ -8915,11 +9005,15 @@ val LOOP_PORTER_MANIFEST: [_]u8 =
 # ret:   whether it runs
 #[testing]
 fun scenario_open_twins(s: *Scenario, steps: str) bool {
-    if (!scenario_open_turns(s, "\"allow\"", steps))                                                                                      { ret false; }
+    if (!scenario_open_turns(s, "\"allow\"", steps)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     if (!scenario_add(s, ?LOOP_TWIN_MANIFEST[0], $length_of(LOOP_TWIN_MANIFEST), ?LOOP_TWIN[0], $length_of(LOOP_TWIN), nil, nil))         { ret false; }
     if (!scenario_add(s, ?LOOP_RELAY_MANIFEST[0], $length_of(LOOP_RELAY_MANIFEST), ?LOOP_RELAY[0], $length_of(LOOP_RELAY), nil, nil))     { ret false; }
     if (!scenario_add(s, ?LOOP_PORTER_MANIFEST[0], $length_of(LOOP_PORTER_MANIFEST), ?LOOP_PORTER[0], $length_of(LOOP_PORTER), nil, nil)) { ret false; }
-    ret core_start(?s.core);
+    opened = core_start(?s.core);
+    ret opened;
 }
 
 test loop__parallel_calls_of_one_extension_overlap_in_order {
@@ -9293,7 +9387,9 @@ test agent__overrides_status_tool_and_parent_visibility {
     var s:      Scenario;
     val steps:  str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"inspect repo\",\"title\":\"exp\",\"type\":\"explore\",\"model\":\"script-fast\",\"effort\":\"high\",\"inject_status\":\"always\",\"max_steps\":4,\"max_tokens\":50000,\"max_cost\":2.5,\"max_seconds\":120}}]},{\"text\":\"parent done\"}]";
     val asteps: str = "[{\"echo\":\"meta\",\"calls\":[{\"id\":\"1\",\"name\":\"status\",\"input\":{}}],\"usage\":{\"input\":1000,\"output\":200,\"cached\":400,\"window\":100000,\"cost\":0.05}},{\"calls\":[{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"blocked.txt\",\"text\":\"no\"}}],\"usage\":{\"input\":1100,\"output\":100,\"window\":100000,\"cost\":0.03}},{\"text\":\"explore done\",\"usage\":{\"input\":1200,\"output\":300,\"window\":100000,\"cost\":0.04}}]";
-    if (!scenario_open_turns(?s, "\"allow\"", steps) || !scenario_add_builtin(?s, "agents", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil)) { ret 1; }
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "agents", nil, nil) || !scenario_add_builtin(?s, "usage", nil, nil)) { ret 1; }
     s.core.shared = path_resolve(s.root, "shared");
     s.core.store  = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
     setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", asteps, SETTING_FROM_RUN);
@@ -9422,6 +9518,9 @@ val LANGUAGE_MAIN: [_]u8 =
 #[testing]
 fun scenario_open_language(s: *Scenario, setting: str, value: str) i64 {
     if (!scenario_open(s)) { ret 101; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     val mock_path: str             = path_resolve(s.root, "mock_lsp.py");
     val wrote:     err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path, ?LSP_MOCK_SCRIPT[0], $length_of(LSP_MOCK_SCRIPT), 0o700, 0o700);
     text_drop(mock_path);
@@ -9432,6 +9531,7 @@ fun scenario_open_language(s: *Scenario, setting: str, value: str) i64 {
     if (!scenario_add(s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"session\"}]")) { ret 106; }
     if (!scenario_add(s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                        { ret 107; }
     if (!core_start(?s.core))                                                                                                                              { ret 108; }
+    opened = true;
     ret 0;
 }
 
@@ -10169,6 +10269,9 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
 #[testing]
 fun scenario_open_skill(s: *Scenario, other: *Scenario, is_own: bool, text: str) bool {
     if (!scenario_open(s)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     if (other == nil)      { s.core.shared = path_resolve(s.root, "shared"); }
     or {
         s.core.shared = text_copy(other.core.shared);
@@ -10176,7 +10279,8 @@ fun scenario_open_skill(s: *Scenario, other: *Scenario, is_own: bool, text: str)
     }
     if (!scenario_write(s, ".agents/skills/ship/SKILL.md", text) || !scenario_write(s, ".agents/skills/ship/.bin/run.sh", "echo hi")) { ret false; }
     if (!scenario_add(s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))   { ret false; }
-    ret scenario_add_builtin(s, "skills", "auto_enable_user", "false");
+    opened = scenario_add_builtin(s, "skills", "auto_enable_user", "false");
+    ret opened;
 }
 
 # whether a session can load the skill of scenario_open_skill
@@ -10392,6 +10496,9 @@ fun scenario_make_worktree(s: *Scenario, other: *Scenario, is_own: bool) bool {
 #[testing]
 fun scenario_open_notes(s: *Scenario, other: *Scenario, tree: str, personal: str, answers: str) bool {
     if (!scenario_open(s)) { ret false; }
+    var opened: bool = false;
+    fin { if (!opened) { scenario_close(s); } }
+
     if (other == nil)      { s.core.shared = path_resolve(s.root, "shared"); }
     or                     { s.core.shared = text_copy(other.core.shared); }
 
@@ -10400,7 +10507,8 @@ fun scenario_open_notes(s: *Scenario, other: *Scenario, tree: str, personal: str
     # the approval of tools is off, which must not count for a note
     if (!scenario_add_builtin(s, "context", nil, nil) || !scenario_add_builtin(s, "approve", "mode", "\"allow\""))                                      { ret false; }
     if (answers != nil && !scenario_add(s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", answers)) { ret false; }
-    ret scenario_add_builtin(s, "notes", "personal", personal);
+    opened = scenario_add_builtin(s, "notes", "personal", personal);
+    ret opened;
 }
 
 # whether the model is told nothing of any note
