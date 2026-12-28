@@ -15,6 +15,7 @@ use page.help
 use page.settings
 use std.math
 use zunk.role
+use zunk.terminal
 
 # a page is open, and has the keyboard
 var is_open: bool = false
@@ -325,16 +326,18 @@ end
 # said:  the name, a part
 # act:   what a click calls
 # shade: the shade behind it
+# wide:  the width of the menu
 # ret:   the row
-fun rail_row(said: any, act: any, shade: str) []any do
-    ret look.row_shade(look.row_act([look.quiet(look.margin), said], act), RAIL_COLUMNS, shade)
+fun rail_row(said: any, act: any, shade: str, wide: int) []any do
+    ret look.row_shade(look.row_act([look.quiet(look.margin), said], act), wide, shade)
 end
 
 # lay out the names of the pages at the left, and under the one that is shown what is on it
 # ---
-# height: how many rows there are
-# ret:    exactly that many rows
-fun rail_lay(height: int) []any do
+# columns: how wide the screen is
+# height:  how many rows there are
+# ret:     the rows and their width
+fun rail_lay(columns: int, height: int) any do
     var shade: str = look.color.inset
     var all: []any = page_list()
 
@@ -360,31 +363,41 @@ fun rail_lay(height: int) []any do
         titles = []
     end
 
-    var rows: []any = [rail_row("", nil, shade)]
+    # let long names use up to a third of the screen
+    var wide: int = RAIL_COLUMNS
+    for one in all do
+        wide = math.max(wide, terminal.width(one.title) + look.margin.len + 1) as int
+    end
+    for i in titles do
+        wide = math.max(wide, terminal.width(plain.line_reveal(page.items[i].label)) + look.margin.len + 3) as int
+    end
+    wide = math.min(wide, columns // 3) as int
+    var rows: []any = [rail_row("", nil, shade, wide)]
     for one in all do
         var act: any = fun(_: int) do
             page_open(one.name)
         end
+        var label: str = plain.line_cut(one.title, wide - look.margin.len - 1)
         if one.name != page_name do
-            rows.push(rail_row(look.dim(plain.line_cut(one.title, RAIL_COLUMNS - look.margin.len - 1)), act, shade))
+            rows.push(rail_row(look.dim(label), act, shade, wide))
             cnt
         end
-        rows.push(rail_row(look.part(one.title, look.color.page, true, look.color.accent), act, look.color.accent))
+        rows.push(rail_row(look.part(label, look.color.page, true, look.color.accent), act, look.color.accent, wide))
         for i in titles do
             var fg: str = look.color.muted
             if i == here do
                 fg = look.color.text
             end
-            var said: str = plain.line_cut(plain.line_reveal(page.items[i].label), RAIL_COLUMNS - look.margin.len - 3)
+            var said: str = plain.line_cut(plain.line_reveal(page.items[i].label), wide - look.margin.len - 3)
             rows.push(rail_row(look.part("  " + said, fg), fun(_: int) do
                 title_open(i)
-            end, shade))
+            end, shade, wide))
         end
     end
     for rows.len < height do
-        rows.push(rail_row("", nil, shade))
+        rows.push(rail_row("", nil, shade, wide))
     end
-    ret rows[..height]
+    ret { rows: rows[..height], width: wide }
 end
 
 # go to what is under a title
@@ -414,8 +427,10 @@ fun page_lay(columns: int, height: int) []any do
     var shade: str = look.color.panel
     var is_railed: bool = columns >= RAIL_FROM
     var wide: int = columns
+    var rail: any = nil
     if is_railed do
-        wide = math.min(columns - RAIL_COLUMNS, PAGE_COLUMNS) as int
+        rail = rail_lay(columns, height)
+        wide = math.min(columns - rail.width, PAGE_COLUMNS) as int
     end
 
     var rows: []any = []
@@ -433,7 +448,7 @@ fun page_lay(columns: int, height: int) []any do
     menu.row_add(rows, look.row_split([], [look.dim(page.more_describe())], look.band_room(wide)), wide, shade)
 
     if is_railed do
-        var names: []any = rail_lay(height)
+        var names: []any = rail.rows
         for i in 1..rows.len do
             rows[i] = look.row_shade(look.row_join(names[i], rows[i]), columns, shade)
         end
