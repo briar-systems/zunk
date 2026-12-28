@@ -75,3 +75,4 @@
 - Canonicalize JSON record key order (`value_write` and `json.write`) and sort `context` tools alphabetically so prompt prefixes stay byte-for-byte stable across reloads and extension registration orders.
 - Derive `chatgpt` `prompt_cache_key` deterministically from `session.id()` (falling back to random when empty) and add the `prompt_cache_retention` setting (`""`, `"in_memory"`, `"24h"`).
 - `ext/web` no longer runs HTML anti-bot challenge detection on structured JSON API search responses (fixing false positives when queries or results mention "captcha"), and distinguishes 401/403 authentication errors from 429/5xx rate limits and valid empty result sets.
+- A removed line that starts with `--` has the color of a removed line, not that of a file name.
