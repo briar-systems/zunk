@@ -18,7 +18,7 @@ use zunk.core.core.Store;
 use zunk.core.core.core_add_extension;
 use zunk.core.core.core_belong;
 use zunk.core.core.core_close;
-use zunk.core.core.core_describe_problem;
+use zunk.core.core.core_describe_problem_with_fix;
 use zunk.core.core.core_find_instance;
 use zunk.core.core.core_find_problem;
 use zunk.core.core.core_note_failure;
@@ -40,7 +40,7 @@ use zunk.core.ext.manifest.manifest_drop;
 use zunk.core.ext.manifest.manifest_read;
 use zunk.core.ext.setting.SETTING_FROM_RUN;
 use zunk.core.ext.setting.Setting;
-use zunk.core.ext.setting.setting_accepts;
+use zunk.core.ext.setting.setting_accepts_override;
 use zunk.core.ext.setting.setting_list_find;
 use zunk.core.journal.journal.journal_is_saved;
 use zunk.core.role.role.RoleChoice;
@@ -161,6 +161,9 @@ fun assembly_find_shared() str {
 # what a person does about an extension whose files are wrong
 val ASSEMBLY_FIX: str = "Fix its files, or disable it in /extensions";
 
+# what to do about a setting given just for this run
+val ASSEMBLY_FIX_RUN: str = "Change or remove the -s option on the command line";
+
 # warn of the settings the files of the config have for an extension without any use
 # ---
 # core:     the core
@@ -202,9 +205,9 @@ fun assembly_note_unknown(core: *Core, config: *Config, name: str, manifest: *Ma
     }
 }
 
-# check what the config sets for an extension against its manifest. a setting that does not exist is
-# warned of. a value the extension cannot have is a problem, since what a person limited or refused
-# with it would not count
+# check what the config sets for an extension against its manifest. an unknown name in a file
+# is warned of. a value the extension cannot have is a problem, since what a person limited or
+# refused with it would not count
 # ---
 # core:      the core
 # config:    the config
@@ -232,17 +235,17 @@ fun assembly_check_settings(core: *Core, config: *Config, extension: *ExtensionC
         val setting: *Setting = setting_list_find(?manifest.settings, given.name);
         i       = i + 1;
         why.len = 0;
-        if (setting == nil || setting_accepts(setting, given.json, ?why)) { cnt; }
+        if (setting_accepts_override(setting, given, ?why)) { cnt; }
         is_sound = false;
+        if (given.origin == SETTING_FROM_RUN) {
+            core_note_failure(core, extension.name, bytes_str(?why), ASSEMBLY_FIX_RUN);
+            cnt;
+        }
 
         var fix: Bytes = vector_make[u8]();
         fin { vector_drop[u8](?fix); }
-        bytes_append_str(?fix, "Change it ");
-        if (given.origin == SETTING_FROM_RUN) { bytes_append_str(?fix, "on the command line"); }
-        or {
-            bytes_append_str(?fix, "in ");
-            bytes_append_str(?fix, config_find_setting_file(config, extension.name, given.name));
-        }
+        bytes_append_str(?fix, "Change it in ");
+        bytes_append_str(?fix, config_find_setting_file(config, extension.name, given.name));
         core_note_failure(core, extension.name, bytes_str(?why), bytes_str(?fix));
     }
     ret is_sound;
@@ -257,6 +260,16 @@ fun assembly_check_settings(core: *Core, config: *Config, extension: *ExtensionC
 fun assembly_add_extension(core: *Core, config: *Config, extension: *ExtensionConfig) {
     if (extension_is_missing(extension)) {
         assembly_note_unknown(core, config, extension.name, nil);
+
+        # a file may outlive the extension, but a name given with -s must exist
+        var i: usize = 0;
+        for (i < extension.settings.len) {
+            if (extension.settings.data[i].origin == SETTING_FROM_RUN) {
+                core_note_failure(core, extension.name, "unknown extension", ASSEMBLY_FIX_RUN);
+                brk;
+            }
+            i = i + 1;
+        }
         ret;
     }
     if (extension.off) {
@@ -664,9 +677,7 @@ pub fun assembly_add_extensions(core: *Core, config: *Config) {
 fun assembly_has_no_problem(core: *Core, why: *Bytes) bool {
     if (core.problems.len == 0) { ret true; }
 
-    core_describe_problem(?core.problems.data[0], why);
-    bytes_append_str(why, ". ");
-    bytes_append_str(why, core.problems.data[0].fix);
+    core_describe_problem_with_fix(?core.problems.data[0], why);
     if (core.problems.len > 1) {
         bytes_append_str(why, ". zunk doctor lists all ");
         bytes_append_int(why, core.problems.len::i64);
