@@ -9779,6 +9779,61 @@ test context__appends_extension_sections_in_sorted_order {
     if (!scenario_said(?s, "## Alpha Section\\n\\nalpha body\\n\\n## Zeta Section\\n\\nzeta body")) { ret 7; }
 }
 
+test context__groups_and_sections_each_share_one_deadline {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "context", nil, nil)) { ret 2; }
+
+    # two extensions hang, each with another call queued behind it in both rounds
+    val slow: str =
+        \\use zunk.role
+        \\use zunk.session
+        \\fun hang(_: any) any do
+        \\    session.sleep(60)
+        \\    ret nil
+        \\end
+        \\for suffix in ["", "more"] do
+        \\    var name: str = session.setting("group") + suffix
+        \\    role.provide("tool.{name}", hang, { applies: name })
+        \\    role.provide("applies.{name}", hang)
+        \\    role.provide("context.section.{name}", hang)
+        \\end
+    ;
+    val first: str = "name = \"first\"\nversion = \"0.1.0\"\nabout = \"First\"\n[setting.group]\nabout = \"Group\"\ndefault = \"a\"";
+    val other: str = "name = \"other\"\nversion = \"0.1.0\"\nabout = \"Other\"\n[setting.group]\nabout = \"Group\"\ndefault = \"b\"";
+    if (!scenario_add(?s, first, str_len(first), slow, str_len(slow), nil, nil)) { ret 3; }
+    if (!scenario_add(?s, other, str_len(other), slow, str_len(slow), nil, nil)) { ret 4; }
+
+    # the last provider still answers once for both tools and sees the settled list in its section
+    val quick: str =
+        \\use std.list
+        \\use zunk.role
+        \\var asked: int = 0
+        \\fun answer(_: any) any do
+        \\    asked = asked + 1
+        \\    ret "Not here."
+        \\end
+        \\role.provide("tool.one", answer, { applies: "both" })
+        \\role.provide("tool.two", answer, { applies: "both" })
+        \\role.provide("applies.both", answer)
+        \\role.provide("context.section.zeta", fun(input: any) any do
+        \\    if asked == 1 and list.find(input.tools, "one") == 0 and list.find(input.tools, "two") == 0 do
+        \\        ret "Both withheld."
+        \\    end
+        \\    ret nil
+        \\end)
+    ;
+    if (!scenario_add(?s, ?SECTION_ZETA_MANIFEST[0], $length_of(SECTION_ZETA_MANIFEST), quick, str_len(quick), nil, nil)) { ret 5; }
+    if (!core_start(?s.core))                                                                                             { ret 6; }
+
+    val began: i64 = clock_now();
+    if (!scenario_call(?s, "context", "{}"))                                                 { ret 7; }
+    if (clock_now() - began > 7000)                                                          { ret 8; }
+    if (!scenario_said(?s, "Both withheld.") || !scenario_said(?s, "\"two\":\"Not here.\"")) { ret 9; }
+    if (!scenario_said(?s, "\"name\":\"a\"") || !scenario_said(?s, "\"name\":\"bmore\""))    { ret 10; }
+}
+
 # a section that is answered as the last entry test.mood says
 #[testing]
 val SECTION_MOOD_MANIFEST: [_]u8 =
