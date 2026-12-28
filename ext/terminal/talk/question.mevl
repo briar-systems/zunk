@@ -24,8 +24,8 @@ var GUARD_SECONDS: num = 0.6
 # the question, { id, tool, agent, value, preview, choices }, or nil
 var asked: any = nil
 
-# what it is about as it was laid out last, { rows, is_hiding, columns, page }, or nil. it can be long,
-# and is the same for as long as the question, the width and the colors are
+# what it is about as content_lay laid it out last, or nil. it can be long, and is the same for as long
+# as the question, the width and the colors are
 var laid: any = nil
 
 # the question has the keyboard, and not the draft
@@ -58,7 +58,7 @@ var cursor: any = nil
 var rows_used: int = 0
 var rows_above: int = 0
 
-# the first line of the value that is shown, how far that can go, and how many are shown
+# the first line that is shown of what scrolls, how far that can go, and how many are shown
 var top: int = 1
 var top_last: int = 1
 var lines_shown: int = 1
@@ -84,12 +84,19 @@ fun question_close() do
     laid = nil
 end
 
+# whether what the question is about is too long to be shown at once
+# ---
+# ret: whether it scrolls
+fun question_is_long() bool do
+    ret asked != nil and top_last > 1
+end
+
 # scroll what the question is about, by less than what is in sight of it, so no line is skipped
 # ---
 # rows: by how much at most, negative for up
 # ret:  whether there was anything to scroll
 fun question_scroll(rows: int) bool do
-    if asked == nil or top_last == 1 do
+    if not question_is_long() do
         ret false
     end
     var most: int = math.max(lines_shown - 1, 1) as int
@@ -340,10 +347,12 @@ end
 # called with unless the changed lines say that already
 # ---
 # columns: how wide a row may be
-# ret:     { rows, is_hiding, columns, page }, is_hiding being whether it has characters a terminal
-#          would hide, and page the color it was drawn for
+# ret:     { headline, rows, is_hiding, columns, page }: the rows that say what the call would do, none
+#          when its tool does not, and those below them. is_hiding is whether there are characters a
+#          terminal would hide, and page the color it was drawn for
 fun content_lay(columns: int) any do
-    var content: any = { rows: [], is_hiding: false, columns: columns, page: look.color.page }
+    var content: any = { headline: [], rows: [], is_hiding: false, columns: columns, page: look.color.page }
+    var headline: []any = content.headline
     var rows: []any = content.rows
     var told: any = asked.preview
     var change: any = nil
@@ -352,15 +361,22 @@ fun content_lay(columns: int) any do
     if told != nil and told.text != nil do
         change = told.diff
         for line in text_reveal(content, told.text, columns) do
-            rows.push([look.part(line, "", true)])
+            headline.push([look.part(line, "", true)])
         end
         if change != nil and change.added != nil do
             var count: []any = look.row_join([look.quiet("  ")], diff.count_show(change))
-            if look.row_width(rows[rows.len]) + look.row_width(count) > columns do
-                rows.push([])
+            if look.row_width(headline[headline.len]) + look.row_width(count) > columns do
+                headline.push([])
                 count = diff.count_show(change)
             end
-            rows[rows.len] = look.row_join(rows[rows.len], count)
+            headline[headline.len] = look.row_join(headline[headline.len], count)
+        end
+    end
+
+    # allowing a call that would fail does no harm, but whoever decides should know
+    if told != nil and told.fails != nil do
+        for line in text_reveal(content, "This would fail: {told.fails}", columns) do
+            rows.push([look.part(line, look.color.warn)])
         end
     end
 
@@ -377,7 +393,7 @@ fun content_lay(columns: int) any do
             rows.push([look.dim(line)])
         end
     end
-    if rows.len > 0 and not (change != nil and change.text == "") do
+    if rows.len > 0 and (change == nil or change.text != "") do
         rows.push("")
     end
 
@@ -453,22 +469,42 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
     end
 
     # free rows go first when there is little room: at the top, around the choices, at the end
+    var headline: []any = laid.headline
     var lines: []any = laid.rows
     var choices: []any = choice_lay(room)
-    var is_padded: bool = height >= choices.len + 9
+    var least: int = choices.len + 9
+    if headline.len > 0 do
+        least = least + headline.len + 1
+    end
+    var is_padded: bool = height >= least
     var left: int = height - choices.len - head.len
     if is_padded do
         left = left - 4
     end
     left = math.max(left, 1) as int
-    if lines.len > left do
+
+    # what the call would do stays above what scrolls. one that is too long for that takes half of the
+    # room at most, and the rest of it scrolls
+    var fixed: int = headline.len
+    var gap: int = 0
+    if is_padded and headline.len > 0 and lines.len > 0 do
+        gap = 1
+    end
+    if headline.len + lines.len > left do
         left = math.max(left - 1, 1) as int
+        fixed = math.min(headline.len, left // 2) as int
+        if fixed < headline.len or left - fixed < 4 do
+            gap = 0
+        end
     end
     or do
-        left = lines.len
+        gap = math.min(gap, left - headline.len - lines.len) as int
+        left = headline.len + gap + lines.len
     end
-    lines_shown = left
-    top_last = lines.len - left + 1
+    var rest: int = headline.len - fixed
+    var count: int = rest + lines.len
+    lines_shown = left - fixed - gap
+    top_last = count - lines_shown + 1
     top = math.min(top, top_last) as int
 
     # a question without the keyboard is as quiet as a well
@@ -480,7 +516,7 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
     # that some of it is out of sight is always said, on a row of its own if it has to be
     if top_last > 1 do
         var scroll: str = "{key.key_show(key.keys.page_up)}/{key.key_show(key.keys.page_down)}"
-        var note: any = look.part("{top}-{top + left - 1} of {lines.len} lines, {scroll} to scroll", look.color.warn)
+        var note: any = look.part("{top}-{top + lines_shown - 1} of {count} lines, {scroll} to scroll", look.color.warn)
         if look.row_width([note]) + look.row_width(title) + 2 > room do
             head.push([note])
         end
@@ -489,12 +525,20 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
         end
     end
 
-    var command: []any = []
-    for i in top..(top + left - 1) do
-        command.push(lines[i])
+    var content: []any = headline[..fixed]
+    if gap > 0 do
+        content.push("")
+    end
+    for i in top..(top + lines_shown - 1) do
+        if i <= rest do
+            content.push(headline[fixed + i])
+        end
+        or do
+            content.push(lines[i - rest])
+        end
     end
     var well: []any = []
-    look.well_lay(well, command, columns, look.color.page)
+    look.well_lay(well, content, columns, look.color.page)
 
     if is_padded do
         rows.push(look.row_shade("", columns, shade))

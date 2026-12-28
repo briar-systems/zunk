@@ -152,11 +152,11 @@ end
 # tell what tool.write would do
 # ---
 # input: { path, text }
-# ret:   { text, diff }
+# ret:   { text, diff }, or { text, fails } when a folder is in the way
 fun write_preview(input: any) any do
     var before: any = change.state_read(input.path)
     if before.kind == "folder" do
-        fail "{input.path} is a folder"
+        ret { text: "Writes {input.path}", fails: "{input.path} is a folder" }
     end
 
     var said: str = "Replaces the existing file {input.path}"
@@ -244,17 +244,28 @@ end
 # tell what tool.edit would do
 # ---
 # input: as tool.edit gets it
-# ret:   { text, diff }. fails as the call would
+# ret:   { text, diff }, or { text, fails } when there is nothing to edit or an old does not match
 fun edit_preview(input: any) any do
+    var said: str = "Edits {input.path}"
     var before: any = change.state_read(input.path)
     if before.kind == "none" do
-        fail "{input.path} does not exist"
+        ret { text: said, fails: "{input.path} does not exist" }
     end
+    if before.kind == "folder" do
+        ret { text: said, fails: "{input.path} is a folder" }
+    end
+
+    # one that is too large to compare may match or not
     var after: any = before
     if before.text != nil do
-        after = change.state_make(edit_apply(input, before.text))
+        var failure: err = try do
+            after = change.state_make(edit_apply(input, before.text))
+        end
+        if failure != nil do
+            ret { text: said, fails: failure.message }
+        end
     end
-    ret { text: "Edits {input.path}", diff: change.change_tell(before, after, diff.AROUND) }
+    ret { text: said, diff: change.change_tell(before, after, diff.AROUND) }
 end
 
 # tool.move
@@ -282,17 +293,62 @@ end
 # tell what tool.move would do
 # ---
 # input: { from, to, overwrite }
-# ret:   { text, diff }, or nil when nothing is replaced, as the input says it all then. fails when
-#        there is nothing to move
+# ret:   { text, diff }, without a diff when no file is replaced, or { text, fails } when it cannot be moved
 fun move_preview(input: any) any do
-    if file.look(input.from).kind == "none" do
-        fail "{input.from} does not exist"
+    var said: str = "Moves {input.from} to {input.to}"
+    var from: any = file.look(input.from)
+    var to: any = file.look(input.to)
+    var why: str = move_find_fault(input, from, to)
+    if why != "" do
+        ret { text: said, fails: why }
     end
-    var told: any = move_compare(input, diff.AROUND)
-    if told == nil do
-        ret nil
+
+    if to.kind == "none" or input.from == input.to do
+        ret { text: said }
     end
-    ret { text: "Moves {input.from} to {input.to} and replaces the existing file there", diff: told }
+    if to.kind == "folder" do
+        ret { text: "{said} and replaces the empty folder there" }
+    end
+    if to.kind == "unknown" do
+        ret { text: "{said}, replacing what is there if it can" }
+    end
+    ret { text: "{said} and replaces the existing file there", diff: move_compare(input, diff.AROUND) }
+end
+
+# find what is in the way of a move
+# ---
+# input: { from, to, overwrite }
+# from:  what is there to move, as file.look tells it
+# to:    what is at the destination
+# ret:   why it cannot be moved, or "" when nothing is known to be in the way
+fun move_find_fault(input: any, from: any, to: any) str do
+    if from.is_link do
+        ret "{input.from} is a symbolic link and cannot be moved"
+    end
+    if from.kind == "none" do
+        ret "{input.from} does not exist"
+    end
+    if to.is_link do
+        ret "{input.to} is a symbolic link and cannot be overwritten"
+    end
+    if to.kind == "none" or to.kind == "unknown" or input.from == input.to do
+        ret ""
+    end
+
+    # only a file takes the place of a file, and a folder that of an empty one
+    if not input.overwrite do
+        ret "{input.to} already exists, and overwrite is not set"
+    end
+    if from.kind == "file" and to.kind == "folder" do
+        ret "{input.to} is a folder and cannot be replaced by a file"
+    end
+    if from.kind == "folder" and to.kind != "folder" do
+        ret "{input.to} is a file and cannot be replaced by a folder"
+    end
+    if to.kind == "folder" and file.list(input.to).len > 0 do
+        ret "{input.to} is a folder that is not empty"
+    end
+    ret ""
 end
 
 # tool.delete
@@ -320,13 +376,37 @@ end
 # tell what tool.delete would do
 # ---
 # input: { path, recursive }
-# ret:   { text, diff }, or nil for a folder, as the input says it all then
+# ret:   { text, diff }, without a diff for a folder, or { text, fails } when it cannot be deleted
 fun delete_preview(input: any) any do
-    var told: any = delete_compare(input, diff.AROUND)
-    if told == nil do
-        ret nil
+    var said: str = "Deletes {input.path}"
+    var now: any = file.look(input.path)
+    if now.is_link do
+        ret { text: said, fails: "{input.path} is a symbolic link and cannot be deleted" }
     end
-    ret { text: "Deletes {input.path}", diff: told }
+    if now.kind == "none" do
+        ret { text: said, fails: "{input.path} does not exist" }
+    end
+    if now.kind == "other" do
+        ret { text: said, fails: "{input.path} is neither a file nor a folder" }
+    end
+    if now.kind == "file" do
+        ret { text: said, diff: delete_compare(input, diff.AROUND) }
+    end
+
+    # what is in a folder is not counted, as there can be any number of files
+    if now.kind == "unknown" and input.recursive do
+        ret { text: "{said}, and everything in it if it is a folder" }
+    end
+    if now.kind == "unknown" do
+        ret { text: said }
+    end
+    if input.recursive do
+        ret { text: "Deletes the folder {input.path} and everything in it" }
+    end
+    if file.list(input.path).len > 0 do
+        ret { text: "Deletes the folder {input.path}", fails: "{input.path} is not empty, and recursive is not set" }
+    end
+    ret { text: "Deletes the empty folder {input.path}" }
 end
 
 # tool.mkdir

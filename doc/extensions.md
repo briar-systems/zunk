@@ -200,7 +200,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments, diff }`. `diff` is what the call changed in a file, as `diff.change_tell` of `zunk.diff` returns it. The terminal shows it, and the model does not receive it. A tool can also tell what a call would do before it is allowed, see [Previews](#previews). Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). Setting `is_parallel` as well lets it run beside other tools, see [Tools that run together](#tools-that-run-together). A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them. While it answers, `role.preview` returns what the call would do, see [Previews](#previews) | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
-| `ask` | `{ id, tool, agent, value, preview, choices }`. `preview` is what the tool tells of the call, `{ text, diff }`, or `{ why }` if it could not. It is missing if the tool has none | none. Show the input in `value` unless `preview.diff` has a `text`, which has the same in it. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
+| `ask` | `{ id, tool, agent, value, preview, choices }`. `preview` is what the tool tells of the call, `{ text, diff, fails }`, or `{ why }` if it could not. It is missing if the tool has none | none. Show the input in `value` unless `preview.diff` has a `text`, which has the same in it. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, `is_leaving` if it leaves the session, which prompts the user when something is still running, `is_sessionless` if it needs no session, and `is_diagnostic` if it runs while tools are blocked. See [Commands](#commands) |
 | `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `zunk.view` handles this |
 | `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `zunk.page` handles this |
@@ -256,7 +256,15 @@ end, {
 end)
 ```
 
-It gets the same input as the tool and returns `{ text, diff }`. `text` is one sentence for the user, which should say if something is replaced or lost. `diff` is optional, as in the result of a tool. With it, the question shows the changed lines in place of the input, so it has to cover everything the call would do. Without it, the question shows `text` above the input. If the call would fail, for example because a text to replace is not there, fail with the same message. Return nil if there is nothing to tell about this input.
+It gets the same input as the tool and returns a record, or nil if there is nothing to tell about this input:
+
+| Field | Meaning |
+|---|---|
+| `text` | One sentence for the user on what the call would do. It should say if something is replaced or lost. It stays in sight while the rest of the question scrolls, so keep it short |
+| `diff` | Optional, as in the result of a tool. The question shows the changed lines in place of the input, so it has to cover everything the call would do. Without it, the input is shown |
+| `fails` | Optional. Why the call would fail as things stand, for example because a text to replace is not there. The question shows it as a warning below `text`. The user can still allow the call |
+
+Return `fails` only for what the tool has found out about the call. If the preview itself fails, that says nothing about the call, and the question shows it as a missing preview.
 
 A preview must only read. It runs before anybody allowed the call, and the call may never be made. It runs with the permissions of the tool's extension, in its first instance, and for a subagent in the folder of the subagent.
 
