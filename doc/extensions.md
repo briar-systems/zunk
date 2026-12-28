@@ -165,6 +165,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.diff` | Compare two texts line by line |
 | `slab.date` | Read the ISO 8601 times that APIs return |
 | `slab.provider` | Implement a model provider, including its page, API keys and sign-in |
+| `slab.language` | Add a programming language: its files, its projects and its language server |
 | `slab.service` | A page with accounts for any service, used by `slab.provider` |
 | `slab.login` | Sign-in with a browser, device code or API key |
 | `slab.account` | Accounts and token refresh |
@@ -181,7 +182,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
 | `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode, each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
 | `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
-| `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`) |
+| `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`). `slab.language` handles this |
+| `language.*` | none | What there is to know of a language: `{ name, title, files, projects }`, `files` being the ends of their names and each project `{ file, check }`. `slab.language` handles this |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
 | `compact` | `{ instructions, is_all, room, least }`. `instructions` are the user's instructions for the summary. `is_all` compacts even a short conversation. `room` is the approximate number of tokens the conversation has room for, which the size of what is kept follows, and without it only the newest message is kept. `least` is how many tokens have to be freed for it to be worth a request. If fewer would be, do nothing | Whether anything was compacted. The result is a `compact` entry. `{ failed }` as returned by the `model` role if the model gave no summary |
 | `model` | The result of `context`, and optionally `model` to use a specific model | `{ text, calls, usage, model, provider, kept, omitted }`. `omitted` lists the hashes of attachments the model does not accept. Each call is `{ id, name, input }`. `usage` is `{ input, output, cached, thought, window, cost }`: input and output tokens, cached input tokens, reasoning tokens, context window and cost in dollars. Omit unknown values. If the provider got no answer, the result is only `{ failed: { kind, message, provider, model } }`, see [Failures](#failures). Check for it before reading the rest |
@@ -522,6 +524,53 @@ The built-in `git` extension provides the views, the tools and watching. It read
 The `state` of runs, jobs and checks is `queued`, `running`, `passed`, `failed`, `cancelled` or `skipped`.
 
 `is_writer` states whether the author can write to the repository. `git` uses it to decide whose text reaches the model unmarked, so verify it with the forge, and leave it false if that is not possible.
+
+## Languages
+
+An extension for a programming language says what there is to know of it, and `slab.language` does the rest. This is all of one for Rust:
+
+```
+use slab.language
+
+language.add(language.language{
+    name: "rust",
+    title: "Rust",
+    files: { rs: "rust" },
+    projects: [
+        language.project{ file: "Cargo.toml", check: "cargo check --all-targets" }
+    ],
+    runs: "Runs the build scripts and macros of the project and its dependencies, and cargo check after changes",
+    install: "Install it with: rustup component add rust-analyzer"
+})
+```
+
+```toml
+name     = "rust"
+version  = "0.1.0"
+about    = "Rust language support"
+requires = ["lsp"]
+
+[setting.server]
+about   = "The language server's program."
+default = "rust-analyzer"
+
+[grant]
+run = ["$server"]
+```
+
+`requires` enables the [lsp](lsp.md) extension, whose tools are the same for every language, so a language adds nothing to a request. The server is a process of the language's own extension, which may run that program and nothing else.
+
+| Field | Description |
+|---|---|
+| `files` | The LSP language ID of a file, by the end of its name without the dot |
+| `projects` | Files that make a folder a project, such as `Cargo.toml` or `*.csproj`. The server works on the outermost such folder a file is in. `check` is a command that finds the errors of a project without changing its files. It is offered as a value for `check.command` and never runs unless the user chooses it |
+| `server` | The setting with the server's program. `"server"` unless you say otherwise, and `""` for a language without one |
+| `arguments`, `options` | What the server is started with, and its `initializationOptions` |
+| `timeout` | How many seconds an answer may take, including the time to load the project. 30 unless you say otherwise |
+| `runs` | What the server runs of a project by itself and what it downloads. The user reads it when they are asked whether the server may start in a project. Many servers run build scripts, so find out and leave nothing out. Without it, the question says that it is not known |
+| `install` | How to get the server. It follows the error when the server does not start |
+
+[example/language-check](../example/language-check/main.mevl) adds the command `/language-check`, which tests a language with its real server: that it finds a definition and a symbol, that a correct file has no problems, and that mistakes are noticed, also those in other files. It runs in a small project that comes with the language and says in `language-check.json` what to look for.
 
 ## Providers
 
