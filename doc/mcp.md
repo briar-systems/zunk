@@ -2,7 +2,7 @@
 
 `slab` includes an opt-in built-in `mcp` extension that connects to external MCP servers over **stdio** (bidirectional piped processes) and **Streamable HTTP** (JSON and `text/event-stream` SSE).
 
-Because `mcp` is an optional built-in extension, it does not load until you enable it in `slab.toml` (personal `~/.config/slab/slab.toml` or project `slab.toml`).
+Because `mcp` is an optional built-in extension, it does not load until you enable it in `slab.toml` (personal `~/.slab/slab.toml` or project `slab.toml`).
 
 ## Enabling MCP
 
@@ -58,7 +58,7 @@ Starting a `stdio` MCP server executes a local command, so `slab` applies two la
    - Otherwise, `mcp` prompts interactively via the `ask` role (`Yes, once`, `Yes, and allow this MCP command for this session`, or `No`).
    - In non-interactive runs (`slab run`), unapproved `stdio` commands fail unless added to `[setting.mcp] approved_commands`.
 
-Keep `approved_commands` in your personal `~/.config/slab/slab.toml` rather than in shared repository configs when possible, and use `allow_tools` / `deny_tools` to limit exposed tools.
+Keep `approved_commands` in your personal `~/.slab/slab.toml` rather than in shared repository configs when possible, and use `allow_tools` / `deny_tools` to limit exposed tools.
 
 ## Browser automation with Playwright MCP
 
@@ -66,7 +66,7 @@ You can drive a real browser (navigation, clicking, form input, accessibility tr
 
 ### Configuration
 
-Add this to `~/.config/slab/slab.toml` or your project `slab.toml`:
+Add this to `~/.slab/slab.toml` or your project `slab.toml`:
 
 ```toml
 [ext]
@@ -87,7 +87,7 @@ allow_tools = [
 ]
 ```
 
-If you want headless operation without prompting every session once you have reviewed the command, add to `~/.config/slab/slab.toml`:
+If you want headless operation without prompting every session once you have reviewed the command, add to `~/.slab/slab.toml`:
 
 ```toml
 [setting.mcp]

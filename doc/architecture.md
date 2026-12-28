@@ -135,7 +135,7 @@ The providers page is a separate extension, because `models` is blocked while a 
 
 ## Messages between sessions
 
-Running slab processes share a folder, `~/.local/state/slab` on Linux. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
+Running slab processes share a folder, `~/.slab`. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
 
 A `slab.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
 

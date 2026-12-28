@@ -169,7 +169,7 @@ Agents in different sessions can message each other, across projects on the same
 - **OpenRouter, OpenAI, Gemini, Groq, Mistral** and **DeepSeek**, with an API key. Enter the key, or use one from an environment variable. These are billed by usage.
 - **Any other OpenAI-compatible API**, added under "Custom" or in `slab.toml`. Extensions can add support for other APIs, see [doc/extensions.md](doc/extensions.md#providers).
 
-Credentials are stored in files only you can read, in `~/.local/state/slab/secret` on Linux, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
+Credentials are stored in files only you can read, in `~/.slab/secret`, and never appear in the journal. Several providers can be used at the same time, each with multiple accounts.
 
 `/model` lists the models of all connected providers. slab never switches providers on its own when one is unavailable or has reached a limit.
 
@@ -179,11 +179,11 @@ When Claude declines a request, the API retries it on the model Anthropic recomm
 
 `/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
 
-Personal instructions go into `~/.config/slab/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
+Personal instructions go into `~/.slab/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
 
 ### Skills
 
-slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/skills`) and user (`~/.config/slab/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. See [doc/skills.md](doc/skills.md).
+slab discovers local `SKILL.md` skills under project (`.slab/skills`, `.agents/skills`) and user (`~/.slab/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. See [doc/skills.md](doc/skills.md).
 
 ### Compaction
 
@@ -212,7 +212,11 @@ OpenAI does not report how much of a ChatGPT plan is left, only when the limit i
 
 ## Configuration
 
-Settings are read from `~/.config/slab/slab.toml` and from `slab.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
+Slab keeps personal files in `~/.slab` on every platform. This includes settings, extensions, approvals, credentials and shared session state. Keep this folder private. Each project's `.slab` still holds its own session history.
+
+If upgrading from the old layout, close Slab and move the contents of its config and state folders (on Linux, `~/.config/slab` and `~/.local/state/slab` by default) into `~/.slab`. Preserve permissions and any existing history. Check for conflicts before replacing files. Slab does not import the old folders automatically.
+
+Settings are read from `~/.slab/slab.toml` and from `slab.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 
 ```toml
 [setting.models]

@@ -54,7 +54,7 @@
 - Up to four calls of tools that only read run at the same time, and those of the same extension too if it keeps nothing between calls (`is_stateless`).
 - Extensions can require other extensions.
 - File tools for reading, writing, editing (including multi-edit), moving, deleting and creating folders, with full undo and `.gitignore` support.
-- Personal instructions for all projects in `~/.config/slab/AGENTS.md`.
+- Personal instructions for all projects in `~/.slab/AGENTS.md`.
 - Skills from local `SKILL.md` files of the project and the user, which the model loads when it needs them. Those of a project are off until you enable them in `/skills`, and again after every change. `/skill` loads one yourself. See [doc/skills.md](doc/skills.md).
 - `/doctor` checks the configuration without sending anything, and `/doctor model` asks a local model server for its models. `slab doctor` and `slab web` print the same on the command line, also while slab is open.
 - Read-only `status` and `history` tools in `context` (with `usage.status`) to inspect the current model, context window usage, token usage, cost, limits, compaction summary, and turn history on demand.

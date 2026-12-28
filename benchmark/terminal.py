@@ -24,7 +24,6 @@ import re
 import select
 import statistics
 import subprocess
-import sys
 import tempfile
 import termios
 import threading
@@ -154,13 +153,6 @@ class PtyReader:
             self.pending += chunk
 
 
-def config_dir_for_platform(home: Path) -> Path:
-    """Return slab's config directory under an isolated home."""
-    if sys.platform == 'darwin':
-        return home / 'Library/Application Support/slab'
-    return home / '.config/slab'
-
-
 def seed(folder: Path, turns: int, lines: int) -> None:
     """Seed a synthetic session with wrapping prose, tool calls, and a large diff."""
     entries = []
@@ -221,7 +213,7 @@ def session(args, model, samples, resume: bool):
     """Launch slab inside an isolated workspace and PTY, yielding (reader, first_frame)."""
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        config_dir = config_dir_for_platform(folder)
+        config_dir = folder / '.slab'
         config_dir.mkdir(parents=True)
         (config_dir / 'slab.toml').write_text(
             f'[setting.terminal]\n'
@@ -244,7 +236,6 @@ def session(args, model, samples, resume: bool):
                 termios.tcsetwinsize(slave, (38, 112))
                 env = dict(
                     HOME=tmp,
-                    XDG_CONFIG_HOME=str(config_dir.parent),
                     PATH=os.environ['PATH'],
                     TERM='xterm-256color',
                     LANG='C.UTF-8',
