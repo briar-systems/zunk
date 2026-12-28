@@ -923,13 +923,19 @@ fun page_run_command(name: str) do
     command_run(name)
 end
 
+# drop the question, which the call it is about does not wait for any more
+fun question_drop() do
+    question.question_close()
+    transcript.asked_set(nil)
+end
+
 # answer the question
 # ---
 # choice: the id of the choice, or "" when none was made yet
 fun question_answer(choice: str) do
     if choice != "" do
         var answer: any = { ask: question.asked.id, choice: choice, text: question.question_read(choice) }
-        question.question_close()
+        question_drop()
         journal.append("answer", answer)
     end
 end
@@ -1851,8 +1857,7 @@ fun session_take(entry: any) do
         ret
     end
     if entry.kind == "compact" do
-        model_tokens = nil
-        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
+        size_forget()
     end
     if entry.kind != "message" or entry.data.role != "assistant" do
         ret
@@ -1872,6 +1877,12 @@ fun session_take(entry: any) do
     hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
 end
 
+# forget how much is sent to the model, since a part of it is gone. the next answer tells
+fun size_forget() do
+    model_tokens = nil
+    hud.size_forget()
+end
+
 # take in that turns were undone, before they go from the conversation. the message is handed
 # back, unless something else is being written
 # ---
@@ -1880,8 +1891,7 @@ fun undo_take(turn: int) do
     talk_span_clear()
     drag_clear()
     scroll_back = 0
-    model_tokens = nil
-    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
+    size_forget()
     var message: transcript.block = transcript.message_find(turn)
     if editor.draft_is_empty() and message != nil do
         editor.draft_give(message)
@@ -1982,7 +1992,7 @@ fun entry_take(entry: any) do
         layer.layer_take_offer(entry.data)
     end
     or entry.kind == "ask.end" and question.asked != nil and question.asked.id == entry.data.ask do
-        question.question_close()
+        question_drop()
     end
     or entry.kind == "reopen" do
         screen_keep(entry.data.is_other)
@@ -2078,6 +2088,7 @@ end
 # ret: nil
 fun screen_ask(q: any) any do
     scroll_back = 0
+    transcript.asked_set(q)
     question.question_open(q, editor.draft_is_empty() and not pages.is_open and area.focus == "input")
     screen_draw()
     ret nil
@@ -2291,7 +2302,7 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     if draft_below == "" do
         right.push(model_show(columns // 2))
     end
-    if model_tokens != nil and not view_has_side() do
+    if model_tokens != nil and not area.hud_is_in_sight() do
         var used: str = "  {model_tokens / 1000:.1}k tokens"
         if model_window != nil and model_window > 0 do
             used = "{used}, {math.round(model_tokens * 100 / model_window) as int}% of context window"
@@ -2736,3 +2747,6 @@ for entry in journal.read(1) do
         editor.history_add(entry.data.text)
     end
 end
+
+# no turn runs yet, so a call without a result was cut off with the slab that ran it
+transcript.call_close_all()
