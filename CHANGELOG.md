@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `loop.max_cost` and `loop.max_tokens` end a turn when the model has no known price or does not report its tokens. The limit did nothing then, and nothing said so (#226).
+
 ## [0.1.0] - 2026-12-28
 
 The first release. zunk was called slab before.

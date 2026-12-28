@@ -235,34 +235,38 @@ fun role_has(name: str) bool do
     ret false
 end
 
-# read cumulative cost for the active turn from usage.status when available
+# read what the turn cost so far, its agents included, when that is limited. who pays for a model and at
+# what price is known to the usage extension alone
 # ---
-# fallback: raw cost summed directly from assistant usage records
-# ret:      cumulative dollars for the turn
-fun turn_cost_read(fallback: num) num do
-    if not role_has("usage.status") do
-        ret fallback
+# state: the turn, which receives the cost and the models whose cost is not known
+fun turn_cost_read(state: any) do
+    if state.max_cost <= 0 do
+        ret
     end
-    var cost: num = fallback
-    try do
-        var usage: any = role.call("usage.status")
-        if usage != nil and usage.turn != nil and usage.turn.cost != nil do
-            cost = math.max(usage.turn.cost, fallback)
-        end
-    end
-    ret cost
+    var used: any = role.call("usage.status")
+    state.cost = used.turn.cost
+    state.unpriced = used.unpriced
 end
 
-# fail clearly when an active turn crosses any configured token, cost, or time budget cap
+# fail when the turn reached one of its limits, or when one cannot be kept, as nobody can say how much
+# of it was used
 # ---
-# state: active turn_state record
+# state: the turn
 fun budget_check(state: any) do
     if state.max_tokens > 0 and state.tokens >= state.max_tokens do
         fail "the turn exceeded the limit of {state.max_tokens} tokens"
     end
+    if state.max_tokens > 0 and state.uncounted != "" do
+        fail "{state.uncounted} does not report its tokens, so the limit of {state.max_tokens} tokens cannot be kept. limit loop.max_steps or loop.max_seconds instead"
+    end
+
     if state.max_cost > 0 and state.cost >= state.max_cost do
         fail "the turn exceeded the limit of ${state.max_cost:.2}"
     end
+    if state.max_cost > 0 and state.unpriced.len > 0 do
+        fail "the price of {text.join(state.unpriced, " and ")} is not known, so the limit of ${state.max_cost:.2} cannot be kept. set it in usage.prices, or limit loop.max_tokens instead of loop.max_cost"
+    end
+
     if state.max_seconds > 0 and time.clock() - state.started >= state.max_seconds do
         fail "the turn exceeded the limit of {state.max_seconds} seconds"
     end
@@ -277,18 +281,22 @@ end
 fun turn_run(turn: int, is_held: bool) any do
     var tries: int = 0
     var max_steps: int = session.setting("max_steps") as int
-    var raw_cost: num = 0
     turn_state = {
         turn: turn,
         step: 0,
         max_steps: max_steps,
         tokens: 0,
         max_tokens: session.setting("max_tokens") as int,
+        uncounted: "",
         cost: 0,
+        unpriced: [],
         max_cost: session.setting("max_cost"),
         started: time.clock(),
         max_seconds: session.setting("max_seconds")
     }
+    if turn_state.max_cost > 0 and not role_has("usage.status") do
+        fail "loop.max_cost needs the usage extension, which adds up what a turn costs. enable it, or set loop.max_cost to 0"
+    end
     for step in 1..max_steps do
         if step > 1 do
             budget_check(turn_state)
@@ -317,10 +325,12 @@ fun turn_run(turn: int, is_held: bool) any do
         })
         if answer.usage != nil do
             turn_state.tokens = turn_state.tokens + (answer.usage.input or 0) + (answer.usage.output or 0)
-            raw_cost = raw_cost + (answer.usage.cost or 0)
-            turn_state.cost = turn_cost_read(raw_cost)
-            loop_tell()
         end
+        or do
+            turn_state.uncounted = answer.model or "the model"
+        end
+        turn_cost_read(turn_state)
+        loop_tell()
 
         var calls: []any = answer.calls as []any
         if calls.len > 0 do
