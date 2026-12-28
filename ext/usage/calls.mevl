@@ -1,0 +1,292 @@
+# counting how often tools were called in this session, and what came of it
+#
+# all of it is worked out from the messages in the journal: a call is in a response of the model, and
+# what came of it in the tool message with its id. only numbers are kept of either. calls that were
+# undone or compacted were made all the same and count, and those a fork copied from the session it
+# is of do not, as they count there.
+#
+# a tally is { calls, answered, failed, invalid, input, unsized, output, files }: how many calls there
+# were, how many of them have a result, how many of these failed, how many of those because the
+# arguments were no json object, the bytes of the arguments, how many calls have none that are known,
+# the bytes of the results, and how many files came with them, whose bytes are not among these.
+
+use count
+use std.list
+use std.text
+use zunk.json
+use zunk.role
+
+# the tools of an extension
+# ---
+# by:     the extension
+# called: those that were called in this session
+# idle:   the others
+def toolset as {
+    by:     str
+    called: []str = []
+    idle:   []str = []
+}
+
+# the parts of a tally
+var PARTS: []str = ["calls", "answered", "failed", "invalid", "input", "unsized", "output", "files"]
+
+# make a tally of nothing
+# ---
+# ret: the tally
+fun tally_make() any do
+    var made: rec = {}
+    for part in PARTS do
+        made[part] = 0
+    end
+    ret made
+end
+
+# the tally of all calls, and those of each tool by its name
+var total: any = tally_make()
+var by_tool: rec = {}
+
+# the calls of the last response that have no result yet, each { id, name, is_valid }
+var open: []any = []
+
+# the extension that copied messages from another session into this one, "" when none did
+var copied_by: str = ""
+
+# add to the tally of a tool and to that of all
+# ---
+# name: the tool
+# more: what to add, by the parts
+fun tally_add(name: str, more: rec) do
+    by_tool[name] = by_tool[name] or tally_make()
+    for one in [by_tool[name], total] do
+        for part, many in more do
+            one[part] = one[part] + many
+        end
+    end
+end
+
+# take in a call
+# ---
+# call: the call, { id, name, input }, or with raw in place of the input when that was no json object
+fun call_take(call: any) do
+    var name: str = call.name or ""
+    var more: rec = { calls: 1 }
+    if call.input != nil do
+        more.input = json.write(call.input).len
+    end
+    or call.raw is str do
+        more.input = call.raw.len
+    end
+    or do
+        more.unsized = 1
+    end
+    tally_add(name, more)
+    open.push({ id: call.id, name: name, is_valid: call.input != nil })
+end
+
+# take in what came of a call. results come in the order of the calls, so of several with one id the
+# first that waits is meant
+# ---
+# message: the tool message
+fun result_take(message: any) do
+    for i, call in open do
+        if call.id != message.call do
+            cnt
+        end
+        list.remove(open, i)
+        var more: rec = { answered: 1, output: ((message.text or "") as str).len, files: ((message.attachments or []) as []any).len }
+        if message.ok == false do
+            more.failed = 1
+            if not call.is_valid do
+                more.invalid = 1
+            end
+        end
+        tally_add(call.name, more)
+        ret
+    end
+end
+
+# take in an entry of the journal, each only once and in order
+# ---
+# entry: the entry
+fun entry_take(entry: any) do
+    if entry.kind == "fork" do
+        copied_by = entry.by
+    end
+    if entry.kind != "message" or entry.by == copied_by do
+        ret
+    end
+    if entry.data.role == "tool" do
+        result_take(entry.data)
+    end
+    or entry.data.role == "assistant" do
+        # what the one before still waits for never comes
+        open = []
+        for call in (entry.data.calls or []) as []any do
+            call_take(call)
+        end
+    end
+end
+
+# write how many calls there were, and what came of them
+# ---
+# one: the tally
+# ret: as 12 calls, 2 failed (1 invalid), 1 without result
+fun tally_write(one: any) str do
+    var said: str = "{one.calls} calls"
+    if one.calls == 1 do
+        said = "1 call"
+    end
+    if one.failed > 0 do
+        said = "{said}, {one.failed} failed"
+    end
+    if one.invalid > 0 do
+        said = "{said} ({one.invalid} invalid)"
+    end
+    if one.answered < one.calls do
+        said = "{said}, {one.calls - one.answered} without result"
+    end
+    ret said
+end
+
+# write how much the model wrote into calls
+# ---
+# one: the tally
+# ret: the size, as far as it is known
+fun input_write(one: any) str do
+    if one.unsized == one.calls do
+        ret "unknown"
+    end
+    if one.unsized > 0 do
+        ret "at least {count.bytes_write(one.input)}"
+    end
+    ret count.bytes_write(one.input)
+end
+
+# write how much calls returned
+# ---
+# one: the tally
+# ret: the size of the texts and the number of files, or unknown when there is no result
+fun output_write(one: any) str do
+    if one.answered == 0 do
+        ret "unknown"
+    end
+    var said: str = count.bytes_write(one.output)
+    if one.files == 1 do
+        ret "{said} + 1 file"
+    end
+    if one.files > 1 do
+        ret "{said} + {one.files} files"
+    end
+    ret said
+end
+
+# list tools with their calls, those called most first
+# ---
+# items: receives a fact for each
+# names: the tools
+fun tool_items(items: []any, names: []str) do
+    list.sort(names, fun(a: any, b: any) bool do
+        ret by_tool[a].calls > by_tool[b].calls or by_tool[a].calls == by_tool[b].calls and (a as str) < (b as str)
+    end)
+    for name in names do
+        var one: any = by_tool[name]
+        items.push({ kind: "fact", label: name, value: "{tally_write(one)} · {input_write(one)} in, {output_write(one)} out" })
+    end
+end
+
+# list the extensions that have tools now, and which of these were called
+# ---
+# ret: the extensions and their tools, each by name
+fun toolset_list() []toolset do
+    var sets: []toolset = []
+    var known: rec = {}
+    for provided in role.list("tool.") do
+        var name: str = (provided.name as str)[6..]
+        var by: str = provided.by
+        if known[by] == nil do
+            known[by] = toolset{ by: by }
+            sets.push(known[by] as toolset)
+        end
+        if by_tool[name] != nil do
+            known[by].called.push(name)
+        end
+        or do
+            known[by].idle.push(name)
+        end
+    end
+    for one in sets do
+        list.sort(one.idle)
+    end
+    list.sort(sets, fun(a: any, b: any) bool do
+        ret (a.by as str) < (b.by as str)
+    end)
+    ret sets
+end
+
+# whether an extension has a tool now
+# ---
+# sets: the extensions, as toolset_list gives them
+# name: the tool
+# ret:  whether one does
+fun is_provided(sets: []toolset, name: str) bool do
+    for one in sets do
+        if list.find(one.called, name) != 0 do
+            ret true
+        end
+    end
+    ret false
+end
+
+# list the calls of this session by the extension that has the tool now
+# ---
+# ret: the items of details
+fun call_items() []any do
+    if total.calls == 0 do
+        ret [{ kind: "fact", label: "Calls", value: "None yet" }]
+    end
+    var failed: str = "{total.failed}"
+    if total.invalid > 0 do
+        failed = "{failed}, {total.invalid} of them with invalid arguments"
+    end
+    var items: []any = [
+        { kind: "fact", label: "Calls", value: "{total.calls}" },
+        { kind: "fact", label: "Failed", value: failed },
+        { kind: "fact", label: "No result", value: "{total.calls - total.answered}" },
+        { kind: "fact", label: "Input", value: input_write(total) },
+        { kind: "fact", label: "Output", value: output_write(total) },
+        { kind: "text", value: "Sizes are approximate: arguments as JSON, and results as the text sent to the model, without files. Invalid arguments are not a JSON object. Calls that you denied or a tool rejected count as failed. A call without a result is still running or was interrupted. Calls by subagents are not included." }
+    ]
+
+    var sets: []toolset = toolset_list()
+    for one in sets do
+        if one.called.len > 0 do
+            items.push({ kind: "title", label: one.by })
+            tool_items(items, one.called)
+        end
+    end
+
+    var strange: []str = []
+    for name, _ in by_tool do
+        if not is_provided(sets, name) do
+            strange.push(name)
+        end
+    end
+    if strange.len > 0 do
+        items.push({ kind: "title", label: "Other", about: "No extension has these" })
+        tool_items(items, strange)
+    end
+
+    var rest: []any = []
+    for one in sets do
+        if one.idle.len > 0 do
+            rest.push({ kind: "fact", label: one.by, value: text.join(one.idle, ", ") })
+        end
+    end
+    if rest.len > 0 do
+        items.push({ kind: "title", label: "Not called", about: "Also tools turned off" })
+        for one in rest do
+            items.push(one)
+        end
+    end
+    ret items
+end

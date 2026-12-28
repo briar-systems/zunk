@@ -2,6 +2,7 @@
 #
 # what can be changed on it are the settings, which the screen changes in the place they are at.
 
+use std.list
 use std.text
 use zunk.json
 use zunk.page
@@ -88,6 +89,76 @@ fun tool_item(tool: any) any do
     }
 end
 
+# write a tool down the way its size is measured. every api gets these three parts, and puts its own
+# few bytes around them
+# ---
+# tool: the tool, as tool_list in main.mevl gives it
+# ret:  its name, description and input schema as compact json
+fun definition_write(tool: any) str do
+    ret json.write({ name: tool.name, description: tool.about, input_schema: tool.input })
+end
+
+# say how many tools are offered, and how much room that takes
+# ---
+# group: { all, offered, size }: how many tools there are, how many of them the model gets, and how
+#        many bytes these have
+# ret:   as 1 tool, 312 bytes or 2 of 3 tools, 840 bytes
+fun definition_sum(group: any) str do
+    var said: str = "{group.all} tools"
+    if group.all == 1 do
+        said = "1 tool"
+    end
+    if group.offered != group.all do
+        said = "{group.offered} of {said}"
+    end
+    ret "{said}, {group.size} bytes"
+end
+
+# list how much the definitions of the tools add to a request, by the extension they are from
+# ---
+# items: receives the items
+# tools: the tools, as tool_list in main.mevl gives them
+fun definition_items(items: []any, tools: []any) do
+    var sum: any = { all: 0, offered: 0, size: 0 }
+    var groups: []any = []
+    var known: rec = {}
+    for tool in tools do
+        var group: any = known[tool.by]
+        if group == nil do
+            group = { by: tool.by, all: 0, offered: 0, size: 0, items: [] }
+            known[tool.by] = group
+            groups.push(group)
+        end
+
+        # one that is not offered takes no room, however long it is
+        var item: any = { kind: "fact", id: "definition." + tool.name, label: tool.name, value: "Not offered" }
+        var size: int = 0
+        var offered: int = 0
+        if tool.is_on do
+            var said: str = definition_write(tool)
+            size = said.len
+            offered = 1
+            item = { kind: "view", id: "definition." + tool.name, label: tool.name, about: "The definition as it is measured", sum: "{size} bytes", value: said }
+        end
+        group.items.push(item)
+        for one in [group, sum] do
+            one.all = one.all + 1
+            one.offered = one.offered + offered
+            one.size = one.size + size
+        end
+    end
+    list.sort(groups, fun(a: any, b: any) bool do
+        ret a.size > b.size or a.size == b.size and (a.by as str) < (b.by as str)
+    end)
+
+    items.push({ kind: "title", label: "Tool definitions", about: "Sent with every request" })
+    items.push({ kind: "fact", id: "offered", label: "Offered", value: definition_sum(sum) })
+    items.push({ kind: "fact", id: "basis", label: "", value: "Measured as compact JSON of the name, description and input schema. Each API adds a few bytes of its own. /usage shows how often the tools are called." })
+    for group in groups do
+        items.push({ kind: "menu", id: "definitions." + group.by, label: group.by, value: definition_sum(group), about: "Tools of this extension, and the size of each definition", items: group.items })
+    end
+end
+
 # list what is on the page
 # ---
 # found: what there is to show, as context_find in main.mevl gives it
@@ -120,6 +191,8 @@ fun page_items(found: any) any do
     items.push({ kind: "setting", setting: "context.all_instruction_files" })
     items.push({ kind: "setting", setting: "context.user_instruction_files" })
     items.push({ kind: "setting", setting: "context.instruction_heading" })
+
+    definition_items(items, found.tools as []any)
 
     items.push({ kind: "title", label: "Tools", about: "Changes apply from the next request" })
     for tool in found.tools as []any do

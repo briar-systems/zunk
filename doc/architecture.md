@@ -123,6 +123,8 @@ Cached input is most of what is sent and costs far less, so it is shown next to 
 
 Nothing is estimated. Providers omit what the API does not report, `zunk.provider` fills in what the model list provides, and `usage` applies prices set by the user.
 
+`usage` also counts the tool calls of a session, from the same messages. A call is in a response and its result in the tool message with its id, so nothing else is journaled for it, and only sizes are kept in memory. A forked session has copies of messages, which `usage` recognizes by the extension that wrote them: the one that wrote the `fork` entry. How large the definitions of the tools are is known to `context`, which decides what is offered, and shown on its page.
+
 ## Models
 
 The loop calls `model` without knowing about providers. `models` resolves the selected model and forwards the request to the matching `provider.*` role. If no model is selected, it uses the first one available. It does not fall back to another provider on failure, since that could incur costs.

@@ -11,6 +11,8 @@
 - `mcp_servers` describes one tool, resource or prompt of an MCP server in full with `tool`, `resource` or `prompt`, without the schemas of the others (#244).
 - `diff.change_tell` and `diff.diff_write` take `is_ahead`, which numbers the lines as they are before the change, for previews of tools (#241).
 - `diff.around_drop` drops the unchanged lines from a written diff (#241).
+- `/context` shows how many tools each extension offers and how many bytes their definitions add to every request, with the size of each tool (#257).
+- The session details in `/usage` show the tool calls by extension: how many were made, failed or had invalid arguments, and the approximate size of their input and output (#257).
 
 ### Changed
 
