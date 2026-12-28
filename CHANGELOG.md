@@ -24,6 +24,7 @@
 - A role of an extension can return a function as its next step, so the extension answers others in between. (#266)
 - `/context` lists the sections that extensions add to the system prompt. (#265)
 - `/doctor` lists tools that are not offered because they do not apply, with the reason. (#265)
+- `file.list` lists links that lead nowhere too when it is called with `broken`. (#270)
 
 ### Changed
 
@@ -41,6 +42,7 @@
 - A `move` with long paths shortens each of them and always says `overwrite`, so the row names both ends. (#276)
 - The conversation and approval prompts show the input of a tool in the order its schema declares the properties. (#276)
 - The normal and verbose tool feeds count the edits when one file has several. (#276)
+- A project skill is approved once for all worktrees of a repository, as long as the skill's folder is the same there. Existing approvals stay valid in the worktree they were given in. Disabling a project skill disables it in all worktrees. (#270)
 
 ### Fixed
 
@@ -73,6 +75,7 @@
 - In the normal feed, a `read` with a long path keeps its number of lines. (#276)
 - The number of new lines below stays visible in narrow windows, and one is no longer `1 new lines`. (#276)
 - A file or folder change that failed no longer counts as changed in `/changes`, `/undo`, `/rewind` and the project check. If a delete or move fails half way, only what was really changed is listed and undone. (#269)
+- The details of a skill list hidden files beside `SKILL.md` too, and an approval is refused when any file changed since they were shown. (#270)
 
 ## [0.1.1] - 2026-12-28
 

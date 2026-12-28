@@ -43,9 +43,25 @@ Frontmatter scanning is bounded and never executes code.
 Project repositories can contain untrusted `SKILL.md` instructions, so `skills` enforces explicit user approval:
 
 1. **Project skills never auto-enable**: Every project skill starts `disabled` and is excluded from the model's context, `tool.skill`, and `/skill` until you enable it in `/skills` with confirmation.
-2. **Hash-pinned approvals**: Project skill opt-ins are stored in `zunk.store` keyed by `(workspace, name)` together with the `SKILL.md` SHA-256 hash. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review it and re-enable it. Enabling approves the version you were shown, and is refused when the file has changed since.
-3. **User skills**: Skills under `~/.agents/skills` and `~/.zunk/skills` are enabled automatically when `skills.auto_enable_user` is `true`, and can be toggled individually in `/skills`.
-4. **Minimal grants**: `skills` holds only `read` permission on `.`, `~/.agents/skills`, and `~/.zunk/skills`. It has no `run`, `write`, `net`, or `setting` grants.
+2. **Hash-pinned approvals**: Project skill opt-ins are stored in `zunk.store` with the path and the SHA-256 hash of the `SKILL.md`. Any modification to an approved project `SKILL.md` immediately invalidates its approval, marks it `changed`, removes it from context, and blocks loading until you review it and re-enable it. Enabling approves the version you were shown, and is refused when the file has changed since.
+3. **One approval for all worktrees**: An approval also holds in the other worktrees of the same git repository, see [below](#worktrees).
+4. **User skills**: Skills under `~/.agents/skills` and `~/.zunk/skills` are enabled automatically when `skills.auto_enable_user` is `true`, and can be toggled individually in `/skills`.
+5. **Minimal grants**: `skills` holds only `read` permission on `.`, `~/.agents/skills`, and `~/.zunk/skills`. It has no `run`, `write`, `net`, or `setting` grants.
+
+### Worktrees
+
+A project skill is approved once for all worktrees of a repository. In a worktree other than the one you approved it in, the approval holds only while everything about the skill is the same there:
+
+- The skill is in the same folder of the project, and its `SKILL.md` has the approved hash.
+- All other files in the skill's folder have the same names and contents, hidden ones included. The details of a skill list all of them, and zunk refuses an approval if any changed since you opened the list. `SKILL.md` can tell the model to run a script beside it, and another branch can have the same `SKILL.md` with a different script. A skill that differs in any file is `changed` there until you approve it in that worktree.
+
+The hash covers nothing outside the skill's folder. A `SKILL.md` that refers to other files of the project gets those of the worktree the session is in.
+
+In the worktree you approved a skill in, only changes to its `SKILL.md` invalidate the approval, so you can work on its scripts. Each worktree can have its own version of a skill approved. Disabling a project skill disables it in all worktrees.
+
+An approval stays limited to its own worktree if the skill has more than 100 files beside `SKILL.md`, more than 4 MB of them, folders nested more than 4 levels deep, or a file that `skills` may not read. The same applies to approvals from versions of zunk that asked in every worktree. They stay valid where you gave them until you disable the skill in any worktree, and since those versions did not record the files beside `SKILL.md`, the skill is asked about once more in the next worktree. That approval then holds for all of them.
+
+A folder only counts as a worktree if the repository lists it as one. A copy of the project, or a folder that merely claims to be a worktree, needs its own approval.
 
 ## Settings
 
