@@ -4395,25 +4395,29 @@ test applies__offers_a_group_within_what_the_person_allows {
     if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read, recipe_list.\""))                              { ret 26; }
 }
 
-# a tool whose group answers as the setting mood says, and one whose group nobody answers for
+# a tool whose group answers as the last entry test.mood says, and one whose group nobody answers for
 #[testing]
 val MOOD_TEST_MANIFEST: [_]u8 =
     \\name = "moods"
     \\version = "0.1.0"
     \\about = "A group that answers in every way there is"
-    \\[setting.mood]
-    \\about = "How it answers."
-    \\default = "odd"
+    \\[setting.bell]
+    \\about = "The bell."
+    \\default = "small"
 ;
 #[testing]
 val MOOD_TEST_MAIN: [_]u8 =
+    \\use zunk.journal
     \\use zunk.role
     \\use zunk.session
+    \\var mood: str = "odd"
+    \\journal.on("test.mood", fun(entry: any) do
+    \\    mood = entry.data as str
+    \\end)
     \\fun ring(_: any) any do
     \\    ret "ran"
     \\end
     \\role.provide("applies.moods", fun(_: any) any do
-    \\    var mood: str = session.setting("mood")
     \\    if mood == "yes" do
     \\        ret nil
     \\    end
@@ -4442,7 +4446,7 @@ val MOOD_TEST_MAIN: [_]u8 =
 # ret:  whether it is. false as well when the context cannot be built
 #[testing]
 fun scenario_offers_ring(s: *Scenario, mood: str) bool {
-    if (!core_change_setting(?s.core, "moods", "mood", mood, ?s.why)) { ret false; }
+    core_tell(?s.core, "test", "test.mood", mood);
     ret scenario_call(s, "context", "{}") && scenario_said(s, "\"name\":\"ring\"");
 }
 
@@ -4458,16 +4462,22 @@ test applies__keeps_the_last_answer_until_there_is_another {
     if (!scenario_offers_ring(?s, "\"odd\"") || !scenario_said(?s, "\"name\":\"lost\""))                                           { ret 5; }
     if (!scenario_call(?s, "page.context", "{}") || !scenario_gets_entry(?s, "seen", "no extension provides role applies.nobody")) { ret 6; }
 
-    # whatever goes wrong changes nothing, and holds nobody up for long
+    # whatever goes wrong changes nothing, nor does a setting of another extension, and nobody is held up for long
     val began: i64 = clock_now();
     if (scenario_offers_ring(?s, "\"no\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\""))     { ret 7; }
     if (scenario_offers_ring(?s, "\"broken\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\"")) { ret 8; }
-    if (scenario_offers_ring(?s, "\"asleep\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\"")) { ret 9; }
-    if (!scenario_offers_ring(?s, "\"yes\"") || !scenario_offers_ring(?s, "\"asleep\""))                { ret 10; }
-    if (clock_now() - began > 20000)                                                                    { ret 11; }
+    if (!core_change_setting(?s.core, "context", "max_chars", "100000", ?s.why))                        { ret 9; }
+    if (scenario_offers_ring(?s, "\"asleep\"") || !scenario_said(?s, "\"ring\":\"There is no bell.\"")) { ret 10; }
+    if (!scenario_offers_ring(?s, "\"yes\"") || !scenario_offers_ring(?s, "\"asleep\""))                { ret 11; }
+
+    # an answer from before a setting of its own extension changed says nothing any more
+    if (scenario_offers_ring(?s, "\"no\""))                                      { ret 12; }
+    if (!core_change_setting(?s.core, "moods", "bell", "\"large\"", ?s.why))     { ret 13; }
+    if (!scenario_offers_ring(?s, "\"asleep\"") || scenario_said(?s, "no bell")) { ret 14; }
+    if (clock_now() - began > 20000)                                             { ret 15; }
 
     # what may wait for a person has no time limit
-    if (scenario_call(?s, "test.hurry", "\"tool.ring\"") || !scenario_said(?s, "cannot be called with a time limit")) { ret 12; }
+    if (scenario_call(?s, "test.hurry", "\"tool.ring\"") || !scenario_said(?s, "cannot be called with a time limit")) { ret 16; }
 }
 
 test loop__tells_a_withheld_tool_from_one_that_does_not_exist {
@@ -7668,6 +7678,38 @@ test mcp__http_streamable_json_and_sse {
     if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "\"sum\":\"1/1 connected\""))  { ret 14; }
     if (!scenario_call(?s, "command.mcp", "{\"text\":\"disconnect remote\"}"))                                  { ret 15; }
     if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"disconnected\"")) { ret 16; }
+}
+
+test mcp__offers_its_tools_while_a_server_is_enabled {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"calls\":[{\"id\":\"1\",\"name\":\"mcp_servers\",\"input\":{}}]},{},{\"calls\":[{\"id\":\"2\",\"name\":\"mcp_servers\",\"input\":{}}]}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "mcp", nil, nil))                                                                                                   { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                  { ret 3; }
+    if (!core_start(?s.core))                                                                                                                         { ret 4; }
+    if (!core_change_setting(?s.core, "context", "system_prompt", "\"Tools: {tools}.\"", ?s.why))                                                     { ret 5; }
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"read\",\"mcp_servers\",\"mcp_call\",\"mcp_resource\",\"mcp_prompt\"]", ?s.why)) { ret 6; }
+
+    # without a server the model has none of them, and the user still has the view and the command
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read.\""))                                        { ret 7; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "No MCP server is configured")) { ret 8; }
+    if (!scenario_call(?s, "view.mcp", "{}") || !scenario_call(?s, "command.mcp", "{}"))                                      { ret 9; }
+
+    # one that is disabled is as good as none
+    if (!core_change_setting(?s.core, "mcp", "servers", "{\"gone\":{\"url\":\"http://127.0.0.1:1/mcp\",\"enabled\":false}}", ?s.why))  { ret 10; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: read.\"") || !scenario_said(?s, "MCP server is disabled")) { ret 11; }
+
+    # the first that is enabled brings all of them, without anybody connecting to it
+    if (!core_change_setting(?s.core, "mcp", "servers", "{\"gone\":{\"url\":\"http://127.0.0.1:1/mcp\"}}", ?s.why))                     { ret 12; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: mcp_call, mcp_prompt, mcp_resource, mcp_servers, read.\"")) { ret 13; }
+    if (scenario_has_entry(?s, "effect.send", ""))                                                                                      { ret 14; }
+
+    # that it cannot be reached or has no address is for the call to tell, and takes no tool away
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_has_entry(?s, "message", "gone [http] error: "))                   { ret 15; }
+    if (!scenario_has_entry(?s, "effect.send", "127.0.0.1:1"))                                                                          { ret 16; }
+    if (!core_change_setting(?s.core, "mcp", "servers", "{\"bare\":{}}", ?s.why))                                                       { ret 17; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: mcp_call, mcp_prompt, mcp_resource, mcp_servers, read.\"")) { ret 18; }
+    if (!scenario_call(?s, "tool.mcp_servers", "{}") || !scenario_said(?s, "must set transport"))                                       { ret 19; }
 }
 
 test mcp__stdio_mock_server_and_approval_gate {

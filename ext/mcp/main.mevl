@@ -115,6 +115,24 @@ fun sorted_server_names(servers: rec) []str do
     ret names
 end
 
+# applies.mcp: say whether there is a server for the tools to work with. only the settings decide, never
+# the connections, so a server that is offline or was not approved yet keeps its tools
+# ---
+# _:   not used
+# ret: nil when a server is enabled, or what the model is told that calls one of the tools anyway
+fun servers_apply(_: any) any do
+    var all: rec = configured_servers()
+    for _, cfg in all do
+        if cfg is rec and cfg.enabled != false do
+            ret nil
+        end
+    end
+    if sorted_server_names(all).len == 0 do
+        ret "No MCP server is configured. The user can add one under [setting.mcp.servers] in zunk.toml."
+    end
+    ret "Every configured MCP server is disabled. Do without MCP unless the user enables one."
+end
+
 # check whether a stdio command is already approved by settings or session allowance
 # ---
 # command: argv list
@@ -348,10 +366,6 @@ fun server_ensure(name: str, force: bool = false) server_state do
     end
 
     var transport: str = resolve_transport(cfg_rec)
-    if transport == "" do
-        fail "MCP server \"{name}\" must set transport (stdio or http) with command or url"
-    end
-
     var sig: str = json.write(cfg_rec)
     var srv: server_state = states[name]
     if srv != nil and srv.config_sig != sig do
@@ -371,6 +385,10 @@ fun server_ensure(name: str, force: bool = false) server_state do
 
     var timeout: num = cfg_rec.timeout or 30
     var failure: err = try do
+        # an incomplete entry is an error of the server like any other, so whoever lists it says so too
+        if transport == "" do
+            fail "MCP server \"{name}\" must set transport (stdio or http) with command or url"
+        end
         if transport == "stdio" do
             var command: []str = config_command(cfg_rec)
             stdio_ensure_approved(name, command)
@@ -845,7 +863,9 @@ end
 
 approved_load()
 
+role.provide("applies.mcp", servers_apply)
 role.provide("tool.mcp_servers", mcp_servers_tool, {
+    applies: "mcp",
     is_harmless: true,
     reads: { input: { server: true, refresh: [nil, false] } },
     about: "List configured MCP servers and their discovered tools, resources, and prompts.",
@@ -859,6 +879,7 @@ role.provide("tool.mcp_servers", mcp_servers_tool, {
 })
 
 role.provide("tool.mcp_call", mcp_call_tool, {
+    applies: "mcp",
     about: "Call a tool exposed by a configured MCP server.",
     input: {
         type: "object",
@@ -872,6 +893,7 @@ role.provide("tool.mcp_call", mcp_call_tool, {
 })
 
 role.provide("tool.mcp_resource", mcp_resource_tool, {
+    applies: "mcp",
     is_read_only: true,
     about: "Read a resource by URI from a configured MCP server.",
     input: {
@@ -885,6 +907,7 @@ role.provide("tool.mcp_resource", mcp_resource_tool, {
 })
 
 role.provide("tool.mcp_prompt", mcp_prompt_tool, {
+    applies: "mcp",
     is_read_only: true,
     about: "Get a prompt template from a configured MCP server.",
     input: {

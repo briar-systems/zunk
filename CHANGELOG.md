@@ -12,12 +12,14 @@
 
 - A turn may ask the model as often as it needs. `loop.max_steps` is 0 by default, which leaves it unlimited, where it used to end a turn after 100 requests. Set it to a positive number to keep a limit, for example for unattended work (#249).
 - `/context` shows tools that are left out because of Plan mode or because they do not apply as "Not offered", with the reason. "Off" now only means turned off in the settings (#255).
+- The MCP tools are only offered to the model when at least one MCP server is configured and enabled. `/mcp`, the MCP view and the settings stay available, and `/context` shows why the tools are left out (#247).
 
 ### Fixed
 
 - Compacting in the middle of a turn no longer puts the status note of `context.inject_status` into the summary request, and keeps the newest messages as it does without the note (#246).
 - The context page says when the system prompt has no `{instructions}` and leaves the instruction files out, also for a model override. It reported them as included (#242).
 - The context page shows why an instruction file could not be read. It said that the file was not found (#242).
+- `mcp_servers` says what is missing when a server is configured without a transport, command or url, instead of listing it as disconnected (#247).
 
 ## [0.1.1] - 2026-12-28
 
