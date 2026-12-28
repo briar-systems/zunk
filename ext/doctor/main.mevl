@@ -1,11 +1,13 @@
 # /doctor is offline unless the person explicitly asks to probe one local model API.
 # Never call model discovery because it can contact all providers with their credentials.
 
+use slab.extension
 use slab.http
 use slab.journal
 use slab.json
 use slab.role
 use slab.setting
+use slab.utf8
 use std.list
 use std.parse
 use std.text
@@ -160,6 +162,9 @@ fun tool_check(cfg: rec, model: str) str do
         end
     end
     var line: str = "Tools: {tools.len} registered"
+    if extension.problems().len > 0 do
+        line = line + ", all blocked"
+    end
     if tools.len == 0 or cfg.context == nil do
         line = line + ", check context and tool extensions in /extensions"
     end
@@ -167,6 +172,60 @@ fun tool_check(cfg: rec, model: str) str do
         line = line + ", disabled in /context: " + text.join(off, ", ")
     end
     ret line
+end
+
+# whether a role is a part of another one that the same extension answers, as model.about is of model
+# ---
+# one:   the role, as role.list gives it
+# roles: every role
+# ret:   whether it is, and goes without saying
+fun role_is_part(one: any, roles: []any) bool do
+    var base: str = text.split(one.name, ".")[1]
+    for other in roles do
+        if other.name == base and one.name != base and other.by == one.by and other.all.len == one.all.len do
+            ret true
+        end
+    end
+    ret false
+end
+
+# say what keeps tools from running, and what extensions do in the place of built-in ones
+# ---
+# roles: every role
+# ret:   the lines
+fun extension_check(roles: []any) []str do
+    var lines: []str = []
+    var problems: []any = extension.problems()
+    if problems.len == 0 do
+        lines.push("Extensions: no problems")
+    end
+    or do
+        lines.push("Tools are blocked until this is solved:")
+        for one in problems do
+            lines.push("- " + utf8.line_reveal("{one.what}. {one.fix}"))
+        end
+    end
+
+    var taken: []str = []
+    var unused: []str = []
+    for one in roles do
+        if one.is_contested or role_is_part(one, roles) do
+            cnt
+        end
+        if one.all.len > 1 do
+            taken.push("{one.words} by {one.by}")
+        end
+        if one.unused.len > 0 do
+            unused.push("{text.join(one.unused, ", ")} for {one.words}")
+        end
+    end
+    if taken.len > 0 do
+        lines.push("Taken over from slab: " + utf8.line_reveal(text.join(taken, ", ")))
+    end
+    if unused.len > 0 do
+        lines.push("Not used: " + utf8.line_reveal(text.join(unused, ", ")))
+    end
+    ret lines
 end
 
 # Merge extension-provided lsp.server.* roles with cfg.lsp.servers overrides.
@@ -258,7 +317,8 @@ end
 fun report(arg: str) str do
     var cfg: rec = settings()
     var roles: rec = {}
-    for one in role.list() do
+    var provided: []any = role.list()
+    for one in provided do
         roles[one.name] = one.by
     end
     var wanted: str = (cfg.models or {}).model or ""
@@ -283,7 +343,12 @@ fun report(arg: str) str do
     if arg != "" do
         ret HELP
     end
-    var lines: []str = ["Doctor (offline)", model_check(cfg, roles, provider, model, false), tool_check(cfg, model)]
+    var lines: []str = ["Doctor (offline)"]
+    for line in extension_check(provided) do
+        lines.push(line)
+    end
+    lines.push(model_check(cfg, roles, provider, model, false))
+    lines.push(tool_check(cfg, model))
     if roles["gate.approve"] == nil do
         lines.push("Approval gate missing. Check /extensions before running tools.")
     end
@@ -321,4 +386,4 @@ role.provide("command.doctor", fun(sent: any) any do
     var result: str = report(text.trim((sent or {}).text or ""))
     journal.append("note", { text: result })
     ret result
-end, { about: "Check configuration offline or test a local model with /doctor model [provider]", is_sessionless: true })
+end, { about: "Check configuration offline or test a local model with /doctor model [provider]", is_sessionless: true, is_diagnostic: true })

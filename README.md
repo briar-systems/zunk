@@ -26,8 +26,8 @@ slab -c                   # continue the most recent session
 slab run "fix the tests"  # run a single prompt and print the response
 slab undo                 # undo the last turn and its file changes
 slab log                  # show the session journal
-slab doctor               # check the configuration, also while slab is open
-slab list                 # list extensions and their permissions
+slab doctor               # check the configuration and extensions, also while slab is open
+slab list                 # list extensions, their permissions and what is wrong with them
 ```
 
 ### Interface
@@ -109,9 +109,9 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 
 `/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
 
-`/doctor` checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
+`/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of slab, each with the way to solve it. It also names the extensions that take over a part of slab. It then checks the active model, registered tools and disabled overrides, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
-`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation.
+`slab doctor` and `slab web` print the same reports on the command line. They need no session, so they also work while slab is open and are not added to a conversation. `slab doctor` also runs while tools are blocked, when other commands refuse to start, and then exits with status 1. The footer says "tools blocked" instead of "ready" for as long.
 
 ### Messages during a turn
 

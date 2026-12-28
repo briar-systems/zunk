@@ -34,7 +34,7 @@ role.provide("tool.time", time_read, {
 clock = "./clock"
 ```
 
-`slab approve` shows the requested permissions and enables the extension. Approval applies to the exact files, so every change during development has to be approved again.
+`slab approve` shows the requested permissions and enables the extension, then lists what still keeps tools blocked. Approval applies to the exact files, so every change during development has to be approved again.
 
 ## Manifest
 
@@ -147,7 +147,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `slab.history` | List, read (`slab.history.read`), create (`slab.history.create`), change and delete the sessions of this project |
 | `slab.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
 | `slab.setting` | Read and change the settings of all extensions |
-| `slab.extension` | List, install and manage extensions |
+| `slab.extension` | List, install and manage extensions, and tell what is wrong with them |
 | `slab.file` | Read, write, move, remove, create, find and search files and folders. All changes are journaled |
 | `slab.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
 | `slab.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
@@ -199,7 +199,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, choices }` | none. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
-| `command.*` | `{ text }` | none. Its metadata has `about`, the description, and `is_leaving` if it leaves the session, which prompts the user when something is still running, and `is_sessionless` if it needs no session. See [Commands](#commands) |
+| `command.*` | `{ text }` | none. Its metadata has `about`, the description, `is_leaving` if it leaves the session, which prompts the user when something is still running, `is_sessionless` if it needs no session, and `is_diagnostic` if it runs while tools are blocked. See [Commands](#commands) |
 | `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `slab.view` handles this |
 | `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `slab.page` handles this |
 | `choice.*` | none | none. Responds with a `choice` entry |
@@ -277,6 +277,8 @@ Set `is_sessionless: true` in the metadata if the command does not depend on a c
 - Without a place for backups, it cannot change files with `slab.file`, start subagents or be messaged by other sessions.
 
 `/name` runs in the open session either way.
+
+While something is wrong with the extensions, so that all tools are blocked, `slab name` refuses to run and names the first problem. Set `is_diagnostic: true` if the command helps to find or solve such problems, like `doctor`. It then runs with the extensions that did load, gets the problems from `extension.problems()` in `slab.extension`, and exits with status 1 as long as there are any.
 
 Extensions restore their state from the session while they load, but the metadata is only known once they have. `slab name` therefore loads them without a session first, and again with one if the command needs it. As with any reload, the top level of a program should not do anything that must happen only once.
 

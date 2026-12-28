@@ -74,6 +74,7 @@ use slab.util.json.json_write_string_n;
 use slab.util.lock.Lock;
 use slab.util.lock.lock_release;
 use slab.util.memory.Bytes;
+use slab.util.memory.bytes_append;
 use slab.util.memory.bytes_append_byte;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
@@ -622,15 +623,57 @@ fun core_note_problem(core: *Core, names: Vector[str], why: str, fix: str) {
 pub fun core_find_problem(core: *Core, name: str) *ExtensionProblem {
     var i: usize = 0;
     for (i < core.problems.len) {
-        val problem: *ExtensionProblem = ?core.problems.data[i];
+        if (core_problem_is_about(?core.problems.data[i], name)) { ret ?core.problems.data[i]; }
         i = i + 1;
-        var k: usize = 0;
-        for (k < problem.names.len) {
-            if (str_equals(problem.names.data[k], name)) { ret problem; }
-            k = k + 1;
-        }
     }
     ret nil;
+}
+
+# whether an extension is a part of a problem
+# ---
+# problem: the problem
+# name:    the extension
+# ret:     whether it is
+pub fun core_problem_is_about(problem: *ExtensionProblem, name: str) bool {
+    var i: usize = 0;
+    for (i < problem.names.len) {
+        if (str_equals(problem.names.data[i], name)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# write what is wrong with the extensions as a json array of { names, what, fix }
+# ---
+# core: the core
+# out:  receives the array, appended
+pub fun core_write_problems(core: *Core, out: *Bytes) {
+    json_write_open(out, '[');
+    var i: usize = 0;
+    for (i < core.problems.len) {
+        val problem: *ExtensionProblem = ?core.problems.data[i];
+        i = i + 1;
+
+        json_write_open(out, '{');
+        json_write_key(out, "names");
+        json_write_open(out, '[');
+        var k: usize = 0;
+        for (k < problem.names.len) {
+            json_write_string(out, problem.names.data[k]);
+            k = k + 1;
+        }
+        json_write_close(out, ']');
+
+        var what: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?what); }
+        core_describe_problem(problem, ?what);
+        json_write_key(out, "what");
+        json_write_string(out, bytes_str(?what));
+        json_write_key(out, "fix");
+        json_write_string(out, problem.fix);
+        json_write_close(out, '}');
+    }
+    json_write_close(out, ']');
 }
 
 # release a list of names
@@ -645,7 +688,19 @@ fun core_drop_names(names: *Vector[str]) {
     vector_drop[str](names);
 }
 
-# say what is wrong with the extensions
+# say why there is a problem, without what a compiler adds to it on more lines
+# ---
+# problem: the problem
+# out:     receives the first line of the reason, appended
+# ret:     how long that is, in bytes
+pub fun core_append_reason(problem: *ExtensionProblem, out: *Bytes) usize {
+    var n: usize = 0;
+    for (problem.why[n] != 0 && problem.why[n] != '\n') { n = n + 1; }
+    bytes_append(out, problem.why, n);
+    ret n;
+}
+
+# say what is wrong with the extensions, on one line
 # ---
 # problem: the problem
 # out:     receives a sentence without its end, appended
@@ -654,7 +709,7 @@ pub fun core_describe_problem(problem: *ExtensionProblem, out: *Bytes) {
         bytes_append_str(out, problem.names.data[0]);
         bytes_append_str(out, " failed to load: ");
     }
-    bytes_append_str(out, problem.why);
+    core_append_reason(problem, out);
 }
 
 # tell everybody what is wrong with the extensions, as a fault entry. it is not stored, since it is
@@ -673,6 +728,11 @@ fun core_tell_problem(core: *Core, problem: *ExtensionProblem) {
     core_describe_problem(problem, ?said);
     bytes_append_str(?said, ". ");
     bytes_append_str(?said, problem.fix);
+
+    # the rest of the reason follows, which the terminal only shows when it is asked for
+    var rest: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?rest); }
+    bytes_append_str(?said, ?problem.why[core_append_reason(problem, ?rest)]);
 
     var from: str = CORE_NAME;
     if (problem.names.len == 1) { from = problem.names.data[0]; }
