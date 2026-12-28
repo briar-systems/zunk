@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-28
+
+### Fixed
+
+- Long sessions on Linux no longer run out of file descriptors and stop answering. Each HTTP request used to leave two descriptors open (#321).
+- `zunk -c` resumes the most recently used conversation, ignoring blank sessions with only startup activity. Long tool-heavy sessions can reopen without the terminal repeatedly scanning the whole transcript (#322).
+- `find` and `search` open files relative to the folders they listed. Replacing a folder or file with a link during the search can no longer send it outside the project (#295).
+- A project skill needs another review when a script or any other file beside `SKILL.md` changes, even in the worktree where you approved it. Older approvals that did not cover the whole folder also need review (#290).
+- The model can tell that web pages, search results, CI logs, job and branch names and review paths come from outside zunk. Excerpts of saved web pages keep that distinction (#289).
+- When several extensions do not answer, the groups that decide which tools to offer have two seconds together, then the sections of the prompt have another two. Extensions can ask several roles at once with `role.call_many` (#294).
+- `/undo`, `/rewind` and `/changes` include what an agent changed in a subfolder of the project. They still leave linked worktrees alone (#293).
+- If the terminal cannot start because of a setting, zunk names the file to change. A mistake in `-s` points back to the command line. The `min`, `max` and `step` of a setting must be finite numbers (#292).
+- Tool rows keep file names, options and reasons for failure in sight. A partial `read` no longer counts its note as a line. Truncation notices count characters instead of bytes, and `/undo` no longer says it restored zero files (#291).
+- Approval questions use the available rows and scroll a long heading in full. Page menus leave more room for long names. Warnings stand out in `/doctor` and no longer replace the welcome panel. `/mcp` shows why a server disconnected (#291).
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

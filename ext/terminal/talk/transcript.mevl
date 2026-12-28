@@ -103,6 +103,8 @@ var NAME_COLUMNS: int = 40
 # a conversation
 # ---
 # blocks:          what is in it
+# pending:         calls without results, in the order they were made
+# attached:        blocks with attachments that a model may have omitted
 # turn_now:        the turn that runs, 0 for none
 # streaming:       the block the model is writing into, or nil
 # thinking:        the thought block it is writing into, or nil
@@ -112,6 +114,8 @@ var NAME_COLUMNS: int = 40
 # laid_rows:       how many rows it had then
 def conversation as {
     blocks:          []block
+    pending:         []block
+    attached:        []block
     turn_now:        int
     streaming:       block = nil
     thinking:        block = nil
@@ -284,10 +288,8 @@ end
 # ---
 # ret: the name of the oldest tool without a result, or "" when none runs
 fun conversation.call_find_running() str do
-    for b in this.blocks do
-        if b.kind == "call" and b.result == nil do
-            ret b.text
-        end
+    if this.pending.len > 0 do
+        ret this.pending[1].text
     end
     ret ""
 end
@@ -297,10 +299,8 @@ end
 # q: the question, or nil once it is answered
 fun asked_set(q: any) do
     asked = q
-    for b in main.blocks do
-        if b.kind == "call" and b.result == nil do
-            b.rows = nil
-        end
+    for b in main.pending do
+        b.rows = nil
     end
 end
 
@@ -314,12 +314,11 @@ end
 
 # give calls without a result an end, since their turn has ended
 fun conversation.call_close_all() do
-    for b in this.blocks do
-        if b.kind == "call" and b.result == nil do
-            b.result = { ok: false, text: "stopped" }
-            b.rows = nil
-        end
+    for b in this.pending do
+        b.result = { ok: false, text: "stopped" }
+        b.rows = nil
     end
+    this.pending = []
 end
 
 # find the message of the person that a turn began with
@@ -340,9 +339,17 @@ end
 # turn: the turn's id
 fun conversation.turn_remove(turn: int) do
     var kept: []block = []
+    this.pending = []
+    this.attached = []
     for b in this.blocks do
         if b.turn >= turn do
             brk
+        end
+        if b.kind == "call" and b.result == nil do
+            this.pending.push(b)
+        end
+        if block_attachments(b) != nil do
+            this.attached.push(b)
         end
         kept.push(b)
     end
@@ -407,8 +414,8 @@ end
 # ---
 # message: the answer
 fun conversation.omitted_take(message: any) do
-    for b in this.blocks do
-        if block_attachments(b) != nil and (b.omitted != nil or message.omitted != nil) do
+    for b in this.attached do
+        if b.omitted != nil or message.omitted != nil do
             b.omitted = message.omitted
             b.model = message.model or "this model"
             b.rows = nil
@@ -463,6 +470,7 @@ fun conversation.answer_take(message: any) do
         var b: block = this.block_add("call", call.name)
         b.call = call.id
         b.input = call.input
+        this.pending.push(b)
     end
 end
 
@@ -470,30 +478,37 @@ end
 # ---
 # message: the message with the result
 fun conversation.result_take(message: any) do
-    for b in this.blocks do
-        if b.kind == "call" and b.call == message.call and b.result == nil do
+    var pending: []block = []
+    for b in this.pending do
+        if b.call != message.call do
+            pending.push(b)
+        end
+        or do
             b.result = message
+            if message.attachments != nil do
+                this.attached.push(b)
+            end
             b.result.text = plain.output_clean(message.text)
             b.live = ""
             b.rows = nil
         end
     end
+    this.pending = pending
 end
 
 # take in what a running program has written since the last time
 # ---
 # piece: the new output
 fun conversation.output_append(piece: str) do
-    for b in this.blocks do
-        if b.kind == "call" and b.result == nil do
-            b.live = b.live + piece
-            if b.live.len > LIVE_BYTES do
-                b.live = b.live[(b.live.len - LIVE_BYTES + 1)..]
-            end
-            b.rows = nil
-            ret
-        end
+    if this.pending.len == 0 do
+        ret
     end
+    var b: block = this.pending[1]
+    b.live = b.live + piece
+    if b.live.len > LIVE_BYTES do
+        b.live = b.live[(b.live.len - LIVE_BYTES + 1)..]
+    end
+    b.rows = nil
 end
 
 # take in a message entry
@@ -511,7 +526,11 @@ fun conversation.message_take(message: any) do
     end
     or message.by == nil do
         # one with a by is from a check, which has shown its outcome already
-        this.block_add("user", message.text).attachments = message.attachments
+        var b: block = this.block_add("user", message.text)
+        b.attachments = message.attachments
+        if b.attachments != nil do
+            this.attached.push(b)
+        end
     end
 end
 

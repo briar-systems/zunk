@@ -7,6 +7,8 @@
 #
 # .zunk holds conversations and file contents, so it has a .gitignore that covers all of it.
 
+use std.chrono.time;
+use std.collections.sort;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
@@ -21,6 +23,8 @@ use std.types.string.str_compare;
 use std.types.string.str_ends_with;
 use std.types.string.str_equals;
 use std.types.string.str_len;
+use std.types.view.View;
+use zunk.core.journal.journal.journal_has_activity;
 use zunk.util.clock.clock_append_stamp;
 use zunk.util.clock.clock_wall;
 use zunk.util.lock.Lock;
@@ -38,6 +42,7 @@ use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+use zunk.util.memory.vector_push;
 use zunk.util.path.path_resolve;
 
 # the name of the project's config
@@ -167,7 +172,27 @@ pub fun workspace_claim_new_session(workspace: *Workspace, id: *str) *Lock {
     }
 }
 
-# find the newest session
+# a session that may be continued
+# ---
+# name: the file name, borrowed from the directory listing
+# used: when the journal was last written to
+rec WorkspaceSession {
+    name: str;
+    used: time.Time;
+}
+
+# put the most recently used first, breaking ties by the time the session started
+# ---
+# a:   one session
+# b:   another
+# ret: negative when a comes first, positive when b does, zero when equal
+fun workspace_session_compare(a: *WorkspaceSession, b: *WorkspaceSession) i64 {
+    if (time.time_after(a.used, b.used))  { ret -1; }
+    if (time.time_before(a.used, b.used)) { ret 1; }
+    ret str_compare(b.name, a.name);
+}
+
+# find the most recently used session, not counting one with only startup effects
 # ---
 # workspace: the workspace
 # ret:       its id, released with text_drop, or nil when there is none
@@ -176,8 +201,9 @@ pub fun workspace_newest_session_id(workspace: *Workspace) str {
     if (sel got.err) { ret nil; }
     fin { fs.listed_dnit(?got.ok); }
 
-    var best: str   = nil;
-    var i:    usize = 0;
+    var sessions: Vector[WorkspaceSession] = vector_make[WorkspaceSession]();
+    fin { vector_drop[WorkspaceSession](?sessions); }
+    var i: usize = 0;
     for (i < got.ok.len) {
         val item: *fs.Listed = ?got.ok.data[i];
         i = i + 1;
@@ -185,15 +211,30 @@ pub fun workspace_newest_session_id(workspace: *Workspace) str {
         if (!sel item.name)                                 { cnt; }
         if (!str_ends_with(item.name, SESSION_FILE_SUFFIX)) { cnt; }
 
-        # an id is the time the session started, so the last by name is the newest
-        val id: str = text_copy_n(item.name, str_len(item.name) - str_len(SESSION_FILE_SUFFIX));
-        if (best == nil || str_compare(id, best) > 0) {
-            text_drop(best);
-            best = id;
-        }
-        or { text_drop(id); }
+        val file: str                              = path_resolve(workspace.sessions, item.name);
+        val told: res[fs.Metadata, io_error.Error] = fs.metadata_link(file);
+        text_drop(file);
+        if (sel told.err)                 { cnt; }
+        if (told.ok.kind != fs.KIND_FILE) { cnt; }
+        vector_push[WorkspaceSession](?sessions, WorkspaceSession{name: item.name, used: told.ok.modified});
     }
-    ret best;
+
+    # read only as far down the list as needed, without claiming or repairing any journal
+    sort.sort_by[WorkspaceSession](sessions.data, sessions.len, workspace_session_compare);
+    i = 0;
+    for (i < sessions.len) {
+        val name: str = sessions.data[i].name;
+        i = i + 1;
+        val file: str                         = path_resolve(workspace.sessions, name);
+        var read: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+        text_drop(file);
+        if (sel read.err) { cnt; }
+        fin { vector_drop[u8](?read.ok); }
+        if (journal_has_activity(View{data: read.ok.data, len: read.ok.len})) {
+            ret text_copy_n(name, str_len(name) - str_len(SESSION_FILE_SUFFIX));
+        }
+    }
+    ret nil;
 }
 
 # the path of a session's file
@@ -237,6 +278,44 @@ pub fun workspace_drop(workspace: *Workspace) {
     text_drop(workspace.agents);
     text_drop(workspace.blobs);
     text_drop(workspace.locks);
+}
+
+test workspace_newest_session_id__orders_by_last_write_then_id {
+    var first: WorkspaceSession = WorkspaceSession{name: "20261227-193001.jsonl", used: time.Time{sec: 2, nsec: 1}};
+    var later: WorkspaceSession = WorkspaceSession{name: "20261227-193041.jsonl", used: time.Time{sec: 2}};
+    if (workspace_session_compare(?first, ?later) >= 0) { ret 1; }
+    later.used = first.used;
+    if (workspace_session_compare(?first, ?later) <= 0) { ret 2; }
+}
+
+test workspace_newest_session_id__skips_startup_effects_and_agents {
+    if (!memory_test_init()) { ret 1; }
+    var temp: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-resume");
+    if (sel temp.err) { ret 2; }
+    fs.temp_close_and_remove(?temp.ok);
+    fin { fs.remove_all(memory_allocator, temp.ok.path); }
+    var workspace: Workspace = workspace_find(temp.ok.path);
+    fin { workspace_drop(?workspace); }
+    if (!workspace_prepare(?workspace)) { ret 3; }
+
+    val root:  str = workspace_session_path(?workspace, "20261227-193001");
+    val agent: str = workspace_agent_path(?workspace, "20261227-193001-25");
+    val idle:  str = workspace_session_path(?workspace, "20261227-193041");
+    fin {
+        text_drop(root);
+        text_drop(agent);
+        text_drop(idle);
+    }
+    val active:  str             = "{\"kind\":\"effect.read\"}\n{\"kind\":\"message\"}\n{\"kind\":\"effect.send\"}\n";
+    val startup: str             = "{\"kind\":\"effect.run\"}\n{\"kind\":\"effect.read\"}\n{\"kind\":\"effect.send\"}\n";
+    val first:   err[fs.FsError] = fs.write_bytes(root, active, str_len(active), 0o600);
+    val child:   err[fs.FsError] = fs.write_bytes(agent, active, str_len(active), 0o600);
+    val last:    err[fs.FsError] = fs.write_bytes(idle, startup, str_len(startup), 0o600);
+    if (sel first.err || sel child.err || sel last.err) { ret 4; }
+
+    val id: str = workspace_newest_session_id(?workspace);
+    fin { text_drop(id); }
+    if (id == nil || !str_equals(id, "20261227-193001")) { ret 5; }
 }
 
 test workspace_claim_new_session__is_never_given_twice {
