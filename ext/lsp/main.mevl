@@ -1093,6 +1093,16 @@ fun build_initialize_params(folders: []str, init_opts: any) str do
     ret "\{\"processId\":null," + raw[2..]
 end
 
+# whether a running server can do something. what it does not name it cannot
+# ---
+# srv:      server state record
+# provider: the capability, such as "hoverProvider"
+# ret:      whether it can
+fun server_can(srv: any, provider: str) bool do
+    var said: any = (srv.capabilities or {})[provider]
+    ret said != nil and said != false
+end
+
 # whether a running server can be told of another project folder
 # ---
 # srv: server state record
@@ -1377,8 +1387,7 @@ fun diagnostics_refresh(srv: any, uri: str) bool do
     end
 
     # a server that can be asked is, and any other one says something when it is ready to
-    var way: any = (srv.capabilities or {}).diagnosticProvider
-    if way != nil and way != false do
+    if server_can(srv, "diagnosticProvider") do
         var pulled: any = server_request(srv, "textDocument/diagnostic", { textDocument: { uri: uri } })
         if pulled is rec and pulled.items is []any do
             diagnostics_take(srv, uri, "pulled", pulled.items as []any)
@@ -1807,7 +1816,7 @@ fun tool_definition(input: any) any do
     var req: rec = parse_position_input(input or {})
     var names: []str = matching_server_names(req.path, (input or {}).server)
     var srv: any = ensure_server(names[1], false, req.path)
-    if (srv.capabilities or {}).definitionProvider == false do
+    if not server_can(srv, "definitionProvider") do
         fail "language server \"{srv.name}\" does not support definition"
     end
 
@@ -1852,7 +1861,7 @@ fun tool_references(input: any) any do
 
     var names: []str = matching_server_names(req.path, (input or {}).server)
     var srv: any = ensure_server(names[1], false, req.path)
-    if (srv.capabilities or {}).referencesProvider == false do
+    if not server_can(srv, "referencesProvider") do
         fail "language server \"{srv.name}\" does not support references"
     end
 
@@ -1920,7 +1929,7 @@ fun tool_hover(input: any) any do
     var req: rec = parse_position_input(input or {})
     var names: []str = matching_server_names(req.path, (input or {}).server)
     var srv: any = ensure_server(names[1], false, req.path)
-    if (srv.capabilities or {}).hoverProvider == false do
+    if not server_can(srv, "hoverProvider") do
         fail "language server \"{srv.name}\" does not support hover"
     end
 
@@ -1996,7 +2005,7 @@ fun tool_symbols(input: any) any do
         var path: str = opts.path as str
         var names: []str = matching_server_names(path, opts.server)
         var srv: any = ensure_server(names[1], false, path)
-        if (srv.capabilities or {}).documentSymbolProvider == false do
+        if not server_can(srv, "documentSymbolProvider") do
             fail "language server \"{srv.name}\" does not support document symbols"
         end
         var uri: str = ensure_doc_open(srv, path)
@@ -2035,10 +2044,12 @@ fun tool_symbols(input: any) any do
     # one server that does not work does not keep the others from answering
     var lines: []str = []
     var failures: []str = []
+    var is_searched: bool = false
     for name in target_names do
         var failure: err = try do
             var srv: any = ensure_server(name, false, samples[name] or "")
-            if (srv.capabilities or {}).workspaceSymbolProvider != false do
+            if server_can(srv, "workspaceSymbolProvider") do
+                is_searched = true
                 files_sync(srv)
                 var res: any = server_request(srv, "workspace/symbol", { query: query })
                 if res is []any do
@@ -2052,6 +2063,9 @@ fun tool_symbols(input: any) any do
     end
     if failures.len == target_names.len do
         fail text.join(failures, "\n")
+    end
+    if not is_searched and failures.len == 0 do
+        fail "{text.join(target_names, ", ")} cannot search a project for symbols. Search its text, or pass path for the symbols of a file"
     end
     for one in failures do
         lines.push("Not searched: {one}")
@@ -2123,7 +2137,7 @@ fun tool_rename_preview(input: any) any do
 
     var names: []str = matching_server_names(req.path, (input or {}).server)
     var srv: any = ensure_server(names[1], false, req.path)
-    if (srv.capabilities or {}).renameProvider == false do
+    if not server_can(srv, "renameProvider") do
         fail "language server \"{srv.name}\" does not support rename"
     end
 
