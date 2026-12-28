@@ -45,6 +45,7 @@
 - A selection in the conversation stays on its text when something above it changes (#250).
 - The number of new lines below no longer counts rows that only come from resizing the window or expanding output (#250).
 - The message about a file that zunk manages or keeps secrets in names the file (#259).
+- The conversation and the model get the sentence that a `move` or the `delete` of a folder returns, and not the record around it (#261).
 
 ## [0.1.1] - 2026-12-28
 
