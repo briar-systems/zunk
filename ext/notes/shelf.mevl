@@ -1,0 +1,276 @@
+# the notes that are kept, for each project and for all of them
+#
+# a note is { id, text, source, by, session, at, changed, version, is_pinned, is_hidden }: source says
+# where it can be checked, "" for one that was saved without saying, session is the id of the one it was
+# saved in, at and changed are unix seconds, changed being nil until the text or the source is another
+# one, and version counts how often that happened. its id starts with n in a project and with p for a
+# personal one, and no other note of the same shelf ever gets it again, so an old conversation cannot
+# mean another note by it.
+#
+# by says who wrote it: "user" for the person in a session, "model" for one they approved, and "command"
+# for one from the command line, where nobody can tell the person from a shell the model runs.
+#
+# a shelf is { next, notes }, a value of zunk.store of its own. projects has the name of the shelf of each
+# project by the path zunk.session knows the project by, so taking the notes of a moved project
+# along only changes that path. what is changed is read again while projects is held, since other
+# sessions change it too.
+
+use std.list
+use std.text
+use std.time
+use zunk.session
+use zunk.store
+
+# the value with the shelf of every project, { next, folders }
+var PROJECTS: str = "projects"
+
+# the shelf of the personal notes
+var PERSONAL: str = "personal"
+
+# how many notes a shelf can have, and how long the parts of a note can be
+var NOTE_MOST: int = 200
+var TEXT_MOST: int = 2000
+var SOURCE_MOST: int = 300
+
+# the path this project is known by
+var project: str = session.project()
+
+# read which project has which shelf
+# ---
+# ret: { next, folders }, next being the number of the next shelf
+fun projects_read() any do
+    ret store.read(PROJECTS) or { next: 1, folders: {} }
+end
+
+# read a shelf
+# ---
+# name: its name, or nil for a project that has none
+# ret:  { next, notes }
+fun shelf_read(name: any) any do
+    var held: any = nil
+    if name != nil do
+        held = store.read(name)
+    end
+    ret held or { next: 1, notes: [] }
+end
+
+# find the shelf a note is on by its id
+# ---
+# id:  the id
+# ret: the shelf's name, or nil when the project has none
+fun shelf_find(id: str) any do
+    if text.starts(id, "p") do
+        ret PERSONAL
+    end
+    ret projects_read().folders[project]
+end
+
+# change what is kept while no other session does
+# ---
+# change: does it. what it gives back is given back
+fun shelf_change(change: fun() any) any do
+    var held: int = store.hold(PROJECTS)
+    var out: any = nil
+    var failure: err = try do
+        out = change()
+    end
+    store.release(held)
+    if failure != nil do
+        fail failure
+    end
+    ret out
+end
+
+# find a note among others
+# ---
+# notes: the notes
+# id:    its id
+# ret:   its position, 0 when it is not there
+fun note_position(notes: []any, id: str) int do
+    for i, one in notes do
+        if one.id == id do
+            ret i
+        end
+    end
+    ret 0
+end
+
+# read the notes of this project or the personal ones, whatever the settings say
+# ---
+# is_personal: whether the personal ones
+# ret:         the notes, in the order they were saved
+fun note_list(is_personal: bool) []any do
+    if is_personal do
+        ret shelf_read(PERSONAL).notes
+    end
+    ret shelf_read(projects_read().folders[project]).notes
+end
+
+# check a part of a note, which is kept as it is given back here
+# ---
+# said: the text
+# name: what it is called to whoever wrote it
+# most: how long it can be
+# ret:  the text without the space around it
+fun part_check(said: any, name: str, most: int) str do
+    if not (said is str) or text.trim(said) == "" do
+        fail "{name} is required"
+    end
+    var kept: str = text.trim(said)
+    if kept.len > most do
+        fail "{name} is too long, with {kept.len} of at most {most} characters"
+    end
+    ret kept
+end
+
+# check that a shelf has room for another note
+# ---
+# notes: the notes on it. fails when it is full
+fun room_check(notes: []any) do
+    if notes.len >= NOTE_MOST do
+        fail "there are {NOTE_MOST} notes already, which is the most there can be. Forget some in /notes first"
+    end
+end
+
+# save a note
+# ---
+# is_personal: whether for all projects
+# said:        its text, checked
+# source:      where it can be checked, checked too, or "" when nobody said
+# by:          who wrote it, "user", "model" or "command"
+# ret:         the note
+fun note_add(is_personal: bool, said: str, source: str, by: str) any do
+    ret shelf_change(fun() any do
+        var name: str = PERSONAL
+        var letter: str = "p"
+        if not is_personal do
+            letter = "n"
+            var all: any = projects_read()
+            if all.folders[project] == nil do
+                all.folders[project] = "project-{all.next}"
+                all.next = all.next + 1
+                store.write(PROJECTS, all)
+            end
+            name = all.folders[project]
+        end
+
+        var shelf: any = shelf_read(name)
+        room_check(shelf.notes)
+        var one: rec = { id: "{letter}{shelf.next}", text: said, source: source, by: by, session: session.id(), at: time.now(), version: 1, is_pinned: false, is_hidden: false }
+        shelf.next = shelf.next + 1
+        shelf.notes.push(one)
+        store.write(name, shelf)
+        ret one
+    end)
+end
+
+# change a note
+# ---
+# id:     its id
+# change: gets the note as it is now, and changes it. nothing is kept when it fails
+fun note_change(id: str, change: fun(any)) do
+    shelf_change(fun() any do
+        var name: any = shelf_find(id)
+        var shelf: any = shelf_read(name)
+        var at: int = note_position(shelf.notes, id)
+        if at == 0 do
+            fail "there is no note {id} any more"
+        end
+        change(shelf.notes[at])
+        store.write(name, shelf)
+        ret nil
+    end)
+end
+
+# give a note another text and source, in the place of those that somebody saw
+# ---
+# id:      its id
+# version: the version they saw. fails when there is a newer one, so that no correction is lost
+# said:    the text, checked
+# source:  the source, checked
+# by:      who wrote it, as note_add has it, or nil for whoever did before
+fun note_correct(id: str, version: int, said: str, source: str, by: any) do
+    note_change(id, fun(one: any) do
+        if one.version != version do
+            fail "note {id} was changed in the meantime"
+        end
+        if one.text == said and one.source == source do
+            ret
+        end
+        one.text = said
+        one.source = source
+        one.by = by or one.by
+        one.changed = time.now()
+        one.version = one.version + 1
+    end)
+end
+
+# forget a note. nothing of it is kept
+# ---
+# id: its id
+fun note_forget(id: str) do
+    shelf_change(fun() any do
+        var name: any = shelf_find(id)
+        var shelf: any = shelf_read(name)
+        var at: int = note_position(shelf.notes, id)
+        if at != 0 do
+            list.remove(shelf.notes, at)
+            store.write(name, shelf)
+        end
+        ret nil
+    end)
+end
+
+# list the other projects that have notes
+# ---
+# ret: each { folder, count }, the folder being the path the project is known by
+fun folder_list() []any do
+    var out: []any = []
+    for folder, name in projects_read().folders as rec do
+        var count: int = (shelf_read(name).notes as []any).len
+        if folder != project and count > 0 do
+            out.push({ folder: folder, count: count })
+        end
+    end
+    ret out
+end
+
+# take the notes of another project along, which has none afterwards
+# ---
+# folder: the path that project was known by, as folder_list has it
+# ret:    how many notes it were
+fun folder_take(folder: str) int do
+    ret shelf_change(fun() any do
+        var all: any = projects_read()
+        var from: any = all.folders[folder]
+        if folder == project or from == nil do
+            fail "there are no notes of another project at {folder}. /notes from lists the folders that have some"
+        end
+        var taken: []any = shelf_read(from).notes
+        var own: any = all.folders[project]
+
+        # the shelf goes along as it is, so an old conversation still knows the notes by their ids
+        if own == nil do
+            all.folders[folder] = nil
+            all.folders[project] = from
+            store.write(PROJECTS, all)
+            ret taken.len
+        end
+
+        # one of this project's own may have had an id of theirs, so they get new ones here
+        var shelf: any = shelf_read(own)
+        if (shelf.notes as []any).len + taken.len > NOTE_MOST do
+            fail "both projects have more than {NOTE_MOST} notes together. Forget some in /notes first"
+        end
+        for one in taken do
+            one.id = "n{shelf.next}"
+            shelf.next = shelf.next + 1
+            shelf.notes.push(one)
+        end
+        store.write(own, shelf)
+        all.folders[folder] = nil
+        store.write(PROJECTS, all)
+        store.write(from, nil)
+        ret taken.len
+    end) as int
+end

@@ -142,7 +142,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 |---|---|
 | `zunk.role` | Provide and call roles, optionally with a time limit, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
 | `zunk.journal` | Read, append and listen to journal entries |
-| `zunk.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
+| `zunk.session` | Settings, project folder, the path a project is known by over sessions and worktrees, making a path a person wrote absolute, sleep, quit, switching sessions, and keeping state across reloads |
 | `zunk.peer` | List and message other open sessions on this machine |
 | `zunk.history` | List, read (`zunk.history.read`), create (`zunk.history.create`), change and delete the sessions of this project |
 | `zunk.agent` | Start, message, read and stop subagents, optionally isolated to a subfolder inside the workspace |
@@ -163,7 +163,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.page` | A page with settings, accounts or actions |
 | `zunk.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
 | `zunk.diff` | Compare two texts line by line, and tell what changes in a file or in several |
-| `zunk.date` | Read the ISO 8601 times that APIs return |
+| `zunk.date` | Read the ISO 8601 times that APIs return, and write a time as a date |
 | `zunk.provider` | Implement a model provider, including its page, API keys and sign-in |
 | `zunk.language` | Add a programming language: its files, its projects and its language server |
 | `zunk.service` | A page with accounts for any service, used by `zunk.provider` |
@@ -526,7 +526,7 @@ The metadata passed to `provide` can have:
 | `tags` | List of `{ text, fg }` shown with the label, for example branch names |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
-| `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
+| `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, `kind: "prose"` for one with several lines, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
 | `mention` | Text that refers to the item, which the user can insert into their message |
 | `kind` | `title` for a heading between items |
 
@@ -783,7 +783,7 @@ A provider can add items to its page with `items`, handle them with `act`, and e
 
 ## Optional built-in extensions
 
-Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabled until enabled in `zunk.toml` under `[ext]` (for example `mcp = true`) or required by another enabled extension. See [doc/mcp.md](mcp.md) for configuring MCP servers and browser automation with Playwright MCP.
+Built-in extensions that are off by default (`git`, `github`, `mcp`, `lsp`, `notes`) stay disabled until enabled in `zunk.toml` under `[ext]` (for example `mcp = true`) or required by another enabled extension. See [mcp.md](mcp.md) for configuring MCP servers and browser automation with Playwright MCP, [lsp.md](lsp.md) for language servers and [notes.md](notes.md) for project notes.
 
 ## Replacing built-in extensions
 

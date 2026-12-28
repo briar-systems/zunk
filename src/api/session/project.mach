@@ -1,0 +1,185 @@
+# which project a folder belongs to, for what is remembered longer than a session
+#
+# a project is known by a path. the worktrees of a git repository have a folder each and are one
+# project, known by the main one. it is found in the files git leaves for this, without running git:
+# the .git of a worktree is a file with "gitdir: PATH", which names a folder in the worktrees folder of
+# the repository, in which commondir names the repository's own folder and gitdir the worktree's .git.
+#
+# a .git file can come with any folder, as from an archive, and what is remembered is private. so a
+# folder only counts as a worktree when the repository names it back, and is known by its own path
+# otherwise. that also goes for a submodule, which shares its repository with nobody.
+
+use std.collections.vector.Vector;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
+use zunk.util.memory.memory_allocator;
+use zunk.util.memory.text_copy;
+use zunk.util.memory.text_copy_n;
+use zunk.util.memory.text_drop;
+use zunk.util.memory.vector_drop;
+use zunk.util.path.path_follow_links;
+use zunk.util.path.path_relative;
+use zunk.util.path.path_resolve;
+
+# what git calls its folder, or the file that stands for it
+val PROJECT_GIT_NAME: str = ".git";
+
+# what the file has before the path
+val PROJECT_GIT_PREFIX: str = "gitdir: ";
+
+# read a path that git wrote into a file
+# ---
+# dir:    the folder the file is in, and where a relative path starts
+# name:   the file
+# prefix: what the line with the path begins with, "" for the first line
+# ret:    the path, absolute and released with text_drop, or nil when there is none
+fun project_read_path(dir: str, name: str, prefix: str) str {
+    val file: str = path_resolve(dir, name);
+    fin { text_drop(file); }
+    val is_file: res[bool, io_error.Error] = fs.is_file(file);
+    if (sel is_file.err) { ret nil; }
+    if (!is_file.ok)     { ret nil; }
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.err) { ret nil; }
+    fin { vector_drop[u8](?got.ok); }
+
+    var at: usize = 0;
+    for (at < got.ok.len) {
+        # a line of a config is indented
+        for (at < got.ok.len && got.ok.data[at] == '\t') { at = at + 1; }
+        val from: usize = at;
+        for (at < got.ok.len && got.ok.data[at] != '\n' && got.ok.data[at] != '\r' && got.ok.data[at] != 0) { at = at + 1; }
+        val line: str = text_copy_n(?got.ok.data[from], at - from);
+        fin { text_drop(line); }
+        at = at + 1;
+        if (str_starts_with(line, prefix) && str_len(line) > str_len(prefix)) { ret path_resolve(dir, ?line[str_len(prefix)]); }
+    }
+    ret nil;
+}
+
+# follow the links of a path
+# ---
+# p:   the path, which is released, or nil
+# ret: the real path, released with text_drop, or nil when there was none
+fun project_follow(p: str) str {
+    if (p == nil) { ret nil; }
+    fin { text_drop(p); }
+    ret path_follow_links(p);
+}
+
+# find the folder that the .git of a folder is or leads to
+# ---
+# top: the folder
+# ret: the real path, released with text_drop, or nil when it has no .git
+fun project_find_git(top: str) str {
+    val own: str = path_resolve(top, PROJECT_GIT_NAME);
+    fin { text_drop(own); }
+    val is_folder: res[bool, io_error.Error] = fs.is_dir(own);
+    if (sel is_folder.ok && is_folder.ok) { ret path_follow_links(own); }
+    ret project_follow(project_read_path(top, PROJECT_GIT_NAME, PROJECT_GIT_PREFIX));
+}
+
+# find the repository a folder is a worktree of
+# ---
+# top: the folder, a real path
+# git: the folder its .git leads to, a real path
+# ret: the repository's own folder, a real path released with text_drop, or nil when it does not know
+#      the folder as its worktree
+fun project_find_shared(top: str, git: str) str {
+    val shared: str = project_follow(project_read_path(git, "commondir", ""));
+    if (shared == nil) { ret nil; }
+    val back: str = project_read_path(git, "gitdir", "");
+    if (back == nil) {
+        text_drop(shared);
+        ret nil;
+    }
+
+    # only what is in the repository says something about it, and not a folder that claims to be
+    val kept:   str = path_resolve(shared, "worktrees");
+    val holder: str = path_resolve(git, "..");
+    val named:  str = project_follow(path_resolve(back, ".."));
+    fin {
+        text_drop(back);
+        text_drop(kept);
+        text_drop(holder);
+        text_drop(named);
+    }
+    if (str_equals(kept, holder) && str_equals(named, top)) { ret shared; }
+    text_drop(shared);
+    ret nil;
+}
+
+# whether a folder is the main one of a repository
+# ---
+# top:    the folder, or nil
+# shared: the repository's own folder, a real path
+# ret:    whether its .git leads there
+fun project_is_main(top: str, shared: str) bool {
+    if (top == nil) { ret false; }
+    val git: str = project_find_git(top);
+    if (git == nil) { ret false; }
+    fin { text_drop(git); }
+    ret str_equals(git, shared);
+}
+
+# find the main folder of a repository
+# ---
+# shared: the repository's own folder, a real path
+# ret:    the folder, a real path released with text_drop. the repository's own one when it is bare, or
+#         when it does not say where the main one is
+fun project_find_main(shared: str) str {
+    val around: str = path_resolve(shared, "..");
+    if (project_is_main(around, shared)) { ret around; }
+    text_drop(around);
+
+    # that of a submodule is elsewhere
+    val named: str = project_follow(project_read_path(shared, "config", "worktree = "));
+    if (project_is_main(named, shared)) { ret named; }
+    text_drop(named);
+    ret text_copy(shared);
+}
+
+# find the path a project is known by: its own folder, or for one in a worktree the same folder in the
+# main one of the repository
+# ---
+# folder: the workspace's folder, absolute and clean
+# ret:    the path, released with text_drop
+pub fun project_find(folder: str) str {
+    val real: str = path_follow_links(folder);
+    var top:  str = text_copy(real);
+    var git:  str = project_find_git(top);
+    fin {
+        text_drop(top);
+        text_drop(git);
+    }
+    for (git == nil) {
+        val up: str = path_resolve(top, "..");
+        if (str_equals(up, top)) {
+            text_drop(up);
+            ret real;
+        }
+        text_drop(top);
+        top = up;
+        git = project_find_git(top);
+    }
+
+    val shared: str = project_find_shared(top, git);
+    if (shared == nil) { ret real; }
+    val main: str = project_find_main(shared);
+    val rest: str = path_relative(top, real);
+    fin {
+        text_drop(real);
+        text_drop(shared);
+        text_drop(main);
+        text_drop(rest);
+    }
+    ret path_resolve(main, rest);
+}

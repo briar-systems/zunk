@@ -47,6 +47,7 @@ Also on [zunk.dev](https://zunk.dev/docs/).
 - [Writing extensions](doc/extensions.md)
 - [Language servers](doc/lsp.md), with extensions for C, C++, C#, Go, Java, Mach, mevl, Python, Rust, TypeScript, JavaScript and Zig
 - [Skills](doc/skills.md)
+- [Project notes](doc/notes.md)
 - [MCP servers](doc/mcp.md)
 - [Architecture](doc/architecture.md)
 
