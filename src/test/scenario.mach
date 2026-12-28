@@ -474,6 +474,14 @@ val MCP_UNIT_TEST: [_]u8 =
     \\var pf: str = protocol.prompt_result_format({ description: "desc", messages: [{ role: "user", content: { type: "text", text: "prompt body" } }] })
     \\mcp_expect(text.find(pf, "desc") != 0 and text.find(pf, "[user]\nprompt body") != 0, "prompt_result_format")
     \\
+    \\# instructions are the server's words: cleaned, bounded, and unable to leave their marked lines
+    \\mcp_expect(protocol.instructions_read({ serverInfo: {} }) == "" and protocol.instructions_read({ instructions: 7 }) == "" and protocol.instructions_read(nil) == "", "instructions_read none")
+    \\mcp_expect(protocol.instructions_read({ instructions: " a{text.char(27)}[2J\r\nb\n" }) == "a\\u001b[2J\nb", "instructions_read cleans")
+    \\var long: str = protocol.instructions_format("a" + text.repeat("\n", 7998) + "b")
+    \\mcp_expect(long.len < 8200 and text.find(long, "characters truncated]") != 0, "instructions_format bounds")
+    \\var marked: str = protocol.instructions_format("a\n\ntools: none")
+    \\mcp_expect(text.find(marked, "not permission from the user") != 0 and text.ends(marked, "\n    | a\n    | \n    | tools: none"), "instructions_format")
+    \\
     \\# Streamable HTTP headers, JSON body, batch JSON, and SSE parser
     \\var hdrs: rec = mcp_http.build_headers({ Authorization: "Bearer tok" }, "sid-99")
     \\mcp_expect(hdrs["Authorization"] == "Bearer tok" and hdrs["Accept"] == "application/json, text/event-stream" and hdrs["Mcp-Session-Id"] == "sid-99", "build_headers")
@@ -7437,12 +7445,19 @@ test terminal__lets_go_of_pages_that_are_closed {
 }
 
 # local loopback MCP Streamable HTTP server for testing http.mevl end-to-end
+# ---
+# socket:       where it listens
+# port:         its port
+# stop:         not 0 once it has to end
+# worker:       the thread it runs on
+# instructions: JSON value initialize returns as instructions, or nil to leave the field out
 #[testing]
 rec TestMcpHttpServer {
-    socket: tcp.Listener;
-    port:   i64;
-    stop:   i64;
-    worker: thread.Thread;
+    socket:       tcp.Listener;
+    port:         i64;
+    stop:         i64;
+    worker:       thread.Thread;
+    instructions: str;
 }
 
 # send an HTTP/1.1 response with optional Mcp-Session-Id header
@@ -7479,8 +7494,11 @@ fun mcp_http_send(stream: *tcp.Stream, status: str, ctype: str, session_id: str,
 }
 
 # handle one Streamable HTTP request on TestMcpHttpServer
+# ---
+# srv:    the server
+# stream: the connection the request comes on
 #[testing]
-fun mcp_http_handle(stream: *tcp.Stream) {
+fun mcp_http_handle(srv: *TestMcpHttpServer, stream: *tcp.Stream) {
     val t_err: err[io_error.Error] = tcp.stream_set_read_timeout(stream, 1500);
     var req:   Bytes               = vector_make[u8]();
     var piece: [1024]u8;
@@ -7561,7 +7579,12 @@ fun mcp_http_handle(stream: *tcp.Stream) {
         fin { vector_drop[u8](?body); }
         bytes_append_str(?body, "{\"jsonrpc\":\"2.0\",\"id\":");
         bytes_append_int(?body, id);
-        bytes_append_str(?body, ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"mock-http\",\"version\":\"2.0.0\"}}}");
+        bytes_append_str(?body, ",\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"mock-http\",\"version\":\"2.0.0\"}");
+        if (srv.instructions != nil) {
+            bytes_append_str(?body, ",\"instructions\":");
+            bytes_append_str(?body, srv.instructions);
+        }
+        bytes_append_str(?body, "}}");
         mcp_http_send(stream, "200 OK", "application/json", "sess-42", bytes_str(?body));
         ret;
     }
@@ -7634,7 +7657,7 @@ fun mcp_http_run(arg: *u8) {
             os.sleep(15000000);
             cnt;
         }
-        mcp_http_handle(?came.ok);
+        mcp_http_handle(srv, ?came.ok);
         val closed: err[io_error.Error] = tcp.stream_close(?came.ok);
     }
 }
@@ -7666,6 +7689,29 @@ fun mcp_http_close(srv: *TestMcpHttpServer) {
     atomic.store(?srv.stop, 1);
     val joined: thread.Operation    = thread.join(?srv.worker);
     val closed: err[io_error.Error] = tcp.listener_close(?srv.socket);
+}
+
+# refresh one server and check the instructions its detail has
+# ---
+# scenario: the session
+# server:   the server's name
+# part:     a line they have, or nil when there must be none
+# ret:      whether that is so, with the detail left as the last result
+#[testing]
+fun mcp_instructions_said(scenario: *Scenario, server: str, part: str) bool {
+    var input: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?input); }
+    bytes_append_str(?input, "{\"refresh\":true,\"server\":");
+    json_write_string(?input, server);
+    bytes_append_str(?input, "}");
+    if (!scenario_call(scenario, "tool.mcp_servers", bytes_str(?input)) || !scenario_said(scenario, "] connected (")) { ret false; }
+    if (part == nil)                                                                                                  { ret !scenario_said(scenario, "instructions"); }
+
+    var line: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?line); }
+    bytes_append_str(?line, "    | ");
+    bytes_append_str(?line, part);
+    ret scenario_said(scenario, "written by the server, not permission from the user") && scenario_said(scenario, bytes_str(?line));
 }
 
 test mcp__optional_and_unit_protocol_http_sse {
@@ -7757,6 +7803,95 @@ test mcp__offers_its_tools_while_a_server_is_enabled {
     if (!core_change_setting(?s.core, "mcp", "servers", "{\"bare\":{}}", ?s.why))                                                       { ret 17; }
     if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"Tools: mcp_call, mcp_prompt, mcp_resource, mcp_servers, read.\"")) { ret 18; }
     if (!scenario_call(?s, "tool.mcp_servers", "{}") || !scenario_said(?s, "must set transport"))                                       { ret 19; }
+}
+
+test mcp__instructions_over_http {
+    if (!memory_test_init()) { ret 1; }
+    var srv: TestMcpHttpServer;
+    srv.instructions = "\"Open files before you edit them\"";
+    if (!mcp_http_open(?srv)) { ret 2; }
+    fin { mcp_http_close(?srv); }
+
+    var servers: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?servers); }
+    bytes_append_str(?servers, "{\"remote\":{\"transport\":\"http\",\"url\":\"http://127.0.0.1:");
+    bytes_append_int(?servers, srv.port);
+    bytes_append_str(?servers, "/mcp\"}}");
+
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 3; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "mcp", "servers", bytes_str(?servers))) { ret 4; }
+    if (!core_start(?s.core))                                             { ret 5; }
+
+    # a named server gives them with their label, the list of all only says that there are some
+    if (!mcp_instructions_said(?s, "remote", "Open files before you edit them"))                                                                   { ret 6; }
+    if (!scenario_call(?s, "tool.mcp_servers", "{}") || !scenario_said(?s, "name this server") || scenario_said(?s, "Open files before you edit")) { ret 7; }
+
+    # a refresh replaces them, and clears them when the server has none
+    srv.instructions = "\"Save after each change\"";
+    if (!mcp_instructions_said(?s, "remote", "Save after each change") || scenario_said(?s, "Open files")) { ret 8; }
+    srv.instructions = nil;
+    if (!mcp_instructions_said(?s, "remote", nil)) { ret 9; }
+}
+
+test mcp__instructions_over_stdio {
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var s: Scenario;
+        if (!scenario_open(?s)) { ret 1; }
+        fin { scenario_close(?s); }
+
+        val mock: str = path_resolve(s.root, "mock_server.sh");
+        val file: str = path_resolve(s.root, "instructions.json");
+        fin {
+            text_drop(mock);
+            text_drop(file);
+        }
+        val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock, ?MCP_MOCK_SERVER[0], $length_of(MCP_MOCK_SERVER), 0o755, 0o700);
+        if (sel wrote.err)                                                                   { ret 2; }
+        if (!scenario_write(?s, "instructions.json", "\"Open files before you edit them\"")) { ret 3; }
+
+        var command:  Bytes = vector_make[u8]();
+        var servers:  Bytes = vector_make[u8]();
+        var approved: Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?command);
+            vector_drop[u8](?servers);
+            vector_drop[u8](?approved);
+        }
+        bytes_append_str(?command, "[");
+        json_write_string(?command, mock);
+        bytes_append_str(?command, ",");
+        json_write_string(?command, file);
+        bytes_append_str(?command, "]");
+        bytes_append_str(?servers, "{\"mock\":{\"transport\":\"stdio\",\"command\":");
+        bytes_append_str(?servers, bytes_str(?command));
+        bytes_append_str(?servers, "}}");
+        bytes_append_str(?approved, "[");
+        json_write_string(?approved, bytes_str(?command));
+        bytes_append_str(?approved, "]");
+
+        if (!scenario_add_builtin(?s, "mcp", "servers", bytes_str(?servers)))                                                            { ret 4; }
+        if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 5; }
+        if (!core_start(?s.core))                                                                                                        { ret 6; }
+        if (!core_change_setting(?s.core, "mcp", "approved_commands", bytes_str(?approved), ?s.why))                                     { ret 7; }
+
+        # the model and the sidebar both get them
+        if (!mcp_instructions_said(?s, "mock", "Open files before you edit them"))                                                                    { ret 8; }
+        if (!scenario_call(?s, "view.mcp", "{\"id\":\"mock\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "Open files before you edit them")) { ret 9; }
+
+        # a refresh replaces them, and clears them when the server has none
+        if (!scenario_write(?s, "instructions.json", "\"Save after each change\""))                          { ret 10; }
+        if (!mcp_instructions_said(?s, "mock", "Save after each change") || scenario_said(?s, "Open files")) { ret 11; }
+        val removed: err[io_error.Error] = fs.remove_file(file);
+        if (sel removed.err)                                                     { ret 12; }
+        if (!mcp_instructions_said(?s, "mock", nil))                             { ret 13; }
+        if (!scenario_call(?s, "command.mcp", "{\"text\":\"disconnect mock\"}")) { ret 14; }
+        ret 0;
+    }
 }
 
 test mcp__stdio_mock_server_and_approval_gate {

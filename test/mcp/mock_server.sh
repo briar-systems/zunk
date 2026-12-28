@@ -1,6 +1,7 @@
 #!/bin/sh
 # Mock stdio MCP server for zunk integration tests.
 # Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and logs diagnostics to stderr.
+# With a file as its argument, initialize returns the JSON string in it as instructions while it exists.
 
 printf 'mock-mcp starting\n' >&2
 
@@ -24,7 +25,9 @@ while IFS= read -r line; do
     case "$method" in
         initialize)
             printf 'mock-mcp initialized\n' >&2
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"mock-mcp","version":"1.0.0"}}}\n' "$id"
+            instructions=''
+            [ -f "$1" ] && instructions=",\"instructions\":$(cat "$1")"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"mock-mcp","version":"1.0.0"}%s}}\n' "$id" "$instructions"
             ;;
         notifications/initialized)
             ;;

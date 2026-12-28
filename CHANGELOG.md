@@ -23,6 +23,7 @@
 - The context page shows why an instruction file could not be read. It said that the file was not found (#242).
 - `mcp_servers` says what is missing when a server is configured without a transport, command or url, instead of listing it as disconnected (#247).
 - The `lsp` tools are only sent to the model once the project has a file for a language server that is set up. `/context` shows why they are left out (#238).
+- `mcp_servers` shows the instructions an MCP server gives for its use when that server is named, and so do its details in the MCP view. They are labeled as the server's own words, bounded, and read again on refresh (#243).
 
 ## [0.1.1] - 2026-12-28
 

@@ -38,7 +38,7 @@ Each entry under `[setting.mcp.servers.<name>]` supports:
 
 When `mcp` is enabled and at least one server is configured and not turned off with `enabled = false`, the model receives four tools:
 
-- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (declared `is_harmless`, and to only read without `refresh`).
+- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (declared `is_harmless`, and to only read without `refresh`). With `server` it also gives the instructions of that server, see below.
 - `mcp_call`: calls a tool on a server (`server`, `tool`, `arguments`), enforcing `allow_tools` and `deny_tools` and gated by `approve`.
 - `mcp_resource`: reads a resource URI from a server (`server`, `uri`).
 - `mcp_prompt`: fetches a prompt template from a server (`server`, `name`, `arguments`).
@@ -47,8 +47,14 @@ Without such a server they are left out of the request, and `/context` shows why
 
 In the terminal interface:
 
-- The **MCP** sidebar view shows configured servers, connection status, discovered tools, resources, prompts, and stderr diagnostics.
+- The **MCP** sidebar view shows configured servers, connection status, server instructions, discovered tools, resources, prompts, and stderr diagnostics.
 - `/mcp` focuses the MCP view. Subcommands `/mcp connect [server]`, `/mcp refresh [server]`, and `/mcp disconnect [server]` manage live connections.
+
+### Server instructions
+
+A server can return `instructions` when it connects, which say how it is meant to be used. `mcp_servers` gives them for a server that is named, and only says that there are some when it lists all servers. They are read again at every connect and refresh, and are gone when the server no longer sends any.
+
+They are the server's words, so `zunk` treats them as text that is not trusted. They are labeled as neither permission from the user nor system policy, every line is marked with `|`, control and invisible characters are spelled out (as in `\u001b`), and anything after 8000 bytes, the marks included, is cut with a note.
 
 ## Security and stdio approvals
 
