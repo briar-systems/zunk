@@ -10,6 +10,9 @@ use zunk.file
 use zunk.role
 use zunk.session
 
+# how many files of an edit are named in the sentence on what it would do. the changes name each one
+var NAMED_FILES: int = 5
+
 # tool.read
 # ---
 # input: { path, from, count }
@@ -201,71 +204,136 @@ fun text_replace_once(content: str, path: str, old: any, new: any, label: str) s
     ret content[..(at - 1)] + (new as str) + content[(at + wanted.len)..]
 end
 
-# make the replacements of a call in a text
+# sort the replacements of a call by the files they are for
 # ---
-# input:  { path, old, new } or { path, edits: [{ old, new }, ...] }
-# before: the text of the file
-# ret:    the text after. fails unless every old occurs in the buffer exactly once
-fun edit_apply(input: any, before: str) str do
-    if input.edits != nil do
-        if input.old != nil or input.new != nil do
-            fail "provide either old and new, or edits, not both"
-        end
-        if not (input.edits is []any) or (input.edits as []any).len == 0 do
-            fail "edits must be a non-empty list of \{ old, new }"
-        end
+# input: { path, old, new } or { path, edits: [{ path, old, new }, ...] }
+# ret:   a { path, edits } for each file, in the order they are named first. edits are { old, new, label },
+#        in the order of the call, and label is what an error message starts with
+fun edit_sort(input: any) []any do
+    if input.edits == nil do
+        ret [{ path: input.path, edits: [{ old: input.old, new: input.new, label: "" }] }]
+    end
+    if input.old != nil or input.new != nil do
+        fail "provide either old and new, or edits, not both"
+    end
+    if not (input.edits is []any) or (input.edits as []any).len == 0 do
+        fail "edits must be a non-empty list of \{ path, old, new }"
     end
 
-    var after: str = before
-    if input.edits == nil do
-        after = text_replace_once(before, input.path, input.old, input.new, "")
-    end
-    for i, one in (input.edits or []) as []any do
+    var files: []any = []
+    var held: rec = {}
+    for i, one in input.edits as []any do
         if not (one is rec) do
-            fail "edit {i}: must be \{ old, new }"
+            fail "edit {i}: must be \{ path, old, new }"
         end
-        after = text_replace_once(after, input.path, one.old, one.new, "edit {i}: ")
+        var path: any = one.path or input.path
+        if not (path is str) or path == "" do
+            fail "edit {i}: path is missing"
+        end
+        if held[path] == nil do
+            held[path] = { path: path, edits: [] }
+            files.push(held[path])
+        end
+        (held[path].edits as []any).push({ old: one.old, new: one.new, label: "edit {i}: " })
+    end
+    ret files
+end
+
+# make the replacements for a file in its text
+# ---
+# one:    the file, as edit_sort gives it
+# before: its text
+# ret:    the text after. fails unless every old occurs exactly once when it is its turn
+fun edit_apply(one: any, before: str) str do
+    var after: str = before
+    for edit in one.edits as []any do
+        after = text_replace_once(after, one.path, edit.old, edit.new, edit.label)
     end
     ret after
 end
 
+# name the files of a call
+# ---
+# files: the files, as edit_sort gives them
+# most:  how many to name at most
+# ret:   the path of a single one, or how many there are and which
+fun edit_describe(files: []any, most: int) str do
+    if files.len == 1 do
+        ret "{files[1].path}"
+    end
+    var names: []str = []
+    for one in files do
+        names.push(one.path)
+    end
+    if names.len > most do
+        ret "{names.len} files: {text.join(names[..most], ", ")} and {names.len - most} more"
+    end
+    ret "{names.len} files: {text.join(names, ", ")}"
+end
+
 # tool.edit
 # ---
-# input: { path, old, new } or { path, edits: [{ old, new }, ...] }
-# ret:   that it was edited, with the lines that changed. fails as edit_apply does
+# input: { path, old, new } or { path, edits: [{ path, old, new }, ...] }
+# ret:   which files were edited, with the lines that changed. fails without having changed any when
+#        edit_apply does for one of them, and as file.replace does
 fun file_edit(input: any) any do
-    var before: str = file.read(input.path)
-    var after: str = edit_apply(input, before)
-    var told: any = diff.change_tell(before, after)
-    file.write(input.path, after)
-    ret { text: "edited {input.path}", diff: told }
+    var files: []any = edit_sort(input)
+    var changes: []any = []
+    for one in files do
+        var before: str = file.read(one.path)
+        changes.push({ path: one.path, before: before, text: edit_apply(one, before) })
+    end
+
+    var told: []any = []
+    for one in changes do
+        var lines: any = diff.change_tell(one.before, one.text)
+        lines.path = one.path
+        told.push(lines)
+    end
+    file.replace(changes)
+    ret { text: "edited {edit_describe(files, files.len)}", diff: diff.change_join(told) }
 end
 
 # tell what tool.edit would do
 # ---
 # input: as tool.edit gets it
-# ret:   { text, diff }, or { text, fails } when there is nothing to edit or an old does not match
+# ret:   { text, diff }, or { text, fails } when there is nothing to edit or an old does not match in one
+#        of the files
 fun edit_preview(input: any) any do
-    var said: str = "Edits {input.path}"
-    var before: any = change.state_read(input.path)
-    if before.kind == "none" do
-        ret { text: said, fails: "{input.path} does not exist" }
+    var files: []any = []
+    var failure: err = try do
+        files = edit_sort(input)
     end
-    if before.kind == "folder" do
-        ret { text: said, fails: "{input.path} is a folder" }
+    if failure != nil do
+        ret { text: "Edits {input.path or "files"}", fails: failure.message }
     end
 
-    # one that is too large to compare may match or not
-    var after: any = before
-    if before.text != nil do
-        var failure: err = try do
-            after = change.state_make(edit_apply(input, before.text))
+    var said: str = "Edits {edit_describe(files, NAMED_FILES)}"
+    var told: []any = []
+    for one in files do
+        var before: any = change.state_read(one.path)
+        if before.kind == "none" do
+            ret { text: said, fails: "{one.path} does not exist" }
         end
-        if failure != nil do
-            ret { text: said, fails: failure.message }
+        if before.kind == "folder" do
+            ret { text: said, fails: "{one.path} is a folder" }
         end
+
+        # one that is too large to compare may match or not
+        var after: any = before
+        if before.text != nil do
+            failure = try do
+                after = change.state_make(edit_apply(one, before.text))
+            end
+            if failure != nil do
+                ret { text: said, fails: failure.message }
+            end
+        end
+        var lines: any = change.change_tell(before, after, true)
+        lines.path = one.path
+        told.push(lines)
     end
-    ret { text: said, diff: change.change_tell(before, after, true) }
+    ret { text: said, diff: diff.change_join(told) }
 end
 
 # tool.move
@@ -481,17 +549,18 @@ role.provide("tool.write", file_write, {
     }, ["path", "text"])
 }, write_preview)
 role.provide("tool.edit", file_edit, {
-    about: "Replace text in a file. Pass old and new for one change, or edits for several in order. Each old must match exactly and occur only once.",
+    about: "Replace text in one or more files. Pass old and new for one change, or edits for several in order, which are all made or none. Each old must match exactly and occur only once.",
     input: input_schema({
         path: PATH_SCHEMA,
         old: { type: "string", description: "Text to replace" },
         new: { type: "string", description: "Replacement text" },
         edits: {
             type: "array",
-            description: "Ordered list of \{ old, new } replacements to apply atomically",
+            description: "Ordered replacements, also across files",
             items: {
                 type: "object",
                 properties: {
+                    path: { type: "string", description: "File to edit. Defaults to the outer path" },
                     old: { type: "string", description: "Text to replace" },
                     new: { type: "string", description: "Replacement text" }
                 },

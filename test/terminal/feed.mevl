@@ -89,6 +89,31 @@ var b_edits: transcript.block = test_add_call("c2", "edit", {
     path: "b.mevl", edits: [{ old: "a", new: "b\nc" }, { old: "d\ne", new: "f" }]
 }, { ok: true, text: "edited b.mevl", diff: { added: 3, removed: 3, text: "@@ line 1 @@\n-a\n+b\n+c\n@@ line 8 @@\n-d\n-e\n+f" } })
 
+# several files are named with the call, and each above its own lines
+var b_batch: transcript.block = test_add_call("c2a", "edit", {
+    path: "a.mevl", edits: [{ old: "a", new: "b" }, { path: "b.mevl", old: "d", new: "f" }, { old: "g", new: "h" }]
+}, {
+    ok: true, text: "edited 2 files: a.mevl, b.mevl",
+    diff: {
+        state: "modified", added: 3, removed: 3,
+        files: [
+            { path: "a.mevl", state: "modified", added: 2, removed: 2, text: "@@ line 1 @@\n-a\n+b\n-g\n+h" },
+            { path: "b.mevl", state: "modified", added: 1, removed: 1, text: "@@ line 1 @@\n-d\n+f" }
+        ]
+    }
+})
+
+# more files than their names have room for
+var many_edits: []any = []
+var many_files: []any = []
+for i in 1..7 do
+    many_edits.push({ path: "src/module_{i}/handler.mach", old: "a", new: "b" })
+    many_files.push({ path: "src/module_{i}/handler.mach", state: "modified", added: 1, removed: 1, text: "@@ line 1 @@\n-a\n+b" })
+end
+var b_many: transcript.block = test_add_call("c2b", "edit", { edits: many_edits }, {
+    ok: true, text: "edited 7 files", diff: { state: "modified", added: 7, removed: 7, files: many_files }
+})
+
 var b_write: transcript.block = test_add_call("c3", "write", {
     path: "c.mevl", text: "1\n2\n3\n4"
 }, { ok: true, text: "wrote c.mevl", diff: { state: "new", added: 4, removed: 0, text: "@@ line 1 @@\n+1\n+2\n+3\n+4" } })
@@ -152,13 +177,29 @@ var b_work: transcript.block = transcript.main.blocks[transcript.main.blocks.len
 transcript.main.row_count(100)
 
 # compact mode: every call and work block is strictly 1 row with 0 space between consecutive calls
-for b in [b_edit, b_edits, b_write, b_replace, b_binary, b_same, b_delete, b_read, b_read_img, b_list, b_find, b_shell_one, b_shell_many, b_fail, b_run, b_work] do
+for b in [b_edit, b_edits, b_batch, b_write, b_replace, b_binary, b_same, b_delete, b_read, b_read_img, b_list, b_find, b_shell_one, b_shell_many, b_fail, b_run, b_work] do
     test_expect(b.rows.len == 1, "compact 1 row for {b.kind}:{b.text}: got {b.rows.len}")
 end
 test_expect(b_edits.space == 0 and b_work.space == 0, "compact consecutive lines have space 0")
 
 test_expect(text.find(test_block_text(b_edit), "+2 -1") != 0, "compact edit summary: {test_block_text(b_edit)}")
 test_expect(text.find(test_block_text(b_edits), "+3 -3 (2 edits)") != 0, "compact multi-edit summary: {test_block_text(b_edits)}")
+test_expect(text.find(test_block_text(b_batch), "a.mevl, b.mevl  +3 -3 (2 files)") != 0, "compact summary of several files: {test_block_text(b_batch)}")
+transcript.is_expanded = true
+var batch_said: str = ""
+for row in transcript.change_lay(b_batch.result.diff, 40) do
+    for one in look.row_join([], row) do
+        if one is str do
+            batch_said = batch_said + one
+        end
+        or do
+            batch_said = batch_said + one.text
+        end
+    end
+    batch_said = batch_said + "\n"
+end
+transcript.is_expanded = false
+test_expect(text.find(batch_said, "a.mevl  +2 -2\n@@ line 1 @@\n-a") != 0 and text.find(batch_said, "\n\nb.mevl  +1 -1\n@@ line 1 @@\n-d") != 0, "each file above its lines: {batch_said}")
 test_expect(text.find(test_block_text(b_write), "new +4") != 0 and text.find(test_block_text(b_write), "-0") == 0, "compact write summary: {test_block_text(b_write)}")
 test_expect(text.find(test_block_text(b_replace), "+1 -4") != 0, "compact replace summary: {test_block_text(b_replace)}")
 test_expect(text.find(test_block_text(b_binary), "modified, the file is binary") != 0, "compact binary summary: {test_block_text(b_binary)}")
@@ -210,6 +251,7 @@ transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_edit), " kept") != 0 and text.find(test_block_text(b_edit), "-old1") != 0 and text.find(test_block_text(b_edit), "+new1") != 0, "normal mode shows what the tool compared: {test_block_text(b_edit)}")
 test_expect(text.find(test_block_text(b_edit), "-kept") == 0 and text.find(test_block_text(b_edit), "+kept") == 0, "a line that stays is not marked")
 test_expect(text.find(test_block_text(b_edits), "@@") != 0, "normal mode shows multi-edit hunks")
+test_expect(text.find(test_row_text(b_many.rows[1]), "...  +7 -7 (7 files)") != 0 and look.row_width(b_many.rows[1]) <= 100, "normal mode counts files it has no room to name: {test_block_text(b_many)}")
 test_expect(text.find(test_block_text(b_write), "+4") != 0, "normal mode shows a new file: {test_block_text(b_write)}")
 test_expect(text.find(test_block_text(b_replace), "c.mevl  +1 -4") != 0, "normal mode says how many lines there are: {test_block_text(b_replace)}")
 test_expect(text.find(test_block_text(b_replace), "-3") != 0 and text.find(test_block_text(b_replace), "+5") != 0, "normal mode shows what went: {test_block_text(b_replace)}")
@@ -238,6 +280,17 @@ for one in [
     test_expect(text.join(lines, "\n") == one.shown, "a long change: {text.join(lines, "\n")}")
 end
 
+# the name of a file is not left without a line of it, however many rows it takes
+for name in ["b.mevl", "src/a/very/long/folder/name/for/a/narrow/screen/b.mevl"] do
+    var several: []any = [
+        { path: "a.mevl", state: "modified", added: 1, removed: 1, text: "@@ line 5 @@\n-1\n+2" },
+        { path: name, state: "modified", added: 4, removed: 4, text: "@@ line 5 @@\n-1\n-2\n-3\n-4\n+5\n+6\n+7\n+8" }
+    ]
+    var rows: []any = transcript.change_lay({ state: "modified", added: 5, removed: 5, files: several }, 40)
+    test_expect(text.find(test_row_text(rows[rows.len]), "more lines") != 0 and text.find(test_row_text(rows[rows.len - 1]), "b.mevl") == 0 and text.find(test_row_text(rows[rows.len - 1]), "src/") == 0, "a cut leaves the name {name} alone: {test_row_text(rows[rows.len - 1])}")
+    test_expect(text.find(test_row_text(rows[1]), "a.mevl") != 0, "the first file keeps its name: {test_row_text(rows[1])}")
+end
+
 # click in normal toggles to verbose and back to normal
 transcript.main.block_toggle_at(test_block_start(b_shell_many))
 transcript.main.row_count(100)
@@ -253,6 +306,7 @@ test_expect(notice == "Tool feed: verbose", "notice after cycle 2: {notice}")
 transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_shell_many), "more lines") == 0, "verbose shows full shell output")
 test_expect(text.find(test_block_text(b_shell_many), "easily-here") != 0, "verbose wraps full long command")
+test_expect(text.find(test_row_text(b_many.rows[1]), "7 files") == 0 and text.find(test_block_text(b_many), "module_7/handler.mach  +7 -7 (7 files)") != 0, "verbose names and counts all files: {test_block_text(b_many)}")
 test_expect(b_read.rows.len > 1 and text.find(test_block_text(b_read), "r5") != 0, "verbose shows full read output")
 
 # click in verbose toggles to compact (1 line) and back to verbose
