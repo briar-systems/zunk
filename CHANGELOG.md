@@ -21,6 +21,7 @@
 - A manifest can declare that a setting has to be a whole number with `whole = true`. (#262)
 - `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on. (#262)
 - `zunk.outside`, a module for extensions that marks text by somebody who must not be taken for the user or for zunk. The terminal leaves the mark out for tools that set `is_marked` in their metadata. (#263)
+- A role of an extension can return a function as its next step, so the extension answers others in between. (#266)
 
 ### Changed
 
@@ -33,6 +34,7 @@
 - A long diff in the conversation is cut by dropping the lines around the changes first, and neither these nor the changed lines are cut to hide fewer than four rows (#241).
 - In the normal tool feed, the line of a file change keeps its line counts when the path is too long for it, and the path is cut instead (#259).
 - Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools. (#262)
+- Searching a project for files is several times faster, as the folder of secrets is looked up once per search. (#266)
 
 ### Fixed
 
@@ -56,6 +58,7 @@
 - Results and errors of MCP servers are marked as the server's words for the model, and hidden characters in them are spelled out. (#263)
 - A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty. (#263)
 - A comment or description by someone without write access can no longer contain something that looks like the end of its mark. (#264)
+- `lsp_symbols` with a query no longer misses a language whose files come late, and `lsp` answers others while it looks at a large project. (#266)
 
 ## [0.1.1] - 2026-12-28
 

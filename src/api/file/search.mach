@@ -22,8 +22,12 @@ use std.types.string.str_len;
 use std.types.view.View;
 use zunk.api.call.call_copy_text;
 use zunk.api.call.call_fail;
+use zunk.api.file.reach.Reach;
 use zunk.api.file.reach.reach_allow_read;
-use zunk.api.file.reach.reach_can_read;
+use zunk.api.file.reach.reach_close;
+use zunk.api.file.reach.reach_has;
+use zunk.api.file.reach.reach_is_current;
+use zunk.api.file.reach.reach_open;
 use zunk.core.core.ExtensionHost;
 use zunk.core.ext.value.value_from_str;
 use zunk.core.ext.value.value_from_text;
@@ -71,6 +75,7 @@ def SearchVisitor: fun(*SearchWalk, str, str);
 # ---
 # call:    the native call
 # host:    the extension that makes it
+# reach:   what that may read
 # skip:    what is passed over, the lists of the folders on the way included
 # only:    what a file has to be in, when it says anything
 # is_git:  .gitignore files are followed
@@ -92,6 +97,7 @@ def SearchVisitor: fun(*SearchWalk, str, str);
 rec SearchWalk {
     call:    *vm.Call;
     host:    *ExtensionHost;
+    reach:   Reach;
     skip:    IgnoreList;
     only:    IgnoreList;
     is_git:  bool;
@@ -139,7 +145,7 @@ fun search_compare(a: *SearchItem, b: *SearchItem) i64 {
 fun search_read_ignore(walk: *SearchWalk, folder: str) {
     val file: str = path_resolve(folder, SEARCH_IGNORE_FILE);
     fin { text_drop(file); }
-    if (!walk.is_git || !reach_can_read(walk.call, file)) { ret; }
+    if (!walk.is_git || !reach_has(?walk.reach, file)) { ret; }
 
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
     if (sel got.err) { ret; }
@@ -288,7 +294,7 @@ fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: u
         search_end(walk, name);
         ret;
     }
-    if (ignore_list_has(?walk.skip, name, item.is_folder) || !reach_can_read(walk.call, real)) { ret; }
+    if (ignore_list_has(?walk.skip, name, item.is_folder) || !reach_has(?walk.reach, real)) { ret; }
 
     if (item.is_folder) {
         if (depth < SEARCH_DEPTH_MAX) { search_walk_folder(walk, real, depth + 1); }
@@ -403,9 +409,11 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
     walk.skip   = ignore_list_make();
     walk.only   = ignore_list_make();
     walk.way    = "";
+    walk.reach  = reach_open(call);
     fin {
         ignore_list_drop(?walk.skip);
         ignore_list_drop(?walk.only);
+        reach_close(?walk.reach);
     }
     if (!reach_allow_read(call, real)) { ret false; }
 
@@ -457,7 +465,14 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
         }
     }
     vector_drop[u8](?why);
-    ret !call.failed;
+    if (call.failed) { ret false; }
+
+    # nothing that was found is given to the extension before this
+    if (!reach_is_current(?walk.reach)) {
+        vm.fail(call, "the folder where zunk stores secrets was moved during the search, search again");
+        ret false;
+    }
+    ret true;
 }
 
 # zunk.file.find

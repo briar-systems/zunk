@@ -82,11 +82,13 @@ All `lsp` tools use **1-based** line and character coordinates matching human ed
 The model is offered these tools once the project has a file for a server that is set up, by a language's extension or in `lsp.servers`. Until then they would only cost tokens, so they are left out, and `/context` shows why. A server that is disabled or has no `command` does not count, nor does a language without a server. A server without `extensions` counts for every project, since it is only used by its name.
 
 - Files that `.gitignore` names do not count, unless zunk writes them, and neither does what is in `node_modules`, `__pycache__` and `.venv`.
-- A file that zunk writes counts from the next request. One that comes from elsewhere, such as an editor or a command, is found when the project is searched again. That happens after 50 times as long as the last search took. Depending on the machine, this is about a second in a project with 1,000 files, over a minute in one with 100,000 and correspondingly more in a larger one. Files that `.gitignore` names count for about a fifth of that.
+- A file that zunk writes counts from the next request. One that comes from elsewhere, such as an editor or a command, is found when the project is searched again. That happens after 50 times as long as the last search took. Depending on the machine, this is less than a second in a project with 1,000 files, about a minute in one with 100,000 and correspondingly more in a larger one. Files that `.gitignore` names take time too.
 - A large project is searched in the background after the first second. If the first file of a language is only found then, the tools are missing from the first requests.
 - Once offered, the tools stay until the session is closed, even if the last file of a language is deleted. Disabling the server removes them.
 
-Before each answer, `lsp` compares the files of the project with what the server last saw, and tells it what changed, whether zunk, a command or an editor changed it. Most servers do not look by themselves. It then waits until the server has loaded the project, up to `timeout`. If the server is still busy by then, the answer says that it may be incomplete.
+Before each answer, `lsp` compares the files of the project with what the server last saw, and tells it what changed, whether zunk, a command or an editor changed it. Most servers do not look by themselves. In a project with more than 20,000 files it only compares the first 20,000, in the order of their paths, and leaves out `.git`, `node_modules`, `__pycache__` and `.venv`. A search for symbols with `query` still finds every language of the project, however late its files come. While `lsp` looks at the files it keeps answering others, such as the sidebar.
+
+`lsp` then waits until the server has loaded the project, up to `timeout`. If the server is still busy by then, the answer says that it may be incomplete.
 
 ## Interface
 

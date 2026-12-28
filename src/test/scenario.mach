@@ -1,5 +1,7 @@
 # whole sessions in a temporary workspace, with a scripted model and no terminal
 
+#[testing]
+use mevl.vm;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
@@ -22,6 +24,18 @@ use std.types.string.str_equals;
 use std.types.string.str_find;
 use std.types.string.str_len;
 use std.types.string.str_starts_with;
+#[testing]
+use zunk.api.file.reach.Reach;
+#[testing]
+use zunk.api.file.reach.reach_can_read;
+#[testing]
+use zunk.api.file.reach.reach_close;
+#[testing]
+use zunk.api.file.reach.reach_has;
+#[testing]
+use zunk.api.file.reach.reach_is_current;
+#[testing]
+use zunk.api.file.reach.reach_open;
 use zunk.api.module.API_MODULES;
 use zunk.api.module.API_MODULE_COUNT;
 use zunk.api.terminal.screen.screen_is_open;
@@ -92,6 +106,8 @@ use zunk.core.journal.journal.journal_last_id;
 use zunk.core.role.role.ROLE_SPARE_COUNT;
 use zunk.core.role.role.RoleChoice;
 use zunk.core.role.role.role_call;
+#[testing]
+use zunk.core.role.role.role_is_idle;
 use zunk.core.role.role.role_list;
 use zunk.core.role.role.role_send;
 use zunk.core.role.role.role_stop;
@@ -1866,6 +1882,7 @@ val FINDER_MAIN: [_]u8 =
     \\use std.text
     \\use zunk.file
     \\use zunk.role
+    \\use zunk.session
     \\
     \\role.provide("tool.steps", fun(_: any) any do
     \\    var found: []str = []
@@ -1880,6 +1897,61 @@ val FINDER_MAIN: [_]u8 =
     \\    end
     \\    var all: str = text.join(file.find("p", { git: true, name: "*.txt" }).files, " ")
     \\    ret "{steps} steps, {text.join(found, " ") == all}: {all}"
+    \\end)
+    \\# finds every file of the project, those from a path on, and the lines with a word
+    \\role.provide("tool.hidden", fun(input: any) any do
+    \\    var said: str = text.join(file.find(".", {}).files, " ") + "|" + text.join(file.find(".", { from: input.from }).files, " ")
+    \\    for line in file.search(".", "hush", {}).lines do
+    \\        said = "{said}|{line.file}"
+    \\    end
+    \\    ret said
+    \\end)
+    \\
+    \\# answers once it was told to, which it only can be between two steps
+    \\var is_told: bool = false
+    \\var steps: int = 0
+    \\role.provide("test.tell", fun(_: any) any do
+    \\    is_told = true
+    \\    ret nil
+    \\end)
+    \\fun wait_told() any do
+    \\    steps = steps + 1
+    \\    if steps > 3 do
+    \\        fail "nobody was let in"
+    \\    end
+    \\    if is_told do
+    \\        ret "told after {steps} steps"
+    \\    end
+    \\    role.send("test.tell")
+    \\    ret wait_told
+    \\end
+    \\role.provide("test.told", fun(_: any) any do
+    \\    ret wait_told()
+    \\end)
+    \\
+    \\# never comes to an end by itself
+    \\fun wait_forever() any do
+    \\    session.sleep(0)
+    \\    ret wait_forever
+    \\end
+    \\role.provide("test.forever", fun(_: any) any do
+    \\    ret wait_forever()
+    \\end)
+    \\role.provide("test.broken", fun(_: any) any do
+    \\    ret fun() any do
+    \\        fail "broke in the second step"
+    \\    end
+    \\end)
+    \\# is asked to stop between two steps
+    \\role.provide("test.halt", fun(_: any) any do
+    \\    role.stop("test.halted")
+    \\    ret nil
+    \\end)
+    \\role.provide("test.halted", fun(_: any) any do
+    \\    role.send("test.halt")
+    \\    ret fun() any do
+    \\        ret "went on"
+    \\    end
     \\end)
 ;
 
@@ -1897,6 +1969,29 @@ test file__is_found_in_steps {
     # each of the 14 files and folders takes a step, also those passed over, and none is left out
     if (!scenario_call(?s, "tool.steps", "{}"))                                                               { ret 8; }
     if (!scenario_said(?s, "14 steps, true: p/A/f.txt p/b/c.txt p/b/d/e.txt p/b/d.txt p/b.txt p/bc/g.txt\"")) { ret 9; }
+}
+
+test role__is_answered_in_steps {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?FINDER_MANIFEST[0], $length_of(FINDER_MANIFEST), ?FINDER_MAIN[0], $length_of(FINDER_MAIN), nil, nil))             { ret 2; }
+    if (!scenario_add(?s, ?MOOD_TEST_MANIFEST[0], $length_of(MOOD_TEST_MANIFEST), ?MOOD_TEST_MAIN[0], $length_of(MOOD_TEST_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                                { ret 4; }
+
+    # what came in the meantime is handled between two steps, and the last one gives the answer
+    if (!scenario_call(?s, "test.told", "null") || !scenario_said(?s, "\"told after 2 steps\""))    { ret 5; }
+    if (scenario_call(?s, "test.broken", "null") || !scenario_said(?s, "broke in the second step")) { ret 6; }
+    if (scenario_call(?s, "test.halted", "null") || !scenario_said(?s, "stopped"))                  { ret 10; }
+
+    # one that is late ends, and whoever comes after it is answered
+    if (scenario_call(?s, "test.hurry", "\"test.forever\"") || !scenario_said(?s, "it took too long")) { ret 7; }
+    if (!scenario_call(?s, "test.tell", "null"))                                                       { ret 8; }
+    val until: i64 = clock_now() + 5000;
+    for (!role_is_idle(?s.core.roles, "test.tell")) {
+        if (clock_now() > until) { ret 9; }
+        os.sleep(5000000);
+    }
 }
 
 test file__read_bounds_and_past_eof {
@@ -3355,6 +3450,60 @@ test secret__is_only_read_by_its_name {
     if (!scenario_call(?s, "secret", bytes_str(?data)))                                                            { ret 2; }
     if (!scenario_said(?s, "hush\\n") || !scenario_said(?s, "a.json is where zunk stores secrets, access denied")) { ret 3; }
     if (!scenario_has_entry(?s, "refused", "\"b\"") || scenario_has_entry(?s, "", "hush"))                         { ret 4; }
+}
+
+test secret__is_passed_over_in_steps {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    s.core.shared = path_resolve(s.root, "shared");
+    if (!scenario_write(?s, "shared/secret/a.json", "hush\n") || !scenario_write(?s, "shared/store/b.json", "hush\n"))           { ret 2; }
+    if (!scenario_write(?s, "vault/c.json", "hush\n") || !scenario_write(?s, "vault2/d.json", "hush\n"))                         { ret 3; }
+    if (!scenario_add(?s, ?FINDER_MANIFEST[0], $length_of(FINDER_MANIFEST), ?FINDER_MAIN[0], $length_of(FINDER_MAIN), nil, nil)) { ret 4; }
+    if (!core_start(?s.core))                                                                                                    { ret 5; }
+
+    # neither their names nor what is in them, and no more when the search is to begin among them
+    if (!scenario_call(?s, "tool.hidden", "{\"from\":\"shared/secret/a.json\"}"))                                                                                               { ret 6; }
+    if (!scenario_said(?s, "\"shared/store/b.json vault/c.json vault2/d.json|shared/store/b.json vault/c.json vault2/d.json|shared/store/b.json|vault/c.json|vault2/d.json\"")) { ret 7; }
+
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        # it is the folder a link leads to that counts
+        val link:   str = path_resolve(s.root, "shared/secret");
+        val vault:  str = path_resolve(s.root, "vault");
+        val vault2: str = path_resolve(s.root, "vault2");
+        val c:      str = path_resolve(vault, "c.json");
+        val d:      str = path_resolve(vault2, "d.json");
+        fin {
+            text_drop(link);
+            text_drop(vault);
+            text_drop(vault2);
+            text_drop(c);
+            text_drop(d);
+        }
+        if (!scenario_link(vault, link))                                                                                   { ret 8; }
+        if (!scenario_call(?s, "tool.hidden", "{}") || scenario_said(?s, "vault/") || !scenario_said(?s, "vault2/d.json")) { ret 9; }
+
+        # a search that began before the link changed knows that, so it gives nothing of what it found
+        var call:  vm.Call = vm.Call{vm: ?core_find_instance(?s.core, "finder").program};
+        var reach: Reach   = reach_open(?call);
+        fin { reach_close(?reach); }
+        if (!reach_is_current(?reach) || reach_has(?reach, c) || !reach_has(?reach, d)) { ret 10; }
+        if (!scenario_link(vault2, link) || reach_is_current(?reach))                   { ret 11; }
+        if (reach_can_read(?call, d) || !reach_can_read(?call, c))                      { ret 12; }
+    }
+}
+
+# have a link lead to a folder, in the place of whatever is there
+# ---
+# folder: the real path of the folder
+# link:   the path of the link
+# ret:    whether it does
+#[testing]
+fun scenario_link(folder: str, link: str) bool {
+    val removed: err[fs.FsError]     = fs.remove_all(memory_allocator, link);
+    val linked:  err[io_error.Error] = fs.symlink(folder, link);
+    ret !(sel removed.err) && !(sel linked.err);
 }
 
 test browser__takes_the_answer_of_its_address {
@@ -9322,6 +9471,40 @@ test lsp_applies__looks_at_a_large_project_in_the_background {
     if (!scenario_call(?s, "applies.lsp", "null") || !scenario_said(?s, "still being searched"))       { ret 7; }
     if (!scenario_call_gives(?s, "applies.lsp", "no file yet"))                                        { ret 8; }
     if (!scenario_write(?s, "b/d/h.mach", "one\n") || !scenario_call_gives(?s, "applies.lsp", "null")) { ret 9; }
+}
+
+# goes through a project one file or folder at a time, only looks at the first file for changes, and
+# counts what else was asked in the meantime
+#[testing]
+val LSP_LOOK_TEST: [_]u8 =
+    \\
+    \\kinds.step_seconds = 0
+    \\files_most = 1
+    \\var asked: int = 0
+    \\role.provide("test.ask", fun(_: any) any do
+    \\    asked = asked + 1
+    \\    ret nil
+    \\end)
+    \\role.provide("test.look", fun(_: any) any do
+    \\    role.send("test.ask")
+    \\    ret project_look(["mock"], true, fun() any do
+    \\        ret "asked {asked}, found {server_file(configured_servers().mock)}"
+    \\    end)
+    \\end)
+;
+
+test lsp__looks_at_the_project_in_steps {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_tested(?s, "lsp", "", ?LSP_LOOK_TEST[0], $length_of(LSP_LOOK_TEST)))                                               { ret 2; }
+    if (!scenario_add(?s, ?LANGUAGE_MANIFEST[0], $length_of(LANGUAGE_MANIFEST), ?LANGUAGE_MAIN[0], $length_of(LANGUAGE_MAIN), nil, nil)) { ret 3; }
+    if (!scenario_write(?s, "a.txt", "one\n") || !scenario_write(?s, "b.txt", "one\n") || !scenario_write(?s, "c/d.mach", "one\n"))      { ret 4; }
+    if (!core_start(?s.core))                                                                                                            { ret 5; }
+    if (!scenario_call(?s, "test.look", "null") || !scenario_said(?s, "asked 1, found c/d.mach"))                                        { ret 6; }
+
+    # the language is found however late its file comes, so its server is the one that nobody allowed to start
+    if (scenario_call(?s, "tool.lsp_symbols", "{\"query\":\"x\"}") || !scenario_said(?s, "requires user approval")) { ret 7; }
 }
 
 test lsp__says_how_to_get_a_server_that_is_not_there {

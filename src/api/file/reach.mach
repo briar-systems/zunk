@@ -1,10 +1,14 @@
 # which files an extension reaches: those its grants name, except for what is zunk's own
+#
+# where the secrets are is looked up each time a path is asked about, since it can lead through links
+# that change. a call that asks about many paths looks once, with a Reach, and once more at the end.
 
 use mevl.vm;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.string.str;
+use std.types.string.str_equals;
 use zunk.api.call.call_has_grant;
 use zunk.api.call.call_is_granted;
 use zunk.api.file.refuse.file_api_refuse;
@@ -18,20 +22,76 @@ use zunk.util.path.path_follow_links;
 use zunk.util.path.path_is_plain;
 use zunk.util.path.path_touches;
 
-# whether a path leads to the secrets a person trusts zunk with. zunk.secret is the only way there
+# find the folder of the secrets a person trusts zunk with. zunk.secret is the only way there
+# ---
+# core: the core
+# ret:  its real path as links lead there now, released with text_drop, or nil when there is none
+fun reach_find_secrets(core: *Core) str {
+    if (core.shared == nil) { ret nil; }
+    val dir: str = shared_dir(core, SHARED_SECRETS);
+    fin { text_drop(dir); }
+    ret path_follow_links(dir);
+}
+
+# whether a path leads to the secrets
 # ---
 # core: the core
 # p:    the real path
 # ret:  whether it does
 pub fun reach_is_secret(core: *Core, p: str) bool {
-    if (core.shared == nil) { ret false; }
-    val dir:  str = shared_dir(core, SHARED_SECRETS);
-    val real: str = path_follow_links(dir);
-    fin {
-        text_drop(dir);
-        text_drop(real);
-    }
-    ret path_touches(real, p);
+    val secrets: str = reach_find_secrets(core);
+    fin { text_drop(secrets); }
+    ret secrets != nil && path_touches(secrets, p);
+}
+
+# what the calling extension may read, for a call that asks about many paths
+# ---
+# call:    the native call
+# secrets: the real path of the folder of secrets when the reach was opened, or nil when there is none
+pub rec Reach {
+    call:    *vm.Call;
+    secrets: str;
+}
+
+# look up what the calling extension may read
+# ---
+# call: the native call
+# ret:  the reach, released with reach_close
+pub fun reach_open(call: *vm.Call) Reach {
+    val host: *ExtensionHost = vm.host(call);
+    ret Reach{call: call, secrets: reach_find_secrets(host.core)};
+}
+
+# release a reach
+# ---
+# reach: the reach
+pub fun reach_close(reach: *Reach) {
+    text_drop(reach.secrets);
+    reach.secrets = nil;
+}
+
+# whether a reach has a path
+# ---
+# reach: the reach
+# p:     the real path
+# ret:   whether the extension may read it, as long as the reach is current
+pub fun reach_has(reach: *Reach, p: str) bool {
+    if (reach.secrets != nil && path_touches(reach.secrets, p)) { ret false; }
+    ret call_has_grant(reach.call, GRANT_READ, p);
+}
+
+# whether the secrets are still where they were when a reach was opened. a link on the way there can
+# change while a call goes on. what the call found is not to be given to anybody then, as it may have
+# read the secrets in their new place
+# ---
+# reach: the reach
+# ret:   whether they are
+pub fun reach_is_current(reach: *Reach) bool {
+    val host: *ExtensionHost = vm.host(reach.call);
+    val now:  str            = reach_find_secrets(host.core);
+    fin { text_drop(now); }
+    if (now == nil || reach.secrets == nil) { ret now == reach.secrets; }
+    ret str_equals(now, reach.secrets);
 }
 
 # whether the calling extension may read a path
@@ -40,8 +100,9 @@ pub fun reach_is_secret(core: *Core, p: str) bool {
 # p:    the real path
 # ret:  whether it may
 pub fun reach_can_read(call: *vm.Call, p: str) bool {
-    val host: *ExtensionHost = vm.host(call);
-    ret call_has_grant(call, GRANT_READ, p) && !reach_is_secret(host.core, p);
+    var reach: Reach = reach_open(call);
+    fin { reach_close(?reach); }
+    ret reach_has(?reach, p);
 }
 
 # check that a path is the real one of its file and does not lead to a secret, whatever is done with it.

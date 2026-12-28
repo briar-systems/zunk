@@ -28,7 +28,10 @@ var QUIET_SECONDS: num = 0.3
 # when that makes a difference
 var OTHERS_SECONDS: num = 1.5
 # how many files of a project are looked at for changes
-var FILES_MOST: int = 20000
+var files_most: int = 20000
+# how many of them a step looks at, during which the extension does nothing else. they are read, which
+# takes longer than finding them
+var STEP_FILES: int = 1000
 
 # built-in fallback mapping from lowercase file extension (without dot) to LSP languageId
 var DEFAULT_LANGUAGE_IDS: rec = {
@@ -67,6 +70,12 @@ var SYMBOL_KINDS: []str = [
 
 # active and recently used server state records keyed by configured server name
 var servers: rec = {}
+
+# the files of the project that the servers of a call read by themselves, as the call found them before it
+# got to anything else: their hashes by path. see project_look
+var on_disk: rec = {}
+# the names of these servers. another one can have been started between the steps of the look
+var looked_for: []str = []
 
 # session-scoped command approvals keyed by "{name}\n{cmd_json}"
 var session_approvals: rec = {}
@@ -754,29 +763,99 @@ fun lsp_applies(_: any) any do
     ret "The project has no file yet that a language server is for ({text.join(wanted, ", ")}). Do without the lsp tools."
 end
 
-# find which servers have something to do in this workspace
+# find the servers a tool may turn to for its input
 # ---
-# cfg_map: every server's configuration
-# ret:     a file for each enabled server that has one, by the server's name
-fun servers_find_files(cfg_map: rec) rec do
-    # one file of each kind is enough
-    var ones: rec = {}
-    for path in file.find(".", { git: true, most: FILES_MOST }).files do
-        var ext: str = kinds.path_kind(path)
-        if ext != "" and ones[ext] == nil do
-            ones[ext] = path
+# input: the input. with a query and no path it is for every server, and without both for those that run
+# ret:   their names. fails when it has a path that no server is for
+fun input_servers(input: any) []str do
+    if input.path is str and text.trim(input.path as str) != "" do
+        ret matching_server_names(path_to_rel(input.path as str), input.server)
+    end
+    var names: []str = []
+    for name, cfg in configured_servers() do
+        var is_meant: bool = (input.server or "") == "" or name == "{input.server}"
+        var srv: any = servers[name]
+        is_meant = is_meant and (input.query != nil or (srv != nil and srv.client != nil))
+        if is_meant and cfg is rec and cfg.enabled != false do
+            names.push(name)
+        end
+    end
+    ret names
+end
+
+# find a file of the project that a server is for
+# ---
+# cfg: server configuration
+# ret: its path, or "" when none was seen
+fun server_file(cfg: rec) str do
+    for kind in server_kinds(cfg.extensions) do
+        var path: str = kinds.kind_file(kind)
+        if path != "" do
+            ret path
+        end
+    end
+    ret ""
+end
+
+# whether there is a server that nobody has seen a file for
+# ---
+# cfgs: the configurations of the servers
+# ret:  whether there is
+fun files_are_missing(cfgs: []rec) bool do
+    for cfg in cfgs do
+        if server_file(cfg) == "" do
+            ret true
+        end
+    end
+    ret false
+end
+
+# look at the files of the project a step at a time, and then go on with what needs to know them. the
+# extension answers others between the steps, so what it knows of its servers can change until then
+# ---
+# names:    the servers whose files are looked at
+# is_whole: whether to go on until there is a file for each of them, however large the project is
+# go_on:    what comes then, in the same step as the end of the look, with on_disk as that found it
+# ret:      the next step, for a role to return, or what go_on returned
+fun project_look(names: []str, is_whole: bool, go_on: fun() any) any do
+    var cfgs: []rec = []
+    for name, cfg in configured_servers() do
+        if cfg is rec and list.find(names, name) != 0 do
+            cfgs.push(cfg)
         end
     end
 
-    var found: rec = {}
-    for name, cfg in cfg_map do
-        for ext, path in ones do
-            if cfg is rec and cfg.enabled != false and server_matches_ext(cfg.extensions, ext) do
-                found[name] = path
+    var way: kinds.walk = kinds.walk{}
+    var hashes: rec = {}
+    var count: int = 0
+    var step: fun() any = nil
+    step = fun() any do
+        # only the first files are looked at for changes, and any other one just for its kind
+        if count < files_most do
+            for path in way.step(math.min(STEP_FILES, files_most - count) as int) do
+                count = count + 1
+                for cfg in cfgs do
+                    if hashes[path] == nil and server_reads(cfg, path) do
+                        hashes[path] = file.hash(path)
+                    end
+                end
             end
         end
+        or do
+            way.step(kinds.STEP_FILES)
+        end
+
+        if not way.is_over and (count < files_most or (is_whole and files_are_missing(cfgs))) do
+            ret step
+        end
+        on_disk = hashes
+        looked_for = names
+        ret go_on()
     end
-    ret found
+    if cfgs.len == 0 do
+        ret go_on()
+    end
+    ret step()
 end
 
 # whether a path leads out of the workspace
@@ -1235,7 +1314,7 @@ fun ensure_server(name: str, allow_direct: bool = false, path: str = "") any do
     srv.busy_at = time.clock()
     srv.changed_at = 0
     srv.is_saved = true
-    srv.files = files_scan(cfg)
+    srv.files = files_of(cfg)
     srv.log_tail = []
 
     var cli: protocol.client = protocol.client{
@@ -1282,22 +1361,35 @@ end
 
 # --- Document synchronization ---
 
-# hash the files a server reads by itself
+# whether a server reads a file by itself: one of its languages, or one that marks a project
 # ---
-# cfg: server configuration
-# ret: the hash by path, of files of its languages and those that mark a project
-fun files_scan(cfg: any) rec do
-    var hashes: rec = {}
-    for path in file.find(".", { git: true, most: FILES_MOST }).files do
-        var is_read: bool = server_matches_ext(cfg.extensions, kinds.path_kind(path))
-        if not is_read and cfg.projects is []any do
-            var steps: []str = text.split(path, "/")
-            for mark in cfg.projects as []any do
-                is_read = is_read or setting.pattern_fits(mark, steps[steps.len])
+# cfg:  server configuration
+# path: the file
+# ret:  whether it does
+fun server_reads(cfg: rec, path: str) bool do
+    if server_matches_ext(cfg.extensions, kinds.path_kind(path)) do
+        ret true
+    end
+    if cfg.projects is []any do
+        var steps: []str = text.split(path, "/")
+        for mark in cfg.projects as []any do
+            if setting.pattern_fits(mark, steps[steps.len]) do
+                ret true
             end
         end
-        if is_read do
-            hashes[path] = file.hash(path)
+    end
+    ret false
+end
+
+# pick the files a server reads by itself from those that were looked at
+# ---
+# cfg: server configuration
+# ret: the hash by path
+fun files_of(cfg: any) rec do
+    var hashes: rec = {}
+    for path, hash in on_disk do
+        if server_reads(cfg as rec, path) do
+            hashes[path] = hash
         end
     end
     ret hashes
@@ -1309,7 +1401,10 @@ end
 # srv: running server state record
 fun files_sync(srv: any) do
     var cli: protocol.client = srv.client as protocol.client
-    var fresh: rec = files_scan(srv.cfg)
+    var fresh: rec = srv.files
+    if list.find(looked_for, srv.name) != 0 do
+        fresh = files_of(srv.cfg)
+    end
     var changes: []any = []
     for path, hash in fresh do
         if srv.files[path] == nil do
@@ -2066,10 +2161,17 @@ fun tool_symbols(input: any) any do
         end
         target_names.push(wanted)
     end
-    var samples: rec = servers_find_files(cfg_map)
+
+    # a file for each server there is something to do for
+    var samples: rec = {}
+    for name in input_servers(opts) do
+        samples[name] = server_file(cfg_map[name] as rec)
+    end
     if target_names.len == 0 do
-        for name, _ in samples do
-            target_names.push(name)
+        for name, path in samples do
+            if path != "" do
+                target_names.push(name)
+            end
         end
         list.sort(target_names)
     end
@@ -2460,27 +2562,49 @@ fun lsp_details(id: str) any do
     ret { title: "LSP: {id}", items: items, actions: server_actions(id, cfg, srv) }
 end
 
+# start a server because a person asked for it, and note what came of it
+# ---
+# name: server name
+# said: the note when it runs, or "" for none
+# ret:  the next step, for a role to return, or nil
+fun server_start(name: str, said: str = "") any do
+    ret project_look([name], false, fun() any do
+        var failure: err = try do
+            ensure_server(name, true)
+        end
+        if failure != nil do
+            said = failure.message
+        end
+        if said != "" do
+            journal.append("note", { text: said })
+        end
+        ret nil
+    end)
+end
+
 # view.lsp action callback
 # ---
 # id:  server name
 # act: start, stop, restart, or revoke
 # _:   unused action value
-fun lsp_act(id: str, act: str, _: any) do
+# ret: the next step while a server is to be started, or nil
+fun lsp_act(id: str, act: str, _: any) any do
     if act == "start" do
-        ensure_server(id, true)
+        ret server_start(id)
     end
-    or act == "stop" do
+    if act == "restart" do
         stop_server(id)
+        ret server_start(id)
     end
-    or act == "restart" do
+    if act == "stop" do
         stop_server(id)
-        ensure_server(id, true)
     end
     or act == "revoke" do
         stop_server(id)
         revoke_approval(id)
         lsp_view.tell()
     end
+    ret nil
 end
 
 var lsp_view: view.view = view.view{
@@ -2547,16 +2671,7 @@ fun lsp_command(sent: any) any do
         ret nil
     end
     if sub == "start" and target != "" do
-        var failure: err = try do
-            ensure_server(target, true)
-        end
-        if failure != nil do
-            journal.append("note", { text: failure.message })
-        end
-        or do
-            journal.append("note", { text: "LSP server \"{target}\" started" })
-        end
-        ret nil
+        ret server_start(target, "LSP server \"{target}\" started")
     end
     if sub == "stop" do
         if target == "" do
@@ -2571,16 +2686,7 @@ fun lsp_command(sent: any) any do
     end
     if sub == "restart" and target != "" do
         stop_server(target)
-        var failure: err = try do
-            ensure_server(target, true)
-        end
-        if failure != nil do
-            journal.append("note", { text: failure.message })
-        end
-        or do
-            journal.append("note", { text: "Restarted language server \"{target}\"" })
-        end
-        ret nil
+        ret server_start(target, "Restarted language server \"{target}\"")
     end
     if sub == "revoke" and target != "" do
         stop_server(target)
@@ -2695,14 +2801,18 @@ journal.on("reopen", fun(_: any) do
     stop_all_servers()
 end)
 
-# add to what a tool says which servers were not ready when it was asked
+# have a tool look at the project before it does anything, and add to what it says which servers were not
+# ready when it was asked
 # ---
 # tool: the tool
 # ret:  the tool that does
 fun noted(tool: fun(any) any) fun(any) any do
     ret fun(input: any) any do
-        var out: any = tool(input)
-        ret "{out}{busy_describe()}"
+        var asked: any = input or {}
+        ret project_look(input_servers(asked), asked.query != nil, fun() any do
+            var out: any = tool(input)
+            ret "{out}{busy_describe()}"
+        end)
     end
 end
 
