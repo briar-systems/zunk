@@ -8,7 +8,7 @@ use zunk.file
 use zunk.journal
 use zunk.session
 
-# the comparisons of files, by the hashes before and after, each as diff.text_compare gives it
+# the comparisons of files, by the hashes before and after, each as change_compare gives it
 var compared: any = {}
 
 # a file is only compared up to this size
@@ -18,7 +18,8 @@ var COMPARED_BYTES: int = 400000
 # ---
 # before: the hash of what it held, or nil for no file
 # after:  the hash of what it holds, or nil
-# ret:    as diff.text_compare gives it, or nil when they cannot be compared
+# ret:    as diff.text_compare gives it, with old_end and new_end, whether they end in a newline, and
+#         hunks as hunk_list gives them, or nil when they cannot be compared
 fun change_compare(before: any, after: any) any do
     var key: str = "{before} {after}"
     if compared[key] != nil do
@@ -41,6 +42,7 @@ fun change_compare(before: any, after: any) any do
     var found: any = diff.text_compare(held[1], held[2])
     found.old_end = text.ends(held[1], "\n")
     found.new_end = text.ends(held[2], "\n")
+    found.hunks = hunk_list(found)
     compared[key] = found
     ret found
 end
@@ -77,7 +79,7 @@ end
 
 # group the diff marks into hunks, matching diff.diff_write
 # ---
-# found: a comparison from change_compare
+# found: a comparison from diff.text_compare
 # ret:   the hunks, each { first, last, old, old_end, line }
 fun hunk_list(found: any) []any do
     var hunks: []any = []
@@ -108,9 +110,9 @@ end
 # list the revert actions for a changed file
 # ---
 # c:     the file's net change
-# found: its line comparison, or nil
+# found: its comparison from change_compare
 # ret:   the actions bound to the current before and after hashes
-fun action_list(c: history.change, found: any = nil) []any do
+fun action_list(c: history.change, found: any) []any do
     var path: str = path_show(c.path)
     var version: str = "{c.before}:{c.after}"
     var about: str = "Restore {path} to its original contents"
@@ -119,7 +121,7 @@ fun action_list(c: history.change, found: any = nil) []any do
     end
     var actions: []any = [{ id: "revert", label: "Revert file", about: about, confirm: "{about}?", value: version }]
     if found != nil and c.before != nil and c.after != nil do
-        for i, h in hunk_list(found) do
+        for i, h in found.hunks do
             var label: str = "Revert hunk {i} (line {h.line})"
             actions.push({ id: "hunk:{i}", label: label, confirm: "{label} in {path}?", value: version })
         end
@@ -136,8 +138,8 @@ fun change_list() any do
     var removed: int = 0
     for path, c in change_find(history.turn_read()) do
         var item: any = { id: path, label: path_show(path), has_details: true, mention: path_show(path) }
-        item.actions = action_list(c as history.change)
         var count: any = change_compare(c.before, c.after)
+        item.actions = action_list(c as history.change, count)
         if count != nil do
             item.value = "+{count.added} -{count.removed}"
             added = added + (count.added as int)
@@ -182,6 +184,9 @@ fun change_details(path: str) any do
     end
     or do
         items[1].value = "{state}, +{found.added} -{found.removed}"
+        if found.hunks.len > 1 do
+            items[1].value = "{items[1].value} in {found.hunks.len} hunks"
+        end
         items.push({ kind: "text", format: "diff", value: diff.diff_write(found) })
     end
     ret { title: path_show(path), items: items, mention: path_show(path), actions: action_list(c as history.change, found) }
@@ -190,7 +195,7 @@ end
 # build the file text with one hunk reverted to its old lines
 # ---
 # found: a comparison from change_compare
-# h:     the hunk from hunk_list
+# h:     the hunk, one of its hunks
 # ret:   the resulting file text
 fun hunk_revert(found: any, h: any) str do
     var lines: []str = []
@@ -288,7 +293,7 @@ fun hunk_keep(turns: []history.turn, c: history.change, action: str, kept: rec) 
     var found: any = change_compare(c.before, c.after)
     var h: any = nil
     if found != nil and c.before != nil and c.after != nil do
-        for i, one in hunk_list(found) do
+        for i, one in found.hunks do
             if action == "hunk:{i}" do
                 h = one
             end

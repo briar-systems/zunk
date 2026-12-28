@@ -75,3 +75,10 @@
 - Canonicalize JSON record key order (`value_write` and `json.write`) and sort `context` tools alphabetically so prompt prefixes stay byte-for-byte stable across reloads and extension registration orders.
 - Derive `chatgpt` `prompt_cache_key` deterministically from `session.id()` (falling back to random when empty) and add the `prompt_cache_retention` setting (`""`, `"in_memory"`, `"24h"`).
 - `ext/web` no longer runs HTML anti-bot challenge detection on structured JSON API search responses (fixing false positives when queries or results mention "captcha"), and distinguishes 401/403 authentication errors from 429/5xx rate limits and valid empty result sets.
+- An edit in the conversation shows the lines it changed and nothing else, and counts them like `/changes`. A line that stays the same was shown as removed and added.
+- A removed line that starts with `--` has the color of a removed line, not that of a file name.
+- Calls of `tasks` and other tools without a path or a command are described in words, not as JSON.
+- The details of a subagent show its conversation like that of the session, with Markdown and a line for each call, which a click opens. They continue while it runs.
+- The permissions and actions of an extension line up, however long the name of a permission is.
+- Everything behind a dialog recedes, in dark and light themes, so that its edge shows everywhere and a marked row behind it does not stay bright.
+- `/changes` says how many hunks a file has, and offers those there is no room for behind "2 more". `→` on a file in the sidebar offers its hunks too.

@@ -31,7 +31,8 @@ use std.text
 use zunk.terminal
 use zunk.utf8
 
-# how wide the names on the left of a table are
+# how wide the names on the left of a table are at least. a longer one makes all of them wider, up to
+# half of the menu
 var LABEL_COLUMNS: int = 12
 
 # the kinds that hold a lot, which is not put back before that was confirmed
@@ -55,6 +56,7 @@ var clicked: menu = nil
 # top_last:     how far that can go
 # is_following: whether the marked item stays in sight
 # starts:       the row each item starts in, as of when they were laid out last
+# label_wide:   how wide the names on the left are, as of then
 def menu as {
     items:        []any
     marked:       int
@@ -65,6 +67,7 @@ def menu as {
     top_last:     int = 1
     is_following: bool = true
     starts:       []int = []
+    label_wide:   int
 }
 
 # make a menu
@@ -445,17 +448,20 @@ end
 # rows:    receives the rows
 # label:   the name, or ""
 # said:    the text
+# wide:    how wide the names are, as far as this one fits
 # columns: how wide the menu is
 # shade:   its shade
 # fg:      the color of the text, "" for that of what matters less
-fun pair_lay(rows: []any, label: str, said: str, columns: int, shade: str, fg: str) do
+fun pair_lay(rows: []any, label: str, said: str, wide: int, columns: int, shade: str, fg: str) do
     if fg == "" do
         fg = look.color.muted
     end
-    var wide: int = 0
     label = plain.line_reveal(label)
-    if label != "" do
-        wide = math.max(terminal.width(label) + 2, LABEL_COLUMNS) as int
+    if label == "" do
+        wide = 0
+    end
+    or do
+        wide = math.max(wide, terminal.width(label) + 2) as int
         label = label + text.repeat(" ", wide - terminal.width(label))
     end
     for i, line in terminal.wrap(plain.hidden_reveal(said), math.max(look.band_room(columns) - wide, 8) as int) do
@@ -556,7 +562,7 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
         ret
     end
     if one.kind == "fact" do
-        pair_lay(rows, one.label or "", "{one.value}", columns, shade, look.color[one.fg or ""] or "")
+        pair_lay(rows, one.label or "", "{one.value}", this.label_wide, columns, shade, look.color[one.fg or ""] or "")
         ret
     end
 
@@ -577,8 +583,8 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
 
     # some have to be read before one is chosen, and do not move when they are marked
     if one.is_full do
-        var wide: int = look.row_width(name) + LABEL_COLUMNS
-        name.push(look.part(label + text.repeat(" ", math.max(LABEL_COLUMNS - terminal.width(label), 2) as int), "", is_marked))
+        var wide: int = look.row_width(name) + this.label_wide
+        name.push(look.part(label + text.repeat(" ", math.max(this.label_wide - terminal.width(label), 2) as int), "", is_marked))
         for line in terminal.wrap(plain.hidden_reveal(one.about), math.max(room - wide, 8) as int) do
             row_add(rows, look.row_join(name, [look.dim(line)]), columns, shade, act)
             name = [look.quiet(text.repeat(" ", wide))]
@@ -591,7 +597,7 @@ fun menu.item_lay(rows: []any, at: int, columns: int, shade: str) do
 
     # an action says what it does right away, as it has no value to show
     if one.kind == "action" and not is_marked and (one.about or "") != "" do
-        var pad: int = math.max(LABEL_COLUMNS - look.row_width(name) - terminal.width(label), 2) as int
+        var pad: int = math.max(this.label_wide - look.row_width(name) - terminal.width(label), 2) as int
         name.push(look.part(label + text.repeat(" ", pad)))
         name.push(look.dim(plain.line_cut(plain.line_reveal(one.about), room - look.row_width(name))))
         row_add(rows, name, columns, shade, act)
@@ -668,6 +674,13 @@ fun menu.lay(columns: int, room: int, shade: str) []any do
         row_add(rows, [look.dim("Search  "), look.part(plain.line_cut(this.filter, math.max(look.band_room(columns) - 8, 4) as int), look.color.accent)], columns, shade)
         row_add(rows, "", columns, shade)
         room = math.max(room - rows.len, 1) as int
+    end
+
+    this.label_wide = LABEL_COLUMNS
+    for one in this.items do
+        if one.kind == "fact" do
+            this.label_wide = math.clamp(terminal.width(plain.line_reveal(one.label or "")) + 2, this.label_wide, look.band_room(columns) // 2) as int
+        end
     end
 
     this.starts = []

@@ -173,9 +173,9 @@ var is_exhausted: bool = false
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
     var farewell: str = ""
-    if transcript.blocks.len > 1 do
+    if transcript.main.blocks.len > 1 do
         farewell = "Resume this session with: zunk -c"
-        var answer: str = text.trim(transcript.answer_find_last())
+        var answer: str = text.trim(transcript.main.answer_find_last())
         if answer != "" do
             farewell = answer + "\n\n" + farewell
         end
@@ -200,7 +200,7 @@ end
 
 # tell the turn to stop, or whoever compacts the conversation without one
 fun turn_stop() do
-    if not turn_is_running and transcript.is_compacting do
+    if not turn_is_running and transcript.main.is_compacting do
         role.stop("compact")
     end
     if turn_is_running do
@@ -267,7 +267,7 @@ end
 fun model_change(said: str) do
     var item: any = model_setting()
     if item == nil do
-        transcript.block_add("warn", "The active model provider has no model setting")
+        transcript.main.block_add("warn", "The active model provider has no model setting")
         ret
     end
     if said == "" do
@@ -440,7 +440,7 @@ end
 fun effort_change(said: str) do
     var item: any = effort_setting()
     if item == nil do
-        transcript.block_add("warn", "No reasoning effort setting is available")
+        transcript.main.block_add("warn", "No reasoning effort setting is available")
         ret
     end
     var wanted: str = text.lower(text.trim(said))
@@ -460,18 +460,18 @@ fun effort_change(said: str) do
             end
         end
         valid.push("default")
-        transcript.block_add("warn", "Unknown effort \"{said}\". Use one of: {text.join(valid, ", ")}")
+        transcript.main.block_add("warn", "Unknown effort \"{said}\". Use one of: {text.join(valid, ", ")}")
         ret
     end
     if item.choices == nil and text.find(wanted, " ") != 0 do
-        transcript.block_add("warn", "Invalid effort \"{said}\". Pass a single effort name or default")
+        transcript.main.block_add("warn", "Invalid effort \"{said}\". Pass a single effort name or default")
         ret
     end
     var failure: err = try do
         item.apply(wanted)
     end
     if failure != nil do
-        transcript.block_add("warn", failure.message)
+        transcript.main.block_add("warn", failure.message)
     end
 end
 
@@ -483,7 +483,7 @@ var configured_allow: bool = false
 
 # whether no turn, background work, question, or compaction is active
 fun mode_idle() bool do
-    ret not turn_is_running and work.works.len == 0 and question.asked == nil and not transcript.is_compacting
+    ret not turn_is_running and work.works.len == 0 and question.asked == nil and not transcript.main.is_compacting
 end
 
 # apply a working mode selection and notify backend listeners
@@ -493,7 +493,7 @@ end
 fun mode_apply(name: str, label: str) do
     journal.tell("terminal.mode", { name: name })
     working_mode = name
-    transcript.title_refresh()
+    transcript.main.title_refresh()
     notice = "Mode: {label}"
 end
 
@@ -713,7 +713,7 @@ fun command_run(line: str) bool do
     var name: str = text.split(line, " ")[1]
     var found: []any = command.command_find(name)
     if found.len == 0 do
-        transcript.block_add("warn", "Unknown command /{name}. See /help for a list")
+        transcript.main.block_add("warn", "Unknown command /{name}. See /help for a list")
         ret false
     end
     if found.len > 1 do
@@ -721,7 +721,7 @@ fun command_run(line: str) bool do
         for one in found do
             names.push("/" + one.name)
         end
-        transcript.block_add("warn", "Ambiguous command: " + text.join(names, ", ") + "?")
+        transcript.main.block_add("warn", "Ambiguous command: " + text.join(names, ", ") + "?")
         ret false
     end
 
@@ -780,7 +780,7 @@ fun command_run(line: str) bool do
         ret true
     end
     if turn_is_running do
-        transcript.block_add("warn", "/{full} is not available while a turn is running. Press {key.key_show(key.keys.stop)} to stop it")
+        transcript.main.block_add("warn", "/{full} is not available while a turn is running. Press {key.key_show(key.keys.stop)} to stop it")
         ret false
     end
     if found[1].is_leaving and work.works.len > 0 and leave_asked != line do
@@ -947,7 +947,7 @@ fun rewind_can() bool do
     if turn_is_running or pages.is_open or question.asked != nil or not editor.draft_is_empty() do
         ret false
     end
-    ret transcript.message_find(0) != nil and views.view_find("rewind") != nil
+    ret transcript.main.message_find(0) != nil and views.view_find("rewind") != nil
 end
 
 # take a message that waits back, to change it
@@ -991,6 +991,7 @@ fun key_take_global(event: any) bool do
     or key.key_does(event, "expand") do
         talk_span_clear()
         notice = "Tool feed: " + transcript.feed_cycle()
+        details.details_refresh(true)
     end
     or key.key_does(event, "settings") do
         page_open("settings")
@@ -1004,7 +1005,7 @@ fun key_take_global(event: any) bool do
     or key.key_name(event) == "escape" and not turn_is_running and area.main_close() do
         question_return()
     end
-    or key.key_does(event, "stop") and (turn_is_running or transcript.is_compacting) do
+    or key.key_does(event, "stop") and (turn_is_running or transcript.main.is_compacting) do
         turn_stop()
     end
     or key.key_does(event, "background") and turn_is_running and work.is_held do
@@ -1221,7 +1222,7 @@ fun file_attach(said: str) do
     if said != "" do
         var why: str = attach.path_attach(said)
         if why != "" do
-            transcript.block_add("warn", why)
+            transcript.main.block_add("warn", why)
         end
         ret
     end
@@ -1338,26 +1339,24 @@ fun talk_slice(from: int, to: int) []any do
     if area.main_describe() == "details" do
         ret details.row_slice(from, to)
     end
-    ret transcript.row_slice(from, to)
+    ret transcript.main.row_slice(from, to)
 end
 
-# take a click on a row there: a call is shown in full, or cut again, and a link in details opened
+# take a click on a row there: a call is shown in full, or cut again, and a link opened
 # ---
 # row:    the row, from 1
 # column: the column, from 0
 fun talk_click(row: int, column: int) do
     if area.main_describe() == "details" do
-        for one in details.row_slice(row, row) do
-            look.row_click(one, column)
-        end
+        details.details_click(row, column)
         ret
     end
-    for one in transcript.row_slice(row, row) do
+    for one in transcript.main.row_slice(row, row) do
         if look.row_click(one, column) do
             ret
         end
     end
-    transcript.block_toggle_at(row)
+    transcript.main.block_toggle_at(row)
 end
 
 # take a press on what is shown at the place of the conversation
@@ -1717,7 +1716,7 @@ fun screen_keep(is_other: bool) do
     # what is open is about this one
     or do
         held.area = { is_on: area.is_on, tab: area.side.tab, user_folded: area.side.user_folded, folded: area.side.folded, whole: area.side.whole, marked: "", focus: "input" }
-        if transcript.blocks.len > 1 do
+        if transcript.main.blocks.len > 1 do
             held.from = session.id()
         end
     end
@@ -1738,8 +1737,8 @@ fun screen_restore() do
     if kept.page != nil do
         pages.page_restore(kept.page)
     end
-    if kept.from != nil and transcript.message_find(0) == nil and role.list("command.open").len > 0 do
-        transcript.block_add("note", "Started a new session. Resume the previous one with /open {kept.from}")
+    if kept.from != nil and transcript.main.message_find(0) == nil and role.list("command.open").len > 0 do
+        transcript.main.block_add("note", "Started a new session. Resume the previous one with /open {kept.from}")
     end
     kept = nil
 end
@@ -1765,7 +1764,7 @@ fun event_take(event: any) do
             screen_restore()
             model_ask()
             effort_refresh()
-            transcript.title_refresh()
+            transcript.main.title_refresh()
         end
     end
     or event.kind == "key" do
@@ -1804,7 +1803,7 @@ end
 fun setting_take(data: any) do
     if data.extension == "approve" and data.name == "mode" do
         configured_allow = data.value == "allow"
-        transcript.title_refresh()
+        transcript.main.title_refresh()
     end
     if data.extension == "terminal" do
         if data.name == "tool_feed" do
@@ -1813,8 +1812,8 @@ fun setting_take(data: any) do
         talk_span_clear()
         drag_clear()
         screen_load()
-        transcript.block_refresh()
-        details.details_refresh()
+        transcript.main.block_refresh()
+        details.details_refresh(data.name == "tool_feed")
     end
     or do
         # any other can change which model that is
@@ -1836,13 +1835,13 @@ fun session_take(entry: any) do
     end
     if entry.kind == "provider.change" do
         model_ask()
-        transcript.title_refresh()
+        transcript.main.title_refresh()
         ret
     end
     if entry.kind == "model.inputs" do
         attach.inputs = entry.data.inputs
         attach.model = entry.data.name
-        transcript.title_refresh()
+        transcript.main.title_refresh()
         ret
     end
     if entry.kind == "model" do
@@ -1853,7 +1852,7 @@ fun session_take(entry: any) do
         model_problem = entry.data.why or ""
         model_effort = effort_current()
         hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
-        transcript.title_refresh()
+        transcript.main.title_refresh()
         ret
     end
     if entry.kind == "compact" do
@@ -1892,7 +1891,7 @@ fun undo_take(turn: int) do
     drag_clear()
     scroll_back = 0
     size_forget()
-    var message: transcript.block = transcript.message_find(turn)
+    var message: transcript.block = transcript.main.message_find(turn)
     if editor.draft_is_empty() and message != nil do
         editor.draft_give(message)
     end
@@ -1904,8 +1903,8 @@ end
 
 # track whether the most recent failed turn can be restored with /retry, and annotate its error block
 # ---
-# entry:       journal entry just processed by transcript.entry_take
-# active_turn: transcript.turn_now captured before transcript.entry_take ran
+# entry:       journal entry just processed by transcript.main.entry_take
+# active_turn: transcript.main.turn_now captured before transcript.main.entry_take ran
 fun retry_take(entry: any, active_turn: int) do
     if entry.kind == "turn.start" or entry.kind == "undo" do
         retry_message = nil
@@ -1926,11 +1925,11 @@ fun retry_take(entry: any, active_turn: int) do
         ret
     end
     if failed_turn > 0 do
-        retry_message = transcript.message_find(failed_turn)
+        retry_message = transcript.main.message_find(failed_turn)
     end
     command.can_retry = retry_message != nil
-    if retry_message != nil and transcript.blocks.len > 0 do
-        var last: transcript.block = transcript.blocks[transcript.blocks.len]
+    if retry_message != nil and transcript.main.blocks.len > 0 do
+        var last: transcript.block = transcript.main.blocks[transcript.main.blocks.len]
         if last.kind == "bad" and last.detail == "" do
             last.detail = "Use /retry to restore your prompt to the draft"
             last.rows = nil
@@ -1965,8 +1964,8 @@ fun entry_take(entry: any) do
     if entry.kind == "undo" do
         undo_take(entry.data.turn as int)
     end
-    var active_turn: int = transcript.turn_now
-    transcript.entry_take(entry)
+    var active_turn: int = transcript.main.turn_now
+    transcript.main.entry_take(entry)
     retry_take(entry, active_turn)
     session_take(entry)
     queue.entry_take(entry)
@@ -2003,7 +2002,7 @@ fun entry_take(entry: any) do
     or entry.kind == "view" do
         views.view_take(entry.data)
         if entry.data.name == "sessions" do
-            transcript.title_refresh()
+            transcript.main.title_refresh()
             if layer.layers.len > 0 and layer.layers[layer.layers.len].item.id == "launcher" do
                 var top: layer.layer = layer.layers[layer.layers.len]
                 top.item.changes = (top.item.changes or 0) + 1
@@ -2016,6 +2015,9 @@ fun entry_take(entry: any) do
     or entry.kind == "details" do
         talk_span_clear()
         details.details_take(entry.data)
+    end
+    or entry.kind == "agent.entry" and details.talk_take(entry.data.agent as int, entry.data.entry.id as int) do
+        talk_span_clear()
     end
 end
 
@@ -2040,7 +2042,7 @@ fun screen_update(take: fun(any), with: any) do
         take(with)
     end
     if failure != nil do
-        transcript.block_add("bad", "the terminal failed: {failure.message}", "{failure.file}:{failure.line}")
+        transcript.main.block_add("bad", "the terminal failed: {failure.message}", "{failure.file}:{failure.line}")
     end
 
     if terminal.has_pending() and time.clock() - last_draw < DRAW_COALESCE_SECONDS do
@@ -2053,7 +2055,7 @@ fun screen_update(take: fun(any), with: any) do
     end
     if failure != nil do
         pages.page_close()
-        transcript.block_add("bad", "the screen could not be drawn: {failure.message}", "{failure.file}:{failure.line}")
+        transcript.main.block_add("bad", "the screen could not be drawn: {failure.message}", "{failure.file}:{failure.line}")
         screen_draw()
     end
 end
@@ -2063,7 +2065,7 @@ end
 # event: the event
 fun screen_on_event(event: any) do
     # a tick only moves clocks
-    if event.kind == "tick" and not turn_is_running and not transcript.is_compacting and not board.is_counting do
+    if event.kind == "tick" and not turn_is_running and not transcript.main.is_compacting and not board.is_counting do
         ret
     end
     screen_update(event_take, event)
@@ -2101,14 +2103,14 @@ fun turn_describe() str do
     if turn_is_stopping do
         ret "stopping"
     end
-    var tool: str = transcript.call_find_running()
+    var tool: str = transcript.main.call_find_running()
     if tool != "" do
         ret "running " + tool
     end
-    if transcript.is_compacting do
+    if transcript.main.is_compacting do
         ret "compacting"
     end
-    if transcript.streaming != nil do
+    if transcript.main.streaming != nil do
         ret "responding"
     end
     ret "thinking"
@@ -2134,8 +2136,8 @@ fun state_describe() []any do
     if turn_is_running do
         ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - turn_started)}")]
     end
-    if transcript.is_compacting do
-        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - transcript.compact_started)}")]
+    if transcript.main.is_compacting do
+        ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - transcript.main.compact_started)}")]
     end
 
     var chip: any = look.chip("ready")
@@ -2201,7 +2203,7 @@ fun place_describe() str do
     if suggest.kind != "" do
         ret suggest.kind
     end
-    if turn_is_running or transcript.is_compacting do
+    if turn_is_running or transcript.main.is_compacting do
         ret "turn"
     end
     ret "draft"
@@ -2221,7 +2223,7 @@ fun able_find() any do
     if area.focus != "input" do
         ret area.able_find()
     end
-    var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.is_compacting, choice: question.marked > 0, reason: question.question_is_written() }
+    var able: any = { send: "queue", background: work.is_held, stop: turn_is_running or transcript.main.is_compacting, choice: question.marked > 0, reason: question.question_is_written() }
     able.queued = editor.draft_is_empty() and queue.queue_find_last() != nil
     if not turn_is_running do
         able.send = "send"
@@ -2249,8 +2251,8 @@ end
 # ret:     the part, "" when there is nothing to show
 fun name_show(columns: int) any do
     var start: str = ""
-    if transcript.message_find(0) != nil do
-        start = attachment.title(transcript.message_find(0))
+    if transcript.main.message_find(0) != nil do
+        start = attachment.title(transcript.main.message_find(0))
     end
     if list.find(session.setting("input_info"), "name") == 0 or session_name + start == "" do
         ret ""
@@ -2505,7 +2507,7 @@ fun conversation_lay(columns: int, room: int) []any do
     end
 
     # what is read stays in place while rows are added below it
-    var count: int = transcript.row_count(columns)
+    var count: int = transcript.main.row_count(columns)
     if scroll_back > 0 and count > scroll_rows do
         scroll_back = scroll_back + count - scroll_rows
         scroll_unseen = scroll_unseen + count - scroll_rows
@@ -2515,7 +2517,7 @@ fun conversation_lay(columns: int, room: int) []any do
     scroll_unseen = math.min(scroll_unseen, scroll_back) as int
 
     view_first = math.max(count - scroll_back - room + 1, 1) as int
-    var rows: []any = transcript.row_slice(view_first, count - scroll_back)
+    var rows: []any = transcript.main.row_slice(view_first, count - scroll_back)
     if talk_span != nil do
         talk_span.paint(rows, view_first)
     end
@@ -2737,8 +2739,8 @@ terminal.open(screen_on_event)
 
 # a session that is continued is shown from its start
 for entry in journal.read(1) do
-    var active_turn: int = transcript.turn_now
-    transcript.entry_take(entry)
+    var active_turn: int = transcript.main.turn_now
+    transcript.main.entry_take(entry)
     retry_take(entry, active_turn)
     session_take(entry)
     queue.entry_take(entry)
@@ -2749,4 +2751,4 @@ for entry in journal.read(1) do
 end
 
 # no turn runs yet, so a call without a result was cut off with the zunk that ran it
-transcript.call_close_all()
+transcript.main.call_close_all()

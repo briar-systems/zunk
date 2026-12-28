@@ -1,8 +1,9 @@
-# the conversation as rows
+# conversations as rows: that of the session, and those of its agents in their details
 #
 # each journal entry worth showing becomes a block, which knows its text but not its width.
 # a block is laid out again only when its text or the width changes.
 
+use draw.diff
 use draw.look
 use draw.plain
 use input.attach
@@ -50,7 +51,8 @@ var FEED_MODES: []str = ["compact", "normal", "verbose"]
 # attachments: the files that went with a message, or nil
 # omitted: the hashes of those the model could not be shown when it was asked last, or nil
 # model:  which model that was
-# stream: incremental markdown cache while streaming, or nil
+# is_growing: whether the model is still writing it
+# stream: incremental markdown cache while it does, or nil
 def block as {
     kind:   str
     text:   str
@@ -68,28 +70,37 @@ def block as {
     attachments: any
     omitted: any
     model:  str
+    is_growing: bool
     stream: markdown.stream_state = nil
 }
 
 # how much of a session's name is shown over its message
 var NAME_COLUMNS: int = 40
 
-# the whole conversation, below the title it starts with
-var blocks: []block = [block{ kind: "title" }]
+# a conversation
+# ---
+# blocks:          what is in it
+# turn_now:        the turn that runs, 0 for none
+# streaming:       the block the model is writing into, or nil
+# thinking:        the thought block it is writing into, or nil
+# is_compacting:   whether it is being compacted, which is not a part of it
+# compact_started: when that began
+# laid_columns:    the width its blocks were last laid out for, 0 until row_count has run
+def conversation as {
+    blocks:          []block
+    turn_now:        int
+    streaming:       block = nil
+    thinking:        block = nil
+    is_compacting:   bool
+    compact_started: num
+    laid_columns:    int
+}
+
+# the conversation of the session, below the title it starts with
+var main: conversation = conversation{ blocks: [block{ kind: "title" }] }
 
 # the question whether a call may run that a person has to answer, or nil
 var asked: any = nil
-
-# the turn that runs, 0 for none
-var turn_now: int = 0
-
-# the block the model is writing into, or nil, and the thought block it is writing into
-var streaming: block = nil
-var thinking: block = nil
-
-# whether the conversation is being compacted, which is not a part of it
-var is_compacting: bool = false
-var compact_started: num = 0
 
 # how tool calls are shown ("compact", "normal", or "verbose"), whether thinking blocks are shown,
 # and the effective mode of the block being laid out
@@ -102,9 +113,9 @@ var is_expanded: bool = false
 var welcome_info: fun() any = nil
 
 # invalidate the cached title block so the welcome panel reflects updated state
-fun title_refresh() do
-    if blocks.len >= 1 and blocks[1].kind == "title" do
-        blocks[1].rows = nil
+fun conversation.title_refresh() do
+    if this.blocks.len >= 1 and this.blocks[1].kind == "title" do
+        this.blocks[1].rows = nil
     end
 end
 
@@ -114,12 +125,12 @@ end
 # said:   its text
 # detail: more text below it
 # ret:    the block
-fun block_add(kind: str, said: str, detail: str = "") block do
-    if blocks.len == 1 and blocks[1].kind == "title" do
-        blocks[1].rows = nil
+fun conversation.block_add(kind: str, said: str, detail: str = "") block do
+    if this.blocks.len == 1 and this.blocks[1].kind == "title" do
+        this.blocks[1].rows = nil
     end
-    var b: block = block{ kind: kind, text: said, detail: detail, turn: turn_now }
-    blocks.push(b)
+    var b: block = block{ kind: kind, text: said, detail: detail, turn: this.turn_now }
+    this.blocks.push(b)
     ret b
 end
 
@@ -142,10 +153,7 @@ fun feed_set(mode: str) do
         ret
     end
     feed_mode = mode
-    for b in blocks do
-        b.override_mode = ""
-    end
-    block_refresh()
+    main.feed_follow()
 end
 
 # cycle the global tool feed mode: compact -> normal -> verbose -> compact
@@ -161,12 +169,20 @@ fun feed_cycle() str do
     ret next
 end
 
+# show every block the way the feed does again, after its mode has changed
+fun conversation.feed_follow() do
+    for b in this.blocks do
+        b.override_mode = ""
+    end
+    this.block_refresh()
+end
+
 # have every block laid out again, with the settings as they are now
-fun block_refresh() do
+fun conversation.block_refresh() do
     lines_shown = session.setting("output_lines")
     lines_live = session.setting("live_output_lines")
     show_thinking = session.setting("show_thinking")
-    for b in blocks do
+    for b in this.blocks do
         b.rows = nil
         b.stream = nil
     end
@@ -175,9 +191,9 @@ end
 # toggle the block a row belongs to between verbose and compact, or back to the global mode
 # ---
 # row: the row, from 1
-fun block_toggle_at(row: int) do
+fun conversation.block_toggle_at(row: int) do
     var at: int = 0
-    for b in blocks do
+    for b in this.blocks do
         if b.rows == nil do
             ret
         end
@@ -205,8 +221,8 @@ end
 # find the call that is running
 # ---
 # ret: the name of the oldest tool without a result, or "" when none runs
-fun call_find_running() str do
-    for b in blocks do
+fun conversation.call_find_running() str do
+    for b in this.blocks do
         if b.kind == "call" and b.result == nil do
             ret b.text
         end
@@ -219,7 +235,7 @@ end
 # q: the question, or nil once it is answered
 fun asked_set(q: any) do
     asked = q
-    for b in blocks do
+    for b in main.blocks do
         if b.kind == "call" and b.result == nil do
             b.rows = nil
         end
@@ -235,8 +251,8 @@ fun call_is_asked(b: block) bool do
 end
 
 # give calls without a result an end, since their turn has ended
-fun call_close_all() do
-    for b in blocks do
+fun conversation.call_close_all() do
+    for b in this.blocks do
         if b.kind == "call" and b.result == nil do
             b.result = { ok: false, text: "stopped" }
             b.rows = nil
@@ -248,8 +264,8 @@ end
 # ---
 # turn: the turn's id, or 0 for the first message there is
 # ret:  its block, or nil when there is none
-fun message_find(turn: int = 0) block do
-    for b in blocks do
+fun conversation.message_find(turn: int = 0) block do
+    for b in this.blocks do
         if b.kind == "user" and (turn == 0 or b.turn == turn) do
             ret b
         end
@@ -260,28 +276,28 @@ end
 # take out a turn that was undone, and all that came after it
 # ---
 # turn: the turn's id
-fun turn_remove(turn: int) do
+fun conversation.turn_remove(turn: int) do
     var kept: []block = []
-    for b in blocks do
+    for b in this.blocks do
         if b.turn >= turn do
             brk
         end
         kept.push(b)
     end
-    blocks = kept
-    if blocks.len == 1 and blocks[1].kind == "title" do
-        blocks[1].rows = nil
+    this.blocks = kept
+    if this.blocks.len == 1 and this.blocks[1].kind == "title" do
+        this.blocks[1].rows = nil
     end
-    streaming = nil
-    thinking = nil
+    this.streaming = nil
+    this.thinking = nil
 end
 
 # find the model's last answer
 # ---
 # ret: its text, or "" when there is none
-fun answer_find_last() str do
+fun conversation.answer_find_last() str do
     var last: str = ""
-    for b in blocks do
+    for b in this.blocks do
         if b.kind == "answer" do
             last = b.text
         end
@@ -292,23 +308,25 @@ end
 # take in a piece of what the model is thinking
 # ---
 # piece: the piece
-fun thought_append(piece: str) do
-    if thinking == nil do
-        thinking = block_add("thought", "")
+fun conversation.thought_append(piece: str) do
+    if this.thinking == nil do
+        this.thinking = this.block_add("thought", "")
+        this.thinking.is_growing = true
     end
-    thinking.text = thinking.text + piece
-    thinking.rows = nil
+    this.thinking.text = this.thinking.text + piece
+    this.thinking.rows = nil
 end
 
 # take in a piece of the answer the model is writing
 # ---
 # piece: the piece
-fun answer_append(piece: str) do
-    if streaming == nil do
-        streaming = block_add("answer", "")
+fun conversation.answer_append(piece: str) do
+    if this.streaming == nil do
+        this.streaming = this.block_add("answer", "")
+        this.streaming.is_growing = true
     end
-    streaming.text = streaming.text + piece
-    streaming.rows = nil
+    this.streaming.text = this.streaming.text + piece
+    this.streaming.rows = nil
 end
 
 # find the attachments a block has, of the message or of the result of a call
@@ -326,8 +344,8 @@ end
 # is about every message, and another model may take what the last one did not
 # ---
 # message: the answer
-fun omitted_take(message: any) do
-    for b in blocks do
+fun conversation.omitted_take(message: any) do
+    for b in this.blocks do
         if block_attachments(b) != nil and (b.omitted != nil or message.omitted != nil) do
             b.omitted = message.omitted
             b.model = message.model or "this model"
@@ -351,34 +369,36 @@ end
 # take in a message of the model
 # ---
 # message: the message
-fun answer_take(message: any) do
-    omitted_take(message)
+fun conversation.answer_take(message: any) do
+    this.omitted_take(message)
 
     var thought: str = message.thought or ""
-    if thinking != nil do
+    if this.thinking != nil do
         if thought != "" do
-            thinking.text = thought
+            this.thinking.text = thought
         end
-        thinking.rows = nil
-        thinking = nil
+        this.thinking.rows = nil
+        this.thinking.is_growing = false
+        this.thinking = nil
     end
     or thought != "" do
-        block_add("thought", thought)
+        this.block_add("thought", thought)
     end
 
     # the whole message replaces the pieces it arrived in
-    if streaming != nil do
-        streaming.text = message.text
-        streaming.rows = nil
-        streaming.stream = nil
-        streaming = nil
+    if this.streaming != nil do
+        this.streaming.text = message.text
+        this.streaming.rows = nil
+        this.streaming.is_growing = false
+        this.streaming.stream = nil
+        this.streaming = nil
     end
     or message.text != "" do
-        block_add("answer", message.text)
+        this.block_add("answer", message.text)
     end
 
     for call in message.calls as []any do
-        var b: block = block_add("call", call.name)
+        var b: block = this.block_add("call", call.name)
         b.call = call.id
         b.input = call.input
     end
@@ -387,8 +407,8 @@ end
 # take in the result of a call
 # ---
 # message: the message with the result
-fun result_take(message: any) do
-    for b in blocks do
+fun conversation.result_take(message: any) do
+    for b in this.blocks do
         if b.kind == "call" and b.call == message.call and b.result == nil do
             b.result = message
             b.result.text = plain.output_clean(message.text)
@@ -401,8 +421,8 @@ end
 # take in what a running program has written since the last time
 # ---
 # piece: the new output
-fun output_append(piece: str) do
-    for b in blocks do
+fun conversation.output_append(piece: str) do
+    for b in this.blocks do
         if b.kind == "call" and b.result == nil do
             b.live = b.live + piece
             if b.live.len > LIVE_BYTES do
@@ -417,121 +437,123 @@ end
 # take in a message entry
 # ---
 # message: the message
-fun message_take(message: any) do
+fun conversation.message_take(message: any) do
     if message.role == "assistant" do
-        answer_take(message)
+        this.answer_take(message)
     end
     or message.role == "tool" do
-        result_take(message)
+        this.result_take(message)
     end
     or message.from != nil do
-        block_add("peer", message.text).from = message.from
+        this.block_add("peer", message.text).from = message.from
     end
     or message.by == nil do
         # one with a by is from a check, which has shown its outcome already
-        block_add("user", message.text).attachments = message.attachments
+        this.block_add("user", message.text).attachments = message.attachments
     end
 end
 
 # take in a summary of the conversation, or that it was changed or taken back
 # ---
 # summary: the compact entry's payload
-fun compact_take(summary: any) do
-    is_compacting = false
+fun conversation.compact_take(summary: any) do
+    this.is_compacting = false
     if summary.text == "" do
-        block_add("note", "Compaction undone")
+        this.block_add("note", "Compaction undone")
     end
     or summary.was != nil do
-        block_add("note", "Summary edited")
+        this.block_add("note", "Summary edited")
     end
     or do
-        block_add("note", "Conversation compacted. View or undo with /summary")
+        this.block_add("note", "Conversation compacted. View or undo with /summary")
     end
 end
 
 # take in the end of a turn
 # ---
 # turn: the turn.end entry's payload
-fun turn_take_end(turn: any) do
-    if streaming != nil do
-        streaming.stream = nil
+fun conversation.turn_take_end(turn: any) do
+    if this.streaming != nil do
+        this.streaming.is_growing = false
+        this.streaming.stream = nil
     end
-    streaming = nil
-    if thinking != nil do
-        thinking.rows = nil
+    this.streaming = nil
+    if this.thinking != nil do
+        this.thinking.is_growing = false
+        this.thinking.rows = nil
     end
-    thinking = nil
-    call_close_all()
+    this.thinking = nil
+    this.call_close_all()
     if turn.ended == "stopped" do
-        block_add("warn", "Stopped")
+        this.block_add("warn", "Stopped")
     end
     or turn.ended == "failed" do
-        block_add("bad", turn.why)
+        this.block_add("bad", turn.why)
     end
-    turn_now = 0
+    this.turn_now = 0
 end
 
 # take in a journal entry, stored or told
 # ---
 # entry: the entry
-fun entry_take(entry: any) do
+fun conversation.entry_take(entry: any) do
     var data: any = entry.data
     if entry.kind == "turn.start" do
-        turn_now = entry.id as int
+        this.turn_now = entry.id as int
     end
     or entry.kind == "undo" do
-        turn_remove(data.turn as int)
+        this.turn_remove(data.turn as int)
     end
     or entry.kind == "thought.part" do
         # what a model says outside of a turn is for the extension that asked it
-        if turn_now != 0 and not is_compacting do
-            thought_append(data.text)
+        if this.turn_now != 0 and not this.is_compacting do
+            this.thought_append(data.text)
         end
     end
     or entry.kind == "message.part" do
-        if turn_now != 0 and not is_compacting do
-            answer_append(data.text)
+        if this.turn_now != 0 and not this.is_compacting do
+            this.answer_append(data.text)
         end
     end
     or entry.kind == "compact.start" do
-        is_compacting = true
-        compact_started = time.now()
+        this.is_compacting = true
+        this.compact_started = time.now()
     end
     or entry.kind == "compact.end" do
-        is_compacting = false
+        this.is_compacting = false
     end
     or entry.kind == "compact" do
-        compact_take(data)
+        this.compact_take(data)
     end
     or entry.kind == "process.part" do
-        output_append(data.text)
+        this.output_append(data.text)
     end
     or entry.kind == "message" do
-        message_take(data)
+        this.message_take(data)
     end
     or entry.kind == "turn.end" do
-        turn_take_end(data)
+        this.turn_take_end(data)
     end
     or entry.kind == "work.end" do
-        block_add("work", plain.output_clean(data.output)).result = data
+        this.block_add("work", plain.output_clean(data.output)).result = data
     end
     or entry.kind == "note" or entry.kind == "print" do
-        block_add("note", data.text)
+        this.block_add("note", data.text)
     end
     or entry.kind == "refused" do
-        block_add("warn", "Permission denied: {entry.by} may not {data.grant} {data.subject}")
+        this.block_add("warn", "Permission denied: {entry.by} may not {data.grant} {data.subject}")
     end
     or entry.kind == "warning" do
-        block_add("warn", "Warning: " + data.text)
+        this.block_add("warn", "Warning: " + data.text)
     end
     or entry.kind == "fault" do
-        fault_take(data)
+        this.fault_take(data)
     end
     or entry.kind == "check" and data.ok do
-        block_add("note", "Check passed: {data.command}")
+        this.block_add("note", "Check passed: {data.command}")
     end
     or entry.kind == "check" do
-        block_add("bad", "Check failed: {data.command}", plain.output_clean(data.output or ""))
+        this.block_add("bad", "Check failed: {data.command}", plain.output_clean(data.output or ""))
     end
 end
 
@@ -539,14 +561,14 @@ end
 # only a fault of the loop is worth naming its extension
 # ---
 # fault: the fault entry's payload
-fun fault_take(fault: any) do
+fun conversation.fault_take(fault: any) do
     if fault.extension == "loop" do
-        turn_now = 0
-        block_add("bad", "The agent loop failed: {fault.why}")
+        this.turn_now = 0
+        this.block_add("bad", "The agent loop failed: {fault.why}")
         ret
     end
     var lines: []str = text.split(fault.why, "\n")
-    block_add("bad", lines[1], text.join(lines[2..], "\n"))
+    this.block_add("bad", lines[1], text.join(lines[2..], "\n"))
 end
 
 # shorten paths in the project to be relative to it
@@ -592,7 +614,7 @@ end
 # ---
 # input: the call's input
 # ret:   the first line of its command, or what it looks for and where, or whom it writes to and
-#        what, or else all of it as json
+#        what, or else all of it in a few words
 fun input_describe(input: any) str do
     if not (input is rec) do
         ret ""
@@ -606,13 +628,71 @@ fun input_describe(input: any) str do
             said.push(path_shorten(part))
         end
     end
-    if said.len == 0 and json.write(input) == "\{}" do
-        ret ""
-    end
     if said.len == 0 do
-        ret plain.hidden_reveal(json.write(input))
+        ret plain.hidden_reveal(fields_describe(input))
     end
     ret plain.hidden_reveal(text.join(said, "  "))
+end
+
+# say what an input has in it that no other rule knows. a text and an id say enough by themselves, so
+# they come first. everything else needs its name
+# ---
+# input: the input, or a part of it
+# ret:   its fields, without those that are empty or false
+fun fields_describe(input: rec) str do
+    var said: []str = []
+    var named: []str = []
+    for name, one in input do
+        var label: str = text.replace("{name}", "_", " ")
+        if one is str do
+            said.push(path_shorten(text.split(text.trim(one), "\n")[1]))
+        end
+        or (one is int or one is num) and name == "id" do
+            said.push("#{one}")
+        end
+        or one is int or one is num do
+            named.push("{label} {one}")
+        end
+        or one == true do
+            named.push(label)
+        end
+        or one is rec do
+            named.push(fields_describe(one))
+        end
+        or one is []any do
+            named.push(list_describe(label, one))
+        end
+    end
+    for part in named do
+        said.push(part)
+    end
+
+    var shown: []str = []
+    for part in said do
+        if part != "" do
+            shown.push(part)
+        end
+    end
+    ret text.join(shown, "  ")
+end
+
+# say what a list in an input has in it
+# ---
+# label: what the list is called
+# items: the list
+# ret:   its texts and numbers, or how many things are in it, or "" when it is empty
+fun list_describe(label: str, items: []any) str do
+    var said: []str = []
+    for one in items do
+        if one is rec or one is []any do
+            ret "{items.len} {label}"
+        end
+        said.push("{one}")
+    end
+    if said.len == 0 do
+        ret ""
+    end
+    ret "{label} {text.join(said, ", ")}"
 end
 
 # drop the newline at the end of a text, which would show as an empty row
@@ -626,18 +706,12 @@ fun newline_drop(said: str) str do
     ret said
 end
 
-# add a text as rows
+# add rows, and only a part of them when there are many
 # ---
-# rows:    receives the rows
-# said:    the text
-# columns: how wide a row may be
-# margin:  what every row starts with
-# fg:      its color
-# cut:     where a long text is cut: "" to show it all, "end" to keep its start, "start" to
-#          keep its end
-# shade:   the shade behind it, "" for that of where it is
-fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut: str = "", shade: str = "") do
-    var lines: []any = look.text_lay(newline_drop(said), columns - terminal.width(margin), fg)
+# rows:  receives the rows
+# lines: the rows to add
+# cut:   where many are cut: "" to show them all, "end" to keep the start, "start" to keep the end
+fun cut_append(rows: []any, lines: []any, cut: str) do
     var hidden: int = lines.len - lines_shown
     # a cut that hides a single line would take as much room as the line
     if cut == "" or is_expanded or hidden < 2 do
@@ -653,16 +727,26 @@ fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut:
         if hidden > 0 and i == before + 1 do
             rows.push([look.quiet("... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)])
         end
-        if hidden > 0 and i > before and i <= before + hidden do
-            cnt
+        if hidden == 0 or i <= before or i > before + hidden do
+            rows.push(line)
         end
-
-        var row: []any = look.row_join([look.quiet(margin, fg)], line)
-        if shade != "" do
-            row = look.row_shade(row, columns, shade)
-        end
-        rows.push(row)
     end
+end
+
+# add a text as rows
+# ---
+# rows:    receives the rows
+# said:    the text
+# columns: how wide a row may be
+# margin:  what every row starts with
+# fg:      its color
+# cut:     where a long text is cut, as cut_append takes it
+fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut: str = "") do
+    var lines: []any = []
+    for line in look.text_lay(newline_drop(said), columns - terminal.width(margin), fg) do
+        lines.push(look.row_join([look.quiet(margin, fg)], line))
+    end
+    cut_append(rows, lines, cut)
 end
 
 # count lines in text after dropping a single trailing newline
@@ -676,30 +760,30 @@ fun line_count(said: str) int do
     ret text.split(newline_drop(said), "\n").len
 end
 
+# whether a call that worked says what it changed: with the result, or as the whole text of a file
+# ---
+# b:   the call
+# ret: whether it does
+fun call_is_change(b: block) bool do
+    ret b.result.diff != nil or b.text == "write" and b.input is rec and b.input.text is str
+end
+
 # lay out what a call changed in a file
 # ---
 # b:       the call
 # columns: how wide a row may be
-# ret:     the rows, none when it is no such call
+# ret:     the rows
 fun change_lay(b: block, columns: int) []any do
+    var said: str = ""
+    if b.result.diff != nil do
+        said = b.result.diff.text
+    end
+    or b.input.text != "" do
+        said = "+" + text.replace(newline_drop(b.input.text), "\n", "\n+")
+    end
     var rows: []any = []
-    if b.text == "edit" and b.input.old is str and b.input.new is str do
-        line_append(rows, b.input.old, columns, "- ", look.color.bad, "end", look.color.removed)
-        line_append(rows, b.input.new, columns, "+ ", look.color.good, "end", look.color.added)
-    end
-    or b.text == "edit" and b.input.edits is []any do
-        for one in b.input.edits as []any do
-            if one is rec and one.old is str and one.new is str do
-                if rows.len > 0 do
-                    rows.push([look.part("@@", look.color.accent)])
-                end
-                line_append(rows, one.old, columns, "- ", look.color.bad, "end", look.color.removed)
-                line_append(rows, one.new, columns, "+ ", look.color.good, "end", look.color.added)
-            end
-        end
-    end
-    or b.text == "write" and b.input.text is str do
-        line_append(rows, b.input.text, columns, "+ ", look.color.good, "end", look.color.added)
+    if said != "" do
+        cut_append(rows, diff.diff_lay(plain.hidden_reveal(text.replace(said, "\r", "")), columns), "end")
     end
     ret rows
 end
@@ -759,7 +843,7 @@ fun call_lay_body(b: block, columns: int) []any do
     if not b.result.ok do
         ret failure_lay(said, columns)
     end
-    if b.input is rec and (b.text == "edit" or b.text == "write") do
+    if call_is_change(b) do
         ret change_lay(b, columns)
     end
 
@@ -775,7 +859,7 @@ end
 # b:   the call
 # ret: the result, or ""
 fun result_describe(b: block) str do
-    if b.result == nil or not b.result.ok or b.text == "edit" or b.text == "write" do
+    if b.result == nil or not b.result.ok or call_is_change(b) do
         ret ""
     end
     if b.result.attachments != nil do
@@ -854,29 +938,12 @@ fun compact_summary(b: block) []any do
         ret [look.part(first, look.color.bad)]
     end
 
-    if b.text == "edit" and b.input is rec do
-        if b.input.old is str and b.input.new is str do
-            ret [look.part("+{line_count(b.input.new)}", look.color.good), look.dim(" "), look.part("-{line_count(b.input.old)}", look.color.bad)]
+    if b.result.diff != nil do
+        var parts: []any = [look.part("+{b.result.diff.added}", look.color.good), look.dim(" "), look.part("-{b.result.diff.removed}", look.color.bad)]
+        if b.input is rec and b.input.edits is []any and (b.input.edits as []any).len > 1 do
+            parts.push(look.dim(" ({(b.input.edits as []any).len} edits)"))
         end
-        if b.input.edits is []any do
-            var added: int = 0
-            var removed: int = 0
-            var count: int = 0
-            for one in b.input.edits as []any do
-                if one is rec and one.old is str and one.new is str do
-                    added = added + line_count(one.new)
-                    removed = removed + line_count(one.old)
-                    count = count + 1
-                end
-            end
-            if count > 0 do
-                var parts: []any = [look.part("+{added}", look.color.good), look.dim(" "), look.part("-{removed}", look.color.bad)]
-                if count > 1 do
-                    parts.push(look.dim(" ({count} edits)"))
-                end
-                ret parts
-            end
-        end
+        ret parts
     end
 
     if b.text == "write" and b.input is rec and b.input.text is str do
@@ -1114,7 +1181,7 @@ fun thought_lay(rows: []any, b: block, columns: int) do
     if block_mode == "compact" do
         var lines: []str = text.split(clean, "\n")
         var line: str = plain.hidden_reveal(text.trim(lines[1]))
-        if b == thinking do
+        if b.is_growing do
             line = plain.hidden_reveal(text.trim(lines[lines.len]))
         end
         if line == "" do
@@ -1127,7 +1194,7 @@ fun thought_lay(rows: []any, b: block, columns: int) do
     end
 
     var header: []any = [look.quiet(look.margin), look.part_with(chip, "quiet", true)]
-    if b == thinking do
+    if b.is_growing do
         header.push(look.quiet("  "))
         header.push(look.part_with(look.dim("thinking..."), "italic", true))
     end
@@ -1135,7 +1202,7 @@ fun thought_lay(rows: []any, b: block, columns: int) do
 
     var inner: []any = []
     var cut: str = "end"
-    if b == thinking do
+    if b.is_growing do
         cut = "start"
     end
     line_append(inner, clean, look.well_room(columns), "", look.color.muted, cut)
@@ -1235,7 +1302,7 @@ end
 # ---
 # ret: whether it is
 fun welcome_is_shown() bool do
-    ret blocks.len == 1 and session.setting("welcome") == true and welcome_info != nil
+    ret main.blocks.len == 1 and session.setting("welcome") == true and welcome_info != nil
 end
 
 # lay out what a session starts with
@@ -1289,7 +1356,7 @@ fun block_lay(b: block, columns: int) []any do
         look.band_lay(rows, inner, columns, look.color.person)
     end
     or b.kind == "answer" do
-        if b == streaming do
+        if b.is_growing do
             if b.stream == nil do
                 b.stream = markdown.stream_state{}
             end
@@ -1320,19 +1387,16 @@ fun block_lay(b: block, columns: int) []any do
     ret rows
 end
 
-# the width blocks were last laid out for, 0 until row_count has run
-var laid_columns: int = 0
-
 # lay out every block that needs it, and how far each is from the one above. calls that take
 # a line each stand together, and everything else has a free row above it
 # ---
 # columns: how wide a row may be
 # ret:     how many rows there are in all, with a free one at the end
-fun row_count(columns: int) int do
-    laid_columns = columns
+fun conversation.row_count(columns: int) int do
+    this.laid_columns = columns
     var count: int = 0
     var above: block = nil
-    for b in blocks do
+    for b in this.blocks do
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns
@@ -1354,8 +1418,8 @@ end
 # whether any block lacks laid-out rows
 # ---
 # ret: true when at least one block has not been laid out
-fun rows_need_layout() bool do
-    for b in blocks do
+fun conversation.rows_need_layout() bool do
+    for b in this.blocks do
         if b.rows == nil do
             ret true
         end
@@ -1368,19 +1432,19 @@ end
 # from: the first row, from 1
 # to:   the last row
 # ret:  the rows, none when from is after to
-fun row_slice(from: int, to: int) []any do
+fun conversation.row_slice(from: int, to: int) []any do
     var rows: []any = []
     if from > to do
         ret rows
     end
-    if rows_need_layout() do
-        if laid_columns == 0 do
+    if this.rows_need_layout() do
+        if this.laid_columns == 0 do
             ret rows
         end
-        row_count(laid_columns)
+        this.row_count(this.laid_columns)
     end
     var at: int = 0
-    for b in blocks do
+    for b in this.blocks do
         if at >= to do
             brk
         end
