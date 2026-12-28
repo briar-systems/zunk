@@ -1,7 +1,7 @@
 # the turns of the session, and what they did to files
 #
 # the journal has the hash of every file before and after each change, which is all it takes to
-# put one back. what a command did is not in the journal, so all there is to say is that one ran.
+# put one back. a change that was not made after all is taken back by a second entry, marked failed. what a command did is not in the journal, so all there is to say is that one ran.
 
 use std.list
 use zunk.attachment
@@ -87,6 +87,9 @@ fun turn_read() []turn do
             # restoration effects are not writes by a turn left open by a crash
             cnt
         end
+        or (entry.kind == "effect.write" or entry.kind == "effect.dir") and entry.data.failed == true do
+            change_drop(turns, entry)
+        end
         or entry.kind == "effect.write" and entry.data.agent != nil and entry.data.folder == nil and last != nil do
             last.writes.push(entry.data)
         end
@@ -120,6 +123,29 @@ fun turn_read() []turn do
         end
     end
     ret turns
+end
+
+# drop a change that was journaled and then not made, or not kept
+# ---
+# turns:  the turns read so far
+# failed: the entry that takes it back, from after to before
+fun change_drop(turns: []turn, failed: any) do
+    # the newest one that fits, as others can have changed the same file meanwhile
+    for i in 1..turns.len do
+        var t: turn = turns[turns.len + 1 - i]
+        var made: []any = t.writes
+        if failed.kind == "effect.dir" do
+            made = t.dirs
+        end
+        for k in 1..made.len do
+            var at: int = made.len + 1 - k
+            var one: any = made[at]
+            if one.path == failed.data.path and one.before == failed.data.after and one.after == failed.data.before do
+                list.remove(made, at)
+                ret
+            end
+        end
+    end
 end
 
 # replace the writes to a reverted path up to this point with what survived

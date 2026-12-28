@@ -29,7 +29,7 @@ A session is an append-only list of entries `{ id, at, by, kind, data }`, stored
 
 Entries are written to disk before they are delivered. If zunk crashes during a write, the incomplete last line is discarded and the session continues from the previous entry.
 
-File changes are journaled before they are applied, with the hash of the content before and after. The contents are stored in `.zunk/blob`. This makes every turn a transaction: undo has everything it needs, even if zunk was killed in the middle of a write.
+File changes are journaled before they are applied, with the hash of the content before and after. The contents are stored in `.zunk/blob`. This makes every turn a transaction: undo has everything it needs, even if zunk was killed in the middle of a write. If a change could not be made, a second entry takes the first one back, so neither `/changes` nor undo counts it.
 
 A compaction summary is an ordinary entry that says which entries it replaces, and `context` applies it. Removing it takes one more entry, and undoing a turn it covers restores the original messages.
 
