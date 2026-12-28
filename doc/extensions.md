@@ -140,7 +140,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 
 | Module | Description |
 |---|---|
-| `zunk.role` | Provide and call roles, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
+| `zunk.role` | Provide and call roles, optionally with a time limit, run parallel-safe tool prefixes with `call_tools`, and check `stopped` |
 | `zunk.journal` | Read, append and listen to journal entries |
 | `zunk.session` | Settings, project folder, sleep, quit, switching sessions, and keeping state across reloads |
 | `zunk.peer` | List and message other open sessions on this machine |
@@ -180,8 +180,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | Role | Input | Result |
 |---|---|---|
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
-| `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. One with `is_ephemeral` has none, since it is only for this request, such as the note that a turn has only its final response left. It comes last, so that what is before it can be cached. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode, each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
-| `context.section.*` | `{ folder, model, tools }` | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
+| `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. One with `is_ephemeral` has none, since it is only for this request, such as the note that a turn has only its final response left. It comes last, so that what is before it can be cached. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode or because they [do not apply](#tools-that-do-not-always-apply), each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
+| `context.section.*` | `{ folder, model, tools }`. `tools` has the names of the tools that are offered | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`). `zunk.language` handles this |
 | `language.*` | none | What there is to know of a language: `{ name, title, files, projects }`, `files` being the ends of their names and each project `{ file, check }`. `zunk.language` handles this |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
@@ -197,7 +197,8 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
 | `model.list` | none | Names of all available models |
-| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments, diff }`. `diff` is what the call changed in a file, as `diff.change_tell` of `zunk.diff` returns it. The terminal shows it, and the model does not receive it. A tool can also tell what a call would do before it is allowed, see [Previews](#previews). Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). Setting `is_parallel` as well lets it run beside other tools, see [Tools that run together](#tools-that-run-together). A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
+| `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments, diff }`. `diff` is what the call changed in a file, as `diff.change_tell` of `zunk.diff` returns it. The terminal shows it, and the model does not receive it. A tool can also tell what a call would do before it is allowed, see [Previews](#previews). Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). `applies` names the group whose `applies.*` role says whether the tool can work here, see [Tools that do not always apply](#tools-that-do-not-always-apply). Setting `is_parallel` as well lets it run beside other tools, see [Tools that run together](#tools-that-run-together). A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
+| `applies.*` | none | nil if the tools of this group can work here, or a text for the model on why not. The group is named after the extension. See [Tools that do not always apply](#tools-that-do-not-always-apply) |
 | `gate.*` | `{ role, by, agent, value }`. `agent` is the name of the calling subagent, if any. Subagents use the gates of the session that started them. While it answers, `role.preview` returns what the call would do, see [Previews](#previews) | nil to allow the call, or the reason it was denied |
 | `check.*` | `{ turn }` | nil if it passes, or a description of the problem |
 | `ask` | `{ id, tool, agent, value, preview, choices }`. `preview` is what the tool tells of the call, `{ text, diff, fails }`, or `{ why }` if it could not. It is missing if the tool has none | none. Show the input in `value` unless `preview.diff` has a `text`, which has the same in it. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
@@ -271,6 +272,56 @@ A preview must only read. It runs before anybody allowed the call, and the call 
 Without a preview, or with one that fails, returns something else or takes longer than two seconds, the question is asked all the same and shows the input. A late preview is stopped. What the user allows is always the call with its input and not the preview. The files can change until the call runs, so the tool has to check again whatever it relies on, as `edit` does, and its result tells what it really changed.
 
 An extension that provides a `gate.*` role calls `role.preview(seconds)` while it is asked about a call. It takes no tool or input, as it is always about that call. If another extension overrides a tool, the preview of the overridden one is not used.
+
+### Tools that do not always apply
+
+Every offered tool costs tokens in each request. If your tools have nothing to work with in some projects, for example without a server configured or a file of some kind, have them left out until they do. Roles can only be provided while the extension loads, so provide the tools as usual, name a group in their metadata with `applies`, and answer the role `applies.` with that name:
+
+```
+var found: str = ""
+
+fun recipes_apply(_: any) any do
+    var path: str = session.setting("file")
+    if path == "" do
+        ret "The recipe tools are turned off. Do without them."
+    end
+    if found != path and file.look(path).kind == "file" do
+        found = path
+    end
+    if found != path do
+        ret "There is no {path} yet. Create it to use the recipe tools."
+    end
+    ret nil
+end
+
+role.provide("applies.recipes", recipes_apply)
+role.provide("tool.recipe_list", recipe_list, {
+    applies: "recipes",
+    is_read_only: true,
+    about: "List the recipes of the project.",
+    input: { type: "object", properties: {} }
+})
+```
+
+This is from [example/recipes](../example/recipes/main.mevl). Any number of tools can share a group. Name it after your extension, because all extensions share these names: if two installed ones answer for the same group, all tools are blocked until the user selects one, and its answer then counts for the tools of both. The role returns nil if they apply, or a text on why they do not. The model receives that text if it calls one of them anyway, and `/context` shows it, so say what would help. A tool without `applies` is always offered.
+
+`context` asks each group when it builds a request, which can be more than once per step, and offers all of its tools or none. The tools in the request, `{tools}` in the system prompt and the `tools` passed to `context.section.*` always match. If a section belongs to your tools, leave it out when `tools` does not have them.
+
+**When it changes.** You do not have to tell anyone. The next request follows your answer, also during a turn. `session.setting` returns a changed setting right away, and a file is found whoever wrote it. Whatever you remember between two answers has to be checked or updated by you, for example with `journal.on`. Loading the session again starts over.
+
+**What to base it on.** Use local facts that rarely change: settings, files, what the user approved. Do not start a process, connect to a server or use the network. A server that is configured but offline still applies, and its tool reports the error. The role gets no input, since the answer should not depend on the prompt or the model.
+
+**Keep it stable.** Each change of the tool list makes the provider process the whole conversation again instead of reading it from its cache. If a fact can come and go without the user meaning anything by it, keep the first yes, as `found` does above. If the user turned something off, follow at once.
+
+**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, and note in a top-level variable after each step how far it got, so the next answer continues there. Or take the steps with `zunk.timer`, one per call so that your extension can answer in between, and return a text until something was found. Remember what a finished look found until the next one has finished.
+
+If the answer is late, fails, or is neither nil nor a text, the previous one stands. Before the first answer, the tools are offered. `/context` shows what went wrong.
+
+The answer can only leave tools out. A tool that applies is still not offered if the user turned it off, `context.enabled_tools` or the type of a subagent does not include it, or Plan mode excludes it, and its calls still need approval. A group whose tools are all turned off is not asked. In a subagent, its own instance of your extension answers, for the folder the subagent works in.
+
+It does not protect anything either. Other extensions can call the tool, and things can change between a request and the call, so the tool still has to check what it needs.
+
+If an extension overrides a tool, its own metadata counts. It can name the same group to follow the answer of the original.
 
 ### Tools that sometimes only read
 

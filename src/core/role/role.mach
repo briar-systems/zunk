@@ -879,6 +879,35 @@ pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out:
     ret role_deliver(table, from, name, data, topic, out);
 }
 
+# call a role and wait for its answer, but not for longer than some time. a tool or a gate may wait for
+# a person, so neither can be called like this
+# ---
+# table: the role table
+# from:  the extension that calls
+# name:  the role's name
+# ms:    how long it may take, in milliseconds, with the time its provider needs to get to it
+# data:  the argument as json text
+# out:   receives the result as json text, or the reason it failed, appended
+# ret:   whether it succeeded
+pub fun role_call_within(table: *RoleTable, from: *Instance, name: str, ms: i64, data: str, out: *Bytes) bool {
+    if (str_starts_with(name, ROLE_TOOL_PREFIX) || str_starts_with(name, ROLE_GATE_PREFIX)) {
+        bytes_append_str(out, "a tool or a gate cannot be called with a time limit");
+        ret false;
+    }
+
+    val request: *Request  = request_make_shared();
+    var to:      *Instance = nil;
+    mutex.lock(?role_lock);
+    val by: *RoleProvider = role_find_answerer(table, from, name, out);
+    if (by != nil && role_put(from, by.owner, by.hook, name, data, request, out)) { to = by.owner; }
+    mutex.unlock(?role_lock);
+    if (to == nil) {
+        request_drop(request);
+        ret false;
+    }
+    ret role_join_within(from, to, request, ms, out);
+}
+
 # single and grouped calls share the same tool bar and gates
 # ---
 # table: the role table
@@ -932,6 +961,30 @@ fun role_join(from: *Instance, request: *Request) {
     }
 }
 
+# the reason a call fails with that is not answered in time
+val ROLE_LATE: str = "it took too long";
+
+# wait for an answer, but not for longer than some time. a call that is late is stopped at once, and
+# whatever it still does is not waited for
+# ---
+# from:    the instance that waits
+# to:      the instance that is to answer
+# request: the request, made with request_make_shared, which is released
+# ms:      how long, in milliseconds
+# out:     receives the result as json text, or the reason it failed, appended
+# ret:     whether the call succeeded
+fun role_join_within(from: *Instance, to: *Instance, request: *Request, ms: i64, out: *Bytes) bool {
+    if (!request_wait_for(request, ms) && role_leave(from, to, request)) {
+        bytes_append_str(out, ROLE_LATE);
+        ret false;
+    }
+    role_join(from, request);
+    bytes_append(out, request.reply.data, request.reply.len);
+    val ok: bool = request.ok;
+    request_drop(request);
+    ret ok;
+}
+
 # forget that an instance waits for a request. the caller holds the lock
 # ---
 # from:    the instance
@@ -952,9 +1005,6 @@ pub tag RolePreview: u8 {
     made;
     failed;
 }
-
-# the reason a preview fails with that is not there in time
-val ROLE_PREVIEW_LATE: str = "it took too long";
 
 # have the tool a gate is asked about tell what the call would do. the call itself is not made. the
 # gate is held up for the time it gives at most, whatever the tool does
@@ -989,16 +1039,7 @@ pub fun role_preview(gate: *Instance, ms: i64, out: *Bytes) RolePreview {
         ret RolePreview.failed{};
     }
 
-    # one that is late is stopped at once, and whatever it still does is not waited for
-    if (!request_wait_for(request, ms) && role_leave(gate, to, request)) {
-        bytes_append_str(out, ROLE_PREVIEW_LATE);
-        ret RolePreview.failed{};
-    }
-    role_join(gate, request);
-    bytes_append(out, request.reply.data, request.reply.len);
-    val ok: bool = request.ok;
-    request_drop(request);
-    if (ok) { ret RolePreview.made{}; }
+    if (role_join_within(gate, to, request, ms, out)) { ret RolePreview.made{}; }
     ret RolePreview.failed{};
 }
 
@@ -1013,9 +1054,9 @@ fun role_leave(from: *Instance, to: *Instance, request: *Request) bool {
     fin { mutex.unlock(?role_lock); }
 
     # the second stop interrupts a program that waits for nothing the first could end
-    if (instance_stop_call(to, 0, request, ROLE_PREVIEW_LATE)) {
+    if (instance_stop_call(to, 0, request, ROLE_LATE)) {
         role_stop_waits(to);
-        instance_stop_call(to, 0, request, ROLE_PREVIEW_LATE);
+        instance_stop_call(to, 0, request, ROLE_LATE);
     }
     if (!request_leave(request)) { ret false; }
     role_wait_drop(from, request);
