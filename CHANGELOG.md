@@ -78,3 +78,4 @@
 - A removed line that starts with `--` has the color of a removed line, not that of a file name.
 - The permissions and actions of an extension line up, however long the name of a permission is.
 - Everything behind a dialog recedes, in dark and light themes, so that its edge shows everywhere and a marked row behind it does not stay bright.
+- `/changes` says how many hunks a file has, and offers those there is no room for behind "2 more". `→` on a file in the sidebar offers its hunks too.

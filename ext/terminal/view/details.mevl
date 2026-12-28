@@ -48,6 +48,10 @@ def details as {
     id:       str
     title:    str
     from:     str
+# agent:    the agent whose conversation is among them, 0 for none
+# talk:     that conversation
+# talk_id:  the last entry of its journal that is in it
+# talk_row: the row it starts in, as last laid out, 0 when it is not
     told:     any
     is_asked: bool
     top:      int
@@ -296,32 +300,48 @@ fun rows_lay(on: details, columns: int) []any do
     ret rows
 end
 
-# lay out the head: where this leads back to, what can be done, and the title
+# lay out what can be done, as chips beside each other. those there is no room for are in the menu that
+# the last chip opens
 # ---
 # on:      the details
-# columns: how wide the screen is
-# fg:      the color of the title, "" for that of text
-# leave:   closes them, for a click
-# ret:     the rows
-fun head_lay(on: details, columns: int, fg: str, leave: fun()) []any do
-    var room: int = look.band_room(columns)
-    var right: []any = []
+# columns: how much room there is
+# ret:     the parts
+fun actions_lay(on: details, columns: int) []any do
+    # what these lead to is below, where it can be clicked
+    var actions: []any = []
     for one in action_list() do
-        # what these lead to is below, where it can be clicked
-        if one.is_link do
-            cnt
+        if not one.is_link do
+            actions.push(one)
+        end
+    end
+
+    var row: []any = []
+    for i, one in actions do
+        var rest: any = look.part(" {actions.len - i + 1} more › ", look.color.text, false, look.color.marked)
+        if i == 1 do
+            rest.text = " {actions.len} actions › "
+        end
+        rest.act = fun(_: int) do
+            views.action_open(on.title, action_list())
         end
         var chip: any = look.part(" {one.label} ", look.color.text, false, look.color.marked)
         chip.act = fun(_: int) do
             views.action_run(one)
         end
-        if look.row_width(right) + terminal.width(chip.text) + 1 > room - 12 do
+
+        # one that is not the last leaves room for the chip that stands for those after it
+        var wide: int = look.row_width(row) + terminal.width(chip.text) + 1
+        if i < actions.len do
+            wide = wide + terminal.width(" {actions.len - i} more › ") + 1
+        end
+        if row.len > 0 do
+            row.push(" ")
+        end
+        if wide > columns do
+            row.push(rest)
             brk
         end
-        if right.len > 0 do
-            right.push(" ")
-        end
-        right.push(chip)
+        row.push(chip)
     end
     var back: any = look.dim("‹ " + plain.line_cut(on.from, math.max(room - look.row_width(right) - 4, 6) as int))
     back.act = fun(_: int) do
@@ -411,3 +431,16 @@ fun part_describe() str do
     end
     ret "Lines {on.top}-{on.top + page_rows - 1} of {(on.rows as []any).len}"
 end
+    ret row
+end
+
+# lay out the head: where this leads back to, what can be done, and the title
+# ---
+# on:      the details
+# columns: how wide the screen is
+# fg:      the color of the title, "" for that of text
+# leave:   closes them, for a click
+# ret:     the rows
+fun head_lay(on: details, columns: int, fg: str, leave: fun()) []any do
+    var room: int = look.band_room(columns)
+    var right: []any = actions_lay(on, room - BACK_COLUMNS)
