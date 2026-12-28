@@ -612,7 +612,7 @@ Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service'
 
 ### Testing a provider
 
-[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it from the catalog in `/extensions`, or configure both in slab.toml and select the model:
+[example/check](../example/check/main.mevl) adds the command `/provider-check`, which verifies that the provider of the current model follows the contract. Install it with `slab install https://github.com/briar-systems/slab.git#example/check`, or configure both in slab.toml and select the model:
 
 ```toml
 [ext]

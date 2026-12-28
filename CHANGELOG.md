@@ -6,7 +6,7 @@
 
 - Core with a journal, permissions, roles, settings and extensions running in isolated VMs.
 - 29 built-in extensions: loop, context, compact, summary, models, chatgpt, openai, claude, provider, usage, tasks, artifacts, files, web, shell, jobs, agents, approve, check, undo, sessions, skills, doctor, extensions and terminal, plus git, github, mcp and lsp, which are disabled by default.
-- Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions.
+- Command line: `slab`, `slab run`, `slab log`, `slab list`, `slab install`, `slab approve`, `slab eject`, `slab --version`, and commands provided by extensions. `--help` after any of them shows its usage.
 - Terminal interface with an interactive sidebar, details in the conversation area, settings pages, a shortcut bar, mouse support, text selection and clipboard. Colors, shortcuts and layout are configurable, and extensions can add views and pages.
 - Sidebar with a width that follows the window and can be changed by dragging its edge or with ctrl+left and ctrl+right.
 - Attachments: images, PDFs, audio, video and text files with a message, by pasting an image, dropping a file, `/attach` or `slab run -a`. slab shows which types the current model accepts.
@@ -25,7 +25,7 @@
 - When the files of an approved extension change, the extensions page shows a diff of each and can put the approved ones back.
 - `ctrl+b` right as a command starts is no longer missed.
 - Settings page with validation and an editor for each type of value, including a color picker. Changes apply immediately and are saved to slab.toml.
-- Extensions page to install from a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. It has a searchable catalog with examples and your own sources (`extensions.sources`), of which nothing is fetched until you select it.
+- Extensions page to install from the address of a folder or git repository, review permissions, approve, enable, update, eject and remove extensions, and to select role providers. `slab install` installs and updates them from the command line.
 - An extension that takes over a built-in role, such as the agent loop, has to declare it with `overrides`. This is shown before you approve it, on the extensions page and in `slab approve` and `slab list`. If several take over the same one, you choose which one is used.
 - What an extension says about itself is shown with hidden characters spelled out, so it cannot hide permissions in `slab approve`, `slab list` or on the extensions page.
 - Unknown settings in slab.toml are ignored with a warning. If an extension fails to load, or you have to choose between several, tools are blocked until that is solved. The footer, `/doctor`, `slab doctor` and `slab list` say so, and what to do.
