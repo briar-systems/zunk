@@ -313,7 +313,7 @@ This is from [example/recipes](../example/recipes/main.mevl). Any number of tool
 
 **Keep it stable.** Each change of the tool list makes the provider process the whole conversation again instead of reading it from its cache. If a fact can come and go without the user meaning anything by it, keep the first yes, as `found` does above. If the user turned something off, follow at once.
 
-**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, and note in a top-level variable after each step how far it got, so the next answer continues there. Or take the steps with `zunk.timer`, one per call so that your extension can answer in between, and return a text until something was found. Remember what a finished look found until the next one has finished.
+**Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. Or take the steps with `zunk.timer`, one per call so that your extension can answer in between, and return a text until something was found. Remember what a finished look found until the next one has finished.
 
 If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` shows what went wrong.
 
@@ -661,7 +661,7 @@ default = "rust-analyzer"
 run = ["$server"]
 ```
 
-`requires` enables the [lsp](lsp.md) extension, whose tools are the same for every language, so a language adds nothing to a request. The server is a process of the language's own extension, which may run that program and nothing else.
+`requires` enables the [lsp](lsp.md) extension, whose tools are the same for every language, so a second language adds nothing to a request. The model is [offered them](lsp.md#tools) once the project has a file of the language. The server is a process of the language's own extension, which may run that program and nothing else.
 
 | Field | Description |
 |---|---|

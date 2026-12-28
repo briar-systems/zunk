@@ -1,0 +1,134 @@
+# which kinds of files the project has, as far as anybody looked
+#
+# a kind is the end of a name in small letters, such as ".rs". one that was seen counts until the
+# session ends, so what the model is offered does not go back and forth with a file that is moved or
+# written anew.
+#
+# a project can be large, and the worst is one without any file of the kinds that are wanted, as all
+# of it is gone through for nothing. so it is gone through a step at a time, first while somebody
+# waits for the answer and then in the background, and not again until many times as long as that took
+# has passed. in a small project that is a moment, so a file that comes from elsewhere is soon found.
+
+use std.text
+use std.time
+use zunk.file
+use zunk.timer
+
+# how long a step looks at files, in seconds, during which the extension does nothing else
+var step_seconds: num = 0.1
+# how many files a step may find, which is so many that its time ends it before
+var STEP_FILES: int = 100000
+# how long an answer may take, in seconds, before the rest is left to the background
+var wait_seconds: num = 1
+# how many times as long as going through the project took it is left alone after that
+var REST_TIMES: num = 50
+# what is in a project but not of it, also where no .gitignore says so
+var PASSED_OVER: []str = [".git", "node_modules", "__pycache__", ".venv"]
+
+# the kinds that were seen, each as a name with true
+var seen: rec = {}
+# the kinds that were asked for last. there is no need to look further once one of them was seen
+var wanted: []str = []
+
+# whether the project is being gone through, and where the next step goes on, or nil for the start
+var is_looking: bool = false
+var next: str = nil
+# how many seconds the steps took so far
+var took: num = 0
+# when the project may be gone through again, on the clock of std.time
+var rest_until: num = 0
+# whether all of the project was gone through before
+var is_known: bool = false
+# whether the background is about to take a step
+var is_behind: bool = false
+
+# say what kind a file is of
+# ---
+# path: its path
+# ret:  the kind, or "" for a name without an end, which .gitignore is too
+fun path_kind(path: str) str do
+    var steps: []str = text.split(text.replace(path, "\\", "/"), "/")
+    var parts: []str = text.split(steps[steps.len], ".")
+    if parts.len < 2 or parts[parts.len] == "" or (parts.len == 2 and parts[1] == "") do
+        ret ""
+    end
+    ret "." + text.lower(parts[parts.len])
+end
+
+# whether a wanted kind was seen
+fun wanted_is_seen() bool do
+    for kind in wanted do
+        if seen[kind] == true do
+            ret true
+        end
+    end
+    ret false
+end
+
+# look at the next files. a step that fails or is stopped is taken again the next time
+fun step_take() do
+    is_looking = true
+    var began: num = time.clock()
+    var got: any = file.find(".", { git: true, skip: PASSED_OVER, most: STEP_FILES, seconds: step_seconds, from: next })
+    for path in got.files do
+        seen[path_kind(path)] = true
+    end
+    took = took + time.clock() - began
+
+    next = got.next
+    if got.more do
+        ret
+    end
+    is_looking = false
+    is_known = true
+    rest_until = time.clock() + took * REST_TIMES
+    took = 0
+end
+
+var background: int = timer.make(fun() do
+    is_behind = false
+    if is_looking and not wanted_is_seen() do
+        step_take()
+        rest_leave()
+    end
+end)
+
+# leave what is not looked at yet to the background, one step at a time so that the extension can
+# answer in between
+fun rest_leave() do
+    is_behind = true
+    timer.set(background, 0)
+end
+
+# whether the project has a file of one of some kinds. the answer takes about a second at most, and is
+# false while a large project is still looked at
+# ---
+# kinds: the kinds, each as path_kind gives it
+# ret:   whether one was seen, now or before
+fun project_has(kinds: []str) bool do
+    wanted = kinds
+    if wanted_is_seen() do
+        ret true
+    end
+    if is_behind or time.clock() < rest_until do
+        ret false
+    end
+
+    # the background goes on even if this is stopped because it took too long
+    is_looking = true
+    rest_leave()
+
+    var until: num = time.clock() + wait_seconds
+    step_take()
+    for is_looking and not wanted_is_seen() and time.clock() < until do
+        step_take()
+    end
+    ret wanted_is_seen()
+end
+
+# take note of a file that was written, without looking for it
+# ---
+# path: its path
+fun file_seen(path: str) do
+    seen[path_kind(path)] = true
+end

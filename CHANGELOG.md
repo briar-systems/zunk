@@ -7,6 +7,7 @@
 - With `loop.max_steps` set, the model is told when only the final response of the turn is left, so it can answer with what it has before the limit ends the turn (#246).
 - Extensions can leave tools out of requests while they have nothing to work with. A tool names a group with `applies` in its metadata, and the role `applies.*` says whether that group can work here (#255).
 - `role.call` takes an optional time limit in seconds (#255).
+- `zunk.file.find` can stop after some `seconds` and continue later: pass `next` of its result as `from`. An extension can go through a large project in steps this way (#238).
 
 ### Changed
 
@@ -21,6 +22,7 @@
 - The context page says when the system prompt has no `{instructions}` and leaves the instruction files out, also for a model override. It reported them as included (#242).
 - The context page shows why an instruction file could not be read. It said that the file was not found (#242).
 - `mcp_servers` says what is missing when a server is configured without a transport, command or url, instead of listing it as disconnected (#247).
+- The `lsp` tools are only sent to the model once the project has a file for a language server that is set up. `/context` shows why they are left out (#238).
 
 ## [0.1.1] - 2026-12-28
 
