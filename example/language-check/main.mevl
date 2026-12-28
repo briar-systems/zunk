@@ -1,0 +1,102 @@
+# whether a language extension works with its real language server
+#
+# it runs in a small project that comes with the language, which language-check.json tells about:
+#
+#     language:   the language's name
+#     file:       a file without a mistake, which uses something another file has
+#     definition: { of, in }: a text in it that ends with a name, and the file that defines the name
+#     symbol:     { query, in }: a name to search the project for, and the file it is found in
+#     mistakes:   a list of { path, old, new, said }: a change of a file, after which the problems of
+#                 the first one have the text said among them
+#
+# what has no entry is not checked. every change is taken back, whatever comes of it.
+
+use slab.file
+use slab.journal
+use slab.json
+use slab.role
+use std.text
+
+# ask a tool, and fail when its answer lacks something
+# ---
+# name:  the tool
+# input: its input
+# said:  what the answer has to have in it
+fun tool_expect(name: str, input: rec, said: str) do
+    var answer: str = "{role.call("tool." + name, input)}"
+    if text.find(answer, said) == 0 do
+        fail "{name} should say \"{said}\", and says:\n{answer}"
+    end
+end
+
+# find a text in a file
+# ---
+# path: the file
+# part: a text that is in it and ends with the name that is meant
+# ret:  { line, character } of the name's last letter, both from 1
+fun place_find(path: str, part: str) rec do
+    for i, line in text.split(file.read(path), "\n") do
+        var at: int = text.find(line, part)
+        if at > 0 do
+            ret { line: i, character: at + part.len - 1 }
+        end
+    end
+    fail "{path} has no \"{part}\""
+end
+
+# make a mistake, see whether it is found, and take it back
+# ---
+# path:    the file whose problems are looked at
+# mistake: the mistake
+fun mistake_check(path: str, mistake: any) do
+    var before: str = file.read(mistake.path)
+    if text.find(before, mistake.old) == 0 do
+        fail "{mistake.path} has no \"{mistake.old}\""
+    end
+    file.write(mistake.path, text.replace(before, mistake.old, mistake.new))
+    var failure: err = try do
+        tool_expect("lsp_diagnostics", { path: path }, mistake.said)
+    end
+    file.write(mistake.path, before)
+    if failure != nil do
+        fail failure
+    end
+    tool_expect("lsp_diagnostics", { path: path }, "No diagnostics for {path}")
+end
+
+# the command language-check
+# ---
+# _:   not used
+# ret: nil. what works is told as notes, and it fails with what does not
+fun check_run(_: any) any do
+    var plan: any = json.parse(file.read("language-check.json"))
+    var path: str = plan.file
+    var done: []str = []
+
+    # a person who runs this command wants the server to run, and is not asked about it again
+    role.call("command.lsp", { text: "start {plan.language}" })
+    tool_expect("lsp_diagnostics", { path: path }, "No diagnostics for {path}")
+    done.push("finds nothing wrong with {path}")
+
+    if plan.definition != nil do
+        var place: rec = place_find(path, plan.definition.of)
+        place.path = path
+        tool_expect("lsp_definition", place, plan.definition["in"] + ":")
+        done.push("finds where {plan.definition.of} is defined")
+    end
+    if plan.symbol != nil do
+        tool_expect("lsp_symbols", { query: plan.symbol.query }, plan.symbol["in"] + ":")
+        done.push("finds {plan.symbol.query} in the project")
+    end
+    for mistake in (plan.mistakes or []) as []any do
+        mistake_check(path, mistake)
+        done.push("notices {mistake.new} in {mistake.path}")
+    end
+    done.push("{plan.language} works")
+    for line in done do
+        journal.append("note", { text: line })
+    end
+    ret nil
+end
+
+role.provide("command.language-check", check_run, { about: "Check that a language extension works with its server" })

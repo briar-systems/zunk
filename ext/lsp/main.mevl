@@ -11,12 +11,23 @@ use slab.journal
 use slab.json
 use slab.role
 use slab.session
+use slab.setting
 use slab.store
 use slab.view
 use std.list
 use std.math
 use std.parse
 use std.text
+use std.time
+
+# how long a server has to be quiet, in seconds, before it counts as done with loading a project.
+# loading is several steps, with a moment between one and the next
+var QUIET_SECONDS: num = 0.3
+# how long to wait for a server to look at a file again after others changed. it only says something
+# when that makes a difference
+var OTHERS_SECONDS: num = 1.5
+# how many files of a project are looked at for changes
+var FILES_MOST: int = 20000
 
 # built-in fallback mapping from lowercase file extension (without dot) to LSP languageId
 var DEFAULT_LANGUAGE_IDS: rec = {
@@ -338,11 +349,11 @@ end
 
 # --- Configuration and approval gate ---
 
-# validate a server configuration and return normalized { command, cmd_json, timeout, root_uri }
+# validate a server configuration
 # ---
 # name: server name
 # cfg:  server setting record
-# ret:  validated command and options
+# ret:  { command, cmd_json, timeout, root_uri }, root_uri being "" when it is not configured
 fun validate_server_config(name: str, cfg: any) rec do
     if not (cfg is rec) do
         fail "language server \"{name}\" configuration must be a table"
@@ -378,7 +389,7 @@ fun validate_server_config(name: str, cfg: any) rec do
     end
 
     var raw_root: str = text.trim(cfg.root_uri or "")
-    var root_uri: str = abs_to_uri(session.folder())
+    var root_uri: str = ""
     if raw_root != "" do
         root_uri = path_to_uri(raw_root)
     end
@@ -509,13 +520,25 @@ fun answer_wait(id: int, by: str) any do
     ret { choice: "no" }
 end
 
+# say what a server does with a project besides reading it, for whoever decides whether it may run
+# ---
+# cfg: server configuration
+# ret: a sentence
+fun runs_describe(cfg: any) str do
+    if text.trim(cfg.runs or "") != "" do
+        ret cfg.runs
+    end
+    ret "Not known. Language servers can run code of the project, such as build scripts"
+end
+
 # prompt the user before spawning an unapproved language server command
 # ---
 # name:     server name
+# cfg:      server configuration
 # cmd:      command argv list
 # cmd_json: serialized command array
 # root_uri: root URI passed to initialize
-fun ensure_server_approved(name: str, cmd: []str, cmd_json: str, root_uri: str) do
+fun ensure_server_approved(name: str, cfg: any, cmd: []str, cmd_json: str, root_uri: str) do
     if is_server_approved(name, cmd_json) do
         ret
     end
@@ -525,17 +548,18 @@ fun ensure_server_approved(name: str, cmd: []str, cmd_json: str, root_uri: str) 
         fail "language server \"{name}\" ({text.join(cmd, " ")}) requires user approval before starting. run interactively or approve it via /lsp"
     end
 
+    # what is in a value is shown in the order of the names, so what the server does comes first
     var question: rec = {
-        tool: "lsp_server",
+        tool: "{name} language server",
         by: "lsp",
         value: {
-            server: name,
+            does: runs_describe(cfg),
             program: text.join(cmd, " "),
-            root: root_uri
+            project: uri_to_abs(root_uri)
         },
         choices: [
-            { id: "session", text: "Yes, allow \"{name}\" for this session" },
-            { id: "always", text: "Yes, always allow \"{name}\" in this workspace" },
+            { id: "session", text: "Yes, for this project until the session ends" },
+            { id: "always", text: "Yes, always for this project" },
             { id: "no", text: "No", kind: "text", hint: "Type to tell the model why" }
         ]
     }
@@ -605,7 +629,7 @@ end
 # ret: normalized copy containing known server fields
 fun server_copy(src: any) rec do
     var out: rec = {}
-    for k in ["command", "extensions", "language_ids", "root_uri", "initialization_options", "enabled", "timeout"] do
+    for k in ["command", "extensions", "language_ids", "projects", "root_uri", "initialization_options", "enabled", "timeout", "runs", "install"] do
         if src[k] != nil do
             out[k] = src[k]
         end
@@ -697,9 +721,181 @@ fun matching_server_names(path: str, server_name: any = nil) []str do
         if ext == "" do
             fail "no language server configured for \"{path}\""
         end
-        fail "no enabled language server configured for {ext} files (configure lsp.servers in slab.toml)"
+        fail "no enabled language server configured for {ext} files (install an extension for the language, or configure lsp.servers in slab.toml)"
     end
     ret found
+end
+
+# find which servers have something to do in this workspace
+# ---
+# cfg_map: every server's configuration
+# ret:     a file for each enabled server that has one, by the server's name
+fun servers_find_files(cfg_map: rec) rec do
+    # one file of each kind is enough
+    var kinds: rec = {}
+    for path in file.find(".", { git: true, most: FILES_MOST }).files do
+        var ext: str = file_extension(path)
+        if ext != "" and kinds[ext] == nil do
+            kinds[ext] = path
+        end
+    end
+
+    var found: rec = {}
+    for name, cfg in cfg_map do
+        for ext, path in kinds do
+            if cfg is rec and cfg.enabled != false and server_matches_ext(cfg.extensions, ext) do
+                found[name] = path
+            end
+        end
+    end
+    ret found
+end
+
+# find the project a file belongs to: the outermost folder around it that has one of the files
+# which mark a project of the language
+# ---
+# marks: the names of those files, * standing for anything
+# path:  file path
+# ret:   the folder relative to the workspace, "." being that itself, or "" when there is none
+fun project_find(marks: any, path: str) str do
+    if not (marks is []any) or (marks as []any).len == 0 do
+        ret ""
+    end
+    var rel: str = path_to_rel(path)
+    if text.starts(rel, "/") or text.starts(rel, "..") or rel[2..2] == ":" do
+        ret ""
+    end
+
+    # from the workspace down, so the first that fits is the outermost
+    var folder: str = "."
+    var steps: []str = text.split(rel, "/")
+    for i in 1..steps.len do
+        if folder_is_project(marks as []any, folder) do
+            ret folder
+        end
+        if folder == "." do
+            folder = steps[i]
+        end
+        or do
+            folder = "{folder}/{steps[i]}"
+        end
+    end
+    ret ""
+end
+
+# whether a folder has a file that marks a project
+# ---
+# marks:  the names of such files, * standing for anything
+# folder: the folder
+# ret:    whether it has one
+fun folder_is_project(marks: []any, folder: str) bool do
+    var inside: []any = []
+    try do
+        inside = file.list(folder)
+    end
+    for one in inside do
+        for mark in marks do
+            if not one.folder and setting.pattern_fits(mark, one.name) do
+                ret true
+            end
+        end
+    end
+    ret false
+end
+
+# keep the diagnostics a server gave for a file
+# ---
+# srv:   server state record
+# uri:   the file
+# way:   "pushed" when the server sent them by itself, "pulled" when it was asked. each replaces
+#        only its own, as a server can use both for different things
+# diags: the diagnostics
+fun diagnostics_take(srv: any, uri: str, way: str, diags: []any) do
+    if srv.reports[uri] == nil do
+        srv.reports[uri] = { pushed: [], pulled: [] }
+    end
+    var report: any = srv.reports[uri]
+    report[way] = diags
+
+    # a server that runs the compiler as well finds some problems twice, and the compiler says more
+    var both: []any = []
+    for one in report.pushed as []any do
+        both.push(one)
+    end
+    for one in report.pulled as []any do
+        var is_known: bool = false
+        for other in report.pushed as []any do
+            is_known = is_known or (one.code != nil and one.code == other.code and one.range.start.line == other.range.start.line)
+        end
+        if not is_known do
+            both.push(one)
+        end
+    end
+    srv.diagnostics[uri] = both
+end
+
+# note that a server began or ended some work, such as loading a project
+# ---
+# srv:   server state record
+# token: what the server calls the work
+# value: its { kind, title, message }
+fun progress_take(srv: any, token: str, value: any) do
+    srv.busy_at = time.clock()
+    if value.kind == "end" do
+        srv.busy[token] = nil
+        ret
+    end
+    if value.kind == "begin" do
+        srv.busy[token] = { title: value.title or "Working", message: "", is_waited: false }
+    end
+    if srv.busy[token] != nil and value.message is str do
+        srv.busy[token].message = value.message
+    end
+end
+
+# wait until a server is done with what it does, as an answer before that is about less than all
+# ---
+# srv:      server state record
+# deadline: when to stop waiting, by time.clock
+fun server_settle(srv: any, deadline: num) do
+    var cli: protocol.client = srv.client as protocol.client
+    for cli.pump(0) do
+        # work that outlasted a wait is not waited for again. some servers report a broken project as
+        # work that never ends
+        var is_busy: bool = false
+        for _, work in srv.busy as rec do
+            is_busy = is_busy or not work.is_waited
+        end
+
+        var now: num = time.clock()
+        if not is_busy and now >= srv.busy_at + QUIET_SECONDS do
+            ret
+        end
+        if now >= deadline do
+            for _, work in srv.busy as rec do
+                work.is_waited = true
+            end
+            ret
+        end
+        cli.pump(50)
+    end
+end
+
+# say which servers are at work still, for an answer that may lack something because of it
+# ---
+# ret: a line for each, or ""
+fun busy_describe() str do
+    var out: str = ""
+    for name, srv in servers do
+        if srv.client == nil do
+            cnt
+        end
+        for _, work in srv.busy as rec do
+            var what: str = text.trim("{work.title} {work.message}")
+            out = out + "\nNote: \"{name}\" is not ready yet, so this may be incomplete: {what}"
+        end
+    end
+    ret out
 end
 
 # handle an incoming LSP notification from a server
@@ -715,9 +911,27 @@ fun handle_notification(srv: any, method: str, params: any) do
             if params.diagnostics is []any do
                 diags = params.diagnostics as []any
             end
-            srv.diagnostics[uri] = diags
+            diagnostics_take(srv, uri, "pushed", diags)
+
+            # what is about an older text says nothing of the one the document has now
+            var doc: any = srv.open_docs[uri]
+            if doc != nil and (params.version == nil or params.version >= doc.version) do
+                doc.is_reported = true
+            end
             lsp_view.tell()
         end
+        ret
+    end
+    if method == "$/progress" and params is rec and params.value is rec do
+        progress_take(srv, "{params.token}", params.value)
+        ret
+    end
+    if method == "experimental/serverStatus" and params is rec do
+        var kind: str = "begin"
+        if params.quiescent == true do
+            kind = "end"
+        end
+        progress_take(srv, method, { kind: kind, title: "Loading" })
         ret
     end
     if (method == "window/logMessage" or method == "window/showMessage") and params is rec do
@@ -751,7 +965,8 @@ fun handle_server_request(srv: any, method: str, params: any) any do
                     items.push(init_opts[section])
                 end
                 or do
-                    items.push({})
+                    # null is for a setting there is no value for. servers take anything else as one
+                    items.push(nil)
                 end
             end
         end
@@ -803,19 +1018,31 @@ fun stop_all_servers() do
     lsp_view.tell()
 end
 
+# describe a folder the way a server is told of it
+# ---
+# uri: the folder's URI
+# ret: { uri, name }
+fun folder_describe(uri: str) rec do
+    var name: str = uri_to_rel(uri)
+    if name == "." do
+        name = "workspace"
+    end
+    ret { uri: uri, name: name }
+end
+
 # build the JSON string for initialize params (ensuring explicit "processId":null)
 # ---
-# root_uri:  workspace root URI
+# folders:   URIs of the project folders, the first being the root
 # init_opts: initializationOptions object
 # ret:       serialized JSON params
-fun build_initialize_params(root_uri: str, init_opts: any) str do
-    var root_name: str = uri_to_rel(root_uri)
-    if root_name == "." do
-        root_name = "workspace"
+fun build_initialize_params(folders: []str, init_opts: any) str do
+    var described: []any = []
+    for uri in folders do
+        described.push(folder_describe(uri))
     end
     var payload: rec = {
-        rootUri: root_uri,
-        workspaceFolders: [{ uri: root_uri, name: root_name }],
+        rootUri: folders[1],
+        workspaceFolders: described,
         initializationOptions: init_opts or {},
         capabilities: {
             textDocument: {
@@ -838,12 +1065,26 @@ fun build_initialize_params(root_uri: str, init_opts: any) str do
                     prepareSupport: false
                 },
                 publishDiagnostics: {
-                    relatedInformation: true
+                    relatedInformation: true,
+                    versionSupport: true
+                },
+                diagnostic: {
+                    dynamicRegistration: false,
+                    relatedDocumentSupport: false
                 }
+            },
+            window: {
+                workDoneProgress: true
+            },
+            experimental: {
+                serverStatusNotification: true
             },
             workspace: {
                 configuration: true,
                 workspaceFolders: true,
+                didChangeWatchedFiles: {
+                    dynamicRegistration: false
+                },
                 symbol: {}
             }
         }
@@ -852,12 +1093,32 @@ fun build_initialize_params(root_uri: str, init_opts: any) str do
     ret "\{\"processId\":null," + raw[2..]
 end
 
+# whether a running server can do something. what it does not name it cannot
+# ---
+# srv:      server state record
+# provider: the capability, such as "hoverProvider"
+# ret:      whether it can
+fun server_can(srv: any, provider: str) bool do
+    var said: any = (srv.capabilities or {})[provider]
+    ret said != nil and said != false
+end
+
+# whether a running server can be told of another project folder
+# ---
+# srv: server state record
+# ret: whether it can
+fun server_takes_folders(srv: any) bool do
+    var support: any = ((srv.capabilities or {}).workspace or {}).workspaceFolders or {}
+    ret support.supported == true and support.changeNotifications != nil and support.changeNotifications != false
+end
+
 # lazily start and initialize a configured language server
 # ---
 # name:         server name
 # allow_direct: true when invoked directly by the user via /lsp or view action
+# path:         the file it is needed for, whose project it has to know, or "" for none
 # ret:          running server state record
-fun ensure_server(name: str, allow_direct: bool = false) any do
+fun ensure_server(name: str, allow_direct: bool = false, path: str = "") any do
     var cfg_map: rec = configured_servers()
     var cfg: any = cfg_map[name]
     if cfg == nil do
@@ -868,21 +1129,50 @@ fun ensure_server(name: str, allow_direct: bool = false) any do
     var cmd: []str = validated.command as []str
     var cmd_json: str = validated.cmd_json as str
     var timeout: num = validated.timeout
-    var root_uri: str = validated.root_uri as str
 
+    # a configured root is the only folder. otherwise the server knows the projects of all files so far
+    var root_uri: str = validated.root_uri as str
+    var folder: str = ""
+    if root_uri == "" and path != "" do
+        folder = project_find(cfg.projects, path)
+    end
     var srv: any = servers[name]
+    var folders: []str = []
+    if root_uri != "" do
+        folders.push(root_uri)
+    end
+    or srv != nil and srv.client != nil do
+        for uri in srv.folders as []str do
+            folders.push(uri)
+        end
+    end
+    var is_added: bool = folder != "" and list.find(folders, path_to_uri(folder)) == 0
+    if is_added do
+        folders.push(path_to_uri(folder))
+    end
+    if folders.len == 0 do
+        folders.push(abs_to_uri(session.folder()))
+    end
+
     if srv != nil and srv.client != nil do
         var existing_cli: protocol.client = srv.client as protocol.client
-        if existing_cli.pump(0) and srv.cmd_json == cmd_json do
+        if existing_cli.pump(0) and srv.cmd_json == cmd_json and (not is_added or server_takes_folders(srv)) do
             srv.cfg = cfg
             existing_cli.timeout = timeout
+            if is_added do
+                srv.folders = folders
+                srv.busy_at = time.clock()
+                existing_cli.notify("workspace/didChangeWorkspaceFolders", {
+                    event: { added: [folder_describe(path_to_uri(folder))], removed: [] }
+                })
+            end
             ret srv
         end
         stop_server_state(srv)
     end
 
     if not allow_direct do
-        ensure_server_approved(name, cmd, cmd_json, root_uri)
+        ensure_server_approved(name, cfg, cmd, cmd_json, folders[1])
     end
     or do
         if not is_server_approved(name, cmd_json) do
@@ -901,9 +1191,15 @@ fun ensure_server(name: str, allow_direct: bool = false) any do
     end
     srv.cfg = cfg
     srv.cmd_json = cmd_json
-    srv.root_uri = root_uri
+    srv.folders = folders
     srv.open_docs = {}
+    srv.reports = {}
     srv.diagnostics = {}
+    srv.busy = {}
+    srv.busy_at = time.clock()
+    srv.changed_at = 0
+    srv.is_saved = true
+    srv.files = files_scan(cfg)
     srv.log_tail = []
 
     var cli: protocol.client = protocol.client{
@@ -920,20 +1216,25 @@ fun ensure_server(name: str, allow_direct: bool = false) any do
 
     var start_err: err = try do
         cli.start(cmd)
-        var init_json: str = build_initialize_params(root_uri, cfg.initialization_options)
+        var init_json: str = build_initialize_params(folders, cfg.initialization_options)
         var init_res: any = cli.request("initialize", nil, timeout, init_json)
         srv.capabilities = (init_res or {}).capabilities or {}
         cli.notify("initialized", {})
+        srv.busy_at = time.clock()
     end
     if start_err != nil do
+        var said: str = start_err.message
+        if (cfg.install or "") != "" do
+            said = "{said}\n{cfg.install}"
+        end
         try do
             cli.shutdown()
         end
         srv.client = nil
         srv.status = "error"
-        srv.last_error = start_err.message
+        srv.last_error = said
         lsp_view.tell()
-        fail start_err
+        fail said
     end
 
     srv.client = cli
@@ -945,6 +1246,102 @@ end
 
 # --- Document synchronization ---
 
+# hash the files a server reads by itself
+# ---
+# cfg: server configuration
+# ret: the hash by path, of files of its languages and those that mark a project
+fun files_scan(cfg: any) rec do
+    var hashes: rec = {}
+    for path in file.find(".", { git: true, most: FILES_MOST }).files do
+        var is_read: bool = server_matches_ext(cfg.extensions, file_extension(path))
+        if not is_read and cfg.projects is []any do
+            var steps: []str = text.split(path, "/")
+            for mark in cfg.projects as []any do
+                is_read = is_read or setting.pattern_fits(mark, steps[steps.len])
+            end
+        end
+        if is_read do
+            hashes[path] = file.hash(path)
+        end
+    end
+    ret hashes
+end
+
+# tell a server what changed on disk since it was last asked, whoever changed it. most servers do
+# not look by themselves, and would answer about files that are no more
+# ---
+# srv: running server state record
+fun files_sync(srv: any) do
+    var cli: protocol.client = srv.client as protocol.client
+    var fresh: rec = files_scan(srv.cfg)
+    var changes: []any = []
+    for path, hash in fresh do
+        if srv.files[path] == nil do
+            changes.push({ uri: path_to_uri(path), type: 1 })
+        end
+        or srv.files[path] != hash do
+            changes.push({ uri: path_to_uri(path), type: 2 })
+        end
+    end
+    for path, _ in srv.files as rec do
+        if fresh[path] == nil do
+            changes.push({ uri: path_to_uri(path), type: 3 })
+        end
+    end
+    srv.files = fresh
+
+    # an open document is what the server was sent, and not what is on disk
+    var gone: []str = []
+    for uri, doc in srv.open_docs as rec do
+        var hash: str = file.hash(doc.path)
+        if hash == nil do
+            gone.push(uri)
+        end
+        or hash != doc.hash do
+            document_change(srv, uri, file.read(doc.path), hash)
+        end
+    end
+    for uri in gone do
+        document_close(srv, uri)
+    end
+
+    if changes.len > 0 do
+        cli.notify("workspace/didChangeWatchedFiles", { changes: changes })
+        srv.is_saved = false
+        srv.changed_at = time.clock()
+        srv.busy_at = srv.changed_at
+    end
+end
+
+# send a server the new text of an open document
+# ---
+# srv:     running server state record
+# uri:     the document
+# content: its text
+# hash:    the hash of that
+fun document_change(srv: any, uri: str, content: str, hash: str) do
+    var doc: any = srv.open_docs[uri]
+    doc.version = (doc.version as int) + 1
+    doc.hash = hash
+    doc.is_reported = false
+    srv.is_saved = false
+    (srv.client as protocol.client).notify("textDocument/didChange", {
+        textDocument: { uri: uri, version: doc.version },
+        contentChanges: [{ text: content }]
+    })
+end
+
+# close a document whose file is gone
+# ---
+# srv: running server state record
+# uri: the document
+fun document_close(srv: any, uri: str) do
+    srv.open_docs[uri] = nil
+    srv.reports[uri] = nil
+    srv.diagnostics[uri] = nil
+    (srv.client as protocol.client).notify("textDocument/didClose", { textDocument: { uri: uri } })
+end
+
 # ensure a workspace file is open and up-to-date on the given language server
 # ---
 # srv:  running server state record
@@ -953,37 +1350,61 @@ end
 fun ensure_doc_open(srv: any, path: str) str do
     var rel: str = path_to_rel(path)
     var uri: str = path_to_uri(rel)
-    var content: str = file.read(rel)
-    var h: str = file.hash(rel) or ""
-    var lang_id: str = language_id_for(srv.cfg, rel)
-    var cli: protocol.client = srv.client as protocol.client
-
-    var doc: any = srv.open_docs[uri]
-    if doc == nil do
-        srv.open_docs[uri] = { path: rel, version: 1, language_id: lang_id, hash: h }
-        cli.notify("textDocument/didOpen", {
-            textDocument: {
-                uri: uri,
-                languageId: lang_id,
-                version: 1,
-                text: content
-            }
-        })
+    files_sync(srv)
+    if srv.open_docs[uri] != nil do
         ret uri
     end
 
-    if doc.hash != h do
-        doc.version = (doc.version as int) + 1
-        doc.hash = h
-        cli.notify("textDocument/didChange", {
-            textDocument: {
-                uri: uri,
-                version: doc.version
-            },
-            contentChanges: [{ text: content }]
-        })
-    end
+    var content: str = file.read(rel)
+    var lang_id: str = language_id_for(srv.cfg, rel)
+    srv.open_docs[uri] = { path: rel, version: 1, language_id: lang_id, hash: file.hash(rel) or "", is_reported: false }
+    (srv.client as protocol.client).notify("textDocument/didOpen", {
+        textDocument: {
+            uri: uri,
+            languageId: lang_id,
+            version: 1,
+            text: content
+        }
+    })
     ret uri
+end
+
+# have a server look at an open document as it is now
+# ---
+# srv: running server state record, which knows what changed on disk
+# uri: the document
+# ret: whether it did. its diagnostics are in the server's state record then
+fun diagnostics_refresh(srv: any, uri: str) bool do
+    var cli: protocol.client = srv.client as protocol.client
+    var deadline: num = time.clock() + cli.timeout
+    var doc: any = srv.open_docs[uri]
+
+    # some servers run the compiler when a file is saved, and only that finds everything
+    if not srv.is_saved do
+        cli.notify("textDocument/didSave", { textDocument: { uri: uri } })
+        srv.is_saved = true
+        srv.busy_at = time.clock()
+    end
+
+    # a server that can be asked is, and any other one says something when it is ready to
+    if server_can(srv, "diagnosticProvider") do
+        var pulled: any = server_request(srv, "textDocument/diagnostic", { textDocument: { uri: uri } })
+        if pulled is rec and pulled.items is []any do
+            diagnostics_take(srv, uri, "pulled", pulled.items as []any)
+        end
+        ret true
+    end
+    server_settle(srv, deadline)
+    for cli.alive and time.clock() < deadline do
+        if doc.is_reported and time.clock() >= srv.changed_at + OTHERS_SECONDS do
+            ret true
+        end
+        cli.pump(50)
+    end
+    if not cli.alive do
+        fail "language server \"{srv.name}\" exited while it looked at {doc.path}\n{text.trim(cli.stderr_tail)}"
+    end
+    ret doc.is_reported
 end
 
 # run a server request cleanly, updating status if the child died
@@ -994,9 +1415,11 @@ end
 # ret:    response result
 fun server_request(srv: any, method: str, params: any) any do
     var cli: protocol.client = srv.client as protocol.client
+    var deadline: num = time.clock() + cli.timeout
     var out: any = nil
     var failure: err = try do
-        out = cli.request(method, params)
+        server_settle(srv, deadline)
+        out = cli.request(method, params, math.max(deadline - time.clock(), 5))
     end
     if failure != nil do
         if not cli.alive do
@@ -1292,26 +1715,18 @@ fun tool_diagnostics(input: any) any do
     var target_uri: str = ""
     var by_uri: rec = {}
     var active_names: []str = []
+    # what was asked for and not found out, which is not the same as nothing being wrong
+    var silent: []str = []
+    var open_count: int = 0
 
     if target_path is str and text.trim(target_path as str) != "" do
         var rel: str = path_to_rel(target_path as str)
         target_uri = path_to_uri(rel)
         var names: []str = matching_server_names(rel, server_name)
         for name in names do
-            var srv: any = ensure_server(name)
-            var cli: protocol.client = srv.client as protocol.client
-            ensure_doc_open(srv, rel)
-            cli.pump(150)
-
-            # fall back to pull diagnostics if the server advertised diagnosticProvider and pushed none
-            var diags: any = srv.diagnostics[target_uri]
-            if (diags == nil or (diags as []any).len == 0) and (srv.capabilities or {}).diagnosticProvider != nil do
-                try do
-                    var pulled: any = server_request(srv, "textDocument/diagnostic", { textDocument: { uri: target_uri } })
-                    if pulled is rec and pulled.items is []any do
-                        srv.diagnostics[target_uri] = pulled.items
-                    end
-                end
+            var srv: any = ensure_server(name, false, rel)
+            if not diagnostics_refresh(srv, ensure_doc_open(srv, rel)) do
+                silent.push("Language server \"{name}\" has said nothing about {rel}, so its problems are not known")
             end
             active_names.push(name)
         end
@@ -1322,7 +1737,17 @@ fun tool_diagnostics(input: any) any do
                 cnt
             end
             if srv.client != nil and (srv.client as protocol.client).alive do
-                (srv.client as protocol.client).pump(50)
+                files_sync(srv)
+                var opened: []str = []
+                for uri, _ in srv.open_docs as rec do
+                    opened.push(uri)
+                end
+                for uri in opened do
+                    if not diagnostics_refresh(srv, uri) do
+                        silent.push("Language server \"{name}\" has said nothing about {uri_to_rel(uri)}, so its problems are not known")
+                    end
+                end
+                open_count = open_count + opened.len
                 active_names.push(name)
             end
         end
@@ -1360,14 +1785,17 @@ fun tool_diagnostics(input: any) any do
     end
     list.sort(uris)
 
+    if uris.len == 0 and silent.len > 0 do
+        ret text.join(silent, "\n")
+    end
+    if uris.len == 0 and target_uri != "" do
+        ret "No diagnostics for {uri_to_rel(target_uri)}"
+    end
     if uris.len == 0 do
-        if target_uri != "" do
-            ret "No diagnostics for {uri_to_rel(target_uri)}"
-        end
-        ret "No diagnostics"
+        ret "No diagnostics in the {open_count} files that were asked about. Others were not checked"
     end
 
-    var sections: []str = []
+    var sections: []str = silent[..]
     for uri in uris do
         var rel: str = uri_to_rel(uri)
         var sorted: []any = sort_diagnostics(by_uri[uri] as []any)
@@ -1387,8 +1815,8 @@ end
 fun tool_definition(input: any) any do
     var req: rec = parse_position_input(input or {})
     var names: []str = matching_server_names(req.path, (input or {}).server)
-    var srv: any = ensure_server(names[1])
-    if (srv.capabilities or {}).definitionProvider == false do
+    var srv: any = ensure_server(names[1], false, req.path)
+    if not server_can(srv, "definitionProvider") do
         fail "language server \"{srv.name}\" does not support definition"
     end
 
@@ -1432,8 +1860,8 @@ fun tool_references(input: any) any do
     end
 
     var names: []str = matching_server_names(req.path, (input or {}).server)
-    var srv: any = ensure_server(names[1])
-    if (srv.capabilities or {}).referencesProvider == false do
+    var srv: any = ensure_server(names[1], false, req.path)
+    if not server_can(srv, "referencesProvider") do
         fail "language server \"{srv.name}\" does not support references"
     end
 
@@ -1500,8 +1928,8 @@ end
 fun tool_hover(input: any) any do
     var req: rec = parse_position_input(input or {})
     var names: []str = matching_server_names(req.path, (input or {}).server)
-    var srv: any = ensure_server(names[1])
-    if (srv.capabilities or {}).hoverProvider == false do
+    var srv: any = ensure_server(names[1], false, req.path)
+    if not server_can(srv, "hoverProvider") do
         fail "language server \"{srv.name}\" does not support hover"
     end
 
@@ -1576,8 +2004,8 @@ fun tool_symbols(input: any) any do
     if has_path do
         var path: str = opts.path as str
         var names: []str = matching_server_names(path, opts.server)
-        var srv: any = ensure_server(names[1])
-        if (srv.capabilities or {}).documentSymbolProvider == false do
+        var srv: any = ensure_server(names[1], false, path)
+        if not server_can(srv, "documentSymbolProvider") do
             fail "language server \"{srv.name}\" does not support document symbols"
         end
         var uri: str = ensure_doc_open(srv, path)
@@ -1602,28 +2030,45 @@ fun tool_symbols(input: any) any do
         end
         target_names.push(wanted)
     end
-    or do
-        for name, cfg in cfg_map do
-            if cfg is rec and cfg.enabled != false do
-                target_names.push(name)
+    var samples: rec = servers_find_files(cfg_map)
+    if target_names.len == 0 do
+        for name, _ in samples do
+            target_names.push(name)
+        end
+        list.sort(target_names)
+    end
+    if target_names.len == 0 do
+        fail "no language server is configured for the files of this project (install an extension for the language, or configure lsp.servers in slab.toml)"
+    end
+
+    # one server that does not work does not keep the others from answering
+    var lines: []str = []
+    var failures: []str = []
+    var is_searched: bool = false
+    for name in target_names do
+        var failure: err = try do
+            var srv: any = ensure_server(name, false, samples[name] or "")
+            if server_can(srv, "workspaceSymbolProvider") do
+                is_searched = true
+                files_sync(srv)
+                var res: any = server_request(srv, "workspace/symbol", { query: query })
+                if res is []any do
+                    format_symbols_into(res as []any, "", lines)
+                end
             end
         end
-    end
-
-    if target_names.len == 0 do
-        fail "no enabled language servers configured (configure lsp.servers in slab.toml)"
-    end
-
-    var lines: []str = []
-    for name in target_names do
-        var srv: any = ensure_server(name)
-        if (srv.capabilities or {}).workspaceSymbolProvider == false do
-            cnt
+        if failure != nil do
+            failures.push(failure.message)
         end
-        var res: any = server_request(srv, "workspace/symbol", { query: query })
-        if res is []any do
-            format_symbols_into(res as []any, "", lines)
-        end
+    end
+    if failures.len == target_names.len do
+        fail text.join(failures, "\n")
+    end
+    if not is_searched and failures.len == 0 do
+        fail "{text.join(target_names, ", ")} cannot search a project for symbols. Search its text, or pass path for the symbols of a file"
+    end
+    for one in failures do
+        lines.push("Not searched: {one}")
     end
     if lines.len == 0 do
         ret "No workspace symbols matching \"{query}\""
@@ -1691,8 +2136,8 @@ fun tool_rename_preview(input: any) any do
     end
 
     var names: []str = matching_server_names(req.path, (input or {}).server)
-    var srv: any = ensure_server(names[1])
-    if (srv.capabilities or {}).renameProvider == false do
+    var srv: any = ensure_server(names[1], false, req.path)
+    if not server_can(srv, "renameProvider") do
         fail "language server \"{srv.name}\" does not support rename"
     end
 
@@ -1798,7 +2243,7 @@ fun server_actions(name: str, cfg: any, srv: any) []any do
             id: "start",
             label: "Start",
             about: "Approve and start {name}",
-            confirm: "Start language server \"{name}\" ({cmd_text})?"
+            confirm: "Start language server \"{name}\" ({cmd_text})? What it runs of the project: {runs_describe(cfg)}"
         })
     end
 
@@ -1935,7 +2380,8 @@ fun lsp_details(id: str) any do
     var items: []any = [
         { kind: "fact", label: "Status", value: state, fg: fg },
         { kind: "fact", label: "Command", value: cmd_text },
-        { kind: "fact", label: "Extensions", value: exts_text },
+        { kind: "fact", label: "Files", value: exts_text },
+        { kind: "fact", label: "Does", value: runs_describe(cfg) },
         { kind: "fact", label: "Approved", value: approved_str },
         { kind: "fact", label: "Timeout", value: "{cfg.timeout or 15}s" }
     ]
@@ -2145,13 +2591,10 @@ journal.on("effect.write", fun(entry: any) do
 
     for _, srv in servers do
         if srv.client != nil and (srv.client as protocol.client).alive and srv.open_docs is rec and srv.open_docs[uri] != nil do
-            var cli: protocol.client = srv.client as protocol.client
             if entry.data.after == nil do
                 try do
-                    cli.notify("textDocument/didClose", { textDocument: { uri: uri } })
+                    document_close(srv, uri)
                 end
-                srv.open_docs[uri] = nil
-                srv.diagnostics[uri] = nil
                 changed = true
             end
             or do
@@ -2162,14 +2605,8 @@ journal.on("effect.write", fun(entry: any) do
                     end
                 end
                 if content is str do
-                    var doc: any = srv.open_docs[uri]
-                    doc.version = (doc.version as int) + 1
-                    doc.hash = entry.data.after
                     try do
-                        cli.notify("textDocument/didChange", {
-                            textDocument: { uri: uri, version: doc.version },
-                            contentChanges: [{ text: content }]
-                        })
+                        document_change(srv, uri, content, entry.data.after)
                     end
                     changed = true
                 end
@@ -2219,15 +2656,26 @@ journal.on("reopen", fun(_: any) do
     stop_all_servers()
 end)
 
+# add to what a tool says which servers were not ready when it was asked
+# ---
+# tool: the tool
+# ret:  the tool that does
+fun noted(tool: fun(any) any) fun(any) any do
+    ret fun(input: any) any do
+        var out: any = tool(input)
+        ret "{out}{busy_describe()}"
+    end
+end
+
 var PATH_SCHEMA: rec = { type: "string", description: "File path relative to the project folder" }
 var LINE_SCHEMA: rec = { type: "integer", description: "1-based line number" }
 var CHAR_SCHEMA: rec = { type: "integer", description: "1-based character column on the line" }
 var SERVER_SCHEMA: rec = { type: "string", description: "Optional configured server name override" }
 
-role.provide("tool.lsp_diagnostics", tool_diagnostics, {
+role.provide("tool.lsp_diagnostics", noted(tool_diagnostics), {
     is_read_only: true,
     is_parallel: true,
-    about: "Get language server diagnostics (errors, warnings, hints) grouped by file with 1-based line and column numbers. Pass path to open/sync a file and collect fresh diagnostics, or omit path to read cached diagnostics from running servers.",
+    about: "Get language server diagnostics (errors, warnings, hints) grouped by file with 1-based line and column numbers. Pass path to check a file, or omit it to check again all files that were asked about so far.",
     input: {
         type: "object",
         properties: {
@@ -2237,7 +2685,7 @@ role.provide("tool.lsp_diagnostics", tool_diagnostics, {
     }
 })
 
-role.provide("tool.lsp_definition", tool_definition, {
+role.provide("tool.lsp_definition", noted(tool_definition), {
     is_read_only: true,
     is_parallel: true,
     about: "Go to definition for a symbol at a 1-based line and character position in a file.",
@@ -2253,7 +2701,7 @@ role.provide("tool.lsp_definition", tool_definition, {
     }
 })
 
-role.provide("tool.lsp_references", tool_references, {
+role.provide("tool.lsp_references", noted(tool_references), {
     is_read_only: true,
     is_parallel: true,
     about: "Find references to a symbol at a 1-based line and character position in a file.",
@@ -2270,7 +2718,7 @@ role.provide("tool.lsp_references", tool_references, {
     }
 })
 
-role.provide("tool.lsp_hover", tool_hover, {
+role.provide("tool.lsp_hover", noted(tool_hover), {
     is_read_only: true,
     is_parallel: true,
     about: "Get type signature and documentation hover info for a symbol at a 1-based line and character position in a file.",
@@ -2286,7 +2734,7 @@ role.provide("tool.lsp_hover", tool_hover, {
     }
 })
 
-role.provide("tool.lsp_symbols", tool_symbols, {
+role.provide("tool.lsp_symbols", noted(tool_symbols), {
     is_read_only: true,
     is_parallel: true,
     about: "List document symbols when path is provided, or search workspace symbols when query is provided.",
@@ -2300,7 +2748,7 @@ role.provide("tool.lsp_symbols", tool_symbols, {
     }
 })
 
-role.provide("tool.lsp_rename_preview", tool_rename_preview, {
+role.provide("tool.lsp_rename_preview", noted(tool_rename_preview), {
     is_read_only: true,
     is_parallel: true,
     about: "Preview a symbol rename across files using textDocument/rename without modifying any files on disk. Takes 1-based line and character coordinates.",

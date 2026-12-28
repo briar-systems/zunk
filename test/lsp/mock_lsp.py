@@ -100,6 +100,11 @@ def main() -> int:
     sys.stderr.write("mock-lsp booting\n")
     sys.stderr.flush()
 
+    # how it behaves: "pull" answers for diagnostics and never sends them, and knows no symbols of a project, "mute" says nothing of them,
+    # "load" works on something first, "stuck" does so without an end, and "alone" takes no folders
+    modes = set(sys.argv[1:])
+    folders = []
+    told = []
     docs = {}
     shutdown_seen = False
     pending_init_id = None
@@ -128,8 +133,10 @@ def main() -> int:
                             "definitionProvider": True,
                             "referencesProvider": True,
                             "documentSymbolProvider": True,
-                            "workspaceSymbolProvider": True,
+                            **({} if "pull" in modes else {"workspaceSymbolProvider": True}),
                             "renameProvider": True,
+                            **({"diagnosticProvider": {"interFileDependencies": True}} if "pull" in modes else {}),
+                            **({} if "alone" in modes else {"workspace": {"workspaceFolders": {"supported": True, "changeNotifications": True}}}),
                         }
                     },
                 }
@@ -139,6 +146,7 @@ def main() -> int:
 
         if method == "initialize":
             pending_init_id = msg_id
+            folders = [f["uri"] for f in params.get("workspaceFolders") or []]
             awaited_server_reqs = {9001, 9002}
             # Exercise server-to-client requests during initialize handshake
             send_raw({
@@ -158,6 +166,24 @@ def main() -> int:
         if method == "initialized":
             sys.stderr.write("mock-lsp initialized\n")
             sys.stderr.flush()
+            if modes & {"load", "stuck"}:
+                send_raw({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": 1, "value": {"kind": "begin", "title": "Loading", "message": "crates"}}})
+            if "load" in modes:
+                time.sleep(0.5)
+                send_raw({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": 1, "value": {"kind": "end"}}})
+            continue
+
+        if method == "workspace/didChangeWorkspaceFolders":
+            folders += [f["uri"] for f in params["event"]["added"]]
+            continue
+
+        if method == "workspace/didChangeWatchedFiles":
+            told += [f"{c['type']}:{c['uri'].rsplit('/', 1)[-1]}" for c in params["changes"]]
+            continue
+
+        if method == "textDocument/diagnostic":
+            uri = params["textDocument"]["uri"]
+            send_raw({"jsonrpc": "2.0", "id": msg_id, "result": {"kind": "full", "items": compute_diagnostics(docs[uri]["text"])}})
             continue
 
         if method == "textDocument/didOpen":
@@ -168,6 +194,8 @@ def main() -> int:
             docs[uri] = {"text": text, "version": version}
             diags = compute_diagnostics(text)
             # Send log + publishDiagnostics in a single write to test multi-frame chunking
+            if modes & {"pull", "mute"}:
+                continue
             send_multi([
                 {"jsonrpc": "2.0", "method": "window/logMessage", "params": {"type": 3, "message": f"opened {uri}"}},
                 {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {"uri": uri, "diagnostics": diags}},
@@ -182,6 +210,8 @@ def main() -> int:
             text = changes[-1].get("text", "") if changes else ""
             docs[uri] = {"text": text, "version": version}
             diags = compute_diagnostics(text)
+            if modes & {"pull", "mute"}:
+                continue
             send_raw({
                 "jsonrpc": "2.0",
                 "method": "textDocument/publishDiagnostics",
@@ -283,6 +313,10 @@ def main() -> int:
 
         if method == "workspace/symbol":
             query = params.get("query", "")
+            if query == "what do you know":
+                names = [f"folder {f.rsplit('/', 1)[-1]}" for f in folders] + [f"told {x}" for x in told]
+                send_raw({"jsonrpc": "2.0", "id": msg_id, "result": [{"name": n, "kind": 1} for n in names]})
+                continue
             first_uri = next(iter(docs.keys()), "file:///workspace/src/main.mach")
             symbols = []
             if query in ("", "helper", "help"):

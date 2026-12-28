@@ -3,13 +3,19 @@
 # a model that says it is done may be wrong. check.project runs the command setting after a
 # turn that changed something, and returns nil when it passes, or its output when it fails.
 
+use slab.file
 use slab.journal
 use slab.process
 use slab.role
 use slab.session
+use slab.setting
 use slab.utf8
 use slab.view
+use std.list
 use std.text
+
+# how many folders of the workspace are looked at for projects
+var FOLDERS_MOST: int = 50
 
 # whether a turn wrote a file or ran a program, other than this check
 # ---
@@ -43,6 +49,82 @@ fun check_run(request: any) any do
         ret nil
     end
     ret "The project check failed. Fix the problem.\n\n$ {command}\nexit {result.code}\n{output}"
+end
+
+# whether a folder's name can stand in a command as it is. a repository can name its folders as it
+# likes, and what is offered here ends up in a shell
+# ---
+# name: the name
+# ret:  whether it has only letters, digits, "_", "-" and ".", and does not start with "-"
+fun name_is_plain(name: str) bool do
+    for i in 1..name.len do
+        var b: int = text.byte(name, i)
+        var is_plain: bool = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46
+        if not is_plain and not (b == 45 and i > 1) do
+            ret false
+        end
+    end
+    ret name != ""
+end
+
+# find the commands that check the projects of a folder
+# ---
+# languages: what the language roles tell
+# folder:    the folder, "." for the workspace
+# commands:  receives those that are not in it yet
+fun command_find(languages: []any, folder: str, commands: []str) do
+    var inside: []any = []
+    try do
+        inside = file.list(folder)
+    end
+    for language in languages do
+        for project in language.projects as []any do
+            var is_here: bool = false
+            for one in inside do
+                is_here = is_here or (not one.folder and setting.pattern_fits(project.file, one.name))
+            end
+            var command: str = project.check
+            if folder != "." do
+                command = "cd {folder} && {command}"
+            end
+            if is_here and project.check != "" and list.find(commands, command) == 0 do
+                commands.push(command)
+            end
+        end
+    end
+end
+
+# tell which commands the setting command could have: those the languages know for the projects in
+# the workspace and in the folders right below it
+# ---
+# _:   not used
+# ret: nil
+fun command_offer(_: any) any do
+    var languages: []any = []
+    for one in role.list("language.") do
+        try do
+            languages.push(role.call(one.name, nil))
+        end
+    end
+
+    var commands: []str = []
+    if languages.len > 0 do
+        command_find(languages, ".", commands)
+        var looked: int = 0
+        for one in file.list(".") do
+            if one.folder and looked < FOLDERS_MOST and not text.starts(one.name, ".") and name_is_plain(one.name) do
+                looked = looked + 1
+                command_find(languages, one.name, commands)
+            end
+        end
+    end
+
+    var told: any = { setting: "check.command", choices: commands }
+    if commands.len == 0 do
+        told.why = "No installed language has a check for this project"
+    end
+    journal.tell("choice", told)
+    ret nil
 end
 
 # what came of the last check, a check entry's payload, or nil
@@ -86,6 +168,7 @@ fun check_details(_: str) any do
 end
 
 role.provide("check.project", check_run)
+role.provide("choice.check.command", command_offer)
 shown.provide({ title: "Check", about: "Show the result of the last project check", empty: "No check has run yet" })
 journal.on("check", fun(entry: any) do
     last = entry.data
