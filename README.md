@@ -28,6 +28,7 @@ slab undo                 # undo the last turn and its file changes
 slab log                  # show the session journal
 slab doctor               # check the configuration and extensions, also while slab is open
 slab list                 # list extensions, their permissions and what is wrong with them
+slab install ~/dev/my-ext  # review and install an extension, or update it
 ```
 
 ### Interface
