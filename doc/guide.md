@@ -15,6 +15,8 @@ zunk list                 # list extensions, their permissions and what is wrong
 zunk install ~/my-ext     # review and install an extension, or update it
 ```
 
+`zunk -c` continues the conversation you last used in this project. It skips blank sessions, even if you opened one more recently. To choose a different conversation, use `/sessions`.
+
 ## Interface
 
 | Key | Action |
