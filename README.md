@@ -212,9 +212,7 @@ OpenAI does not report how much of a ChatGPT plan is left, only when the limit i
 
 ## Configuration
 
-Slab keeps personal files in `~/.slab` on every platform. This includes settings, extensions, approvals, credentials and shared session state. Keep this folder private. Each project's `.slab` still holds its own session history.
-
-If upgrading from the old layout, close Slab and move the contents of its config and state folders (on Linux, `~/.config/slab` and `~/.local/state/slab` by default) into `~/.slab`. Preserve permissions and any existing history. Check for conflicts before replacing files. Slab does not import the old folders automatically.
+slab keeps your personal files in `~/.slab` on every platform: settings, instructions, skills, extensions, approvals, credentials, and what your sessions share. Keep this folder private. The conversations of a project are in the project's own `.slab`.
 
 Settings are read from `~/.slab/slab.toml` and from `slab.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 

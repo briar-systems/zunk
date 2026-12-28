@@ -633,7 +633,7 @@ Built-in extensions that are off by default (`git`, `github`, `mcp`) stay disabl
 
 ## Replacing built-in extensions
 
-"Eject" on the extensions page copies an extension to the `ext` folder in your config folder and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
+"Eject" on the extensions page copies an extension to `~/.slab/ext` and uses that copy. `slab eject loop my/loop` copies it to a folder of your choice and prints the configuration for slab.toml. To extend one instead of replacing it, provide its role, list it under `overrides` in the manifest, and call it, as in [example/atomic](../example/atomic/main.mevl).
 
 If two installed extensions provide the same role, tools are blocked until you choose which one to use on the extensions page. The choice is saved under `[role]` in slab.toml. Only the chosen extension is used for that role, above the built-in one, and the other one keeps running for whatever else it provides:
 
