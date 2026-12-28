@@ -323,21 +323,46 @@ fun manage_approve(sources: *ConfigSources, approval: ExtensionApproval, why: *B
 # sources: where the config is from
 # heading: the heading the name is under, without its brackets
 # name:    the name
+# json:    the value to forget as json text, so a file with another one keeps it, or nil for any
 # why:     receives the reason on failure, appended
-# ret:     whether no file says anything about it now
-fun manage_forget(sources: *ConfigSources, heading: str, name: str, why: *Bytes) bool {
+# ret:     whether no file says it now
+fun manage_forget(sources: *ConfigSources, heading: str, name: str, json: str, why: *Bytes) bool {
     var origins: [2]SettingOrigin = [2]SettingOrigin{SETTING_FROM_PROJECT, SETTING_FROM_PERSON};
     var i:       usize            = 0;
     for (i < 2) {
         val said: str = change_find(sources, origins[i], heading, name);
         fin { text_drop(said); }
-        if (said != nil && !change_write(sources, origins[i], heading, name, nil, why)) { ret false; }
         i = i + 1;
+        if (said == nil || (json != nil && !str_equals(said, json)))         { cnt; }
+        if (!change_write(sources, origins[i - 1], heading, name, nil, why)) { ret false; }
     }
     ret true;
 }
 
-# forget an extension that zunk does not carry, with its settings, or go back to the one it does.
+# forget the choices of an extension for a role, in whichever file they are. the other file can name
+# another one for the role, which stays
+# ---
+# sources: where the config is from
+# config:  what the files say
+# name:    the extension
+# why:     receives the reason on failure, appended
+# ret:     whether no file names it for a role now
+fun manage_forget_choices(sources: *ConfigSources, config: *Config, name: str, why: *Bytes) bool {
+    var json: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?json); }
+    json_write_string(?json, name);
+
+    var i: usize = 0;
+    for (i < config.choices.len) {
+        val one: *RoleChoice = ?config.choices.data[i];
+        i = i + 1;
+        if (str_equals(one.name, name) && !manage_forget(sources, MANAGE_ROLES, one.role, bytes_str(?json), why)) { ret false; }
+    }
+    ret true;
+}
+
+# forget an extension that zunk does not carry, with its settings and the choices of it for a role,
+# or go back to the one it does, which keeps them.
 # the files stay, except that a copy zunk made is moved to name.old
 # ---
 # sources: where the config is from
@@ -356,17 +381,19 @@ fun manage_remove(sources: *ConfigSources, name: str, why: *Bytes) bool {
         ret false;
     }
 
-    # settings of an extension that is not there would be taken for a mistake
+    # settings of an extension that is not there would be taken for a mistake, and a choice of it
+    # would count again once something of that name is installed
     var heading: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?heading); }
     bytes_append_str(?heading, "setting.");
     bytes_append_str(?heading, name);
     var i: usize = 0;
     for (!is_carried && i < extension.settings.len) {
-        if (!manage_forget(sources, bytes_str(?heading), extension.settings.data[i].name, why)) { ret false; }
+        if (!manage_forget(sources, bytes_str(?heading), extension.settings.data[i].name, nil, why)) { ret false; }
         i = i + 1;
     }
-    if (!manage_forget(sources, MANAGE_EXTENSIONS, name, why)) { ret false; }
+    if (!is_carried && !manage_forget_choices(sources, ?config, name, why)) { ret false; }
+    if (!manage_forget(sources, MANAGE_EXTENSIONS, name, nil, why))         { ret false; }
 
     val base: str = manage_folder(sources);
     fin { text_drop(base); }

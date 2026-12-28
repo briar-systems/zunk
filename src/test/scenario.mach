@@ -100,6 +100,8 @@ use zunk.project.assembly.assembly_add_extensions;
 #[testing]
 use zunk.project.assembly.assembly_start;
 #[testing]
+use zunk.project.config.change.change_find;
+#[testing]
 use zunk.project.config.config.Config;
 use zunk.project.config.config.ConfigSources;
 #[testing]
@@ -2186,7 +2188,7 @@ test role__needs_a_choice_between_two_added_extensions {
 # scenario: receives the session, released with scenario_close
 # first:    the one that loads first, which journals its name when it runs
 # second:   the one that loads after it
-# chosen:   the extension that is chosen for the loop
+# chosen:   the extension that is chosen for the loop, or nil
 # ret:      whether the turn was done
 #[testing]
 fun scenario_open_wrapped(scenario: *Scenario, first: str, second: str, chosen: str) bool {
@@ -2214,7 +2216,7 @@ fun scenario_open_wrapped(scenario: *Scenario, first: str, second: str, chosen: 
         i = i + 1;
     }
 
-    vector_push[RoleChoice](?scenario.core.roles.choices, RoleChoice{role: text_copy("loop"), name: text_copy(chosen)});
+    if (chosen != nil) { vector_push[RoleChoice](?scenario.core.roles.choices, RoleChoice{role: text_copy("loop"), name: text_copy(chosen)}); }
     core_settle_roles(?scenario.core, "Choose one");
     ret core_start(?scenario.core) && scenario_call(scenario, "loop", "{\"text\":\"go\"}") && scenario_said(scenario, "done it");
 }
@@ -2249,17 +2251,34 @@ test role__is_only_answered_by_the_chosen_extension_in_any_order {
     }
 }
 
+test role__is_answered_by_the_built_in_extension_until_a_person_chooses {
+    var s: Scenario;
+    if (!scenario_open_wrapped(?s, "one", "two", nil)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (scenario_has_entry(?s, "note", " ran")) { ret 2; }
+
+    # the choice is still between the two that were added
+    if (s.core.problems.len != 1 || !str_equals(s.core.problems.data[0].why, "one and two both provide loop"))             { ret 3; }
+    if (s.core.problems.data[0].names.len != 2 || s.core.roles.barred == nil || core_find_problem(?s.core, "loop") != nil) { ret 4; }
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    role_list(?s.core.roles, "loop", ?said);
+    if (!str_contains(bytes_str(?said), "\"all\":[\"loop\"],\"unused\":[\"one\",\"two\"],\"is_contested\":true,\"chosen\":null")) { ret 5; }
+}
+
 test role__choice_says_nothing_when_the_chosen_one_does_not_provide_the_role {
     # script runs and has no loop, so a person has to choose again
     var s: Scenario;
-    if (!scenario_open_wrapped(?s, "one", "two", "script") || s.core.problems.len != 1) { ret 1; }
+    if (!scenario_open_wrapped(?s, "one", "two", "script") || s.core.problems.len != 1 || s.core.warnings.len != 0) { ret 1; }
+    val is_said: bool = str_equals(s.core.problems.data[0].why, "one and two both provide loop, and script, which zunk.toml names for it, does not provide it");
     scenario_close(?s);
+    if (!is_said) { ret 4; }
 
     # one that could not load is still what the person wants, and nothing else takes its place
     var t: Scenario;
     if (!scenario_open_wrapped(?t, "one", "two", "gone")) { ret 2; }
     fin { scenario_close(?t); }
-    if (t.core.problems.len != 0 || scenario_has_entry(?t, "note", " ran")) { ret 3; }
+    if (t.core.problems.len != 0 || t.core.warnings.len != 0 || scenario_has_entry(?t, "note", " ran")) { ret 3; }
 }
 
 test role__of_a_built_in_extension_is_only_taken_when_declared {
@@ -2711,6 +2730,98 @@ test extension__choice_counts_only_while_the_chosen_one_runs {
     said.len = 0;
     role_list(?s.core.roles, "gate.approve", ?said);
     if (!str_contains(bytes_str(?said), "\"all\":[\"approve\"]") || !scenario_state_is(?s, "models", "broken")) { ret 7; }
+}
+
+# whether zunk says something about the choice for the agent loop when it starts. first and second
+# provide it, and third does so too and is disabled
+# ---
+# chosen: the extension zunk.toml names for it
+# off:    another one that is disabled, or nil
+# said:   the only problem, or without one the only warning, or "" for neither
+# ret:    whether it says that
+#[testing]
+fun scenario_choice_says(chosen: str, off: str, said: str) bool {
+    val wrap: str = "use zunk.role\nrole.provide(\"loop\", fun(asked: any) any do\n    ret role.call(\"loop\", asked)\nend)\n";
+    var s:    Scenario;
+    if (!scenario_open(?s)) { ret false; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+
+    var names: [3]str = [3]str{"first", "second", "third"};
+    var i:     usize  = 0;
+    for (i < 3) {
+        val name: str = names[i];
+        i = i + 1;
+        if (!scenario_install(?s, name, "[\"loop\"]", wrap))                                                            { ret false; }
+        if (!str_equals(name, "third") && (off == nil || !str_equals(name, off)))                                       { cnt; }
+        if (!core_change_extension(?s.core, ExtensionChange.switch{ExtensionSwitch{name: name, is_on: false}}, ?s.why)) { ret false; }
+    }
+    if (!core_change_extension(?s.core, ExtensionChange.choose{RoleChoice{role: "loop", name: chosen}}, ?s.why)) { ret false; }
+    if (!scenario_start_config(?s))                                                                              { ret false; }
+
+    if (s.core.problems.len == 1 && s.core.warnings.len == 0) { ret str_equals(s.core.problems.data[0].why, said); }
+    if (s.core.problems.len == 0 && s.core.warnings.len == 1) { ret str_equals(s.core.warnings.data[0], said); }
+    ret s.core.problems.len == 0 && s.core.warnings.len == 0 && said[0] == 0;
+}
+
+test extension__choice_that_does_not_count_says_why {
+    if (!scenario_choice_says("tow", nil, "first and second both provide the agent loop, and tow, which zunk.toml names for it, is not installed")) { ret 1; }
+    if (!scenario_choice_says("third", nil, "first and second both provide the agent loop, and third, which zunk.toml names for it, is disabled"))  { ret 2; }
+
+    # with only one left nobody has to choose, but what they wrote is not what they get
+    if (!scenario_choice_says("tow", "second", "ignoring a choice under [role]: tow, which zunk.toml names for the role loop, is not installed"))      { ret 3; }
+    if (!scenario_choice_says("undo", "second", "ignoring a choice under [role]: undo, which zunk.toml names for the role loop, does not provide it")) { ret 4; }
+
+    # one that a person disabled is chosen again once it is back
+    if (!scenario_choice_says("second", "second", "")) { ret 5; }
+}
+
+test extension__is_removed_with_the_choices_of_it {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val approved: str = path_resolve(s.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+
+    # the person has it, and the project chooses it for one role and another one for the second
+    val project: str   = "[role]\nloop = \"mine\"   # ours\nask = \"other\"\n";
+    var hash:    Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    blob_hash(project, str_len(project), ?hash);
+    if (!scenario_write(?s, "zunk.toml", project) || !approval_add(bytes_str(?hash), "zunk.toml")) { ret 2; }
+    val person: str = "# me\n[role]\n# talk\nask = \"mine\" # for now\nmodel = \"other\" # why\n";
+    if (!scenario_write(?s, "person/zunk.toml", person) || !scenario_install(?s, "mine", "[]", "")) { ret 3; }
+
+    # one that is replaced is still what the person wants
+    if (!scenario_install(?s, "mine", "[\"loop\"]", "# new\n") || !scenario_file_is(?s, "zunk.toml", project)) { ret 4; }
+    var said: str = change_find(store_sources(?s.core.store), SETTING_FROM_PERSON, "role", "ask");
+    fin { text_drop(said); }
+    if (said == nil || !str_equals(said, "\"mine\"")) { ret 5; }
+
+    if (!core_change_extension(?s.core, ExtensionChange.remove{"mine"}, ?s.why))                      { ret 6; }
+    if (!scenario_file_is(?s, "zunk.toml", "[role]\nask = \"other\"\n"))                              { ret 7; }
+    if (!scenario_file_is(?s, "person/zunk.toml", "# me\n[role]\n# talk\nmodel = \"other\" # why\n")) { ret 8; }
+
+    # the built-in one is still there when a copy of it is gone, and so is the choice
+    if (!core_change_extension(?s.core, ExtensionChange.copy{"loop"}, ?s.why))                                         { ret 9; }
+    if (!core_change_extension(?s.core, ExtensionChange.choose{RoleChoice{role: "loop", name: "loop"}}, ?s.why))       { ret 10; }
+    if (!core_change_extension(?s.core, ExtensionChange.remove{"loop"}, ?s.why))                                       { ret 11; }
+    if (!scenario_file_is(?s, "person/zunk.toml", "# me\n[role]\n# talk\nmodel = \"other\" # why\nloop = \"loop\"\n")) { ret 12; }
 }
 
 test extension__that_cannot_run_keeps_tools_from_running {

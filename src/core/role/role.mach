@@ -6,7 +6,8 @@
 #
 # - an extension the person added takes a role from a built-in one, if its manifest says so
 # - of several the person added only the one zunk.toml names is used. until it names one the role
-#   is contested, and the one that loaded first answers
+#   is contested, and the built-in provider answers. without a built-in one it is the one that
+#   loaded first, as what a person chooses with can depend on such a role itself
 # - one that is not used for a role keeps every other role it provides
 #
 # an extension that takes a role keeps the built-in provider below it. calling a role it
@@ -95,13 +96,28 @@ rec Role {
     is_contested: bool;
 }
 
+# why a choice does not count
+# ---
+# none:       it does
+# absent:     no extension of that name is installed
+# disabled:   the extension is left out
+# unprovided: the extension runs and does not provide the role
+pub tag RoleFlaw: u8 {
+    none;
+    absent;
+    disabled;
+    unprovided;
+}
+
 # the provider zunk.toml names for a role
 # ---
 # role: the role's name
 # name: the extension's name
+# flaw: why it does not count
 pub rec RoleChoice {
     role: str;
     name: str;
+    flaw: RoleFlaw;
 }
 
 # guards every table, and every instance's waits. there is one lock for all, since a
@@ -111,7 +127,7 @@ var role_lock: mutex.Mutex;
 # every role
 # ---
 # all:      the roles, in the order they were first provided
-# choices:  the providers zunk.toml names
+# choices:  the providers zunk.toml names. of several for one role the first that counts is used
 # describe: says what a person knows a role by, given its name and what receives that, or nil when
 #           its name has to do. the core has no idea what a role is for, so whoever puts zunk
 #           together says it
@@ -252,14 +268,42 @@ fun role_provider_index(role: *Role, instance: *Instance) usize {
 # ---
 # table: the role table
 # role:  the role's name
-# ret:   the extension's name, or nil
+# ret:   the extension's name, or nil when no choice counts
 fun role_table_choice(table: *RoleTable, role: str) str {
     var i: usize = 0;
     for (i < table.choices.len) {
-        if (str_equals(table.choices.data[i].role, role)) { ret table.choices.data[i].name; }
+        val one: *RoleChoice = ?table.choices.data[i];
+        if (sel one.flaw.none && str_equals(one.role, role)) { ret one.name; }
         i = i + 1;
     }
     ret nil;
+}
+
+# find the choices of extensions that run without providing the role. for one that could not load
+# the choice still counts, as the person does not want another one in its place
+# ---
+# table:   the role table
+# running: the lead of every extension that loaded
+fun role_table_check_choices(table: *RoleTable, running: *Vector[*Instance]) {
+    var i: usize = 0;
+    for (i < table.choices.len) {
+        val one: *RoleChoice = ?table.choices.data[i];
+        i = i + 1;
+        if (!sel one.flaw.none || !role_runs(running, one.name)) { cnt; }
+
+        val role: *Role = role_table_find(table, one.role);
+        if (role != nil && role_is_provided_by(role, one.name)) { cnt; }
+        one.flaw = RoleFlaw.unprovided{};
+    }
+}
+
+# whether an extension provides a role, used for it or not
+# ---
+# role: the role
+# name: the extension
+# ret:  whether it does
+fun role_is_provided_by(role: *Role, name: str) bool {
+    ret role_providers_find(?role.providers, name) < role.providers.len || role_providers_find(?role.unused, name) < role.unused.len;
 }
 
 # whether a built-in extension provides a role
@@ -283,10 +327,11 @@ fun role_is_carried(role: *Role) bool {
 pub fun role_table_settle(table: *RoleTable, running: *Vector[*Instance]) {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
+    role_table_check_choices(table, running);
     var i: usize = 0;
     for (i < table.all.len) {
         val role: *Role = ?table.all.data[i];
-        role_settle(role, role_table_choice(table, role.name), running);
+        role_settle(role, role_table_choice(table, role.name));
 
         # with only providers that are not used it is a role nobody provides
         if (role.providers.len > 0) {
@@ -300,10 +345,9 @@ pub fun role_table_settle(table: *RoleTable, running: *Vector[*Instance]) {
 
 # settle who answers a role: the built-in providers stay, and one the person added goes on top
 # ---
-# role:    the role
-# chosen:  the extension zunk.toml names for it, or nil
-# running: the lead of every extension that loaded
-fun role_settle(role: *Role, chosen: str, running: *Vector[*Instance]) {
+# role:   the role
+# chosen: the extension zunk.toml names for it, or nil
+fun role_settle(role: *Role, chosen: str) {
     var all: Vector[RoleProvider] = role.providers;
     fin { vector_drop[RoleProvider](?all); }
     var i: usize = 0;
@@ -314,14 +358,20 @@ fun role_settle(role: *Role, chosen: str, running: *Vector[*Instance]) {
     role.providers  = vector_make[RoleProvider]();
     role.unused.len = 0;
 
-    # a choice says nothing while the extension runs without providing the role. for one that could
-    # not load it still counts, as the person does not want another one in its place
-    var top: usize = role_providers_find(?all, chosen);
-    if (top == all.len && role_runs(running, chosen)) { chosen = nil; }
-    if (chosen == nil) {
-        top = 0;
-        for (top < all.len && all.data[top].owner.dir == nil) { top = top + 1; }
+    var carried: usize = 0;
+    var first:   usize = all.len;
+    i = 0;
+    for (i < all.len) {
+        if (all.data[i].owner.dir == nil) { carried = carried + 1; }
+        or (first == all.len)             { first = i; }
+        i = i + 1;
     }
+    role.is_contested = chosen == nil && all.len - carried > 1;
+
+    # nobody asked for one of several rather than another, so none of them gets between a person and
+    # what the built-in provider does
+    var top: usize = role_providers_find(?all, chosen);
+    if (chosen == nil && (!role.is_contested || carried == 0)) { top = first; }
 
     i = 0;
     for (i < all.len) {
@@ -331,7 +381,6 @@ fun role_settle(role: *Role, chosen: str, running: *Vector[*Instance]) {
         i = i + 1;
     }
     if (top < all.len) { vector_push[RoleProvider](?role.providers, all.data[top]); }
-    role.is_contested = chosen == nil && role.unused.len > 0;
 }
 
 # find a provider by the name of its extension
@@ -349,10 +398,9 @@ fun role_providers_find(list: *Vector[RoleProvider], name: str) usize {
 # whether an extension runs
 # ---
 # running: the lead of every extension that loaded
-# name:    the extension, or nil
+# name:    the extension
 # ret:     whether it is among them
 fun role_runs(running: *Vector[*Instance], name: str) bool {
-    if (name == nil) { ret false; }
     var i: usize = 0;
     for (i < running.len) {
         if (str_equals(running.data[i].about.name, name)) { ret true; }
@@ -366,7 +414,8 @@ fun role_runs(running: *Vector[*Instance], name: str) bool {
 # table: the role table, settled
 # at:    the place of the role in the table
 # names: receives the name of each, copied, none when the role is not contested
-# why:   receives a sentence that says so, without its end, appended
+# why:   receives a sentence that says so, and why a choice there is does not count, without its end,
+#        appended
 # ret:   whether there is a role at that place
 pub fun role_table_find_contest(table: *RoleTable, at: usize, names: *Vector[str], why: *Bytes) bool {
     mutex.lock(?role_lock);
@@ -375,7 +424,9 @@ pub fun role_table_find_contest(table: *RoleTable, at: usize, names: *Vector[str
     val role: *Role = ?table.all.data[at];
     if (!role.is_contested || role_is_part(table, role)) { ret true; }
 
-    vector_push[str](names, text_copy(role_top_provider(role).owner.about.name));
+    # the one that answers until then is among them only without a built-in one
+    val top: *Instance = role_top_provider(role).owner;
+    if (top.dir != nil) { vector_push[str](names, text_copy(top.about.name)); }
     var i: usize = 0;
     for (i < role.unused.len) {
         vector_push[str](names, text_copy(role.unused.data[i].owner.about.name));
@@ -392,7 +443,76 @@ pub fun role_table_find_contest(table: *RoleTable, at: usize, names: *Vector[str
     if (names.len == 2) { bytes_append_str(why, " both provide "); }
     or                  { bytes_append_str(why, " all provide "); }
     role_table_describe(table, role.name, why);
+
+    # without a choice that counts any there is has a flaw
+    i = 0;
+    for (i < table.choices.len && !str_equals(table.choices.data[i].role, role.name)) { i = i + 1; }
+    if (i < table.choices.len) {
+        bytes_append_str(why, ", and ");
+        bytes_append_str(why, table.choices.data[i].name);
+        bytes_append_str(why, ", which zunk.toml names for it, ");
+        role_flaw_describe(table.choices.data[i].flaw, why);
+    }
     ret true;
+}
+
+# say why a choice does not count
+# ---
+# flaw: the reason
+# out:  receives the end of a sentence about the extension, appended, nothing when it does
+fun role_flaw_describe(flaw: RoleFlaw, out: *Bytes) {
+    if (sel flaw.absent)     { bytes_append_str(out, "is not installed"); }
+    or (sel flaw.disabled)   { bytes_append_str(out, "is disabled"); }
+    or (sel flaw.unprovided) { bytes_append_str(out, "does not provide it"); }
+}
+
+# say which choice does not count, when that is likely a mistake. a person can disable an extension
+# and mean to go on with it later, and a role with a contest says it there
+# ---
+# table: the role table, settled
+# at:    the place of the choice in the table
+# out:   receives a sentence without its end, appended, nothing when there is none to say
+# ret:   whether there is a choice at that place
+pub fun role_table_find_flaw(table: *RoleTable, at: usize, out: *Bytes) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+    if (at >= table.choices.len) { ret false; }
+    val one: *RoleChoice = ?table.choices.data[at];
+    if (sel one.flaw.none || sel one.flaw.disabled || role_choice_is_part(table, one)) { ret true; }
+    val role: *Role = role_table_find(table, one.role);
+    if (role != nil && role.is_contested) { ret true; }
+
+    bytes_append_str(out, one.name);
+    bytes_append_str(out, ", which zunk.toml names for the role ");
+    bytes_append_str(out, one.role);
+    bytes_append_str(out, ", ");
+    role_flaw_describe(one.flaw, out);
+    ret true;
+}
+
+# whether a choice goes with one of the same extension for a role it is a part of, as model.about is
+# of model
+# ---
+# table:  the role table
+# choice: the choice
+# ret:    whether it does
+fun role_choice_is_part(table: *RoleTable, choice: *RoleChoice) bool {
+    var i: usize = 0;
+    for (i < table.choices.len) {
+        val whole: *RoleChoice = ?table.choices.data[i];
+        i = i + 1;
+        if (role_name_is_part(choice.role, whole.role) && str_equals(choice.name, whole.name)) { ret true; }
+    }
+    ret false;
+}
+
+# whether a role is a part of another one by its name
+# ---
+# name:  the role's name
+# whole: the name of the other
+# ret:   whether it is
+fun role_name_is_part(name: str, whole: str) bool {
+    ret str_starts_with(name, whole) && name[str_len(whole)] == '.';
 }
 
 # say for which role an extension is not used, as a person chose another one
@@ -429,14 +549,15 @@ fun role_is_part(table: *RoleTable, role: *Role) bool {
     for (i < table.all.len) {
         val whole: *Role = ?table.all.data[i];
         i = i + 1;
-        if (whole.unused.len == 0 || whole.is_contested != role.is_contested)                 { cnt; }
-        if (!str_starts_with(role.name, whole.name) || role.name[str_len(whole.name)] != '.') { cnt; }
-        if (role_providers_match(role, whole))                                                { ret true; }
+        if (whole.unused.len == 0 || whole.is_contested != role.is_contested) { cnt; }
+        if (!role_name_is_part(role.name, whole.name))                        { cnt; }
+        if (role_providers_match(role, whole))                                { ret true; }
     }
     ret false;
 }
 
-# whether everyone who provides a role and is not used for it is so for another one too
+# whether everyone who provides a role and is not used for it is so for another one too. of a
+# contested one that is anybody a person has to choose between
 # ---
 # role:  the role
 # other: the other role
@@ -444,7 +565,9 @@ fun role_is_part(table: *RoleTable, role: *Role) bool {
 fun role_providers_match(role: *Role, other: *Role) bool {
     var i: usize = 0;
     for (i < role.unused.len) {
-        if (role_providers_find(?other.unused, role.unused.data[i].owner.about.name) == other.unused.len) { ret false; }
+        val name:     str  = role.unused.data[i].owner.about.name;
+        val is_there: bool = role_providers_find(?other.unused, name) < other.unused.len;
+        if (!is_there && !(other.is_contested && role_is_provided_by(other, name))) { ret false; }
         i = i + 1;
     }
     ret true;
@@ -988,7 +1111,7 @@ fun role_stop_waits(at: *Instance) {
 # write the roles below a prefix as a json array of { name, words, by, about, all, unused,
 # is_contested, chosen }: words is what a person knows it by, all every extension a call can reach,
 # the one that answers first, unused each other one that provides it, is_contested whether a person
-# has to choose between them, and chosen the one zunk.toml names
+# has to choose between them, and chosen the one zunk.toml names, null when that one cannot be used
 # ---
 # table:  the role table
 # prefix: what their names start with

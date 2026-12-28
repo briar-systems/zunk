@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Until you choose between two extensions that provide the same role, the built-in one answers, not the one that loaded first.
+- Removing an extension also removes the roles it was chosen for from zunk.toml. Updating or replacing it keeps them.
+
 ### Fixed
 
 - `loop.max_cost` and `loop.max_tokens` end a turn when the model has no known price or does not report its tokens. The limit did nothing then, and nothing said so (#226).
+- A choice under `[role]` that cannot be used says whether the extension is not installed, is disabled or does not provide the role.
+- A zunk.toml or extension.toml that is not valid TOML is reported with the line and column.
 
 ## [0.1.0] - 2026-12-28
 
