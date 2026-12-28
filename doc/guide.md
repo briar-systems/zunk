@@ -230,6 +230,8 @@ zunk install https://github.com/briar-systems/zunk.git#example/clock
 
 For the errors, definitions and symbols of your language, install [its extension](lsp.md), such as `https://github.com/briar-systems/zunk-ext-rust`.
 
+If you use the editor [mide](https://github.com/briar-systems/mide), [zunk-ext-mide](https://github.com/briar-systems/zunk-ext-mide) tells the model where you are in it and what you selected, and shows you there what it reads and changes.
+
 zunk shows what the extension asks for, what it requires and which parts of zunk it takes over, and installs it once you agree. The extensions page also shows its files. To update an extension, install it from the same address again, or choose "Check for updates" on the page. If two installed extensions take over the same part, choose one on the page. Tools are blocked until you do, and only the chosen one is used for that part.
 
 An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop, which its `extension.toml` declares with `overrides = ["loop"]`, and undoes every failed turn:
