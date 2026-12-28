@@ -1,0 +1,95 @@
+# what other extensions add to the system prompt, with the context.section.* roles
+#
+# a section is asked for each time the context is built, and is part of what comes before the
+# conversation. one that is there in one request and not in the next costs the provider's cache of all
+# that follows, twice. so when an extension gives no answer, because it is busy, hangs or fails, the
+# section it gave last stands, as long as it was asked the same. after anything else it was asked with has
+# changed, such as the tools, what it said before may be about something the model does not have. a changed
+# setting of the extension ends it too, since it may be about what the person just changed.
+#
+# either way /context says what went wrong.
+
+use applies
+use std.list
+use std.text
+use zunk.json
+use zunk.role
+
+# what each role answered last, by its name: { asked, texts }, asked being its input as json text
+var answers: rec = {}
+
+# take apart what a role answered. fails when it is not what a section can be
+# ---
+# got: the answer: nil, a text, { heading, text } or a list of these
+# ret: the texts that go into the prompt, without the empty ones
+fun answer_read(got: any) []str do
+    var items: []any = [got]
+    if got is []any do
+        items = got as []any
+    end
+    var texts: []str = []
+    for item in items do
+        var said: str = ""
+        if item is rec do
+            said = text.trim((item.text or "") as str)
+            var heading: str = text.trim((item.heading or "") as str)
+            if said != "" and heading != "" do
+                said = "{heading}\n\n{said}"
+            end
+        end
+        or item is str do
+            said = text.trim(item as str)
+        end
+        or item != nil do
+            fail "it returned neither a text, a section nor nil"
+        end
+        if said != "" do
+            texts.push(said)
+        end
+    end
+    ret texts
+end
+
+# ask every extension for its sections, in the order of the names of the roles
+# ---
+# asked: { folder, model, tools }, what they are asked with
+# ret:   for each role { name, by, texts, trouble }: texts what goes into the prompt, and trouble why it
+#        gave no answer now, "" when it did
+fun section_list(asked: any) []any do
+    var provided: []any = role.list("context.section.")
+    list.sort(provided, fun(a: any, b: any) bool do
+        ret (a.name as str) < (b.name as str)
+    end)
+
+    var key: str = json.write(asked)
+    var sections: []any = []
+    for one in provided do
+        var section: any = { name: (one.name as str)[17..], by: one.by, texts: [], trouble: "" }
+        sections.push(section)
+        var failure: err = try do
+            section.texts = answer_read(role.call(one.name, asked, applies.ANSWER_SECONDS))
+        end
+        if failure == nil do
+            answers[one.name] = { asked: key, texts: section.texts }
+            cnt
+        end
+
+        section.trouble = failure.message
+        var last: any = answers[one.name]
+        if last != nil and last.asked == key do
+            section.texts = last.texts
+        end
+    end
+    ret sections
+end
+
+# forget what an extension answered, so that nothing from before a change stands
+# ---
+# extension: its name
+fun answers_forget(extension: any) do
+    for provided in role.list("context.section.") do
+        if provided.by == extension do
+            answers[provided.name] = nil
+        end
+    end
+end
