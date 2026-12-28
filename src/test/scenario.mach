@@ -9051,6 +9051,16 @@ fun scenario_enable_skill(s: *Scenario, id: str, text: str) bool {
     ret scenario_call(s, "view.skills", bytes_str(?sent));
 }
 
+# whether the model is told of skills as it should be: with the section and the tool, or with neither
+# ---
+# s:        the session. its why holds the context afterwards
+# is_shown: whether it should be told
+# ret:      whether both are as they should be. false as well when the context cannot be built
+#[testing]
+fun scenario_shows_skills(s: *Scenario, is_shown: bool) bool {
+    ret scenario_call(s, "context", "null") && scenario_said(s, "## Skills") == is_shown && scenario_said(s, "\"name\":\"skill\"") == is_shown;
+}
+
 test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_change {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -9072,12 +9082,12 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (!core_start(?s.core))                                                                                                         { ret 11; }
 
     # untrusted project skills must stay out of context.section.skills and be blocked from tool.skill and /skill
-    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))      { ret 12; }
-    if (!scenario_call(?s, "context", "null") || scenario_said(?s, "## Skills"))                           { ret 13; }
-    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "/skills"))    { ret 14; }
-    if (scenario_call(?s, "tool.skill", "{\"name\":\"missing\"}") || !scenario_said(?s, "unknown skill"))  { ret 15; }
-    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "/skills")) { ret 16; }
-    if (scenario_has_entry(?s, "say", "Always run mach test"))                                             { ret 17; }
+    if (!scenario_call(?s, "context.section.skills", "{\"tools\":[\"skill\"]}") || !str_equals(bytes_str(?s.why), "null")) { ret 12; }
+    if (!scenario_shows_skills(?s, false) || !scenario_said(?s, "\"skill\":\"No skill is enabled"))                        { ret 13; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "/skills"))                    { ret 14; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"missing\"}") || !scenario_said(?s, "unknown skill"))                  { ret 15; }
+    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "/skills"))                 { ret 16; }
+    if (scenario_has_entry(?s, "say", "Always run mach test"))                                                             { ret 17; }
 
     # view.skills and command.skills show disabled project skills with confirmation on Enable
     if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_entry(?s, "seen", "\"id\":\"project:agents:build-check\"")) { ret 18; }
@@ -9101,11 +9111,11 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     if (!scenario_gets_entry(?s, "seen", "\"value\":\"enabled\""))          { ret 28; }
 
     # enabled project skill appears in context.section.skills and loads via tool.skill with sibling files
-    if (!scenario_call(?s, "context.section.skills", "{}") || !scenario_said(?s, "build-check: Run build and test checks"))             { ret 29; }
-    if (scenario_said(?s, "deploy-guide"))                                                                                              { ret 30; }
-    if (!scenario_call(?s, "context", "null") || !scenario_said(?s, "## Skills") || !scenario_said(?s, "build-check"))                  { ret 31; }
-    if (!scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}"))                                                                 { ret 32; }
-    if (!scenario_said(?s, "Always run mach test . first.") || !scenario_said(?s, "scripts/run.sh") || !scenario_said(?s, "notes.txt")) { ret 33; }
+    if (!scenario_call(?s, "context.section.skills", "{\"tools\":[\"skill\"]}") || !scenario_said(?s, "build-check: Run build and test checks")) { ret 29; }
+    if (scenario_said(?s, "deploy-guide"))                                                                                                       { ret 30; }
+    if (!scenario_shows_skills(?s, true) || !scenario_said(?s, "build-check"))                                                                   { ret 31; }
+    if (!scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}"))                                                                          { ret 32; }
+    if (!scenario_said(?s, "Always run mach test . first.") || !scenario_said(?s, "scripts/run.sh") || !scenario_said(?s, "notes.txt"))          { ret 33; }
 
     # approval persists across reopen via zunk.store keyed by (workspace, name, sha256)
     var s2: Scenario;
@@ -9127,30 +9137,40 @@ test skills__discovers_project_skills_gates_until_opt_in_and_invalidates_on_chan
     s2.core.shared = path_resolve(s.root, "shared");
     if (!scenario_add_builtin(?s2, "context", nil, nil) || !scenario_add_builtin(?s2, "skills", "auto_enable_user", "false")) { ret 36; }
     if (!core_start(?s2.core))                                                                                                { ret 37; }
-    if (!scenario_call(?s2, "context.section.skills", "{}") || !scenario_said(?s2, "build-check"))                            { ret 38; }
+    if (!scenario_call(?s2, "context.section.skills", "{\"tools\":[\"skill\"]}") || !scenario_said(?s2, "build-check"))       { ret 38; }
     if (!scenario_call(?s2, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s2, "Always run mach test"))       { ret 39; }
     if (scenario_call(?s2, "tool.skill", "{\"name\":\"deploy-guide\"}"))                                                      { ret 40; }
 
     # modifying SKILL.md on disk invalidates approval immediately and marks it changed
-    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", changed))                                  { ret 41; }
-    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))         { ret 42; }
-    if (!scenario_call(?s, "context", "null") || scenario_said(?s, "## Skills"))                              { ret 43; }
-    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed"))       { ret 44; }
-    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "changed"))    { ret 45; }
-    if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"changed\"")) { ret 46; }
-    if (!scenario_has_entry(?s, "seen", "\"fg\":\"warn\""))                                                   { ret 47; }
+    if (!scenario_write(?s, ".agents/skills/build-check/SKILL.md", changed))                                               { ret 41; }
+    if (!scenario_call(?s, "context.section.skills", "{\"tools\":[\"skill\"]}") || !str_equals(bytes_str(?s.why), "null")) { ret 42; }
+    if (!scenario_shows_skills(?s, false) || !scenario_said(?s, "changed on disk since approval"))                         { ret 43; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed"))                    { ret 44; }
+    if (scenario_call(?s, "command.skill", "{\"text\":\"build-check\"}") || !scenario_said(?s, "changed"))                 { ret 45; }
+    if (!scenario_call(?s, "view.skills", "{}") || !scenario_gets_entry(?s, "seen", "\"value\":\"changed\""))              { ret 46; }
+    if (!scenario_has_entry(?s, "seen", "\"fg\":\"warn\""))                                                                { ret 47; }
 
     # it was shown before the change, so what is there now was never reviewed
     if (!scenario_enable_skill(?s, "project:agents:build-check", reviewed))                             { ret 53; }
     if (!scenario_has_entry(?s, "note", "changed since it was shown"))                                  { ret 54; }
     if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "changed")) { ret 55; }
 
-    # re-enabling approves new hash; disabling removes it again
+    # re-enabling approves new hash
     if (!scenario_enable_skill(?s, "project:agents:build-check", changed))                                               { ret 48; }
     if (!scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}") || !scenario_said(?s, "Sneaky new instruction.")) { ret 49; }
-    if (!scenario_call(?s, "view.skills", "{\"id\":\"project:agents:build-check\",\"act\":\"disable\"}"))                { ret 50; }
-    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null"))                    { ret 51; }
-    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}"))                                                   { ret 52; }
+    if (!scenario_shows_skills(?s, true))                                                                                { ret 56; }
+
+    # a tool that is turned off takes the section along
+    if (!core_change_setting(?s.core, "context", "tools", "{\"skill\":{\"on\":false}}", ?s.why)) { ret 57; }
+    if (!scenario_shows_skills(?s, false) || !scenario_said(?s, "skill is turned off here"))     { ret 58; }
+    if (!core_change_setting(?s.core, "context", "tools", nil, ?s.why))                          { ret 59; }
+    if (!scenario_shows_skills(?s, true))                                                        { ret 60; }
+
+    # disabling the last skill removes it again
+    if (!scenario_call(?s, "view.skills", "{\"id\":\"project:agents:build-check\",\"act\":\"disable\"}"))                  { ret 50; }
+    if (!scenario_call(?s, "context.section.skills", "{\"tools\":[\"skill\"]}") || !str_equals(bytes_str(?s.why), "null")) { ret 51; }
+    if (scenario_call(?s, "tool.skill", "{\"name\":\"build-check\"}"))                                                     { ret 52; }
+    if (!scenario_shows_skills(?s, false))                                                                                 { ret 61; }
     ret 0;
 }
 
@@ -9213,9 +9233,9 @@ test skills__user_auto_enable_toggle_and_zero_tokens_when_empty {
     if (!scenario_add_builtin(?s, "skills", "auto_enable_user", "false")) { ret 3; }
     if (!core_start(?s.core))                                             { ret 4; }
 
-    # empty workspace pays 0 tokens (nil section and no Skills heading in system prompt)
-    if (!scenario_call(?s, "context.section.skills", "{}") || !str_equals(bytes_str(?s.why), "null")) { ret 5; }
-    if (!scenario_call(?s, "context", "null") || scenario_said(?s, "## Skills"))                      { ret 6; }
+    # empty workspace pays 0 tokens (nil section, and neither it nor the tool in the request)
+    if (!scenario_call(?s, "context.section.skills", "{\"tools\":[\"skill\"]}") || !str_equals(bytes_str(?s.why), "null")) { ret 5; }
+    if (!scenario_shows_skills(?s, false) || !scenario_said(?s, "\"skill\":\"No skill is enabled"))                        { ret 6; }
 
     # toggling skills.auto_enable_user emits setting change cleanly
     if (!core_change_setting(?s.core, "skills", "auto_enable_user", "true", ?s.why))        { ret 7; }
