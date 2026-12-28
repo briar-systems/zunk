@@ -55,6 +55,7 @@
 - `on` in an `[ext]` entry has to be true or false. Any other value was ignored and the extension ran. (#262)
 - Results and errors of MCP servers are marked as the server's words for the model, and hidden characters in them are spelled out. (#263)
 - A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty. (#263)
+- A comment or description by someone without write access can no longer contain something that looks like the end of its mark. (#264)
 
 ## [0.1.1] - 2026-12-28
 
