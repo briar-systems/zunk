@@ -7,12 +7,20 @@
 use mevl.vm;
 use std.collections.sort;
 use std.collections.vector.Vector;
-use fs:       std.filesystem;
+use fs: std.filesystem;
+use std.filesystem.entry_name;
 use io_error: std.io.error;
+use std.io.handle.FileHandle;
+use std.io.reader;
+use std.io.stream;
 use std.sync.atomic;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.path;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
@@ -43,12 +51,15 @@ use zunk.util.ignore.ignore_list_make;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.memory_allocator;
+use zunk.util.memory.memory_test_init;
+use zunk.util.memory.text_copy;
 use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.text_drop_n;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
+use zunk.util.path.path_follow_links;
 use zunk.util.path.path_is_inside;
 use zunk.util.path.path_relative;
 use zunk.util.path.path_resolve;
@@ -64,12 +75,29 @@ val SEARCH_DEPTH_MAX: usize = 200;
 # how much of a file is looked at to tell whether it is text
 val SEARCH_TEXT_PROBE: usize = 8000;
 
+# flags for a folder the walk will list
+val SEARCH_FOLDER: i32 = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW;
+
+# ancestors need only traversal rights where the host distinguishes them
+$if ($mach.build.sys == $mach.sys.linux) {
+    # O_PATH with O_DIRECTORY refuses even a handle to the link itself
+    val SEARCH_ANCESTOR: i32 = 0x200000 | os.O_DIRECTORY | os.O_NOFOLLOW;
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    # O_SEARCH is O_EXEC with O_DIRECTORY
+    val SEARCH_ANCESTOR: i32 = 0x40000000 | os.O_DIRECTORY | os.O_NOFOLLOW;
+}
+$or {
+    val SEARCH_ANCESTOR: i32 = SEARCH_FOLDER;
+}
+
 # what is done with each file of a walk
 # ---
 # walk: the walk
-# real: the file's real path
+# dir:  the open folder
+# leaf: the file's name in it
 # name: its path as it is shown
-def SearchVisitor: fun(*SearchWalk, str, str);
+def SearchVisitor: fun(*SearchWalk, usize, str, str);
 
 # a way through a folder
 # ---
@@ -120,7 +148,7 @@ rec SearchWalk {
 
 # a file or folder of the folder a walk is in
 # ---
-# name:      its name, borrowed from the listing
+# name:      its name, released with text_drop
 # is_folder: it is a folder
 # is_link:   it leads somewhere else
 rec SearchItem {
@@ -138,49 +166,106 @@ fun search_compare(a: *SearchItem, b: *SearchItem) i64 {
     ret str_compare(a.name, b.name);
 }
 
+# open one entry without following links. the listing is only a hint: check the very
+# handle that will supply the bytes, and never wait on a pipe swapped in for a file
+# ---
+# dir:  the open folder
+# leaf: one name in it
+# walk: the walk whose size limit applies, or nil for a .gitignore
+# ret:  the bytes, released with vector_drop, or none for a file to pass over
+fun search_read_file(dir: usize, leaf: str, walk: *SearchWalk) opt[Bytes] {
+    var fd: usize;
+    if (os.open(dir, leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0, ?fd) < 0) { ret opt[Bytes].none{}; }
+    fin { os.close(fd); }
+
+    var st: os.stat_t;
+    if (os.stat(fd, ?st) < 0 || (os.stat_mode(?st) & os.S_IFMT) != os.S_IFREG) { ret opt[Bytes].none{}; }
+    if (walk != nil && st.st_size > walk.size) {
+        walk.passed = walk.passed + 1;
+        ret opt[Bytes].none{};
+    }
+
+    var source: reader.Reader                = stream.reader(stream.File{handle: FileHandle{value: fd}});
+    val got:    res[Bytes, reader.ReadError] = reader.read_all(memory_allocator, ?source);
+    if (sel got.err) { ret opt[Bytes].none{}; }
+    ret opt[Bytes].some{got.ok};
+}
+
 # read the .gitignore of a folder
 # ---
 # walk:   the walk
+# dir:    the open folder
 # folder: the folder's real path
-fun search_read_ignore(walk: *SearchWalk, folder: str) {
+fun search_read_ignore(walk: *SearchWalk, dir: usize, folder: str) {
+    if (!walk.is_git) { ret; }
     val file: str = path_resolve(folder, SEARCH_IGNORE_FILE);
     fin { text_drop(file); }
-    if (!walk.is_git || !reach_has(?walk.reach, file)) { ret; }
+    if (!reach_has(?walk.reach, file)) { ret; }
 
-    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file);
-    if (sel got.err) { ret; }
-    fin { vector_drop[u8](?got.ok); }
+    var got: opt[Bytes] = search_read_file(dir, SEARCH_IGNORE_FILE, nil);
+    if (sel got.none) { ret; }
+    fin { vector_drop[u8](?got.some); }
 
     # its lines are for paths from this folder on
     val name: str = path_relative(walk.host.core.workspace, file);
-    ignore_list_add_all(?walk.skip, View{data: got.ok.data, len: got.ok.len}, str_len(name) - str_len(SEARCH_IGNORE_FILE));
+    ignore_list_add_all(?walk.skip, View{data: got.some.data, len: got.some.len}, str_len(name) - str_len(SEARCH_IGNORE_FILE));
     text_drop(name);
 }
 
-# read the .gitignore of every folder from the project folder down to one
+# open the granted path one name at a time. no-follow protects only the last name,
+# so only the filesystem root can be opened by absolute path
 # ---
-# walk:   the walk
-# folder: the folder's real path, whose own is not read
-fun search_read_ignores_above(walk: *SearchWalk, folder: str) {
-    val base: str = walk.host.core.workspace;
-    if (str_equals(folder, base) || !path_is_inside(base, folder)) { ret; }
-    val above: str = path_resolve(folder, "..");
-    search_read_ignores_above(walk, above);
-    search_read_ignore(walk, above);
-    text_drop(above);
+# walk: the walk
+# real: the absolute, clean path that passed the grant check
+# name: its path as it is shown
+# ret:  whether it was a readable folder or a single file
+fun search_start(walk: *SearchWalk, real: str, name: str) bool {
+    if (!path.is_abs(real)) { ret false; }
+    val parts: str = text_copy(real);
+    fin { text_drop_n(parts, str_len(real)); }
+
+    var at: usize = path.root(real).len;
+    parts[at] = 0;
+    var flags: i32 = SEARCH_ANCESTOR;
+    if (real[at] == 0) { flags = SEARCH_FOLDER; }
+    var dir: usize;
+    if (os.open(os.working_dir(), parts, flags, 0, ?dir) < 0) { ret false; }
+    fin { os.close(dir); }
+
+    for (real[at] != 0) {
+        # collect the rules above the search from the very folders we descend through
+        if (walk.is_git && path_is_inside(walk.host.core.workspace, parts)) { search_read_ignore(walk, dir, parts); }
+        parts[at] = real[at];
+        if (path.is_separator(real[at])) { at = at + 1; }
+        val leaf: str = ?parts[at];
+        for (real[at] != 0 && !path.is_separator(real[at])) { at = at + 1; }
+        parts[at] = 0;
+        if (leaf[0] == 0 || entry_name.is_dot[u8](leaf)) { ret false; }
+
+        if (real[at] == 0) {
+            # a single file is taken even if it would be passed over
+            if (search_find_kind(dir, leaf, 0) == fs.KIND_FILE) {
+                walk.visit(walk, dir, leaf, name);
+                ret true;
+            }
+            flags = SEARCH_FOLDER;
+        }
+        var next: usize;
+        if (os.open(dir, leaf, flags, 0, ?next) < 0) { ret false; }
+        os.close(dir);
+        dir = next;
+    }
+    ret search_walk_folder(walk, dir, real, 0);
 }
 
 # go through a folder
 # ---
 # walk:   the walk
+# dir:    the open folder, borrowed for the whole descent
 # folder: the folder's real path
 # depth:  how many folders it is in
 # ret:    false when it could not be read
-fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
-    var got: res[Vector[fs.Entry], fs.FsError] = fs.read_dir_entries(memory_allocator, folder);
-    if (sel got.err) { ret false; }
-    fin { fs.entries_dnit(?got.ok); }
-
+fun search_walk_folder(walk: *SearchWalk, dir: usize, folder: str, depth: usize) bool {
     # on the way to where the walk begins, all that comes before it in the folder is passed over
     val way:  str   = walk.way;
     var step: usize = 0;
@@ -188,23 +273,13 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
     walk.way = "";
 
     var items: Vector[SearchItem] = vector_make[SearchItem]();
-    fin { vector_drop[SearchItem](?items); }
-    var i: usize = 0;
-    for (i < got.ok.len) {
-        val entry: *fs.Entry = ?got.ok.data[i];
-        i = i + 1;
-        if (sel entry.listed.name) {
-            val name: str = entry.listed.name;
-            if (search_compare_step(name, way, step) < 0) { cnt; }
-            val kind: fs.Kind = search_find_kind(folder, name, entry);
-            if (kind != fs.KIND_OTHER) { vector_push[SearchItem](?items, SearchItem{name: name, is_folder: kind == fs.KIND_DIR, is_link: kind == fs.KIND_SYMLINK}); }
-        }
-    }
+    fin { search_items_drop(?items); }
+    if (!search_list(dir, way, step, ?items)) { ret false; }
     sort.sort_by[SearchItem](items.data, items.len, search_compare);
 
     # what this folder passes over counts only in it
     val rules: usize = walk.skip.len;
-    search_read_ignore(walk, folder);
+    search_read_ignore(walk, dir, folder);
 
     # only the first item can be the folder the way leads through
     var k: usize = 0;
@@ -212,7 +287,7 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
         walk.way = ?way[step + 1];
     }
     for (k < items.len && !walk.has_end) {
-        search_walk_item(walk, folder, ?items.data[k], depth);
+        search_walk_item(walk, dir, folder, ?items.data[k], depth);
         walk.way = "";
         k        = k + 1;
     }
@@ -220,19 +295,68 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
     ret true;
 }
 
-# what an entry of a folder is
+# list from the handle that will be used for every child, releasing the cursor before descent
 # ---
-# folder: the folder's real path
-# name:   the entry's name
-# entry:  the entry
-# ret:    its kind, asked for when the listing does not say
-fun search_find_kind(folder: str, name: str, entry: *fs.Entry) fs.Kind {
-    if (sel entry.kind.some) { ret entry.kind.some; }
-    val real: str                              = path_resolve(folder, name);
-    val seen: res[fs.Metadata, io_error.Error] = fs.metadata_link(real);
-    text_drop(real);
-    if (sel seen.err) { ret fs.KIND_OTHER; }
-    ret seen.ok.kind;
+# dir:   the open folder
+# way:   where to begin
+# step:  length of the next step
+# items: receives the items and owns their names even on failure
+# ret:   whether the listing succeeded
+fun search_list(dir: usize, way: str, step: usize, items: *Vector[SearchItem]) bool {
+    var cursor: os.DirectoryCursor;
+    if (os.directory_init(?cursor, dir).code < 0) { ret false; }
+    fin { os.directory_dnit(?cursor); }
+    for {
+        var entry: os.DirectoryEntry;
+        val next:  i64 = os.directory_next(?cursor, ?entry);
+        if (next == 0) { ret true; }
+        if (next < 0) {
+            # a windows name with no UTF-8 spelling is not a path we can show
+            var refused: os.NativeEntry;
+            if (os.directory_refused_native(?cursor, ?refused) == 1) { cnt; }
+            ret false;
+        }
+        val leaf: str = entry.name;
+        if (entry_name.is_dot[u8](leaf) || path.has_separator(leaf)) { cnt; }
+        if (search_compare_step(leaf, way, step) < 0)                { cnt; }
+        val kind: fs.Kind = search_find_kind(dir, leaf, entry.type_hint);
+        if (kind != fs.KIND_OTHER) {
+            vector_push[SearchItem](items, SearchItem{name: text_copy(leaf), is_folder: kind == fs.KIND_DIR, is_link: kind == fs.KIND_SYMLINK});
+        }
+    }
+}
+
+# release a listing, including any names collected before a failure
+# ---
+# items: the listing
+fun search_items_drop(items: *Vector[SearchItem]) {
+    var i: usize = 0;
+    for (i < items.len) {
+        text_drop(items.data[i].name);
+        i = i + 1;
+    }
+    vector_drop[SearchItem](items);
+}
+
+# classify a name without following it
+# ---
+# dir:  the open folder
+# leaf: one name in it
+# hint: the DT_* value from os.DirectoryEntry, 0 when unknown
+# ret:  its kind, asked for when the listing does not say
+fun search_find_kind(dir: usize, leaf: str, hint: u8) fs.Kind {
+    if (hint == 4)  { ret fs.KIND_DIR; }
+    if (hint == 8)  { ret fs.KIND_FILE; }
+    if (hint == 10) { ret fs.KIND_SYMLINK; }
+    if (hint != 0)  { ret fs.KIND_OTHER; }
+
+    var st: os.stat_t;
+    if (os.stat_path(dir, leaf, ?st, os.AT_SYMLINK_NOFOLLOW) < 0) { ret fs.KIND_OTHER; }
+    val kind: u32 = os.stat_mode(?st) & os.S_IFMT;
+    if (kind == os.S_IFDIR) { ret fs.KIND_DIR; }
+    if (kind == os.S_IFREG) { ret fs.KIND_FILE; }
+    if (kind == os.S_IFLNK) { ret fs.KIND_SYMLINK; }
+    ret fs.KIND_OTHER;
 }
 
 # compare a name with the next step of the way to where a walk begins
@@ -274,10 +398,11 @@ fun search_is_late(walk: *SearchWalk) bool {
 # look at a file, or go into a folder
 # ---
 # walk:   the walk
+# dir:    the open folder
 # folder: the real path of the folder it is in
 # item:   the file or folder
 # depth:  how many folders it is in
-fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: usize) {
+fun search_walk_item(walk: *SearchWalk, dir: usize, folder: str, item: *SearchItem, depth: usize) {
     if (atomic.load(?walk.host.instance.mailbox.stop) != 0) {
         walk.has_end = true;
         vm.fail(walk.call, ROLE_STOPPED);
@@ -297,12 +422,15 @@ fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: u
     if (ignore_list_has(?walk.skip, name, item.is_folder) || !reach_has(?walk.reach, real)) { ret; }
 
     if (item.is_folder) {
-        if (depth < SEARCH_DEPTH_MAX) { search_walk_folder(walk, real, depth + 1); }
+        var child: usize;
+        if (depth >= SEARCH_DEPTH_MAX || os.open(dir, item.name, SEARCH_FOLDER, 0, ?child) < 0) { ret; }
+        fin { os.close(child); }
+        search_walk_folder(walk, child, real, depth + 1);
         ret;
     }
     if (walk.only.len > 0 && !ignore_list_has(?walk.only, name, false)) { ret; }
     if (item.is_link && walk.visit == search_visit_lines)               { ret; }
-    walk.visit(walk, real, name);
+    walk.visit(walk, dir, item.name, name);
 }
 
 # count a result
@@ -322,32 +450,27 @@ fun search_count(walk: *SearchWalk, name: str) bool {
 # keep the name of a file
 # ---
 # walk: the walk
-# real: the file's real path
+# dir:  the open folder
+# leaf: the file's name in it
 # name: its path as it is shown
-fun search_visit_name(walk: *SearchWalk, real: str, name: str) {
+fun search_visit_name(walk: *SearchWalk, dir: usize, leaf: str, name: str) {
     if (search_count(walk, name)) { vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name)); }
 }
 
 # keep the lines of a file that match
 # ---
 # walk: the walk
-# real: the file's real path
+# dir:  the open folder
+# leaf: the file's name in it
 # name: its path as it is shown
-fun search_visit_lines(walk: *SearchWalk, real: str, name: str) {
-    val about: res[fs.Metadata, io_error.Error] = fs.metadata_link(real);
-    if (sel about.err)                 { ret; }
-    if (about.ok.kind != fs.KIND_FILE) { ret; }
-    if (about.ok.size::i64 > walk.size) {
-        walk.passed = walk.passed + 1;
-        ret;
-    }
-    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, real);
-    if (sel got.err) { ret; }
-    fin { vector_drop[u8](?got.ok); }
+fun search_visit_lines(walk: *SearchWalk, dir: usize, leaf: str, name: str) {
+    var got: opt[Bytes] = search_read_file(dir, leaf, walk);
+    if (sel got.none) { ret; }
+    fin { vector_drop[u8](?got.some); }
 
     # what has a 0 in it is no text
-    val text: *u8   = got.ok.data;
-    val len:  usize = got.ok.len;
+    val text: *u8   = got.some.data;
+    val len:  usize = got.some.len;
     var i:    usize = 0;
     for (i < len && i < SEARCH_TEXT_PROBE) {
         if (text[i] == 0) { ret; }
@@ -452,17 +575,11 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
         ret false;
     }
 
-    # a single file is taken even if it would be passed over
-    val about: res[fs.Metadata, io_error.Error] = fs.metadata(real);
-    if (sel about.ok && about.ok.kind == fs.KIND_FILE) { walk.visit(walk, real, name); }
-    or {
-        search_read_ignores_above(walk, real);
-        if (!search_walk_folder(walk, real, 0)) {
-            bytes_append_str(?why, name);
-            bytes_append_str(?why, " is not a readable file or folder");
-            call_fail(call, ?why);
-            ret false;
-        }
+    if (!search_start(walk, real, name)) {
+        bytes_append_str(?why, name);
+        bytes_append_str(?why, " is not a readable file or folder");
+        call_fail(call, ?why);
+        ret false;
     }
     vector_drop[u8](?why);
     if (call.failed) { ret false; }
@@ -525,4 +642,63 @@ pub fun search_lines(call: *vm.Call, real: str) vm.Value {
     vm.put(call.vm, gave, "more", vm.bool(walk.is_more));
     vm.put(call.vm, gave, "passed", vm.int(call.vm, walk.passed));
     ret gave;
+}
+
+test search__a_swap_after_listing_cannot_redirect_a_read {
+    if (!memory_test_init()) { ret 1; }
+    var scratch: os.Scratch;
+    if (os.scratch_make(?scratch) < 0) { ret 2; }
+    val root:    str = path_follow_links(os.scratch_dir(?scratch));
+    val listed:  str = path_resolve(root, "listed");
+    val moved:   str = path_resolve(root, "moved");
+    val other:   str = path_resolve(root, "other");
+    val note:    str = path_resolve(listed, "note");
+    val outside: str = path_resolve(other, "note");
+    fin {
+        fs.remove_all(memory_allocator, root);
+        text_drop(root);
+        text_drop(listed);
+        text_drop(moved);
+        text_drop(other);
+        text_drop(note);
+        text_drop(outside);
+    }
+    val here: usize = os.working_dir();
+    if (os.make_dir(here, listed, 0o700) < 0 || os.make_dir(here, other, 0o700) < 0) { ret 3; }
+    val a: err[fs.FsError] = fs.write_bytes(note, "a", 1, 0o600);
+    val b: err[fs.FsError] = fs.write_bytes(outside, "b", 1, 0o600);
+    if (sel a.err || sel b.err) { ret 4; }
+
+    var dir: usize;
+    if (os.open(here, listed, SEARCH_FOLDER, 0, ?dir) < 0) { ret 5; }
+    fin { os.close(dir); }
+    var items: Vector[SearchItem] = vector_make[SearchItem]();
+    fin { search_items_drop(?items); }
+    if (!search_list(dir, "", 0, ?items) || items.len != 1) { ret 6; }
+    val leaf: str = items.data[0].name;
+
+    # replacing the folder cannot redirect a listed name or a fresh descent from the root
+    if (os.rename(here, listed, here, moved) < 0) { ret 7; }
+    val linked: i64 = os.symlink(other, listed);
+    $if ($mach.build.sys == $mach.sys.windows) {
+        if (os.error_kind(linked) == io_error.PERMISSION) { ret 77; }
+    }
+    if (linked < 0) { ret 8; }
+    var got: opt[Bytes] = search_read_file(dir, leaf, nil);
+    if (sel got.none) { ret 9; }
+    fin { vector_drop[u8](?got.some); }
+    if (got.some.len != 1 || got.some.data[0] != 'a') { ret 10; }
+    var walk: SearchWalk = SearchWalk{visit: search_visit_lines, size: 0};
+    if (search_start(?walk, note, "note")) { ret 11; }
+
+    # even in the original folder the listed file itself may now be a link
+    val replacement: str = path_resolve(moved, leaf);
+    fin { text_drop(replacement); }
+    if (os.unlink(dir, leaf, 0) < 0 || os.symlink(outside, replacement) < 0) { ret 12; }
+    var swapped: opt[Bytes] = search_read_file(dir, leaf, nil);
+    if (sel swapped.some) {
+        vector_drop[u8](?swapped.some);
+        ret 13;
+    }
+    ret 0;
 }
