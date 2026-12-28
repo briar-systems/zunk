@@ -77,3 +77,4 @@
 - `ext/web` no longer runs HTML anti-bot challenge detection on structured JSON API search responses (fixing false positives when queries or results mention "captcha"), and distinguishes 401/403 authentication errors from 429/5xx rate limits and valid empty result sets.
 - A removed line that starts with `--` has the color of a removed line, not that of a file name.
 - The permissions and actions of an extension line up, however long the name of a permission is.
+- Everything behind a dialog recedes, in dark and light themes, so that its edge shows everywhere and a marked row behind it does not stay bright.
