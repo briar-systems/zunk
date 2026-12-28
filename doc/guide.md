@@ -44,6 +44,8 @@ The width of the sidebar follows the window. Drag its edge to change it, or doub
 
 Every section is also a command, such as `/jobs` or `/changes`. Sections can be reordered or removed from the sidebar in the settings, and their commands keep working. Sending a message returns to the conversation.
 
+Scroll up to read what came before. The text stays where it is while a reply streams, and the status says how many new lines there are below. Scroll to the end, or send a message, to follow the conversation again.
+
 The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, right-click for actions, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
 
 Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `xclip` or `xsel` if installed. On Linux, `ctrl+v` needs one of these to paste from other applications, and `wl-clipboard` or `xclip` to paste images.

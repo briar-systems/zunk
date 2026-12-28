@@ -1,0 +1,200 @@
+# what is read stays on its row of the screen while a reply streams and things around it change
+
+fun test_expect(is_ok: bool, what: str) do
+    if not is_ok do
+        fail what
+    end
+end
+
+# say what is on the screen where the conversation is
+fun test_shown() []str do
+    var said: []str = []
+    for row in conversation_lay(view_columns, view_rows) do
+        var line: str = ""
+        for part in look.row_join([], row) do
+            if part is str do
+                line = line + part
+            end
+            or do
+                line = line + part.text
+            end
+        end
+        said.push(text.trim(line))
+    end
+    ret said
+end
+
+fun test_stays(first: str, what: str) do
+    screen_draw()
+    var shown: []str = test_shown()
+    test_expect(shown[1] == first, "{what}: \"{first}\" gave way to \"{shown[1]}\"")
+end
+
+fun test_scroll(rows: int) str do
+    screen_scroll(rows)
+    screen_draw()
+    ret test_shown()[1]
+end
+
+fun test_call(id: str) do
+    transcript.main.entry_take({ kind: "message", data: { role: "assistant", text: "", calls: [{ id: id, name: "shell", input: { command: "make" } }] } })
+end
+
+event_take({ kind: "size", width: 60, height: 24 })
+entry_take({ kind: "turn.start", id: 1, data: {} })
+transcript.feed_set("normal")
+test_call("above")
+var test_lines: []str = []
+for i in 1..40 do
+    test_lines.push("Line {i} has words enough to be broken where the window is a narrow one, {i} times.")
+end
+entry_take({ kind: "message", data: { role: "assistant", text: text.join(test_lines, "\n"), calls: [] } })
+screen_draw()
+test_expect(not scroll.scroll_is_back() and test_shown()[view_rows] == "", "the end is in sight")
+
+# a reply as it comes. bold text, a table, and a block of code give back rows
+var test_reply: str = "This sentence is long enough to reach an end, **of a row** and then goes on.\n\n| name | what it is |\n| --- | --- |\n| a | first |\n\n```rust\nlet a = 1;\n```\n\ndone"
+var test_first: str = test_scroll(-3)
+var test_dips: int = 0
+var test_count: int = transcript.main.laid_rows
+for i in 1..test_reply.len do
+    entry_take({ kind: "message.part", data: { text: test_reply[i..i] } })
+    test_stays(test_first, "at byte {i}")
+    if transcript.main.laid_rows < test_count do
+        test_dips = test_dips + 1
+    end
+    test_count = transcript.main.laid_rows
+end
+test_expect(test_dips >= 4, "the reply gives back rows: {test_dips}")
+var test_new: int = scroll.unseen
+test_expect(test_new > 5, "what came is new: {test_new}")
+
+# a call further up ends with more rows than it had, and what is selected stays selected
+talk_span = select.span{ row: view_first + 1, column: 2, to_row: view_first + 2, to_column: 9 }
+var test_selected: str = selection_read()
+var test_row: int = view_first
+transcript.main.entry_take({ kind: "message", data: { role: "tool", call: "above", ok: true, text: "one\ntwo\nthree\nfour" } })
+test_expect(selection_read() == test_selected and view_first > test_row, "selected before it is drawn: {selection_read()}")
+test_stays(test_first, "with more above")
+test_expect(selection_read() == test_selected and test_selected != "", "selected: {selection_read()}")
+test_expect(scroll.unseen == test_new, "what is above is not new: {scroll.unseen}")
+talk_span_clear()
+
+# less room, and the one there was
+editor.draft.set("a\nb\nc\nd")
+test_stays(test_first, "with a longer draft")
+editor.draft.set("")
+test_stays(test_first, "without it")
+test_expect(scroll.unseen == test_new, "still as many are new: {scroll.unseen}")
+
+# at another width the text that was the first one still is
+test_first = test_scroll(-20)
+event_take({ kind: "size", width: 36, height: 24 })
+screen_draw()
+var test_narrow: str = text.join(test_shown()[1..3], " ")
+test_expect(text.find(test_narrow, test_first) != 0, "a narrow window: \"{test_first}\" gave way to \"{test_narrow}\"")
+test_expect(scroll.unseen == test_new, "a narrow window has no new rows: {scroll.unseen}")
+event_take({ kind: "size", width: 60, height: 24 })
+test_stays(test_first, "as wide as before")
+
+# the end of the turn changes nothing, and scrolling still goes by rows
+entry_take({ kind: "message", data: { role: "assistant", text: test_reply, calls: [] } })
+entry_take({ kind: "turn.end", data: { ended: "done" } })
+test_stays(test_first, "when it is over")
+var test_from: int = view_first
+test_scroll(-2)
+test_expect(view_first == test_from - 2, "two rows back")
+test_scroll(-1000)
+test_expect(view_first == 1, "the first row is the last one back")
+
+# a turn is undone, and the end is in sight as it is after scrolling there
+entry_take({ kind: "turn.start", id: 2, data: {} })
+entry_take({ kind: "message", data: { role: "user", text: "again" } })
+entry_take({ kind: "turn.end", data: { ended: "done" } })
+screen_draw()
+entry_take({ kind: "undo", data: { turn: 2 } })
+screen_draw()
+test_expect(not scroll.scroll_is_back() and view_first == transcript.main.laid_rows - view_rows + 1, "the end after undo")
+test_scroll(-5)
+test_scroll(5)
+test_expect(not scroll.scroll_is_back() and scroll.unseen == 0, "the end is followed again")
+
+# what is selected down to below the last text has nothing of what is written there later
+entry_take({ kind: "turn.start", id: 3, data: {} })
+for free in 1..3 do
+    entry_take({ kind: "message.part", data: { text: "\n\nStart two.\nStart three." } })
+    screen_draw()
+    test_row = transcript.main.laid_rows
+    talk_span = select.span{ row: test_row + free - 1, column: 9, to_row: test_row - 2, to_column: 0 }
+    test_selected = selection_read()
+    test_expect(text.find(test_selected, "Start two.\nStart three.") == 1, "selected at the end: {test_selected}")
+    for piece in ["\nfour is on the next row", "\n\nfive", "\n\n```\nsix", "\n```"] do
+        entry_take({ kind: "message.part", data: { text: piece } })
+        screen_draw()
+        test_expect(selection_read() == test_selected, "selected at the end, then {piece}: {selection_read()}")
+    end
+end
+talk_span_clear()
+entry_take({ kind: "message", data: { role: "assistant", text: "Start two.", calls: [] } })
+entry_take({ kind: "turn.end", data: { ended: "done" } })
+
+# free rows in a row are told apart, in code that goes on and when it is over
+fun test_top() str do
+    ret text.join(test_shown()[1..4], "|")
+end
+var test_code: str = "```python\n"
+for i in 1..12 do
+    test_code = test_code + "def f{i}():\n    return {i}\n\n\n"
+end
+entry_take({ kind: "turn.start", id: 4, data: {} })
+entry_take({ kind: "message.part", data: { text: test_code } })
+screen_draw()
+test_scroll(-1)
+for i in 1..10 do
+    if text.find(test_top(), "|def f") != 1 do
+        test_scroll(-1)
+    end
+end
+test_first = test_top()
+test_expect(text.find(test_first, "|def f") == 1, "the second free row is the first one in sight: {test_first}")
+for i in 1..60 do
+    entry_take({ kind: "message.part", data: { text: test_code[i..i] } })
+    screen_draw()
+    test_expect(test_top() == test_first, "code at byte {i}: \"{test_first}\" gave way to \"{test_top()}\"")
+end
+entry_take({ kind: "message", data: { role: "assistant", text: test_code + test_code[1..60], calls: [] } })
+screen_draw()
+test_expect(test_top() == test_first, "code that is over: \"{test_first}\" gave way to \"{test_top()}\"")
+
+# the last lines of a running call go by in their place, so what is below them stays
+for i in 1..30 do
+    test_call("many{i}")
+end
+var test_written: str = ""
+for i in 1..12 do
+    test_written = test_written + "out {i}\n"
+end
+transcript.main.entry_take({ kind: "process.part", data: { text: test_written } })
+test_scroll(1000)
+for i in 1..60 do
+    if text.find(test_shown()[1], "out ") != 1 do
+        test_scroll(-1)
+    end
+end
+test_from = view_first
+var test_below: str = text.join(test_shown()[(view_rows - 3)..], "|")
+test_expect(text.find(test_shown()[1], "out ") == 1 and text.find(test_below, "make") != 0, "a running call is in sight: {test_shown()[1]} {test_below}")
+for i in 1..18 do
+    transcript.main.entry_take({ kind: "process.part", data: { text: text.repeat("x", (i * 7) % 23 + 1) + "\n" } })
+    screen_draw()
+    test_expect(view_first == test_from and text.join(test_shown()[(view_rows - 3)..], "|") == test_below, "line {i} of a running call moves the view from {test_from} to {view_first}")
+end
+test_expect(text.find(test_shown()[1], "x") != 0, "the call shows its last lines: {test_shown()[1]}")
+screen_scroll(1000)
+screen_draw()
+
+# a window higher by just as much as was scrolled has the end in sight
+test_scroll(-3)
+event_take({ kind: "size", width: 60, height: 27 })
+screen_draw()
+test_expect(not scroll.scroll_is_back() and view_first == transcript.main.laid_rows - view_rows + 1, "a higher window shows the end")
