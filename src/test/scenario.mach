@@ -3907,6 +3907,187 @@ test approve__lets_tools_run_that_only_read {
     if (!scenario_call(?s, "gate.approve", "{\"role\":\"tool.shell\",\"by\":\"loop\",\"value\":{}}") || !scenario_said(?s, "approval")) { ret 5; }
 }
 
+# tools whose previews are of every kind, each of which says "ran" when it is called
+#[testing]
+val PREVIEW_TEST_MANIFEST: [_]u8 =
+    \\name = "previews"
+    \\version = "0.1.0"
+    \\about = "Tools with previews"
+    \\overrides = ["tool.write"]
+;
+#[testing]
+val PREVIEW_TEST_MAIN: [_]u8 =
+    \\use zunk.role
+    \\use zunk.session
+    \\fun ring(_: any) any do
+    \\    ret "ran"
+    \\end
+    \\fun none(_: any) any do
+    \\    ret nil
+    \\end
+    \\fun broken(_: any) any do
+    \\    fail "there is no bell"
+    \\end
+    \\fun odd(input: any) any do
+    \\    ret { text: "Rings", diff: input.diff, fails: input.fails }
+    \\end
+    \\fun asleep(_: any) any do
+    \\    session.sleep(60)
+    \\    ret { text: "Rings" }
+    \\end
+    \\fun busy(_: any) any do
+    \\    var n: int = 0
+    \\    for do
+    \\        n = n + 1
+    \\    end
+    \\    ret n
+    \\end
+    \\role.provide("tool.plain", ring, {})
+    \\role.provide("tool.none", ring, {}, none)
+    \\role.provide("tool.broken", ring, {}, broken)
+    \\role.provide("tool.odd", ring, {}, odd)
+    \\role.provide("tool.asleep", ring, {}, asleep)
+    \\role.provide("tool.busy", ring, {}, busy)
+    \\role.provide("tool.write", ring, {})
+    \\role.provide("test.early", fun(_: any) any do
+    \\    ret role.preview(1)
+    \\end)
+;
+
+# open a session in which every file change is asked about, and answered as written ahead
+# ---
+# scenario: receives the session, released with scenario_close
+# answers:  the answers as json text
+# steps:    what the model says, as json text
+# ret:      whether every extension was added
+#[testing]
+fun scenario_open_asked(scenario: *Scenario, answers: str, steps: str) bool {
+    if (!scenario_open_turns(scenario, "\"ask\"", steps)) { ret false; }
+    setting_list_set(?core_find_instance(?scenario.core, "approve").about.settings, "allowed_tools", "[]", SETTING_FROM_RUN);
+    ret scenario_add(scenario, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", answers);
+}
+
+# whether the last question has a text in it
+# ---
+# scenario: the session
+# part:     the text
+# ret:      whether it has
+#[testing]
+fun scenario_asked(scenario: *Scenario, part: str) bool {
+    val id: i64 = scenario_find_last(scenario, "ask");
+    ret id != 0 && str_contains(journal_get(?scenario.core.journal, id).data, part);
+}
+
+test approve__shows_a_file_change_as_it_would_be {
+    var s:   Scenario;
+    var all: Bytes;
+    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"}]", "[]") || !core_start(?s.core)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    # a new file, and one that is there
+    if (!scenario_call(?s, "tool.write", "{\"path\":\"a\",\"text\":\"1\\n2\\n3\\n\"}") || !scenario_file_is(?s, "a", "1\n2\n3\n"))          { ret 2; }
+    if (!scenario_asked(?s, "\"text\":\"Creates a\"") || !scenario_asked(?s, "\"state\":\"new\",\"text\":\"@@ line 1 @@\\n+1\\n+2\\n+3\"")) { ret 3; }
+    if (scenario_call(?s, "tool.write", "{\"path\":\"a\",\"text\":\"1\\n4\\n\"}") || !scenario_file_is(?s, "a", "1\n2\n3\n"))               { ret 4; }
+    if (!scenario_asked(?s, "\"text\":\"Replaces the existing file a\"") || !scenario_asked(?s, " 1\\n-2\\n-3\\n+4\""))                     { ret 5; }
+
+    # an edit, and one that does not match
+    if (scenario_call(?s, "tool.edit", "{\"path\":\"a\",\"edits\":[{\"new\":\"one\",\"old\":\"1\"},{\"new\":\"\",\"old\":\"3\\n\"}]}"))              { ret 6; }
+    if (!scenario_asked(?s, "\"text\":\"Edits a\"") || !scenario_asked(?s, "-1\\n+one\\n 2\\n-3\"") || !scenario_file_is(?s, "a", "1\n2\n3\n"))      { ret 7; }
+    if (scenario_call(?s, "tool.edit", "{\"path\":\"a\",\"old\":\"7\",\"new\":\"8\"}") || !scenario_asked(?s, "\"fails\":\"old was not found in a")) { ret 8; }
+    if (scenario_call(?s, "tool.edit", "{\"path\":\"b\",\"old\":\"7\",\"new\":\"8\"}") || !scenario_asked(?s, "\"fails\":\"b does not exist\""))     { ret 9; }
+
+    # what goes with a file that is deleted or moved over
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"a\"}") || !scenario_asked(?s, "-1\\n-2\\n-3\"") || !scenario_file_is(?s, "a", "1\n2\n3\n")) { ret 10; }
+    if (!scenario_write(?s, "c", "1\nc"))                                                                                                         { ret 11; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"c\",\"to\":\"a\",\"overwrite\":true}") || !scenario_asked(?s, "replaces the existing file"))  { ret 12; }
+    if (!scenario_asked(?s, "-2\\n-3\\n+c\\n\\\\ No newline at the end anymore\""))                                                               { ret 13; }
+
+    # what cannot be compared is still said to be replaced, and not read when it is large
+    val binary: [3]u8 = "a\0b";
+    if (!scenario_write_bytes(?s, "bin", ?binary[0], 3))                                                                               { ret 14; }
+    if (scenario_call(?s, "tool.write", "{\"path\":\"bin\",\"text\":\"1\"}") || !scenario_asked(?s, "Replaces the existing file bin")) { ret 15; }
+    if (!scenario_asked(?s, "\"why\":\"the file is binary, 3 B\"") || scenario_asked(?s, "@@"))                                        { ret 16; }
+    all = vector_make[u8]();
+    fin { vector_drop[u8](?all); }
+    for (all.len < 4000001) { vector_push[u8](?all, 'x'); }
+    if (!scenario_write_bytes(?s, "big", all.data, all.len))                                                                                      { ret 17; }
+    if (scenario_call(?s, "tool.edit", "{\"path\":\"big\",\"old\":\"7\",\"new\":\"8\"}") || !scenario_asked(?s, "the file is too large, 4.0 MB")) { ret 18; }
+
+    # nothing is replaced by a file that is not there
+    if (scenario_call(?s, "tool.move", "{\"from\":\"gone\",\"to\":\"a\",\"overwrite\":true}") || !scenario_asked(?s, "\"fails\":\"gone does not exist\",\"text\":\"Moves gone to a\"")) { ret 19; }
+
+    # a move over something is told from one that is refused
+    if (scenario_call(?s, "tool.move", "{\"from\":\"c\",\"to\":\"a\"}") || !scenario_asked(?s, "\"fails\":\"a already exists"))            { ret 20; }
+    if (scenario_call(?s, "tool.move", "{\"from\":\"c\",\"to\":\"d\"}") || !scenario_asked(?s, "\"preview\":{\"text\":\"Moves c to d\"}")) { ret 21; }
+
+    # a folder goes with all that is in it, or not at all
+    if (!scenario_mkdir(?s, "sub") || !scenario_write(?s, "sub/x", "1"))                                                                                                            { ret 22; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"sub\",\"recursive\":true}") || !scenario_asked(?s, "\"preview\":{\"text\":\"Deletes the folder sub and everything in it\"}")) { ret 23; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"sub\"}") || !scenario_asked(?s, "\"fails\":\"sub is not empty"))                                                              { ret 24; }
+    if (scenario_call(?s, "tool.delete", "{\"path\":\"gone\"}") || !scenario_asked(?s, "\"fails\":\"gone does not exist\""))                                                        { ret 25; }
+    if (scenario_call(?s, "tool.write", "{\"path\":\"sub\",\"text\":\"1\"}") || !scenario_asked(?s, "\"fails\":\"sub is a folder\""))                                               { ret 26; }
+}
+
+test approve__asks_whatever_becomes_of_a_preview {
+    var s:       Scenario;
+    val answers: str = "[{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"yes\"},{\"choice\":\"no\"}]";
+    if (!scenario_open_asked(?s, answers, "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?PREVIEW_TEST_MANIFEST[0], $length_of(PREVIEW_TEST_MANIFEST), ?PREVIEW_TEST_MAIN[0], $length_of(PREVIEW_TEST_MAIN), nil, nil)) { ret 2; }
+    core_settle_roles(?s.core, "Choose one");
+    if (!core_start(?s.core)) { ret 3; }
+
+    # one without a preview, and those that tell nothing that can be shown
+    if (scenario_call(?s, "tool.plain", "{}") || !scenario_said(?s, "denied") || scenario_asked(?s, "\"preview\""))  { ret 4; }
+    if (scenario_call(?s, "tool.none", "{}") || scenario_asked(?s, "\"preview\""))                                   { ret 5; }
+    if (scenario_call(?s, "tool.broken", "{}") || !scenario_asked(?s, "\"preview\":{\"why\":\"there is no bell\"}")) { ret 6; }
+    if (scenario_call(?s, "tool.odd", "{\"diff\":{\"text\":1}}") || !scenario_asked(?s, "none that can be shown"))   { ret 7; }
+    if (scenario_call(?s, "tool.odd", "{\"fails\":true}") || !scenario_asked(?s, "none that can be shown"))          { ret 13; }
+
+    # one that never ends holds up neither the question nor the tool after it
+    val began: i64 = clock_now();
+    if (scenario_call(?s, "tool.asleep", "{}") || !scenario_said(?s, "denied") || !scenario_asked(?s, "it took too long")) { ret 8; }
+    if (scenario_call(?s, "tool.busy", "{}") || !scenario_said(?s, "denied") || !scenario_asked(?s, "it took too long"))   { ret 9; }
+    if (!scenario_call(?s, "tool.busy", "{}") || !scenario_said(?s, "ran") || clock_now() - began > 20000)                 { ret 10; }
+
+    # the preview of an overridden tool says nothing about the one that runs
+    if (scenario_call(?s, "tool.write", "{\"path\":\"a\",\"text\":\"1\"}") || scenario_asked(?s, "\"preview\"")) { ret 11; }
+
+    # there is nothing to ask for outside of a gate
+    if (scenario_call(?s, "test.early", "{}") || !scenario_said(?s, "only a gate")) { ret 12; }
+}
+
+test approve__shows_a_file_change_in_the_folder_of_an_agent {
+    var s: Scenario;
+    if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"}]", "[{\"text\":\"ok\"}]") || !scenario_add_builtin(?s, "agents", nil, nil)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?AGENT_FOLDER_TEST_MANIFEST[0], $length_of(AGENT_FOLDER_TEST_MANIFEST), ?AGENT_FOLDER_TEST_MAIN[0], $length_of(AGENT_FOLDER_TEST_MAIN), nil, nil)) { ret 2; }
+    s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"new\"}}]},{\"text\":\"done\"}]", SETTING_FROM_RUN);
+    if (!core_start(?s.core))                                                                                              { ret 3; }
+    if (!scenario_write(?s, "a.txt", "parent") || !scenario_mkdir(?s, "sub") || !scenario_write(?s, "sub/a.txt", "child")) { ret 4; }
+
+    if (!scenario_call(?s, "test.agent_folder", "{\"id\":1,\"folder\":\"sub\"}") || !scenario_gets_entry(?s, "agent.done", "\"agent\":1")) { ret 5; }
+    if (!scenario_asked(?s, "-child\\n+new\"") || scenario_asked(?s, "parent"))                                                            { ret 6; }
+    if (!scenario_file_is(?s, "sub/a.txt", "new") || !scenario_file_is(?s, "a.txt", "parent"))                                             { ret 7; }
+}
+
+test file__tells_the_lines_that_went_and_not_the_model {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a\",\"text\":\"new\"}}]},{\"calls\":[{\"id\":\"2\",\"name\":\"delete\",\"input\":{\"path\":\"a\"}}]},{\"calls\":[{\"id\":\"3\",\"name\":\"move\",\"input\":{\"from\":\"b\",\"to\":\"c\",\"overwrite\":true}}]},{\"calls\":[{\"id\":\"4\",\"name\":\"write\",\"input\":{\"path\":\"d\",\"text\":\"fresh\"}}]},{\"text\":\"done\"}]";
+    if (!scenario_open_turns(?s, "\"allow\"", steps) || !core_start(?s.core)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "a", "gone1\ngone2") || !scenario_write(?s, "b", "kept") || !scenario_write(?s, "c", "gone3")) { ret 2; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                                   { ret 3; }
+
+    if (!scenario_has_entry(?s, "message", "-gone1\\n-gone2\\n+new\"") || !scenario_has_entry(?s, "message", "\"removed\":1,\"state\":\"deleted\""))        { ret 4; }
+    if (!scenario_has_entry(?s, "message", "-gone3\\n+kept\"") || !scenario_has_entry(?s, "message", "\"state\":\"new\",\"text\":\"@@ line 1 @@\\n+fresh")) { ret 5; }
+
+    # the model is told what it was told before
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "\"text\":\"wrote a\"") || !scenario_said(?s, "\"text\":\"moved b to c\"")) { ret 6; }
+    if (scenario_said(?s, "gone1") || scenario_said(?s, "gone3") || scenario_said(?s, "@@ line"))                                             { ret 7; }
+}
+
 test claude__speaks_the_messages_api {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -3985,9 +4166,9 @@ test terminal__shows_an_agent_like_the_conversation {
     if (!scenario_call_about(?s, "test.talk", scenario_find_entry(?s, "work.start", ""), "\"open\":true")) { ret 6; }
 
     # markdown is laid out, and a call says in a row what it did until it is clicked
-    if (!scenario_said(?s, "It is done.") || !scenario_said(?s, "+2 lines")) { ret 7; }
-    if (scenario_said(?s, "**done**") || scenario_said(?s, "{\\\"path"))     { ret 8; }
-    if (!scenario_said(?s, "+second"))                                       { ret 9; }
+    if (!scenario_said(?s, "It is done.") || !scenario_said(?s, "new +2")) { ret 7; }
+    if (scenario_said(?s, "**done**") || scenario_said(?s, "{\\\"path"))   { ret 8; }
+    if (!scenario_said(?s, "+second"))                                     { ret 9; }
 }
 
 test terminal__guards_a_question_and_draws_again_when_it_counts {

@@ -4,8 +4,10 @@ use mevl.vm;
 use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_starts_with;
 use std.types.view.View;
 use zunk.api.call.call_copy_text;
 use zunk.api.call.call_fail;
@@ -17,11 +19,14 @@ use zunk.core.ext.value.value_read;
 use zunk.core.ext.value.value_write;
 use zunk.core.role.mailbox.request_make;
 use zunk.core.role.role.ROLE_TOOL_LIMIT;
+use zunk.core.role.role.ROLE_TOOL_PREFIX;
+use zunk.core.role.role.RolePreview;
 use zunk.core.role.role.RoleTool;
 use zunk.core.role.role.role_call;
 use zunk.core.role.role.role_call_tools;
 use zunk.core.role.role.role_confirm;
 use zunk.core.role.role.role_list;
+use zunk.core.role.role.role_preview;
 use zunk.core.role.role.role_provide;
 use zunk.core.role.role.role_send;
 use zunk.core.role.role.role_stop;
@@ -53,11 +58,17 @@ fun role_api_provide(call: *vm.Call) vm.Value {
     fin { vector_drop[u8](?about); }
     if (!call_write_value(call, 2, ?about) || call.failed) { ret vm.NIL; }
 
+    # gates are only asked about tools, so nobody would ever see the preview of another role
+    var preview: opt[usize];
+    val has:     bool = call.count > 3 && !vm.is_nil(vm.arg(call, 3));
+    if (has && !str_starts_with(name, ROLE_TOOL_PREFIX)) { ret vm.fail(call, "only a tool can have a preview"); }
+
     # a spare answers in the name of its lead, which has the role already
     val hook: usize = instance_add_hook(host.instance, f);
-    var why:  Bytes = vector_make[u8]();
-    var ok:   bool  = true;
-    if (host.instance.lead == host.instance) { ok = role_provide(?host.core.roles, host.instance, name, hook, bytes_str(?about), ?why); }
+    if (has) { preview = opt[usize].some{instance_add_hook(host.instance, vm.arg(call, 3))}; }
+    var why: Bytes = vector_make[u8]();
+    var ok:  bool  = true;
+    if (host.instance.lead == host.instance) { ok = role_provide(?host.core.roles, host.instance, name, hook, preview, bytes_str(?about), ?why); }
     or                                       { ok = role_confirm(?host.core.roles, host.instance, name, hook, ?why); }
     if (!ok)                                 { ret call_fail(call, ?why); }
     vector_drop[u8](?why);
@@ -170,6 +181,26 @@ fun role_api_call_tools(call: *vm.Call) vm.Value {
     ret results;
 }
 
+# zunk.role.preview, only while a gate is asked about a call
+# ---
+# call: the native call
+# ret:  what the preview of the tool returned, or nil when it has none. the call fails when the
+#       preview does or is late
+fun role_api_preview(call: *vm.Call) vm.Value {
+    val host:    *ExtensionHost = vm.host(call);
+    val seconds: f64            = vm.arg_num(call, 0);
+    if (call.failed) { ret vm.NIL; }
+
+    var out: Bytes       = vector_make[u8]();
+    val got: RolePreview = role_preview(host.instance, (seconds * 1000.0)::i64, ?out);
+    if (sel got.failed) { ret call_fail(call, ?out); }
+
+    var made: vm.Value = vm.NIL;
+    if (sel got.made) { made = value_read(call.vm, out.data, out.len); }
+    vector_drop[u8](?out);
+    ret made;
+}
+
 # zunk.role.stopped, for checkpoints between blocking calls
 # ---
 # call: the native call
@@ -234,6 +265,7 @@ pub fun role_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.role.provide", role_api_provide);
     vm.native(program, "zunk.role.call", role_api_call);
     vm.native(program, "zunk.role.call_tools", role_api_call_tools);
+    vm.native(program, "zunk.role.preview", role_api_preview);
     vm.native(program, "zunk.role.stopped", role_api_stopped);
     vm.native(program, "zunk.role.send", role_api_send);
     vm.native(program, "zunk.role.list", role_api_list);

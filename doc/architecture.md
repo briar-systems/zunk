@@ -105,6 +105,8 @@ Every function that reaches outside zunk checks a permission, writes a journal e
 
 The core calls the gates, not the loop, so a replaced loop cannot bypass approval.
 
+A tool can come with a preview, a function that tells what a call would do, for example as a diff. `approve` asks for it with `role.preview` when it needs an answer from the user, and passes it on to `ask`. It knows nothing about the tool, and does not name it either: the core knows which call the gate is judging, in which session or subagent it is made and which extension would answer it, and asks that one. The gate waits for a limited time only. A preview that fails or is late changes nothing about the question, except that it shows the input of the call.
+
 No extension can write to `.zunk` or `zunk.toml`, since that would allow it to change its own permissions.
 
 ## Secrets

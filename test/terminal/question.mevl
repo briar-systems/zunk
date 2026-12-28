@@ -12,9 +12,9 @@ fun test_press(name: str) do
     screen_draw()
 end
 
-fun test_rows() str do
+fun test_rows(height: int = 20) str do
     var rows: []any = []
-    question.question_lay(rows, 100, 20)
+    question.question_lay(rows, 100, height)
     var said: str = ""
     for row in rows do
         if row is str do
@@ -57,7 +57,7 @@ screen_ask({
 var test_shown: str = test_rows()
 test_expect(text.find(test_shown, "Contains hidden characters") != 0, "the warning")
 test_expect(text.find(test_shown, "Requested by agent \"helper\"") != 0, "who asks stays with the warning")
-test_expect(text.find(test_shown, "page up/page down") == 0, "nothing to scroll")
+test_expect(text.find(test_shown, "page up/page down") == 0 and not question.question_is_long(), "nothing to scroll")
 
 test_expect(question.is_focused and question.question_is_waiting(), "it does not take keys at first")
 test_press("down")
@@ -123,3 +123,80 @@ for name in ["pagedown", "pageup"] do
     end
 end
 test_expect(question.top == 1, "back at the start")
+
+# what a tool tells of a call stands for its input once it has the lines that change
+fun test_preview(input: any, told: any) str do
+    question.question_close()
+    screen_ask({ id: "5", tool: "write", value: input, preview: told, choices: [{ id: "yes", text: "Yes" }, { id: "no", text: "No" }] })
+    ret test_rows()
+end
+var foreseen: str = test_preview({ path: "a", text: "whole text" }, { text: "Replaces the existing file a", diff: { state: "modified", added: 1, removed: 2, text: "@@ line 1 @@\n kept\n-old1\n-old2\n+new" } })
+test_expect(text.find(foreseen, "Replaces the existing file a  +1 -2") != 0, "what it does: {foreseen}")
+test_expect(text.find(foreseen, "-old2") != 0 and text.find(foreseen, "+new") != 0 and text.find(foreseen, "whole text") == 0, "the lines: {foreseen}")
+test_expect(text.find(foreseen, "hidden characters") == 0, "nothing is hidden: {foreseen}")
+
+foreseen = test_preview({ path: "a", text: "whole text" }, { text: "Replaces the existing file a", diff: { state: "modified", why: "the file is binary" } })
+test_expect(text.find(foreseen, "Replaces the existing file a") != 0 and text.find(foreseen, "not shown: the file is binary") != 0 and text.find(foreseen, "text: whole text") != 0, "no lines to show: {foreseen}")
+
+foreseen = test_preview({ path: "a", text: "whole text" }, { why: "it took too long" })
+test_expect(text.find(foreseen, "No preview: it took too long") != 0 and text.find(foreseen, "text: whole text") != 0, "no preview: {foreseen}")
+
+foreseen = test_preview({ path: "a", text: "" }, { text: "Writes a, which has this text already", diff: { state: "modified", added: 0, removed: 0, text: "" } })
+test_expect(text.find(foreseen, "already") != 0 and text.find(foreseen, "path: a") == 0, "nothing changes: {foreseen}")
+
+# how a file ends its lines hides nothing, unless that is what changes
+foreseen = test_preview({}, { text: "Edits a", diff: { state: "modified", added: 1, removed: 1, text: "@@ line 1 @@\n-old\r\n+new\r" } })
+test_expect(text.find(foreseen, "hidden characters") == 0 and text.find(foreseen, "u000d") == 0, "the same line ends: {foreseen}")
+foreseen = test_preview({}, { text: "Edits a", diff: { state: "modified", added: 1, removed: 1, text: "@@ line 1 @@\n-old\n+old\r" } })
+test_expect(text.find(foreseen, "Contains hidden characters") != 0 and text.find(foreseen, "+old\\u000d") != 0, "other line ends: {foreseen}")
+foreseen = test_preview({}, { text: "Edits a{text.char(27)}[8m", diff: { state: "new", added: 1, removed: 0, text: "@@ line 1 @@\n+a{text.char(27)}[8m" } })
+test_expect(text.find(foreseen, "Edits a\\u001b[8m") != 0 and text.find(foreseen, "+a\\u001b[8m") != 0, "an escape: {foreseen}")
+
+# a call that would fail is told from a preview that is missing, and its input is shown
+foreseen = test_preview({ path: "a", old: "x" }, { text: "Edits a", fails: "old was not found in a" })
+test_expect(text.find(foreseen, "Edits a") != 0 and text.find(foreseen, "This would fail: old was not found in a") != 0 and text.find(foreseen, "old: x") != 0, "it would fail: {foreseen}")
+test_expect(text.find(foreseen, "No preview") == 0, "there is a preview: {foreseen}")
+
+var heights: []int = [20, 14, 8]
+
+# what the call would do stays in sight while the lines scroll, and only these are counted
+var many: str = "@@ line 1 @@"
+for i in 1..40 do
+    many = many + "\n+line {i};"
+end
+foreseen = test_preview({}, { text: "Replaces the existing file a", diff: { state: "modified", added: 40, removed: 0, text: many } })
+test_expect(text.find(foreseen, " of 41 lines") != 0 and question.question_is_long(), "the lines are counted: {foreseen}")
+for height in heights do
+    question.top = 1
+    var seen: str = ""
+    for _ in 1..45 do
+        foreseen = test_rows(height)
+        test_expect(text.find(foreseen, "Replaces the existing file a  +40 -0") != 0 and text.find(foreseen, "No") != 0, "it stays at {height}: {foreseen}")
+        seen = seen + foreseen
+        question.question_scroll(10)
+    end
+    for i in 1..40 do
+        test_expect(text.find(seen, "+line {i};") != 0, "line {i} is skipped at {height}")
+    end
+end
+
+# one that is too long to stay leaves room for the rest, and all of it can be read
+var sentence: str = ""
+for i in 1..200 do
+    sentence = sentence + "word{i}. "
+end
+foreseen = test_preview({ path: "a" }, { text: sentence })
+for height in heights do
+    question.top = 1
+    var seen: str = ""
+    for _ in 1..45 do
+        foreseen = test_rows(height)
+        test_expect(text.find(foreseen, "word1.") != 0 and text.find(foreseen, "Yes") != 0 and text.find(foreseen, "No") != 0, "a long one at {height}: {foreseen}")
+        seen = seen + foreseen
+        question.question_scroll(10)
+    end
+    test_expect(text.find(seen, "word200.") != 0 and text.find(seen, "path: a") != 0, "the end of it at {height}")
+    for i in 1..200 do
+        test_expect(text.find(seen, "word{i}.") != 0, "word {i} is skipped at {height}")
+    end
+end

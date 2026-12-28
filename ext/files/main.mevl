@@ -1,5 +1,6 @@
 # tools for the project's files
 
+use change
 use std.list
 use std.math
 use std.text
@@ -141,10 +142,34 @@ end
 # tool.write
 # ---
 # input: { path, text }
-# ret:   that it was written
+# ret:   that it was written, with the lines that changed
 fun file_write(input: any) any do
+    var told: any = change.change_tell(change.state_read(input.path), change.state_make(input.text))
     file.write(input.path, input.text)
-    ret "wrote {input.path}"
+    ret { text: "wrote {input.path}", diff: told }
+end
+
+# tell what tool.write would do
+# ---
+# input: { path, text }
+# ret:   { text, diff }, or { text, fails } when a folder is in the way
+fun write_preview(input: any) any do
+    var before: any = change.state_read(input.path)
+    if before.kind == "folder" do
+        ret { text: "Writes {input.path}", fails: "{input.path} is a folder" }
+    end
+
+    var said: str = "Replaces the existing file {input.path}"
+    if before.kind == "none" do
+        said = "Creates {input.path}"
+    end
+    or before.kind == "unknown" do
+        said = "Writes {input.path}, replacing the file if there is one"
+    end
+    or before.text == input.text do
+        said = "Writes {input.path}, which has this text already"
+    end
+    ret { text: said, diff: change.change_tell(before, change.state_make(input.text), diff.AROUND) }
 end
 
 # replace one unique occurrence of old with new in content
@@ -176,12 +201,12 @@ fun text_replace_once(content: str, path: str, old: any, new: any, label: str) s
     ret content[..(at - 1)] + (new as str) + content[(at + wanted.len)..]
 end
 
-# tool.edit
+# make the replacements of a call in a text
 # ---
-# input: { path, old, new } or { path, edits: [{ old, new }, ...] }
-# ret:   that it was edited, with the lines that changed. fails unless every old occurs in the buffer
-#        exactly once
-fun file_edit(input: any) any do
+# input:  { path, old, new } or { path, edits: [{ old, new }, ...] }
+# before: the text of the file
+# ret:    the text after. fails unless every old occurs in the buffer exactly once
+fun edit_apply(input: any, before: str) str do
     if input.edits != nil do
         if input.old != nil or input.new != nil do
             fail "provide either old and new, or edits, not both"
@@ -191,7 +216,6 @@ fun file_edit(input: any) any do
         end
     end
 
-    var before: str = file.read(input.path)
     var after: str = before
     if input.edits == nil do
         after = text_replace_once(before, input.path, input.old, input.new, "")
@@ -202,26 +226,187 @@ fun file_edit(input: any) any do
         end
         after = text_replace_once(after, input.path, one.old, one.new, "edit {i}: ")
     end
+    ret after
+end
+
+# tool.edit
+# ---
+# input: { path, old, new } or { path, edits: [{ old, new }, ...] }
+# ret:   that it was edited, with the lines that changed. fails as edit_apply does
+fun file_edit(input: any) any do
+    var before: str = file.read(input.path)
+    var after: str = edit_apply(input, before)
+    var told: any = diff.change_tell(before, after)
     file.write(input.path, after)
-    ret { text: "edited {input.path}", diff: diff.change_tell(before, after) }
+    ret { text: "edited {input.path}", diff: told }
+end
+
+# tell what tool.edit would do
+# ---
+# input: as tool.edit gets it
+# ret:   { text, diff }, or { text, fails } when there is nothing to edit or an old does not match
+fun edit_preview(input: any) any do
+    var said: str = "Edits {input.path}"
+    var before: any = change.state_read(input.path)
+    if before.kind == "none" do
+        ret { text: said, fails: "{input.path} does not exist" }
+    end
+    if before.kind == "folder" do
+        ret { text: said, fails: "{input.path} is a folder" }
+    end
+
+    # one that is too large to compare may match or not
+    var after: any = before
+    if before.text != nil do
+        var failure: err = try do
+            after = change.state_make(edit_apply(input, before.text))
+        end
+        if failure != nil do
+            ret { text: said, fails: failure.message }
+        end
+    end
+    ret { text: said, diff: change.change_tell(before, after, diff.AROUND) }
 end
 
 # tool.move
 # ---
 # input: { from, to, overwrite }
-# ret:   that it was moved
+# ret:   that it was moved, with the lines that changed in a file it replaced
 fun file_move(input: any) any do
+    var told: any = move_compare(input, diff.TOLD_AROUND)
     file.move(input.from, input.to, input.overwrite or false)
-    ret "moved {input.from} to {input.to}"
+    ret { text: "moved {input.from} to {input.to}", diff: told }
+end
+
+# compare what a call of tool.move replaces with what takes its place
+# ---
+# input:  { from, to, overwrite }
+# around: how many lines around a change are shown with it
+# ret:    as change.change_tell gives it, or nil when it replaces no file
+fun move_compare(input: any, around: num) any do
+    if not input.overwrite or file.look(input.to).kind != "file" do
+        ret nil
+    end
+    ret change.change_tell(change.state_read(input.to), change.state_read(input.from), around)
+end
+
+# tell what tool.move would do
+# ---
+# input: { from, to, overwrite }
+# ret:   { text, diff }, without a diff when no file is replaced, or { text, fails } when it cannot be moved
+fun move_preview(input: any) any do
+    var said: str = "Moves {input.from} to {input.to}"
+    var from: any = file.look(input.from)
+    var to: any = file.look(input.to)
+    var why: str = move_find_fault(input, from, to)
+    if why != "" do
+        ret { text: said, fails: why }
+    end
+
+    if to.kind == "none" or input.from == input.to do
+        ret { text: said }
+    end
+    if to.kind == "folder" do
+        ret { text: "{said} and replaces the empty folder there" }
+    end
+    if to.kind == "unknown" do
+        ret { text: "{said}, replacing what is there if it can" }
+    end
+    ret { text: "{said} and replaces the existing file there", diff: move_compare(input, diff.AROUND) }
+end
+
+# find what is in the way of a move
+# ---
+# input: { from, to, overwrite }
+# from:  what is there to move, as file.look tells it
+# to:    what is at the destination
+# ret:   why it cannot be moved, or "" when nothing is known to be in the way
+fun move_find_fault(input: any, from: any, to: any) str do
+    if from.is_link do
+        ret "{input.from} is a symbolic link and cannot be moved"
+    end
+    if from.kind == "none" do
+        ret "{input.from} does not exist"
+    end
+    if to.is_link do
+        ret "{input.to} is a symbolic link and cannot be overwritten"
+    end
+    if to.kind == "none" or to.kind == "unknown" or input.from == input.to do
+        ret ""
+    end
+
+    # only a file takes the place of a file, and a folder that of an empty one
+    if not input.overwrite do
+        ret "{input.to} already exists, and overwrite is not set"
+    end
+    if from.kind == "file" and to.kind == "folder" do
+        ret "{input.to} is a folder and cannot be replaced by a file"
+    end
+    if from.kind == "folder" and to.kind != "folder" do
+        ret "{input.to} is a file and cannot be replaced by a folder"
+    end
+    if to.kind == "folder" and file.list(input.to).len > 0 do
+        ret "{input.to} is a folder that is not empty"
+    end
+    ret ""
 end
 
 # tool.delete
 # ---
 # input: { path, recursive }
-# ret:   that it was deleted
+# ret:   that it was deleted, with the lines a file had
 fun file_delete(input: any) any do
+    var told: any = delete_compare(input, diff.TOLD_AROUND)
     file.remove(input.path, input.recursive or false)
-    ret "deleted {input.path}"
+    ret { text: "deleted {input.path}", diff: told }
+end
+
+# get the lines that go with a call of tool.delete
+# ---
+# input:  { path, recursive }
+# around: how many lines around a change are shown with it
+# ret:    as change.change_tell gives it, or nil when it deletes no single file
+fun delete_compare(input: any, around: num) any do
+    if file.look(input.path).kind != "file" do
+        ret nil
+    end
+    ret change.change_tell(change.state_read(input.path), { kind: "none" }, around)
+end
+
+# tell what tool.delete would do
+# ---
+# input: { path, recursive }
+# ret:   { text, diff }, without a diff for a folder, or { text, fails } when it cannot be deleted
+fun delete_preview(input: any) any do
+    var said: str = "Deletes {input.path}"
+    var now: any = file.look(input.path)
+    if now.is_link do
+        ret { text: said, fails: "{input.path} is a symbolic link and cannot be deleted" }
+    end
+    if now.kind == "none" do
+        ret { text: said, fails: "{input.path} does not exist" }
+    end
+    if now.kind == "other" do
+        ret { text: said, fails: "{input.path} is neither a file nor a folder" }
+    end
+    if now.kind == "file" do
+        ret { text: said, diff: delete_compare(input, diff.AROUND) }
+    end
+
+    # what is in a folder is not counted, as there can be any number of files
+    if now.kind == "unknown" and input.recursive do
+        ret { text: "{said}, and everything in it if it is a folder" }
+    end
+    if now.kind == "unknown" do
+        ret { text: said }
+    end
+    if input.recursive do
+        ret { text: "Deletes the folder {input.path} and everything in it" }
+    end
+    if file.list(input.path).len > 0 do
+        ret { text: "Deletes the folder {input.path}", fails: "{input.path} is not empty, and recursive is not set" }
+    end
+    ret { text: "Deletes the empty folder {input.path}" }
 end
 
 # tool.mkdir
@@ -294,7 +479,7 @@ role.provide("tool.write", file_write, {
         path: PATH_SCHEMA,
         text: { type: "string", description: "Full content of the file" }
     }, ["path", "text"])
-})
+}, write_preview)
 role.provide("tool.edit", file_edit, {
     about: "Replace text in a file. Pass old and new for one change, or edits for several in order. Each old must match exactly and occur only once.",
     input: input_schema({
@@ -314,7 +499,7 @@ role.provide("tool.edit", file_edit, {
             }
         }
     }, ["path"])
-})
+}, edit_preview)
 role.provide("tool.move", file_move, {
     about: "Move or rename a file or folder.",
     input: input_schema({
@@ -322,14 +507,14 @@ role.provide("tool.move", file_move, {
         to: PATH_SCHEMA,
         overwrite: { type: "boolean", description: "Replace an existing file at the destination. Defaults to false" }
     }, ["from", "to"])
-})
+}, move_preview)
 role.provide("tool.delete", file_delete, {
     about: "Delete a file or folder. Folders must be empty unless recursive is true.",
     input: input_schema({
         path: PATH_SCHEMA,
         recursive: { type: "boolean", description: "Delete a non-empty folder and everything in it. Defaults to false" }
     }, ["path"])
-})
+}, delete_preview)
 role.provide("tool.mkdir", folder_make, {
     about: "Create a folder and any missing parent folders.",
     input: input_schema({

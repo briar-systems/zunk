@@ -22,6 +22,10 @@
 # checked here and not by the caller: every gate.* role is asked before any tool.* role is
 # called, and each of them can refuse.
 #
+# a tool can come with a preview, which tells what a call of it would do without doing it. a gate
+# asks for that of the call it judges, and not of a tool by its name: only the core knows which
+# table the call is made in and who answers it there, so what is told is about that very call.
+#
 # what a tool promises in its metadata decides what it may run beside, see RoleReach. a call has
 # one seat, the instance that answers it: the lead of the extension, or a spare for a tool that
 # keeps nothing between calls.
@@ -32,6 +36,7 @@ use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
@@ -44,8 +49,12 @@ use zunk.core.ext.manifest.manifest_overrides;
 use zunk.core.role.mailbox.Request;
 use zunk.core.role.mailbox.mailbox_is_idle;
 use zunk.core.role.mailbox.mailbox_post;
+use zunk.core.role.mailbox.request_drop;
+use zunk.core.role.mailbox.request_leave;
 use zunk.core.role.mailbox.request_make;
+use zunk.core.role.mailbox.request_make_shared;
 use zunk.core.role.mailbox.request_wait;
+use zunk.core.role.mailbox.request_wait_for;
 use zunk.util.json.JsonDoc;
 use zunk.util.json.JsonValue;
 use zunk.util.json.json_doc_drop;
@@ -73,13 +82,28 @@ use zunk.util.memory.vector_remove;
 
 # an extension that provides a role
 # ---
-# owner: the lead of the extension
-# hook:  the index of its function, the same in the lead and its spares
-# about: what it says about the role, as json text
+# owner:   the lead of the extension
+# hook:    the index of its function, the same in the lead and its spares
+# preview: the index of the function that tells what a call would do, for a tool that has one
+# about:   what it says about the role, as json text
 rec RoleProvider {
-    owner: *Instance;
-    hook:  usize;
-    about: str;
+    owner:   *Instance;
+    hook:    usize;
+    preview: opt[usize];
+    about:   str;
+}
+
+# the call of a tool a gate is asked about
+# ---
+# table: the role table it is made in
+# from:  the extension that makes it, or nil for zunk itself
+# name:  the tool's role
+# data:  the tool's argument as json text
+rec RoleTopic {
+    table: *RoleTable;
+    from:  *Instance;
+    name:  str;
+    data:  str;
 }
 
 # a role with its providers
@@ -589,11 +613,12 @@ fun role_table_describe(table: *RoleTable, name: str, out: *Bytes) {
 # instance: the extension instance
 # name:     the role's name, copied
 # hook:     the index of the function behind it
+# preview:  the index of the function that tells what a call of it would do, if there is one
 # about:    what the extension says about it, as json text, copied
 # why:      receives why it may not
 # ret:      false when it is a role of a built-in extension and the manifest does not say that it
 #           is overridden
-pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: usize, about: str, why: *Bytes) bool {
+pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: usize, preview: opt[usize], about: str, why: *Bytes) bool {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
     val had: *Role = role_table_find(table, name);
@@ -608,7 +633,7 @@ pub fun role_provide(table: *RoleTable, instance: *Instance, name: str, hook: us
         ret false;
     }
 
-    val one: RoleProvider = RoleProvider{owner: instance, hook: hook, about: text_copy(about)};
+    val one: RoleProvider = RoleProvider{owner: instance, hook: hook, preview: preview, about: text_copy(about)};
     if (had == nil) {
         var role: Role = Role{name: text_copy(name), providers: vector_make[RoleProvider](), unused: vector_make[RoleProvider]()};
         vector_push[RoleProvider](?role.providers, one);
@@ -685,6 +710,71 @@ fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
     ret false;
 }
 
+# find who answers a call. the caller holds the lock
+# ---
+# table: the role table
+# from:  the extension that calls, or nil for zunk itself
+# name:  the role's name
+# why:   receives the reason when nobody does, appended
+# ret:   the provider, or nil
+fun role_find_answerer(table: *RoleTable, from: *Instance, name: str, why: *Bytes) *RoleProvider {
+    val role: *Role = role_table_find(table, name);
+    if (role == nil) {
+        bytes_append_str(why, "no extension provides role ");
+        bytes_append_str(why, name);
+        ret nil;
+    }
+
+    # a provider that calls its own role reaches the one below it
+    val at: usize = role_provider_index(role, from);
+    if (at == 0) {
+        bytes_append_str(why, from.about.name);
+        bytes_append_str(why, " called the role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, ", but it is the only provider of it");
+        ret nil;
+    }
+    ret ?role.providers.data[at - 1];
+}
+
+# put a call into the mailbox of an instance. the caller holds the lock
+# ---
+# from:    the extension that calls, or nil for zunk itself
+# to:      the instance that is to answer
+# hook:    the index of the function to call
+# name:    the role that is called
+# data:    the argument as json text
+# request: receives the answer, or nil when nobody waits
+# why:     receives the reason on failure, appended
+# ret:     whether it was accepted
+fun role_put(from: *Instance, to: *Instance, hook: usize, name: str, data: str, request: *Request, why: *Bytes) bool {
+    # check under the same lock as publishing the wait, so stop cannot miss a new child
+    if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
+        bytes_append_str(why, ROLE_STOPPED);
+        ret false;
+    }
+
+    # a caller that already waits, directly or not, would never be answered
+    if (request != nil && role_wait_is_ring(from, to)) {
+        bytes_append_str(why, from.about.name);
+        bytes_append_str(why, " called the role ");
+        bytes_append_str(why, name);
+        bytes_append_str(why, " while its provider ");
+        bytes_append_str(why, to.about.name);
+        bytes_append_str(why, " is waiting for it, which would deadlock");
+        ret false;
+    }
+
+    if (!mailbox_post(?to.mailbox, hook, data, request)) {
+        bytes_append_str(why, "zunk is shutting down");
+        ret false;
+    }
+    if (request != nil && from != nil) {
+        vector_push[RoleWait](?from.waiting, RoleWait{to: to, request: request});
+    }
+    ret true;
+}
+
 # put a call into the mailbox of a role's provider
 # ---
 # table:   the role table
@@ -698,54 +788,16 @@ fun role_wait_is_ring(from: *Instance, to: *Instance) bool {
 fun role_post(table: *RoleTable, from: *Instance, seat: *Instance, name: str, data: str, request: *Request, why: *Bytes) bool {
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
-    # check under the same lock as publishing the wait, so stop cannot miss a new child
-    if (from != nil && atomic.load(?from.mailbox.stop) != 0) {
-        bytes_append_str(why, ROLE_STOPPED);
-        ret false;
-    }
-    val role: *Role = role_table_find(table, name);
-    if (role == nil) {
-        bytes_append_str(why, "no extension provides role ");
-        bytes_append_str(why, name);
-        ret false;
-    }
+    val by: *RoleProvider = role_find_answerer(table, from, name, why);
+    if (by == nil) { ret false; }
 
-    # a provider that calls its own role reaches the one below it
-    val at: usize = role_provider_index(role, from);
-    if (at == 0) {
-        bytes_append_str(why, from.about.name);
-        bytes_append_str(why, " called the role ");
-        bytes_append_str(why, name);
-        bytes_append_str(why, ", but it is the only provider of it");
-        ret false;
-    }
-
-    # a caller that already waits, directly or not, would never be answered
-    val by: *RoleProvider = ?role.providers.data[at - 1];
-    var to: *Instance     = by.owner;
+    var to: *Instance = by.owner;
     if (seat != nil) { to = seat; }
-    if (request != nil && role_wait_is_ring(from, to)) {
-        bytes_append_str(why, from.about.name);
-        bytes_append_str(why, " called the role ");
-        bytes_append_str(why, name);
-        bytes_append_str(why, " while its provider ");
-        bytes_append_str(why, to.about.name);
-        bytes_append_str(why, " is waiting for it, which would deadlock");
-        ret false;
-    }
-
-    if (!mailbox_post(?to.mailbox, by.hook, data, request)) {
-        bytes_append_str(why, "zunk is shutting down");
-        ret false;
-    }
-    if (request != nil && from != nil) {
-        vector_push[RoleWait](?from.waiting, RoleWait{to: to, request: request});
-    }
-    ret true;
+    ret role_put(from, to, by.hook, name, data, request, why);
 }
 
 # what the names of tools start with
-val ROLE_TOOL_PREFIX: str = "tool.";
+pub val ROLE_TOOL_PREFIX: str = "tool.";
 # what the names of gates start with
 val ROLE_GATE_PREFIX: str = "gate.";
 
@@ -778,6 +830,7 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
     json_write_close(?asked, '}');
 
     # what is allowed in a session is settled in one place, for its agents too
+    var topic: RoleTopic  = RoleTopic{table: table, from: from, name: name, data: data};
     var judge: *RoleTable = table;
     for (judge.owner != nil) { judge = judge.owner; }
 
@@ -790,7 +843,7 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
 
         # nil from the gate means go on
         var said: Bytes = vector_make[u8]();
-        val went: bool  = role_deliver(judge, from, gate, bytes_str(?asked), ?said);
+        val went: bool  = role_deliver(judge, from, gate, bytes_str(?asked), ?topic, ?said);
         if (went && str_equals(bytes_str(?said), "null")) {
             vector_drop[u8](?said);
             cnt;
@@ -819,7 +872,11 @@ fun role_ask_gates(table: *RoleTable, from: *Instance, name: str, data: str, out
 # ret:   whether it succeeded
 pub fun role_call(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
     if (!role_allowed(table, from, name, data, out)) { ret false; }
-    ret role_deliver(table, from, name, data, out);
+
+    # a gate that asks the one below it asks about the same call
+    var topic: ptr = nil;
+    if (from != nil && from.mailbox.asked != nil && str_starts_with(name, ROLE_GATE_PREFIX)) { topic = from.mailbox.asked.topic; }
+    ret role_deliver(table, from, name, data, topic, out);
 }
 
 # single and grouped calls share the same tool bar and gates
@@ -845,10 +902,12 @@ fun role_allowed(table: *RoleTable, from: *Instance, name: str, data: str, out: 
 # from:  the extension that calls, or nil for zunk itself
 # name:  the role's name
 # data:  the argument as json text
+# topic: the call a gate is asked about, or nil
 # out:   receives the result as json text, or the reason it failed, appended
 # ret:   whether it succeeded
-fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, out: *Bytes) bool {
+fun role_deliver(table: *RoleTable, from: *Instance, name: str, data: str, topic: *RoleTopic, out: *Bytes) bool {
     var request: Request = request_make();
+    request.topic = topic;
     if (!role_post(table, from, nil, name, data, ?request, out)) { ret false; }
     role_join(from, ?request);
     bytes_append(out, request.reply.data, request.reply.len);
@@ -865,14 +924,102 @@ fun role_join(from: *Instance, request: *Request) {
     if (from == nil) { ret; }
     mutex.lock(?role_lock);
     fin { mutex.unlock(?role_lock); }
-    var i: usize = 0;
-    for (i < from.waiting.len && from.waiting.data[i].request != request) { i = i + 1; }
-    if (i < from.waiting.len) { vector_remove[RoleWait](?from.waiting, i, 1); }
+    role_wait_drop(from, request);
     if (atomic.load(?from.mailbox.stop) != 0) {
         request.ok        = false;
         request.reply.len = 0;
         bytes_append_str(?request.reply, ROLE_STOPPED);
     }
+}
+
+# forget that an instance waits for a request. the caller holds the lock
+# ---
+# from:    the instance
+# request: the request
+fun role_wait_drop(from: *Instance, request: *Request) {
+    var i: usize = 0;
+    for (i < from.waiting.len && from.waiting.data[i].request != request) { i = i + 1; }
+    if (i < from.waiting.len) { vector_remove[RoleWait](?from.waiting, i, 1); }
+}
+
+# what came of asking for a preview
+# ---
+# none:   the tool has none
+# made:   the preview, as json text
+# failed: why there is none
+pub tag RolePreview: u8 {
+    none;
+    made;
+    failed;
+}
+
+# the reason a preview fails with that is not there in time
+val ROLE_PREVIEW_LATE: str = "it took too long";
+
+# have the tool a gate is asked about tell what the call would do. the call itself is not made. the
+# gate is held up for the time it gives at most, whatever the tool does
+# ---
+# gate: the instance that answers the gate, whose thread this is
+# ms:   how long the tool may take, in milliseconds
+# out:  receives the preview, or the reason it failed, appended
+# ret:  what came of it
+pub fun role_preview(gate: *Instance, ms: i64, out: *Bytes) RolePreview {
+    if (gate.mailbox.asked == nil || gate.mailbox.asked.topic == nil) {
+        bytes_append_str(out, "only a gate can ask for a preview, while it is asked about a call");
+        ret RolePreview.failed{};
+    }
+    val topic:   *RoleTopic = gate.mailbox.asked.topic;
+    val request: *Request   = request_make_shared();
+    var to:      *Instance  = nil;
+
+    # whoever would answer the call tells about it, in the table the call is made in
+    mutex.lock(?role_lock);
+    val by:  *RoleProvider = role_find_answerer(topic.table, topic.from, topic.name, out);
+    var put: bool          = false;
+    if (by != nil) {
+        if (sel by.preview.some) {
+            to  = by.owner;
+            put = role_put(gate, to, by.preview.some, topic.name, topic.data, request, out);
+        }
+    }
+    mutex.unlock(?role_lock);
+    if (!put) {
+        request_drop(request);
+        if (by != nil && to == nil) { ret RolePreview.none{}; }
+        ret RolePreview.failed{};
+    }
+
+    # one that is late is stopped at once, and whatever it still does is not waited for
+    if (!request_wait_for(request, ms) && role_leave(gate, to, request)) {
+        bytes_append_str(out, ROLE_PREVIEW_LATE);
+        ret RolePreview.failed{};
+    }
+    role_join(gate, request);
+    bytes_append(out, request.reply.data, request.reply.len);
+    val ok: bool = request.ok;
+    request_drop(request);
+    if (ok) { ret RolePreview.made{}; }
+    ret RolePreview.failed{};
+}
+
+# stop a call and what it waits for, and no longer wait for it
+# ---
+# from:    the instance that waits
+# to:      the instance that was to answer
+# request: the request, made with request_make_shared
+# ret:     whether it is left, false when it was answered in the meantime and is still the caller's
+fun role_leave(from: *Instance, to: *Instance, request: *Request) bool {
+    mutex.lock(?role_lock);
+    fin { mutex.unlock(?role_lock); }
+
+    # the second stop interrupts a program that waits for nothing the first could end
+    if (instance_stop_call(to, 0, request, ROLE_PREVIEW_LATE)) {
+        role_stop_waits(to);
+        instance_stop_call(to, 0, request, ROLE_PREVIEW_LATE);
+    }
+    if (!request_leave(request)) { ret false; }
+    role_wait_drop(from, request);
+    ret true;
 }
 
 # how many tools of one group run together, each on the thread of its seat and never two in a vm

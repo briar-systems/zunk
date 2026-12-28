@@ -27,6 +27,7 @@ use zunk.api.call.effect_add_text;
 use zunk.api.call.effect_begin;
 use zunk.api.call.effect_record;
 use zunk.api.file.reach.reach_allow_read;
+use zunk.api.file.reach.reach_can_read;
 use zunk.api.file.reach.reach_is_secret;
 use zunk.api.file.search.search_find;
 use zunk.api.file.search.search_lines;
@@ -1045,6 +1046,42 @@ fun file_api_list(call: *vm.Call) vm.Value {
     ret all;
 }
 
+# zunk.file.look
+# ---
+# call: the native call
+# ret:  { kind, size, is_link }
+fun file_api_look(call: *vm.Call) vm.Value {
+    var whole: str = nil;
+    val p:     str = file_api_resolve_arg(call, 0, ?whole);
+    fin {
+        text_drop(whole);
+        text_drop(p);
+    }
+    if (call.failed) { ret vm.NIL; }
+
+    # one that is not granted is no failure, as whoever may write there can want to know that much
+    var kind: str = "unknown";
+    var size: i64 = 0;
+    if (reach_can_read(call, p)) {
+        val seen: res[fs.Metadata, io_error.Error] = fs.metadata(p);
+        if (sel seen.ok) {
+            size = seen.ok.size::i64;
+            kind = "other";
+            if (seen.ok.kind == fs.KIND_FILE) { kind = "file"; }
+            or (seen.ok.kind == fs.KIND_DIR)  { kind = "folder"; }
+        }
+        or {
+            if (seen.err.kind == io_error.NOT_FOUND || seen.err.kind == io_error.NOT_DIRECTORY) { kind = "none"; }
+        }
+    }
+
+    val one: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, one, "kind", value_from_str(call.vm, kind));
+    vm.put(call.vm, one, "size", vm.int(call.vm, size));
+    vm.put(call.vm, one, "is_link", vm.bool(file_api_is_symlink(whole)));
+    ret one;
+}
+
 # zunk.file.hash
 # ---
 # call: the native call
@@ -1091,6 +1128,7 @@ fun file_api_search(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun file_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.file.read", file_api_read);
+    vm.native(program, "zunk.file.look", file_api_look);
     vm.native(program, "zunk.file.write", file_api_write);
     vm.native(program, "zunk.file.remove", file_api_remove);
     vm.native(program, "zunk.file.mkdir", file_api_mkdir);
