@@ -6,6 +6,9 @@
 use mevl.vm;
 use std.collections.sort.sort_by;
 use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 #[testing]
@@ -70,24 +73,36 @@ fun value_entry_compare(a: *ValueEntry, b: *ValueEntry) i64 {
     ret view_compare(a.name, b.name);
 }
 
-# write a vm value as json
+# write a vm value as json, the keys of records sorted, so that equal values are the same text
 # ---
 # program: the vm the value is in
 # v:       the value
 # out:     receives the json, appended
 # ret:     nil, or why the value cannot be passed
 pub fun value_write(program: *vm.Vm, v: vm.Value, out: *Bytes) str {
-    ret value_write_nested(program, v, out, 0);
+    ret value_write_nested(program, v, out, true, 0);
+}
+
+# write a vm value as json, the keys of records in the order they were added, where that order means
+# something to who reads it
+# ---
+# program: the vm the value is in
+# v:       the value
+# out:     receives the json, appended
+# ret:     nil, or why the value cannot be passed
+pub fun value_write_ordered(program: *vm.Vm, v: vm.Value, out: *Bytes) str {
+    ret value_write_nested(program, v, out, false, 0);
 }
 
 # value_write at a known depth
 # ---
-# m:     the vm the value is in
-# v:     the value
-# out:   receives the json, appended
-# depth: how deep it is nested
-# ret:   nil, or why the value cannot be passed
-fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
+# m:         the vm the value is in
+# v:         the value
+# out:       receives the json, appended
+# is_sorted: whether the keys of records are sorted
+# depth:     how deep it is nested
+# ret:       nil, or why the value cannot be passed
+fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, is_sorted: bool, depth: usize) str {
     if (depth > VALUE_DEPTH_MAX) { ret "value is nested too deeply or references itself"; }
 
     # scalars
@@ -118,7 +133,7 @@ fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
         json_write_open(out, '[');
         var i: u64 = 0;
         for (i < vm.len(v)) {
-            val why: str = value_write_nested(m, vm.item(m, v, i), out, depth + 1);
+            val why: str = value_write_nested(m, vm.item(m, v, i), out, is_sorted, depth + 1);
             if (why != nil) { ret why; }
             i = i + 1;
         }
@@ -137,7 +152,7 @@ fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
             if (!vm.is_str(key)) { ret "record keys must be strings"; }
             vector_push[ValueEntry](?entries, ValueEntry{name: vm.as_str(key), held: held});
         }
-        sort_by[ValueEntry](entries.data, entries.len, value_entry_compare);
+        if (is_sorted) { sort_by[ValueEntry](entries.data, entries.len, value_entry_compare); }
 
         json_write_open(out, '{');
         var i: usize = 0;
@@ -146,7 +161,7 @@ fun value_write_nested(m: *vm.Vm, v: vm.Value, out: *Bytes, depth: usize) str {
             json_write_string_n(out, entry.name.data, entry.name.len);
             bytes_append_byte(out, ':');
 
-            val why: str = value_write_nested(m, entry.held, out, depth + 1);
+            val why: str = value_write_nested(m, entry.held, out, is_sorted, depth + 1);
             if (why != nil) { ret why; }
             i = i + 1;
         }
@@ -237,7 +252,7 @@ pub fun value_from_str(program: *vm.Vm, s: str) vm.Value {
     ret value_from_text(program, s, str_len(s));
 }
 
-test value_write__sorts_record_keys_lexicographically {
+test value_write__sorts_record_keys_or_keeps_their_order {
     if (!memory_test_init()) { ret 1; }
     var m: vm.Vm;
     vm.init(?m, memory_allocator, vm.Options{});
@@ -261,6 +276,11 @@ test value_write__sorts_record_keys_lexicographically {
     val why: str = value_write(?m, r, ?out);
     if (why != nil)                                                                          { ret 10; }
     if (!str_equals(bytes_str(?out), "{\"a\":{\"\":1,\"b\":2,\"bb\":3},\"m\":20,\"z\":10}")) { ret 11; }
+
+    # or as they were added, at every depth
+    out.len = 0;
+    if (value_write_ordered(?m, r, ?out) != nil)                                             { ret 13; }
+    if (!str_equals(bytes_str(?out), "{\"z\":10,\"a\":{\"bb\":3,\"b\":2,\"\":1},\"m\":20}")) { ret 14; }
 
     out.len = 0;
     val empty: vm.Value = vm.record(?m);

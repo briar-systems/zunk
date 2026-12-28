@@ -38,6 +38,9 @@
 - Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools. (#262)
 - Searching a project for files is several times faster, as the folder of secrets is looked up once per search. (#266)
 - Sizes are written the same way everywhere, such as `3.8 kB`, on `/context`, `/usage`, the extensions page and in diffs. (#268)
+- A `move` with long paths shortens each of them and always says `overwrite`, so the row names both ends. (#276)
+- The conversation and approval prompts show the input of a tool in the order its schema declares the properties. (#276)
+- The normal and verbose tool feeds count the edits when one file has several. (#276)
 
 ### Fixed
 
@@ -66,6 +69,9 @@
 - `/context` called the size of a text characters but counted bytes. (#268)
 - The sidebar shows the tags of items, such as where a skill is from. The selected item shows all of them. (#268)
 - `lsp_rename_preview` numbers lines as they are before the rename. (#268)
+- Approval prompts show nested input, such as the edits of a call that would fail, as text with line breaks instead of JSON. (#276)
+- In the normal feed, a `read` with a long path keeps its number of lines. (#276)
+- The number of new lines below stays visible in narrow windows, and one is no longer `1 new lines`. (#276)
 
 ## [0.1.1] - 2026-12-28
 

@@ -153,6 +153,10 @@ var b_read: transcript.block = test_add_call("c4", "read", {
     path: "d.mevl"
 }, { ok: true, text: "r1\nr2\nr3\nr4\nr5" })
 
+var b_read_long: transcript.block = test_add_call("c4a", "read", {
+    path: "src/a/folder/with/a/long/name/and/more/of/them/d.mevl"
+}, { ok: true, text: "r1\nr2\nr3\nr4\nr5" })
+
 var b_read_img: transcript.block = test_add_call("c5", "read", {
     path: "pic.png"
 }, { ok: true, text: "[image pic.png]", attachments: [{ name: "pic.png", kind: "image", size: 2048 }] })
@@ -273,6 +277,10 @@ test_expect(b_binary.rows.len == 1 and text.find(test_block_text(b_binary), "mod
 test_expect(b_same.rows.len == 1 and text.find(test_block_text(b_same), "unchanged") != 0, "normal mode says that nothing changed: {test_block_text(b_same)}")
 test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "normal mode bounds long shell output")
 test_expect(b_read.rows.len == 1, "normal mode counts read lines on title line")
+test_expect(text.find(test_block_text(b_edits), "+3 -3 (2 edits)") != 0, "normal mode counts the edits: {test_block_text(b_edits)}")
+transcript.main.row_count(48)
+test_expect(b_read_long.rows.len == 1 and text.ends(test_block_text(b_read_long), "...  5 lines"), "a long path leaves room for the number of lines: {test_block_text(b_read_long)}")
+transcript.main.row_count(100)
 test_expect(b_work.rows.len > 1, "normal mode shows work well")
 
 # a change that is a few lines too long is shown whole. in a longer one the lines around the changes go
@@ -370,18 +378,49 @@ for one in [
     { input: { from: "a.md", overwrite: false }, said: "a.md", options: "" },
     { input: {}, said: "", options: "" }
 ] do
-    var about: any = transcript.input_describe(one.input)
+    var about: any = transcript.input_describe("any", one.input)
     test_expect(about.said == one.said and about.options == one.options, "{one.said}, {one.options}: {about}")
 end
 
+# in the order its tool declares it, which is not that of the alphabet, and whatever it does not declare
+# comes last
+role.provide("tool.test_order", fun(_: any) any do
+    ret ""
+end, { input: { type: "object", properties: { text: { type: "string" }, at: { type: "object", properties: { row: {}, column: {} } }, source: { type: "string" } } } })
+var ordered: any = transcript.input_describe("test_order", { at: { column: 2, row: 1 }, more: "last", source: "a.md", text: "The note" })
+test_expect(ordered.said == "The note  a.md  last" and ordered.options == "row 1  column 2", "as declared: {ordered}")
+
 # what a call is told beside its texts is dimmer than them, also where it is cut
 for one in [{ columns: 40, bright: "a -> b", dim: "  overwrite" }, { columns: 14, bright: "a -> b", dim: "  ove..." }, { columns: 8, bright: "a -> ...", dim: "" }] do
-    var parts: []any = transcript.about_lay(transcript.input_describe({ from: "a", to: "b", overwrite: true }), one.columns as int)
+    var parts: []any = transcript.about_lay(transcript.input_describe("move", { from: "a", to: "b", overwrite: true }), one.columns as int)
     var dim: str = ""
     if parts.len > 1 and parts[2].fg == look.color.muted do
         dim = parts[2].text
     end
     test_expect(parts[1].text == one.bright and dim == one.dim, "in {one.columns} columns: {parts}")
+end
+
+# of two ends each stays recognizable at any width: the folders both are in go first, and then what is
+# between the start and the name. that a file was replaced stays
+for one in [
+    { columns: 100, said: "src/test/terminal/feed.mevl -> src/test/screen/feed.mevl", dim: "  overwrite" },
+    { columns: 58, said: ".../terminal/feed.mevl -> .../screen/feed.mevl", dim: "  overwrite" },
+    { columns: 48, said: "ter.../feed.mevl -> screen/feed.mevl", dim: "  overwrite" }
+] do
+    var about: any = transcript.input_describe("move", { from: "src/test/terminal/feed.mevl", to: "src/test/screen/feed.mevl", overwrite: true })
+    var parts: []any = transcript.about_lay(about, one.columns as int)
+    test_expect(parts[1].text == one.said and parts[2].text == one.dim, "two ends in {one.columns} columns: {parts}")
+end
+for one in [
+    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/old/a_long_name_of_a_file.mevl", said: "a_long_name_o... -> old/a_long_na..." },
+    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/a_long_name_of_a_fact.mevl", said: "...f_a_file.mevl -> ...f_a_fact.mevl" },
+    { from: "notes/with/a_long_name_of_a_file.mevl", to: "ext/view/another_one.mevl", said: "a_long_name_o... -> another_one.mevl" }
+] do
+    test_expect(transcript.ends_lay([one.from, one.to], 36) == one.said, "alike: {transcript.ends_lay([one.from, one.to], 36)}")
+end
+for wide in 25..70 do
+    var parts: []any = transcript.about_lay(transcript.input_describe("move", { from: "docs/a very long name of a file.md", to: "b.md", overwrite: true }), wide)
+    test_expect(look.row_width(parts) <= wide and text.ends(parts[1].text, " -> b.md") and parts[2].text == "  overwrite", "two ends in {wide} columns: {parts}")
 end
 
 # names of a like length line up with what is beside them, and a longer one is never cut

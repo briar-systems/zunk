@@ -12,12 +12,12 @@ use std.list
 use std.math
 use std.text
 use std.time
+use talk.fields
 use talk.markdown
 use zunk.attachment
 use zunk.diff as comparison
 use zunk.json
 use zunk.outside
-use zunk.role
 use zunk.session
 use zunk.terminal
 
@@ -32,8 +32,17 @@ var CHANGE_CUT_LEAST: int = 4
 # how much of a running program's output is kept
 var LIVE_BYTES: int = 4000
 
-# tools whose result is only counted, since it is on disk to look at, and what is counted
-var TOOL_COUNTS: any = { read: "lines", list: "entries", find: "files" }
+# tools whose result is only counted, since it is on disk to look at, and what is counted: one of
+# them, and several
+var TOOL_COUNTS: any = { read: ["line", "lines"], list: ["entry", "entries"], find: ["file", "files"] }
+
+# the least that is left of two ends, and what they get before the numbers beside them do. a folder and
+# the name of a file can be told by it, or two names
+var ENDS_LEAST: int = 14
+var ENDS_WANTED: int = 28
+
+# what is between two ends
+var ENDS_SIGN: str = " -> "
 
 # the tool feed modes in cycle order
 var FEED_MODES: []str = ["compact", "normal", "verbose"]
@@ -650,11 +659,13 @@ end
 
 # say what a call is about on one line
 # ---
+# tool:  the tool's name
 # input: the call's input
-# ret:   { said, options }: the first line of its command, or what it looks for and where, or whom it
-#        writes to and what, or else all of it in a few words, with what it is told beside its texts
-#        in options
-fun input_describe(input: any) any do
+# ret:   { said, options, ends }: the first line of its command, or what it looks for and where, or
+#        whom it writes to and what, or else all of it in a few words, with what it is told beside its
+#        texts in options. when it goes from one end to another, said starts with both, and ends has
+#        them as [from, to]
+fun input_describe(tool: str, input: any) any do
     if not (input is rec) do
         ret { said: "", options: "" }
     end
@@ -668,8 +679,13 @@ fun input_describe(input: any) any do
         end
     end
     if said.len == 0 do
-        var fields: any = fields_describe(input)
-        ret { said: plain.hidden_reveal(fields.said), options: plain.hidden_reveal(fields.options) }
+        var about: any = fields_describe(input, fields.schema_find(tool))
+        about.said = plain.hidden_reveal(about.said)
+        about.options = plain.hidden_reveal(about.options)
+        if about.ends != nil do
+            about.ends = [plain.hidden_reveal(about.ends[1]), plain.hidden_reveal(about.ends[2])]
+        end
+        ret about
     end
     ret { said: plain.hidden_reveal(text.join(said, "  ")), options: "" }
 end
@@ -702,21 +718,24 @@ end
 # say what an input has in it that no other rule knows. a text and an id say enough by themselves.
 # everything else needs its name, and is told apart from the texts
 # ---
-# input: the input, or a part of it
-# ret:   its fields as { said, options }, without those that are empty or false
-fun fields_describe(input: rec) any do
+# input:  the input, or a part of it
+# schema: its schema, whose order its fields are in, or nil
+# ret:    its fields as { said, options, ends }, without those that are empty or false
+fun fields_describe(input: rec, schema: any) any do
     var said: []str = []
     var options: []str = []
 
     # two ends belong together, whatever they are of
-    var has_ends: bool = input.from is str and input.to is str and input.from != "" and input.to != ""
-    if has_ends do
-        said.push("{line_shorten(input.from)} -> {line_shorten(input.to)}")
+    var ends: any = nil
+    if input.from is str and input.to is str and input.from != "" and input.to != "" do
+        ends = [line_shorten(input.from), line_shorten(input.to)]
+        said.push(ends[1] + ENDS_SIGN + ends[2])
     end
-    for name, one in input do
+    for name in fields.name_list(input, schema) do
+        var one: any = input[name]
         var label: str = text.replace("{name}", "_", " ")
         if one is str do
-            if not has_ends or name != "from" and name != "to" do
+            if ends == nil or name != "from" and name != "to" do
                 said.push(line_shorten(one))
             end
         end
@@ -730,7 +749,7 @@ fun fields_describe(input: rec) any do
             options.push(label)
         end
         or one is rec do
-            var inner: any = fields_describe(one)
+            var inner: any = fields_describe(one, fields.schema_part(schema, name))
             options.push(inner.said)
             options.push(inner.options)
         end
@@ -738,7 +757,7 @@ fun fields_describe(input: rec) any do
             options.push(list_describe(label, one))
         end
     end
-    ret { said: words_join(said), options: words_join(options) }
+    ret { said: words_join(said), options: words_join(options), ends: ends }
 end
 
 # shorten a text to its first line, with the paths in it relative to the project
@@ -974,10 +993,8 @@ end
 # ret: the text, or why it failed
 fun result_find_text(b: block) str do
     var said: str = b.result.text
-    for provided in role.list("tool." + b.text) do
-        if provided.name == "tool." + b.text and provided.about is rec and provided.about.is_marked == true do
-            said = outside.mark_drop(said)
-        end
+    if fields.metadata_find(b.text).is_marked == true do
+        said = outside.mark_drop(said)
     end
     ret path_shorten(text.trim(said))
 end
@@ -1049,14 +1066,54 @@ fun result_describe(b: block) str do
         ret text.join(said, ", ")
     end
     var said: str = result_find_text(b)
-    var lines: int = text.split(said, "\n").len
-    if result_is_counted(b, said) do
-        ret "{lines} {TOOL_COUNTS[b.text]}"
-    end
-    if lines > 1 do
+    if text.find(said, "\n") != 0 do
         ret ""
     end
     ret said
+end
+
+# count what a tool returned, a line for each
+# ---
+# tool: the tool, one of TOOL_COUNTS
+# said: its result
+# ret:  as 1 line or 12 files
+fun lines_describe(tool: str, said: str) str do
+    var count: int = 0
+    if said != "" do
+        count = text.split(said, "\n").len
+    end
+    if count == 1 do
+        ret "1 {TOOL_COUNTS[tool][1]}"
+    end
+    ret "{count} {TOOL_COUNTS[tool][2]}"
+end
+
+# say in numbers what a call changed or returned
+# ---
+# b:   the call
+# ret: the parts of a row, none when there are no numbers
+fun call_count(b: block) []any do
+    if b.result == nil or not b.result.ok do
+        ret []
+    end
+    if b.result.diff == nil do
+        var said: str = result_find_text(b)
+        if b.result.attachments == nil and result_is_counted(b, said) do
+            ret [look.dim(lines_describe(b.text, said))]
+        end
+        ret []
+    end
+
+    # several files are counted already
+    var parts: []any = change_count(b.result.diff)
+    var edits: any = nil
+    if b.input is rec do
+        edits = b.input.edits
+    end
+    if parts.len > 0 and b.result.diff.files == nil and edits is []any and (edits as []any).len > 1 do
+        parts.push(look.dim(" ({(edits as []any).len} edits)"))
+    end
+    ret parts
 end
 
 # cut styled parts to fit within a column width
@@ -1067,7 +1124,11 @@ end
 fun parts_cut(parts: []any, columns: int) []any do
     var kept: []any = []
     var used: int = 0
-    for p in parts do
+    for one in parts do
+        var p: any = one
+        if p is str do
+            p = look.part(p)
+        end
         var text_str: str = p.text
         var wide: int = terminal.width(text_str)
         if used + wide <= columns do
@@ -1118,12 +1179,9 @@ fun compact_summary(b: block) []any do
     end
 
     if b.result.diff != nil do
-        var parts: []any = change_count(b.result.diff)
+        var parts: []any = call_count(b)
         if parts.len == 0 do
             parts.push(look.dim(plain.line_reveal(change_describe(b.result.diff))))
-        end
-        if b.result.diff.files == nil and b.input is rec and b.input.edits is []any and (b.input.edits as []any).len > 1 do
-            parts.push(look.dim(" ({(b.input.edits as []any).len} edits)"))
         end
         ret parts
     end
@@ -1140,14 +1198,10 @@ fun compact_summary(b: block) []any do
 
     var said: str = result_find_text(b)
     if TOOL_COUNTS[b.text] != nil do
-        if said == "" do
-            ret [look.dim("0 {TOOL_COUNTS[b.text]}")]
-        end
         if text.starts(said, "[") and text.find(said, "\n") == 0 do
             ret [look.dim(plain.hidden_reveal(said))]
         end
-        var lines: int = text.split(said, "\n").len
-        ret [look.dim("{lines} {TOOL_COUNTS[b.text]}")]
+        ret [look.dim(lines_describe(b.text, said))]
     end
 
     if said == "" do
@@ -1160,13 +1214,147 @@ fun compact_summary(b: block) []any do
     ret [look.dim(plain.hidden_reveal(said))]
 end
 
+# find the name at the end of a path
+# ---
+# path: the path, or a text without any /
+# ret:  the name, with the / behind it when there is one
+fun name_find(path: str) str do
+    var parts: []str = text.split(path, "/")
+    if parts[parts.len] == "" and parts.len > 1 do
+        ret parts[parts.len - 1] + "/"
+    end
+    ret parts[parts.len]
+end
+
+# shorten one of two ends, so that it can still be told from the other
+# ---
+# said:     the end, often a path, without the folders both ends are in
+# is_below: whether it is in such a folder, which is said when there is room for that
+# core:     the part of it that tells it from the other one: its name, or all of it
+# alike:    how many bytes the cores of both start with that are the same
+# columns:  how wide it may be
+# ret:      the end, with ... where it was cut. its name stays, with as much of the start as there is
+#           room for, and else as much of the core as fits. a name that only just fits has no sign that
+#           its folders are missing
+fun end_cut(said: str, is_below: bool, core: str, alike: int, columns: int) str do
+    if is_below and terminal.width(said) + 4 <= columns do
+        ret ".../" + said
+    end
+    if terminal.width(said) <= columns do
+        ret said
+    end
+
+    # the slash before the name shows that it is whole
+    var name: str = name_find(said)
+    var ending: int = terminal.width(name) + 1
+    if is_below and name.len < said.len and ending + 13 <= columns do
+        ret ".../" + plain.middle_cut(said, columns - 4, ending)
+    end
+    if name.len < said.len and ending + 5 <= columns do
+        ret plain.middle_cut(said, columns, ending)
+    end
+    if core.len < said.len and ending + 3 <= columns do
+        ret ".../" + core
+    end
+    if terminal.width(core) <= columns do
+        ret core
+    end
+    if alike >= columns - 3 do
+        ret plain.middle_cut(core, columns, columns - 3)
+    end
+
+    # less than this many columns of the end are hardly more than what kind of file it is
+    ending = (columns - 3) // 3
+    if ending < 6 do
+        ending = 0
+    end
+    ret plain.middle_cut(core, columns, ending)
+end
+
+# lay two ends beside each other, shortened when there is no room for both
+# ---
+# ends:    the ends, [from, to]
+# columns: how wide they may be, ENDS_LEAST at least
+# ret:     the text
+fun ends_lay(ends: any, columns: int) str do
+    var from: str = ends[1]
+    var to: str = ends[2]
+    if terminal.width(from + ENDS_SIGN + to) <= columns do
+        ret from + ENDS_SIGN + to
+    end
+
+    # the folders both are in tell nothing about either, and go first if that makes them shorter
+    var shared: int = 0
+    for i in 1..(math.min(from.len, to.len) as int) do
+        if from[i..i] != to[i..i] do
+            brk
+        end
+        if from[i..i] == "/" do
+            shared = i
+        end
+    end
+    var is_below: bool = shared > 4
+    var more: int = 0
+    if is_below do
+        from = from[(shared + 1)..]
+        to = to[(shared + 1)..]
+        more = 4
+    end
+
+    # a name tells them apart unless it is that of both, as when a file goes to another folder
+    var core_from: str = name_find(from)
+    var core_to: str = name_find(to)
+    if core_from == core_to do
+        core_from = from
+        core_to = to
+    end
+    var alike: int = 0
+    for alike < core_from.len and alike < core_to.len and core_from[(alike + 1)..(alike + 1)] == core_to[(alike + 1)..(alike + 1)] do
+        alike = alike + 1
+    end
+
+    # what a short one leaves is for the other
+    var room: int = columns - ENDS_SIGN.len
+    var left: int = math.min(terminal.width(from) + more, math.max(room // 2, room - terminal.width(to) - more)) as int
+    ret end_cut(from, is_below, core_from, alike, left) + ENDS_SIGN + end_cut(to, is_below, core_to, alike, room - left)
+end
+
+# find how much room what a call is about needs, whatever else could be beside it
+# ---
+# about: as input_describe gives it
+# ret:   how many columns. most texts can be cut anywhere, and need few
+fun about_measure(about: any) int do
+    if about.ends == nil do
+        ret 8
+    end
+    ret math.min(terminal.width(words_join([about.said, about.options])), ENDS_WANTED + terminal.width(about.options) + 2) as int
+end
+
 # lay out what a call is about, its options dimmer than what it is called on
 # ---
 # about:   as input_describe gives it
 # columns: how wide the parts may be
-# ret:     the parts, none when there is nothing to say. it is cut with a sign when it does not fit
+# ret:     the parts, none when there is nothing to say. it is cut with a sign when it does not fit.
+#          of two ends some of each stays, and all of the options as long as there is room for that
 fun about_lay(about: any, columns: int) []any do
     var whole: str = words_join([about.said, about.options])
+    if about.ends != nil and terminal.width(whole) > columns and columns >= ENDS_LEAST do
+        var said: str = about.ends[1] + ENDS_SIGN + about.ends[2]
+        var options: str = ""
+        var left: int = columns - (math.min(terminal.width(said), ENDS_LEAST) as int)
+        if about.options != "" and left >= 6 do
+            options = plain.line_cut("  " + about.options, left)
+        end
+        var room: int = columns - terminal.width(options)
+        if terminal.width(said) <= room do
+            # there are other texts behind them, which go first
+            said = plain.line_cut(about.said, room)
+        end
+        or do
+            said = ends_lay(about.ends, room)
+        end
+        ret [look.part(said), look.dim(options)]
+    end
     var shown: str = plain.line_cut(whole, columns)
 
     # the sign of a cut belongs to the part that was cut
@@ -1224,10 +1412,22 @@ fun call_lay_compact(rows: []any, b: block, chip: any, about: any, room: int) do
         ret
     end
 
+    # when it went from one end to the other, what came of it is left out before the ends say too little.
+    # without lines that changed it is only that once more
+    var least: int = about_measure(about)
+    var is_spare: bool = about.ends != nil and b.result != nil and b.result.ok
+    if is_spare and b.result.diff == nil do
+        least = room
+    end
+    or b.result != nil and not b.result.ok do
+        # nothing went anywhere, and why is what matters
+        least = 8
+    end
+
     var title_room: int = room
     if summary_width > 0 do
         var reserved: int = math.min(summary_width, math.max(room // 2, 12)) as int
-        title_room = math.max(room - reserved - 2, 8) as int
+        title_room = math.max(room - reserved - 2, math.min(least, room)) as int
     end
     var title: []any = about_lay(about, title_room)
     row.push(look.quiet("  "))
@@ -1235,7 +1435,7 @@ fun call_lay_compact(rows: []any, b: block, chip: any, about: any, room: int) do
 
     if summary_width > 0 do
         var avail: int = room - look.row_width(title) - 2
-        if avail >= 4 do
+        if avail >= 4 and (not is_spare or summary_width <= avail) do
             var cut: []any = parts_cut(summary, avail)
             if cut.len > 0 do
                 row.push(look.dim("  "))
@@ -1262,7 +1462,7 @@ fun call_lay(rows: []any, b: block, columns: int) do
     end
     var chip: any = name_chip(b.text, columns, shade)
     var room: int = look.band_room(columns) - terminal.width(chip.text) - 2
-    var about: any = input_describe(b.input)
+    var about: any = input_describe(b.text, b.input)
 
     if block_mode == "compact" do
         call_lay_compact(rows, b, chip, about, room)
@@ -1278,19 +1478,17 @@ fun call_lay(rows: []any, b: block, columns: int) do
         end
     end
 
-    # the lines of a change can be cut, so its title says how many there are, and leaves room for that
-    var count: []any = []
+    # the lines of a change can be cut and those of a file are not shown, so the title says how many
+    # there are, and leaves room for that
+    var count: []any = call_count(b)
     var taken: int = more.len
-    if b.result != nil and b.result.ok and b.result.diff != nil do
-        count = change_count(b.result.diff)
-    end
     if count.len > 0 do
         count = look.row_join([look.dim("  ")], count)
         taken = taken + look.row_width(count)
     end
 
     # a title that does not fit is cut with a sign, and shown in full with everything else
-    var title: []any = about_lay(about, math.max(room - taken, 8) as int)
+    var title: []any = about_lay(about, math.max(room - taken, math.min(about_measure(about), room)) as int)
     var is_cut: bool = more != "" or look.row_width(title) < terminal.width(words_join([about.said, about.options]))
     if is_expanded and is_cut do
         var full: str = command
