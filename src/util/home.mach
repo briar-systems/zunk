@@ -1,0 +1,121 @@
+# where a person's own files are, and how a test gets away from them
+#
+# memory_test_init calls home_test_leave, and a test can allocate nothing before that, so none can
+# leave it out. the test then has a home folder of its own, where nothing is, and only the environment
+# variables it needs to find programs and temporary files. so neither zunk nor what a test runs finds
+# the settings, instructions, keys and git config of whoever runs the tests. on windows only zunk gets
+# another home folder, and the environment stays.
+
+use A:  std.allocator;
+#[testing]
+use fs: std.filesystem;
+use std.process.env;
+#[testing]
+use std.types.bool.bool;
+#[testing]
+use std.types.bool.false;
+#[testing]
+use std.types.bool.true;
+use std.types.result.res;
+#[testing]
+use std.types.size.usize;
+use std.types.string.OwnedString;
+#[testing]
+use std.types.string.StrError;
+use std.types.string.owned_dup;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_join;
+#[testing]
+use std.types.string.str_starts_with;
+
+$if ($mach.build.sys == $mach.sys.linux) {
+    #[testing]
+    use system: std.system.os.linux.shared;
+}
+$or ($mach.build.sys == $mach.sys.darwin) {
+    #[testing]
+    use system: std.system.os.darwin.shared;
+}
+
+# the home folder of a test, or nil for the person's own
+var home_kept: str = nil;
+
+# find the person's home folder
+# ---
+# a:   the allocator for its path
+# ret: the path, released with owned_dnit, or why there is none
+pub fun home_dir(a: *A.Allocator) res[OwnedString, env.DirError] {
+    if (home_kept == nil) { ret env.home_dir(a); }
+    val kept: res[OwnedString, A.Error] = owned_dup(a, home_kept);
+    if (sel kept.err) { ret res[OwnedString, env.DirError].err{env.DirError.alloc{kept.err}}; }
+    ret res[OwnedString, env.DirError].ok{kept.ok};
+}
+
+# leave the person's home folder and environment behind, once for the process of a test
+# ---
+# a:   an allocator, which has to stay
+# ret: whether nothing of them is left
+#[testing]
+pub fun home_test_leave(a: *A.Allocator) bool {
+    if (home_kept != nil) { ret true; }
+
+    # nobody else uses the name of a temporary file, and the folder is not there until a test puts
+    # something into it
+    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(a, "zunk-home");
+    if (sel file.err) { ret false; }
+    val home: res[OwnedString, A.Error] = owned_dup(a, file.ok.path);
+    fs.temp_close_and_remove(?file.ok);
+    if (sel home.err) { ret false; }
+    home_kept = home.ok.data;
+    ret home_replace_environment(a);
+}
+
+$if ($mach.build.sys == $mach.sys.windows) {
+    # leave the environment as it is, as the home folder does not come from it here
+    # ---
+    # a:   not used
+    # ret: true
+    #[testing]
+    fun home_replace_environment(a: *A.Allocator) bool {
+        ret true;
+    }
+}
+$or {
+    # the variables a test keeps, up to their values
+    #[testing]
+    val HOME_VARIABLES: [2]str = [2]str{"PATH=", "TMPDIR="};
+
+    # the environment of the test, with nil at its end
+    #[testing]
+    var home_environment: [5]*u8;
+
+    # give this process, and those it starts, an environment without what is the person's own
+    # ---
+    # a:   an allocator, which has to stay
+    # ret: whether they have it
+    #[testing]
+    fun home_replace_environment(a: *A.Allocator) bool {
+        val named: res[str, StrError] = str_join(a, "HOME=", home_kept);
+        if (sel named.err) { ret false; }
+        home_environment[0] = named.ok;
+        home_environment[1] = "GIT_CONFIG_NOSYSTEM=1";
+
+        var count: usize = 2;
+        val held:  **u8  = env.environ_native();
+        var i:     usize = 0;
+        for (held != nil && held[i] != nil) {
+            var k: usize = 0;
+            for (k < $length_of(HOME_VARIABLES)) {
+                if (str_starts_with(held[i], HOME_VARIABLES[k]) && count < $length_of(home_environment) - 1) {
+                    home_environment[count] = held[i];
+                    count                   = count + 1;
+                }
+                k = k + 1;
+            }
+            i = i + 1;
+        }
+        system._envp = (?home_environment[0])::usize;
+        ret true;
+    }
+}
