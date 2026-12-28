@@ -19,6 +19,9 @@ use zunk.utf8
 var ABOUT_ROWS: int = 2
 var ABOUT_INDENT: str = "  "
 
+# a tag is not cut to less than this many columns, as nobody could tell which one it is
+var TAG_LEAST: int = 8
+
 # from how many columns on a board has room for everything about an item on one row
 var WIDE_FROM: int = 70
 
@@ -491,7 +494,32 @@ fun lead_lay(lead: any, most: int) []any do
     ret row
 end
 
-# lay out a dense single-line sidebar item, with at most 1 concise about line when marked
+# lay out the tags of an item, each with a space behind it, and the last one cut where there is no
+# more room
+# ---
+# tags: the tags, each { text, fg }, or nil
+# most: how wide they may be together
+# ret:  { row, is_whole }: the parts, and whether these are all of the tags in full
+fun tags_lay(tags: any, most: int) any do
+    var row: []any = []
+    for one in tags or [] do
+        var said: str = text.trim(one.text)
+        var left: int = most - look.row_width(row) - 1
+        var is_cut: bool = terminal.width(said) > left
+        if is_cut and left < TAG_LEAST do
+            ret { row: row, is_whole: false }
+        end
+        row.push(look.part(plain.line_cut(said, left), look.color[one.fg or ""] or ""))
+        row.push(look.quiet(" "))
+        if is_cut do
+            ret { row: row, is_whole: false }
+        end
+    end
+    ret { row: row, is_whole: true }
+end
+
+# lay out a dense single-line sidebar item. when it is marked there is a second line, with the tags
+# the first one has no room for and the start of its about
 # ---
 # on:        what receives the rows
 # entry:     its entry
@@ -511,9 +539,17 @@ fun item_lay_dense(on: sheet, entry: any, is_marked: bool, shade: str) do
     end
 
     var row: []any = lead_lay(one.lead, math.max(on.room // 4, 4) as int)
-    var avail: int = math.max(on.room - look.row_width(row), 1) as int
     var label: str = one.label or ""
     var right: []any = []
+
+    # the tags have what the value and the label leave, which is cut to half of the row for them
+    var spare: int = on.room - look.row_width(row) - (math.min(terminal.width(label), on.room // 2) as int)
+    if value != "" do
+        spare = spare - terminal.width(value) - 2
+    end
+    var tags: any = tags_lay(one.tags, spare)
+    row = look.row_join(row, tags.row)
+    var avail: int = math.max(on.room - look.row_width(row), 1) as int
 
     if label == "" and value != "" do
         right.push(look.dim(plain.line_cut(value, avail)))
@@ -538,9 +574,20 @@ fun item_lay_dense(on: sheet, entry: any, is_marked: bool, shade: str) do
         on.add(look.row_split(row, right, on.room), entry, shade)
     end
 
-    if is_marked and (one.about or "") != "" and on.room > ABOUT_INDENT.len + 4 do
-        var concise: str = text.replace(text.trim(plain.hidden_reveal(one.about)), "\n", " ")
-        on.add([look.quiet(ABOUT_INDENT), look.dim(plain.line_cut(concise, on.room - ABOUT_INDENT.len))], entry, shade)
+    if not is_marked or on.room <= ABOUT_INDENT.len + 4 do
+        ret
+    end
+    var below: []any = [look.quiet(ABOUT_INDENT)]
+    if not tags.is_whole do
+        below = look.row_join(below, tags_lay(one.tags, on.room - ABOUT_INDENT.len).row)
+    end
+    var concise: str = text.replace(text.trim(plain.hidden_reveal(one.about or "")), "\n", " ")
+    var left: int = on.room - look.row_width(below)
+    if concise != "" and left > 4 do
+        below.push(look.dim(plain.line_cut(concise, left)))
+    end
+    if below.len > 1 do
+        on.add(below, entry, shade)
     end
 end
 
@@ -580,7 +627,7 @@ fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str, is_dense: bool 
         right.push(look.dim(plain.line_cut(value, on.room)))
     end
     var row: []any = lead_lay(one.lead, on.room // 4)
-    var tags: []any = lead_lay(one.tags, on.room - ABOUT_INDENT.len)
+    var tags: []any = tags_lay(one.tags, on.room - ABOUT_INDENT.len).row
     if is_wide and look.row_width(tags) > on.room // 2 do
         # the label is what it is about, so many tags go below it
         is_wide = false
