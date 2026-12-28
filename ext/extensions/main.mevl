@@ -22,11 +22,8 @@ var found: any = nil
 # where slab looks for an extension now, "" when it does not
 var looking: str = ""
 
-# the catalog item that opened the review, or "" while browsing
+# the item that opened the review, or "" while the extensions are listed
 var back: str = ""
-
-# only the sources offered on the page, by action id
-var sources: rec = {}
 
 # what files say, by extension, "" being the one that was looked at. read once one is opened
 var texts: any = {}
@@ -672,96 +669,7 @@ fun group_find(one: any) str do
     ret "Built-in"
 end
 
-# The catalog and examples are pointers, not manifests. The name, version and permissions used
-# for installation always come from the files slab actually finds.
-var CATALOG: []any = [
-    { name: "mach", from: "https://github.com/briar-systems/slab-ext-mach", about: "Mach language support, LSP server and project guidance" }
-]
-
-var EXAMPLES: []any = [
-    { name: "atomic", folder: "atomic", about: "Undo file changes when a turn fails" },
-    { name: "clock", folder: "clock", about: "Show how long the session has been open" },
-    { name: "parrot", folder: "provider", about: "Try a model provider that echoes your message" },
-    { name: "provider-check", folder: "check", about: "Test a provider with /provider-check (two requests)" }
-]
-
-# offer each source once, leaving installed copies to their own menus
-# ---
-# items: destination list of menu items
-# group: section label for the item
-# name:  display name
-# from:  folder or Git URL
-# about: short description
-fun source_add(items: []any, group: str, name: str, from: str, about: str) do
-    var id: str = "source/" + from
-    if name == "" or from == "" or sources[id] != nil do
-        ret
-    end
-    sources[id] = from
-    items.push({ kind: "action", id: id, group: group, label: name, about: utf8.line_reveal(about), note: "Enter to review {utf8.line_reveal(from)}" })
-end
-
-# append a titled section when it has at least one source item
-# ---
-# items:   destination list of menu items
-# title:   section heading
-# about:   section subtitle
-# section: items to append
-fun source_section(items: []any, title: str, about: str, section: []any) do
-    if section.len == 0 do
-        ret
-    end
-    items.push({ kind: "title", label: title, about: about })
-    for item in section do
-        items.push(item)
-    end
-end
-
-# list saved sources, catalog entries and examples, without looking at any of them
-# ---
-# items: destination list of menu items
-# all:   every extension currently known
-fun sources_add(items: []any, all: []any) do
-    sources = {}
-    for one in all do
-        if (one.from or "") != "" do
-            sources["source/" + one.from] = false
-        end
-        if (one.folder or "") != "" do
-            sources["source/" + one.folder] = false
-        end
-    end
-
-    var saved: []any = []
-    var names: []str = []
-    var configured: rec = session.setting("sources") or {}
-    for name, _ in configured do
-        names.push(name)
-    end
-    list.sort(names)
-    for name in names do
-        if configured[name] is str do
-            var from: str = text.trim(configured[name] as str)
-            source_add(saved, "Saved sources", text.trim(name), from, from)
-        end
-    end
-
-    var catalog: []any = []
-    for one in CATALOG do
-        source_add(catalog, "Catalog", one.name, one.from, one.about)
-    end
-
-    var examples: []any = []
-    for one in EXAMPLES do
-        source_add(examples, "Examples", one.name, "https://github.com/briar-systems/slab.git#example/{one.folder}", one.about)
-    end
-
-    source_section(items, "Saved sources", "Select to review", saved)
-    source_section(items, "Catalog", "Select to fetch and review", catalog)
-    source_section(items, "Examples", "Select to fetch from slab and review", examples)
-end
-
-# show just the review, keeping the catalog and unrelated actions out of the way
+# show just the review, keeping the other extensions and unrelated actions out of the way
 # ---
 # items: destination list of menu items
 # roles: every role
@@ -770,18 +678,18 @@ fun review_add(items: []any, roles: []any, all: []any) do
     if looking != "" do
         items.push({ kind: "title", label: "Loading extension" })
         items.push(said_item("From", looking))
-        items.push({ kind: "action", id: "forget", label: "Back to catalog", about: "Discard the result when it arrives" })
+        items.push({ kind: "action", id: "forget", label: "Back to extensions", about: "Discard the result when it arrives" })
         ret
     end
     if found == nil do
-        items.push({ kind: "action", id: "forget", label: "Back to catalog" })
+        items.push({ kind: "action", id: "forget", label: "Back to extensions" })
         ret
     end
     if not found.found do
         items.push({ kind: "title", label: "Could not load extension" })
         items.push(said_item("From", found.from))
         items.push(said_item("Error", found.why, "bad"))
-        items.push({ kind: "action", id: "forget", label: "Back to catalog" })
+        items.push({ kind: "action", id: "forget", label: "Back to extensions" })
         ret
     end
 
@@ -807,7 +715,7 @@ fun review_add(items: []any, roles: []any, all: []any) do
     end
 
     items.push({ kind: "title", label: "Review {found.name} {found.version}", about: utf8.line_reveal(found.about) })
-    items.push({ kind: "action", id: "forget", label: "Back to catalog", about: "Discard this review" })
+    items.push({ kind: "action", id: "forget", label: "Back to extensions", about: "Discard this review" })
     items.push(said_item("From", found.from))
     if status != "" do
         items.push(said_item("Status", status))
@@ -847,9 +755,7 @@ fun page_list() any do
     mark_next = nil
     var items: []any = []
     if back == "" do
-        items.push({ kind: "title", label: "Extension catalog", about: "Type to filter by name or purpose" })
-        items.push({ kind: "text", id: "look", label: "Install from folder or Git URL", value: "", sum: "", about: "Add #folder for a Git subfolder. Review files and permissions before installing." })
-        items.push({ kind: "setting", setting: "extensions.sources", label: "Edit saved sources" })
+        items.push({ kind: "text", id: "look", label: "Install from folder or Git address", value: "", sum: "", about: "Add #folder for a folder in a repository. You review files and permissions first" })
     end
     if problem != "" do
         items.push({ kind: "fact", label: "Error", value: problem, fg: "bad" })
@@ -878,9 +784,6 @@ fun page_list() any do
     end
 
     for group in GROUPS do
-        if group.name == "Optional" do
-            sources_add(items, all)
-        end
         var inside: []any = []
         for one in all do
             if group_find(one) == group.name do
@@ -1009,9 +912,6 @@ fun item_take(sent: any) str do
     if sent.id == "look" and text.trim(sent.value) != "" do
         ret extension_look(text.trim(sent.value), "look")
     end
-    or sources[sent.id] do
-        ret extension_look(sources[sent.id], sent.id)
-    end
     or parts[1] == "update" do
         ret extension_look(extension_find(parts[2]).from, "extension/" + parts[2])
     end
@@ -1102,15 +1002,6 @@ fun found_take(entry: any) do
     shown.tell()
 end
 
-# refresh the catalog after editing the table on the page
-# ---
-# entry: the setting entry
-fun setting_take(entry: any) do
-    if entry.data.extension == "extensions" and entry.data.name == "sources" and back == "" do
-        shown.tell()
-    end
-end
-
 # say what was done once more after slab opened the session again
 # ---
 # _: the reopen entry
@@ -1120,5 +1011,4 @@ end
 
 shown.provide({ title: "Extensions", about: "Browse, install and manage extensions" })
 journal.on("extension", found_take)
-journal.on("setting", setting_take)
 journal.on("reopen", done_keep)
