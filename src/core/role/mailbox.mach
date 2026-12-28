@@ -13,11 +13,16 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
+use zunk.util.clock.clock_after;
+use zunk.util.clock.clock_now;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.memory_test_init;
+use zunk.util.memory.object_drop;
+use zunk.util.memory.object_make;
 use zunk.util.memory.text_copy;
 use zunk.util.memory.text_drop;
+use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
 use zunk.util.memory.vector_remove;
@@ -29,12 +34,16 @@ use zunk.util.memory.vector_remove;
 # done:  it was answered
 # ok:    the call succeeded
 # reply: the result as json text, or the reason it failed
+# topic: what else whoever made the call lets the one that handles it look at, or nil
+# left:  nobody waits any more, so the one that answers it releases it
 pub rec Request {
     lock:  mutex.Mutex;
     ended: condition.Condition;
     done:  bool;
     ok:    bool;
     reply: Bytes;
+    topic: ptr;
+    left:  bool;
 }
 
 # one call to handle
@@ -85,6 +94,23 @@ pub fun request_make() Request {
     ret Request{lock: mutex.make(), ended: condition.make(), done: false, ok: false, reply: vector_make[u8]()};
 }
 
+# make an unanswered request that can be left before it is answered
+# ---
+# ret: the request, released with request_drop unless it is left
+pub fun request_make_shared() *Request {
+    val request: *Request = object_make[Request]();
+    @request = request_make();
+    ret request;
+}
+
+# release a request made with request_make_shared that nobody else has any more
+# ---
+# request: the request
+pub fun request_drop(request: *Request) {
+    vector_drop[u8](?request.reply);
+    object_drop[Request](request);
+}
+
 # answer a request. the waiting thread owns it, so it may be gone once this returns
 # ---
 # request: the request
@@ -93,8 +119,10 @@ pub fun request_answer(request: *Request, ok: bool) {
     mutex.lock(?request.lock);
     request.ok   = ok;
     request.done = true;
+    val left: bool = request.left;
     condition.broadcast(?request.ended);
     mutex.unlock(?request.lock);
+    if (left) { request_drop(request); }
 }
 
 # answer a request with a failure
@@ -114,6 +142,32 @@ pub fun request_wait(request: *Request) {
     mutex.lock(?request.lock);
     for (!request.done) { condition.wait(?request.ended, ?request.lock); }
     mutex.unlock(?request.lock);
+}
+
+# wait until a request is answered, but not for longer than some time
+# ---
+# request: the request
+# ms:      how long, in milliseconds
+# ret:     whether it is
+pub fun request_wait_for(request: *Request, ms: i64) bool {
+    val until: i64 = clock_now() + ms;
+    mutex.lock(?request.lock);
+    fin { mutex.unlock(?request.lock); }
+    for (!request.done && clock_now() < until) {
+        condition.wait_until(?request.ended, ?request.lock, clock_after(until - clock_now()));
+    }
+    ret request.done;
+}
+
+# stop waiting for a request made with request_make_shared. whoever answers it releases it
+# ---
+# request: the request
+# ret:     whether it is left, false when it was answered already and is still the caller's
+pub fun request_leave(request: *Request) bool {
+    mutex.lock(?request.lock);
+    fin { mutex.unlock(?request.lock); }
+    request.left = !request.done;
+    ret request.left;
 }
 
 # add a message
@@ -279,4 +333,17 @@ test mailbox_take__gives_messages_in_order_then_ends {
     if (!mailbox_take(?mailbox, ?message) || message.hook != 2) { ret 5; }
     if (mailbox_has_pending(?mailbox))                          { ret 10; }
     if (mailbox_take(?mailbox, ?message))                       { ret 6; }
+}
+
+test request_leave__leaves_only_what_is_unanswered {
+    if (!memory_test_init()) { ret 1; }
+    val answered: *Request = request_make_shared();
+    request_answer(answered, true);
+    if (!request_wait_for(answered, 0) || request_leave(answered)) { ret 2; }
+    request_drop(answered);
+
+    # whoever answers it later has the only use for it
+    val slow: *Request = request_make_shared();
+    if (request_wait_for(slow, 1) || !request_leave(slow)) { ret 3; }
+    request_answer(slow, true);
 }

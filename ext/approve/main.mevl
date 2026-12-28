@@ -1,9 +1,12 @@
 # a gate that asks a person before a tool runs
 #
-# it appends an ask entry { tool, by, agent, value, choices }, calls the ask role with the same and
-# the entry's id, and waits for an answer entry { ask, choice, text }. choices are { id, text, kind,
-# hint }, so whoever shows them needs to know nothing of what they mean. one of the kind text can
+# it appends an ask entry { tool, by, agent, value, preview, choices }, calls the ask role with the
+# same and the entry's id, and waits for an answer entry { ask, choice, text }. choices are { id, text,
+# kind, hint }, so whoever shows them needs to know nothing of what they mean. one of the kind text can
 # come with a text, which hint asks for. an ask.end entry { ask } takes a question back.
+#
+# preview is what the tool tells of the call, which is only shown. what is allowed is the call with its
+# value, so a tool that tells nothing, fails or is late changes nothing about who decides.
 
 use allowed
 use command
@@ -20,6 +23,10 @@ use zunk.utf8
 
 # how much of an exact call the page shows
 var CALL_COLUMNS: int = 60
+
+# how long a tool may take to tell what a call would do. the person waits for the question meanwhile,
+# and so does every other call that needs one
+var PREVIEW_SECONDS: num = 2
 
 # Only a live terminal selection overrides the configured approval policy. It is kept when zunk
 # opens this session again, and known before the first tool can run.
@@ -104,6 +111,48 @@ fun call_is_allowed(tool: str, value: any) bool do
     ret allowed.allowed_has("call", tool, call_key(tool, value)) or command_is_allowed(tool, value)
 end
 
+# whether what a tool tells of a change can be shown
+# ---
+# told: the change
+# ret:  whether it is as diff.change_tell gives it
+fun change_is_valid(told: any) bool do
+    if not (told is rec) or not (told.text is str or told.text == nil and told.why is str) do
+        ret false
+    end
+    for count in [told.added, told.removed] do
+        if count != nil and not (count is int or count is num) do
+            ret false
+        end
+    end
+    ret true
+end
+
+# have the tool tell what the call that is judged would do
+# ---
+# ret: { text, diff } as its preview returns it, { why } when that told nothing that can be shown, or
+#      nil when it has none
+fun preview_read() any do
+    var told: any = nil
+    var failure: err = try do
+        told = role.preview(PREVIEW_SECONDS)
+    end
+    if failure != nil and role.stopped() do
+        fail failure
+    end
+    if failure != nil do
+        ret { why: failure.message }
+    end
+
+    # whoever shows the question relies on its form, and any extension can have a tool
+    if told == nil do
+        ret nil
+    end
+    if not (told is rec) or not (told.text is str) or not (told.diff == nil or change_is_valid(told.diff)) do
+        ret { why: "the tool returned none that can be shown" }
+    end
+    ret { text: told.text, diff: told.diff }
+end
+
 # wait for the answer to a question. any extension can append an answer entry, so only one
 # from the extension that asked the person counts
 # ---
@@ -157,6 +206,7 @@ fun call_gate(call: any) any do
         by: call.by,
         agent: call.agent,
         value: call.value,
+        preview: preview_read(),
         choices: choices
     }
     question.id = journal.append("ask", question)

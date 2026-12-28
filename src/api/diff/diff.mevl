@@ -8,6 +8,10 @@ use std.text
 var AROUND: int = 3
 var TOLD_AROUND: int = 1
 
+# up to this size a text is compared, and this long is what is told of the changes at most
+var COMPARED_BYTES: int = 4000000
+var TOLD_BYTES: int = 400000
+
 # the most work to find which lines two texts share, in pairs of lines. more than that is shown as
 # all of the old lines and then all of the new ones
 var PAIRS_LIMIT: int = 250000
@@ -85,7 +89,8 @@ end
 # ---
 # before: the text before, or nil for no file
 # after:  the text after, or nil
-# ret:    { lines, added, removed }: every line as { mark, line }, and how many came and went
+# ret:    { lines, added, removed, old_end, new_end }: every line as { mark, line }, how many came and
+#         went, and whether the text before and the one after end in a newline
 fun text_compare(before: any, after: any) any do
     var old: []str = line_split(before)
     var now: []str = line_split(after)
@@ -119,7 +124,7 @@ fun text_compare(before: any, after: any) any do
             removed = removed + 1
         end
     end
-    ret { lines: marks, added: added, removed: removed }
+    ret { lines: marks, added: added, removed: removed, old_end: text.ends(before or "", "\n"), new_end: text.ends(after or "", "\n") }
 end
 
 # write the changes with the lines around them, each part under the line it starts at
@@ -156,15 +161,54 @@ fun diff_write(compared: any, around: num = AROUND) str do
             number = number + 1
         end
     end
+
+    # no line shows whether there is a newline after the last one. a text without lines has none
+    var is_both: bool = lines.len > compared.added and lines.len > compared.removed
+    if is_both and compared.old_end and not compared.new_end do
+        said.push("\\ No newline at the end anymore")
+    end
+    or is_both and compared.new_end and not compared.old_end do
+        said.push("\\ Now with a newline at the end")
+    end
     ret text.join(said, "\n")
 end
 
-# say what was changed in a file, as a tool returns it beside its text
+# say what changes in a file, as a tool returns it beside its text or as its preview
 # ---
-# before: the text before
-# after:  the text after
-# ret:    { added, removed, text }: how many lines came and went, and the changes as diff writes them
-fun change_tell(before: str, after: str) any do
+# before: the text before, or nil for no file
+# after:  the text after, or nil
+# around: how many lines around a change are shown with it
+# ret:    { state, added, removed, text }: "new", "modified" or "deleted", how many lines come and go,
+#         and the changes as diff writes them. when these cannot be shown there is why instead of
+#         text, and the numbers may be missing
+fun change_tell(before: any, after: any, around: num = TOLD_AROUND) any do
+    var told: any = { state: "modified" }
+    if before == nil do
+        told.state = "new"
+    end
+    or after == nil do
+        told.state = "deleted"
+    end
+
+    for said in [before, after] do
+        if said != nil and (said as str).len > COMPARED_BYTES do
+            told.why = "the file is too large"
+            ret told
+        end
+        if said != nil and text.find(said as str, text.char(0)) != 0 do
+            told.why = "the file is binary"
+            ret told
+        end
+    end
+
     var compared: any = text_compare(before, after)
-    ret { added: compared.added, removed: compared.removed, text: diff_write(compared, TOLD_AROUND) }
+    told.added = compared.added
+    told.removed = compared.removed
+    var said: str = diff_write(compared, around)
+    if said.len > TOLD_BYTES do
+        told.why = "there are too many"
+        ret told
+    end
+    told.text = said
+    ret told
 end

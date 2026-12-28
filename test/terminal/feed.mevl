@@ -91,7 +91,24 @@ var b_edits: transcript.block = test_add_call("c2", "edit", {
 
 var b_write: transcript.block = test_add_call("c3", "write", {
     path: "c.mevl", text: "1\n2\n3\n4"
-}, { ok: true, text: "wrote c.mevl" })
+}, { ok: true, text: "wrote c.mevl", diff: { state: "new", added: 4, removed: 0, text: "@@ line 1 @@\n+1\n+2\n+3\n+4" } })
+
+# a file that is replaced shows what went, or says why it does not
+var b_replace: transcript.block = test_add_call("c3a", "write", {
+    path: "c.mevl", text: "5"
+}, { ok: true, text: "wrote c.mevl", diff: { state: "modified", added: 1, removed: 4, text: "@@ line 1 @@\n-1\n-2\n-3\n-4\n+5" } })
+
+var b_binary: transcript.block = test_add_call("c3b", "write", {
+    path: "pic.png", text: "5"
+}, { ok: true, text: "wrote pic.png", diff: { state: "modified", why: "the file is binary" } })
+
+var b_same: transcript.block = test_add_call("c3c", "write", {
+    path: "c.mevl", text: "5"
+}, { ok: true, text: "wrote c.mevl", diff: { state: "modified", added: 0, removed: 0, text: "" } })
+
+var b_delete: transcript.block = test_add_call("c3d", "delete", {
+    path: "c.mevl"
+}, { ok: true, text: "deleted c.mevl", diff: { state: "deleted", added: 0, removed: 1, text: "@@ line 1 @@\n-5" } })
 
 var b_read: transcript.block = test_add_call("c4", "read", {
     path: "d.mevl"
@@ -135,14 +152,18 @@ var b_work: transcript.block = transcript.main.blocks[transcript.main.blocks.len
 transcript.main.row_count(100)
 
 # compact mode: every call and work block is strictly 1 row with 0 space between consecutive calls
-for b in [b_edit, b_edits, b_write, b_read, b_read_img, b_list, b_find, b_shell_one, b_shell_many, b_fail, b_run, b_work] do
+for b in [b_edit, b_edits, b_write, b_replace, b_binary, b_same, b_delete, b_read, b_read_img, b_list, b_find, b_shell_one, b_shell_many, b_fail, b_run, b_work] do
     test_expect(b.rows.len == 1, "compact 1 row for {b.kind}:{b.text}: got {b.rows.len}")
 end
 test_expect(b_edits.space == 0 and b_work.space == 0, "compact consecutive lines have space 0")
 
 test_expect(text.find(test_block_text(b_edit), "+2 -1") != 0, "compact edit summary: {test_block_text(b_edit)}")
 test_expect(text.find(test_block_text(b_edits), "+3 -3 (2 edits)") != 0, "compact multi-edit summary: {test_block_text(b_edits)}")
-test_expect(text.find(test_block_text(b_write), "+4 lines") != 0, "compact write summary: {test_block_text(b_write)}")
+test_expect(text.find(test_block_text(b_write), "new +4") != 0 and text.find(test_block_text(b_write), "-0") == 0, "compact write summary: {test_block_text(b_write)}")
+test_expect(text.find(test_block_text(b_replace), "+1 -4") != 0, "compact replace summary: {test_block_text(b_replace)}")
+test_expect(text.find(test_block_text(b_binary), "modified, the file is binary") != 0, "compact binary summary: {test_block_text(b_binary)}")
+test_expect(text.find(test_block_text(b_same), "unchanged") != 0, "compact summary without a change: {test_block_text(b_same)}")
+test_expect(text.find(test_block_text(b_delete), "-1") != 0 and text.find(test_block_text(b_delete), "+0") == 0, "compact delete summary: {test_block_text(b_delete)}")
 test_expect(text.find(test_block_text(b_read), "5 lines") != 0, "compact read summary: {test_block_text(b_read)}")
 test_expect(text.find(test_block_text(b_read_img), "2 kB") != 0, "compact attachment summary: {test_block_text(b_read_img)}")
 test_expect(text.find(test_block_text(b_list), "2 entries") != 0, "compact list summary: {test_block_text(b_list)}")
@@ -189,6 +210,11 @@ transcript.main.row_count(100)
 test_expect(text.find(test_block_text(b_edit), " kept") != 0 and text.find(test_block_text(b_edit), "-old1") != 0 and text.find(test_block_text(b_edit), "+new1") != 0, "normal mode shows what the tool compared: {test_block_text(b_edit)}")
 test_expect(text.find(test_block_text(b_edit), "-kept") == 0 and text.find(test_block_text(b_edit), "+kept") == 0, "a line that stays is not marked")
 test_expect(text.find(test_block_text(b_edits), "@@") != 0, "normal mode shows multi-edit hunks")
+test_expect(text.find(test_block_text(b_write), "+4") != 0, "normal mode shows a new file: {test_block_text(b_write)}")
+test_expect(text.find(test_block_text(b_replace), "c.mevl  +1 -4") != 0, "normal mode says how many lines there are: {test_block_text(b_replace)}")
+test_expect(text.find(test_block_text(b_replace), "-3") != 0 and text.find(test_block_text(b_replace), "+5") != 0, "normal mode shows what went: {test_block_text(b_replace)}")
+test_expect(b_binary.rows.len == 1 and text.find(test_block_text(b_binary), "modified, the file is binary") != 0, "normal mode says why there are no lines: {test_block_text(b_binary)}")
+test_expect(b_same.rows.len == 1 and text.find(test_block_text(b_same), "unchanged") != 0, "normal mode says that nothing changed: {test_block_text(b_same)}")
 test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "normal mode bounds long shell output")
 test_expect(b_read.rows.len == 1, "normal mode counts read lines on title line")
 test_expect(b_work.rows.len > 1, "normal mode shows work well")

@@ -6,6 +6,7 @@
 # for the next area. on a choice that can come with a text, what is typed goes there. the keys count once the question was in sight for a moment with nothing pressed,
 # and its choices are dim until then.
 
+use draw.diff
 use draw.look
 use draw.plain
 use input.box
@@ -20,8 +21,12 @@ use zunk.timer
 # how long nothing may be pressed before the question's keys count
 var GUARD_SECONDS: num = 0.6
 
-# the question, { id, tool, agent, value, choices }, or nil
+# the question, { id, tool, agent, value, preview, choices }, or nil
 var asked: any = nil
+
+# what it is about as it was laid out last, { rows, is_hiding, columns, page }, or nil. it can be long,
+# and is the same for as long as the question, the width and the colors are
+var laid: any = nil
 
 # the question has the keyboard, and not the draft
 var is_focused: bool = false
@@ -64,6 +69,7 @@ var lines_shown: int = 1
 # focus: whether it has the keyboard from the start
 fun question_open(q: any, focus: bool) do
     asked = q
+    laid = nil
     is_focused = focus
     is_armed = false
     pressed_at = nil
@@ -75,6 +81,7 @@ end
 # drop the question
 fun question_close() do
     asked = nil
+    laid = nil
 end
 
 # scroll what the question is about, by less than what is in sight of it, so no line is skipped
@@ -329,6 +336,88 @@ fun value_describe(value: any) str do
     ret text.join(lines, "\n")
 end
 
+# lay out what the question is about: what the call would do, as its tool tells it, and what it is
+# called with unless the changed lines say that already
+# ---
+# columns: how wide a row may be
+# ret:     { rows, is_hiding, columns, page }, is_hiding being whether it has characters a terminal
+#          would hide, and page the color it was drawn for
+fun content_lay(columns: int) any do
+    var content: any = { rows: [], is_hiding: false, columns: columns, page: look.color.page }
+    var rows: []any = content.rows
+    var told: any = asked.preview
+    var change: any = nil
+
+    # what it does, and to how many lines
+    if told != nil and told.text != nil do
+        change = told.diff
+        for line in text_reveal(content, told.text, columns) do
+            rows.push([look.part(line, "", true)])
+        end
+        if change != nil and change.added != nil do
+            var count: []any = look.row_join([look.quiet("  ")], diff.count_show(change))
+            if look.row_width(rows[rows.len]) + look.row_width(count) > columns do
+                rows.push([])
+                count = diff.count_show(change)
+            end
+            rows[rows.len] = look.row_join(rows[rows.len], count)
+        end
+    end
+
+    # why there is less to see than there could be
+    var missing: str = ""
+    if told != nil and told.why != nil do
+        missing = "No preview: {told.why}"
+    end
+    or change != nil and change.why != nil do
+        missing = "The changed lines are not shown: {change.why}"
+    end
+    if missing != "" do
+        for line in text_reveal(content, missing, columns) do
+            rows.push([look.dim(line)])
+        end
+    end
+    if rows.len > 0 and not (change != nil and change.text == "") do
+        rows.push("")
+    end
+
+    # characters a terminal would hide are spelled out, and pointed out
+    if change != nil and change.text != nil do
+        var said: str = diff.endings_drop(change.text)
+        var shown: str = plain.hidden_reveal(said)
+        content.is_hiding = content.is_hiding or shown != said
+        if said != "" do
+            for row in diff.diff_lay(shown, columns) do
+                rows.push(row)
+            end
+        end
+        ret content
+    end
+    var value: str = ""
+    if asked.value is rec and asked.value.command is str do
+        value = asked.value.command
+    end
+    or do
+        value = value_describe(asked.value)
+    end
+    for line in text_reveal(content, value, columns) do
+        rows.push(line)
+    end
+    ret content
+end
+
+# break a text into lines, with every hidden character spelled out
+# ---
+# content: is told when there is one
+# said:    the text
+# columns: how wide a line may be
+# ret:     the lines
+fun text_reveal(content: any, said: str, columns: int) []any do
+    var shown: str = plain.hidden_reveal(said)
+    content.is_hiding = content.is_hiding or shown != said
+    ret terminal.wrap(shown, columns)
+end
+
 # lay out the question: what would run in full, or a part of it that says so, and the
 # choices
 # ---
@@ -341,20 +430,13 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
         guard_start()
     end
 
-    var value: str = ""
-    if asked.value is rec and asked.value.command is str do
-        value = asked.value.command
+    if laid == nil or laid.columns != look.well_room(columns) or laid.page != look.color.page do
+        laid = content_lay(look.well_room(columns))
     end
-    or do
-        value = value_describe(asked.value)
-    end
-
-    # characters a terminal would hide are spelled out, and pointed out
-    var shown: str = plain.hidden_reveal(value)
     var tool: str = plain.line_reveal(asked.tool)
     var room: int = look.band_room(columns)
     var title: []any = [look.part("Allow {tool}?", look.color.warn, true)]
-    if shown != value or tool != asked.tool do
+    if laid.is_hiding or tool != asked.tool do
         title = [look.part("Allow {tool}? Contains hidden characters", look.color.bad, true)]
     end
 
@@ -371,7 +453,7 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
     end
 
     # free rows go first when there is little room: at the top, around the choices, at the end
-    var lines: []any = terminal.wrap(shown, look.well_room(columns))
+    var lines: []any = laid.rows
     var choices: []any = choice_lay(room)
     var is_padded: bool = height >= choices.len + 9
     var left: int = height - choices.len - head.len

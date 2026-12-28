@@ -749,42 +749,47 @@ fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut:
     cut_append(rows, lines, cut)
 end
 
-# count lines in text after dropping a single trailing newline
+# say what a call did to a file when there are no lines to show for it
 # ---
-# said: the text
-# ret:  number of lines, 0 when empty
-fun line_count(said: str) int do
-    if said == "" do
-        ret 0
+# told: the change, as diff.change_tell gives it
+# ret:  what it did, or "" when there are lines
+fun change_describe(told: any) str do
+    if told.why != nil do
+        ret "{told.state}, {told.why}"
     end
-    ret text.split(newline_drop(said), "\n").len
+    if told.text == "" do
+        ret "unchanged"
+    end
+    ret ""
 end
 
-# whether a call that worked says what it changed: with the result, or as the whole text of a file
+# say to how many lines of a file a call did something
 # ---
-# b:   the call
-# ret: whether it does
-fun call_is_change(b: block) bool do
-    ret b.result.diff != nil or b.text == "write" and b.input is rec and b.input.text is str
+# told: the change, as diff.change_tell gives it
+# ret:  the parts of a row, none when there is no number, or nothing changed
+fun change_count(told: any) []any do
+    if told.added == nil or told.text == "" do
+        ret []
+    end
+    if told.state == "new" do
+        ret look.row_join([look.dim("new ")], diff.count_show(told))
+    end
+    ret diff.count_show(told)
 end
 
 # lay out what a call changed in a file
 # ---
-# b:       the call
+# told:    the change, as diff.change_tell gives it
 # columns: how wide a row may be
 # ret:     the rows
-fun change_lay(b: block, columns: int) []any do
-    var said: str = ""
-    if b.result.diff != nil do
-        said = b.result.diff.text
-    end
-    or b.input.text != "" do
-        said = "+" + text.replace(newline_drop(b.input.text), "\n", "\n+")
-    end
+fun change_lay(told: any, columns: int) []any do
     var rows: []any = []
+    var said: str = change_describe(told)
     if said != "" do
-        cut_append(rows, diff.diff_lay(plain.hidden_reveal(text.replace(said, "\r", "")), columns), "end")
+        line_append(rows, plain.hidden_reveal(said), columns, "", look.color.muted)
+        ret rows
     end
+    cut_append(rows, diff.diff_lay(plain.hidden_reveal(text.replace(told.text, "\r", "")), columns), "end")
     ret rows
 end
 
@@ -843,8 +848,8 @@ fun call_lay_body(b: block, columns: int) []any do
     if not b.result.ok do
         ret failure_lay(said, columns)
     end
-    if call_is_change(b) do
-        ret change_lay(b, columns)
+    if b.result.diff != nil do
+        ret change_lay(b.result.diff, columns)
     end
 
     if said == "" or result_is_counted(b, said) do
@@ -859,8 +864,11 @@ end
 # b:   the call
 # ret: the result, or ""
 fun result_describe(b: block) str do
-    if b.result == nil or not b.result.ok or call_is_change(b) do
+    if b.result == nil or not b.result.ok do
         ret ""
+    end
+    if b.result.diff != nil do
+        ret plain.line_reveal(change_describe(b.result.diff))
     end
     if b.result.attachments != nil do
         var said: []str = []
@@ -939,15 +947,14 @@ fun compact_summary(b: block) []any do
     end
 
     if b.result.diff != nil do
-        var parts: []any = [look.part("+{b.result.diff.added}", look.color.good), look.dim(" "), look.part("-{b.result.diff.removed}", look.color.bad)]
+        var parts: []any = change_count(b.result.diff)
+        if parts.len == 0 do
+            parts.push(look.dim(plain.line_reveal(change_describe(b.result.diff))))
+        end
         if b.input is rec and b.input.edits is []any and (b.input.edits as []any).len > 1 do
             parts.push(look.dim(" ({(b.input.edits as []any).len} edits)"))
         end
         ret parts
-    end
-
-    if b.text == "write" and b.input is rec and b.input.text is str do
-        ret [look.part("+{line_count(b.input.text)} lines", look.color.good)]
     end
 
     if b.result.attachments != nil do
@@ -1079,6 +1086,14 @@ fun call_lay(rows: []any, b: block, columns: int) do
     end
     or do
         rows.push([look.quiet(look.margin), look.part_with(chip, "quiet", true), look.quiet("  "), title, look.dim(more)])
+    end
+
+    # the lines of a change can be cut, so its title says how many there are
+    if b.result != nil and b.result.ok and b.result.diff != nil do
+        var count: []any = change_count(b.result.diff)
+        if rows.len == 1 and count.len > 0 and terminal.width(title + more) + look.row_width(count) + 2 <= room do
+            rows[1] = look.row_join(look.row_join(rows[1], [look.dim("  ")]), count)
+        end
     end
 
     # a short result fits on the line of the title

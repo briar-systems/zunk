@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Tools can tell what a call would do before it is allowed, with a function passed to `role.provide`. Gates read it with `role.preview`.
+- `file.look` tells what is at a path and how large it is.
+
 ### Changed
 
 - Until you choose between two extensions that provide the same role, the built-in one answers, not the one that loaded first.
@@ -12,6 +17,9 @@
 - `loop.max_cost` and `loop.max_tokens` end a turn when the model has no known price or does not report its tokens. The limit did nothing then, and nothing said so (#226).
 - A choice under `[role]` that cannot be used says whether the extension is not installed, is disabled or does not provide the role.
 - A zunk.toml or extension.toml that is not valid TOML is reported with the line and column.
+- The conversation shows the lines that went when `write` or `move` replaces a file and when `delete` removes one, and says when they cannot be shown.
+- The approval prompt for `write`, `edit`, `move` and `delete` shows the change as a diff and says when an existing file is replaced.
+- Diffs say when only the newline at the end of a file changes.
 
 ## [0.1.0] - 2026-12-28
 
