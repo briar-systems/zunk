@@ -18,9 +18,9 @@ For a language without one, enable `lsp` in `slab.toml` (user or project) and co
 [ext]
 lsp = true
 
-[setting.lsp.servers.mach]
-command    = ["mach", "lsp"]
-extensions = [".mach"]
+[setting.lsp.servers.lua]
+command    = ["lua-language-server"]
+extensions = [".lua"]
 ```
 
 Any project `slab.toml` change requires `slab approve` before slab applies it.
@@ -49,17 +49,6 @@ All fields under `[setting.lsp.servers.<name>]`:
 | `enabled` | `bool` | `true` | Set `false` to disable a server without deleting its configuration. |
 | `timeout` | `number` | `15` | How many seconds an answer may take (`1` to `300`), including the time the server takes to load the project. |
 | `runs` | `str` | none | What the server runs of a project by itself. It is shown when you are asked whether it may start. |
-
-### Mach (`mach lsp`)
-
-```toml
-[ext]
-lsp = true
-
-[setting.lsp.servers.mach]
-command    = ["mach", "lsp"]
-extensions = [".mach"]
-```
 
 ## Languages as Extensions
 
