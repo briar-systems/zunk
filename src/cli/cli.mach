@@ -15,16 +15,32 @@ use slab.cli.options.cli_options_append_text;
 use slab.cli.run.run_main;
 use slab.core.core.Core;
 use slab.core.core.core_close;
+use slab.core.role.role.role_copy_about;
+use slab.project.assembly.assembly_look;
 use slab.project.assembly.assembly_open_command;
+use slab.util.hidden.hidden_reveal_str;
+use slab.util.json.JsonDoc;
+use slab.util.json.JsonValue;
+use slab.util.json.json_doc_drop;
+use slab.util.json.json_doc_parse;
+use slab.util.json.json_doc_root;
+use slab.util.json.json_value_copy_text;
+use slab.util.json.json_value_get;
+use slab.util.json.json_value_is_string;
 use slab.util.memory.Bytes;
 use slab.util.memory.bytes_append_str;
 use slab.util.memory.bytes_str;
+use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
 use std.print;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_equals;
+use std.types.string.str_len;
 
 # a command
 # ---
@@ -50,6 +66,19 @@ pub val CLI_COMMANDS: [CLI_COMMAND_COUNT]CliCommand = [CLI_COMMAND_COUNT]CliComm
     CliCommand{name: "eject", usage: "eject NAME [FOLDER]", about: "Copy a built-in extension so you can edit it", main: ext_eject_main}
 };
 
+# find a command of slab's own
+# ---
+# name: its name
+# ret:  the command, or nil when there is none, as for one an extension provides
+fun cli_find_command(name: str) *CliCommand {
+    var i: usize = 0;
+    for (i < CLI_COMMAND_COUNT) {
+        if (str_equals(CLI_COMMANDS[i].name, name)) { ret ?CLI_COMMANDS[i]; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
 # run what the command line asks for, a chat when it names no command
 # ---
 # options: the parsed command line
@@ -62,12 +91,71 @@ pub fun cli_main(options: *CliOptions) i64 {
         ret 0;
     }
 
-    var i: usize = 0;
-    for (i < CLI_COMMAND_COUNT) {
-        if (str_equals(CLI_COMMANDS[i].name, options.command)) { ret CLI_COMMANDS[i].main(options); }
-        i = i + 1;
-    }
+    # only right after the command, since a prompt can have it further on
+    val command: *CliCommand = cli_find_command(options.command);
+    if (options.count > 0 && str_equals(options.rest[0], "--help")) { ret cli_help_command(options, command); }
+    if (command != nil)                                             { ret command.main(options); }
     ret cli_call_extension(options);
+}
+
+# print the help of a command, without running any of it
+# ---
+# options: the parsed command line
+# command: the command, or nil for one an extension provides
+# ret:     the exit status
+fun cli_help_command(options: *CliOptions, command: *CliCommand) i64 {
+    var usage: str   = options.command;
+    var about: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?about); }
+
+    if (command != nil) {
+        usage = command.usage;
+        bytes_append_str(?about, command.about);
+    }
+    or (!cli_describe_role(options, ?about)) {
+        failure_print("", bytes_str(?about));
+        ret 2;
+    }
+
+    print.printlnf("usage: slab {}", usage);
+    if (about.len > 0) { print.printlnf("\n{}", bytes_str(?about)); }
+    ret 0;
+}
+
+# find what an extension says about a command it provides
+# ---
+# options: the parsed command line
+# out:     receives that, hidden characters spelled out, or why there is no such command, appended
+# ret:     whether an extension provides it
+pub fun cli_describe_role(options: *CliOptions, out: *Bytes) bool {
+    var core: Core;
+    if (!assembly_look(?core, ?options.slab, out)) { ret false; }
+
+    var role: Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?role);
+        core_close(?core);
+    }
+    bytes_append_str(?role, "command.");
+    bytes_append_str(?role, options.command);
+
+    val said: str = role_copy_about(?core.roles, bytes_str(?role));
+    if (said == nil) {
+        bytes_append_str(out, "no extension provides the command ");
+        bytes_append_str(out, options.command);
+        ret false;
+    }
+    fin { text_drop(said); }
+
+    var doc: JsonDoc;
+    if (!json_doc_parse(said, str_len(said), ?doc)) { ret true; }
+    fin { json_doc_drop(?doc); }
+    val about: *JsonValue = json_value_get(json_doc_root(?doc), "about");
+    if (!json_value_is_string(about)) { ret true; }
+    val text: str = json_value_copy_text(about);
+    hidden_reveal_str(out, text);
+    text_drop(text);
+    ret true;
 }
 
 # print the help
@@ -83,7 +171,7 @@ fun cli_help() i64 {
         i = i + 1;
     }
 
-    print.println("\n  -C         Project folder\n  -c         Continue the most recent session\n  -s         Override a setting\n  --version  Print the version");
+    print.println("\n  -C         Project folder\n  -c         Continue the most recent session\n  -s         Override a setting\n  --version  Print the version\n  --help     Show this, or the help of the command before it");
     print.println("\nExtensions can provide more commands, such as: slab undo");
     ret 0;
 }
