@@ -141,7 +141,7 @@ All of them are in the sidebar, together with the current branch, its pull reque
 
 The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. After ten turns in a row started by events, further ones wait for you.
 
-Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others is marked as such when it reads an issue. See `git.comments_from`.
+Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others names its writer and is marked on every line when it reads an issue. See `git.comments_from`.
 
 ## Messages between sessions
 
