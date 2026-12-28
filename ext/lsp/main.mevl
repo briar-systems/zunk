@@ -4,6 +4,7 @@
 # or explicit /lsp action, never automatically on startup, and always require
 # user confirmation before spawning an unapproved server command.
 
+use kinds
 use protocol
 use std.list
 use std.math
@@ -268,36 +269,13 @@ fun path_to_rel(p: str) str do
     ret uri_to_rel(path_to_uri(p))
 end
 
-# extract the lowercase file extension including leading dot, or ""
-# ---
-# p:   file path
-# ret: extension like ".mach" or ""
-fun file_extension(p: str) str do
-    var norm: str = normalize_slashes(p)
-    var last_slash: int = 0
-    var last_dot: int = 0
-    for i in 1..norm.len do
-        if norm[i] == "/" do
-            last_slash = i
-            last_dot = 0
-        end
-        or norm[i] == "." do
-            last_dot = i
-        end
-    end
-    if last_dot == 0 or last_dot == last_slash + 1 or last_dot == norm.len do
-        ret ""
-    end
-    ret text.lower(norm[last_dot..])
-end
-
 # resolve the LSP languageId for a file path and server config
 # ---
 # cfg:  server configuration record
 # path: file path
 # ret:  LSP languageId string
 fun language_id_for(cfg: any, path: str) str do
-    var ext: str = file_extension(path)
+    var ext: str = kinds.path_kind(path)
     var ids: any = (cfg or {}).language_ids or {}
     if ext != "" and ids is rec do
         if ids[ext] is str and (ids[ext] as str) != "" do
@@ -602,25 +580,34 @@ end
 
 # --- Server lifecycle and incoming message handling ---
 
+# list the kinds of files a server is for
+# ---
+# exts: its configured extension list, each with or without its dot
+# ret:  the kinds, as kinds.path_kind gives them
+fun server_kinds(exts: any) []str do
+    var found: []str = []
+    if not (exts is []any) do
+        ret found
+    end
+    for item in exts as []any do
+        if item is str do
+            var kind: str = text.lower(text.trim(item as str))
+            if not text.starts(kind, ".") do
+                kind = "." + kind
+            end
+            found.push(kind)
+        end
+    end
+    ret found
+end
+
 # check whether a configured extension list matches a file extension
 # ---
 # exts: configured extension list
 # ext:  lowercase extension with leading dot (e.g. ".mach")
 # ret:  true if matched
 fun server_matches_ext(exts: any, ext: str) bool do
-    if ext == "" or not (exts is []any) do
-        ret false
-    end
-    var bare: str = ext[2..]
-    for item in exts as []any do
-        if item is str do
-            var s: str = text.lower(text.trim(item as str))
-            if s == ext or s == bare do
-                ret true
-            end
-        end
-    end
-    ret false
+    ret ext != "" and list.find(server_kinds(exts), ext) != 0
 end
 
 # copy standard language server configuration fields into a fresh record
@@ -713,7 +700,7 @@ fun matching_server_names(path: str, server_name: any = nil) []str do
         ret [wanted]
     end
 
-    var ext: str = file_extension(path)
+    var ext: str = kinds.path_kind(path)
     var found: []str = []
     for name, cfg in cfg_map do
         if cfg is rec and cfg.enabled != false and server_matches_ext(cfg.extensions, ext) do
@@ -729,29 +716,75 @@ fun matching_server_names(path: str, server_name: any = nil) []str do
     ret found
 end
 
+# say whether the tools have anything to work with: a server that could be started, and a file for it
+# ---
+# _:   not used
+# ret: nil when they do, or what the model is told that calls one of them anyway
+fun lsp_applies(_: any) any do
+    var wanted: []str = []
+    for name, cfg in configured_servers() do
+        var failure: err = try do
+            validate_server_config(name, cfg)
+        end
+        if failure != nil do
+            cnt
+        end
+
+        # one that does not say which files it is for is asked for by its name, about any of them
+        var its: []str = server_kinds(cfg.extensions)
+        if its.len == 0 do
+            ret nil
+        end
+        for kind in its do
+            if list.find(wanted, kind) == 0 do
+                wanted.push(kind)
+            end
+        end
+    end
+
+    if wanted.len == 0 do
+        ret "No language server is set up here. Do without the lsp tools."
+    end
+    if kinds.project_has(wanted) do
+        ret nil
+    end
+    if not kinds.is_known do
+        ret "The project is still being searched for files that a language server is for. Do without the lsp tools for now."
+    end
+    ret "The project has no file yet that a language server is for ({text.join(wanted, ", ")}). Do without the lsp tools."
+end
+
 # find which servers have something to do in this workspace
 # ---
 # cfg_map: every server's configuration
 # ret:     a file for each enabled server that has one, by the server's name
 fun servers_find_files(cfg_map: rec) rec do
     # one file of each kind is enough
-    var kinds: rec = {}
+    var ones: rec = {}
     for path in file.find(".", { git: true, most: FILES_MOST }).files do
-        var ext: str = file_extension(path)
-        if ext != "" and kinds[ext] == nil do
-            kinds[ext] = path
+        var ext: str = kinds.path_kind(path)
+        if ext != "" and ones[ext] == nil do
+            ones[ext] = path
         end
     end
 
     var found: rec = {}
     for name, cfg in cfg_map do
-        for ext, path in kinds do
+        for ext, path in ones do
             if cfg is rec and cfg.enabled != false and server_matches_ext(cfg.extensions, ext) do
                 found[name] = path
             end
         end
     end
     ret found
+end
+
+# whether a path leads out of the workspace
+# ---
+# rel: the path, as path_to_rel gives it
+# ret: whether it does
+fun path_is_outside(rel: str) bool do
+    ret text.starts(rel, "/") or text.starts(rel, "..") or rel[2..2] == ":"
 end
 
 # find the project a file belongs to: the outermost folder around it that has one of the files
@@ -765,7 +798,7 @@ fun project_find(marks: any, path: str) str do
         ret ""
     end
     var rel: str = path_to_rel(path)
-    if text.starts(rel, "/") or text.starts(rel, "..") or rel[2..2] == ":" do
+    if path_is_outside(rel) do
         ret ""
     end
 
@@ -1256,7 +1289,7 @@ end
 fun files_scan(cfg: any) rec do
     var hashes: rec = {}
     for path in file.find(".", { git: true, most: FILES_MOST }).files do
-        var is_read: bool = server_matches_ext(cfg.extensions, file_extension(path))
+        var is_read: bool = server_matches_ext(cfg.extensions, kinds.path_kind(path))
         if not is_read and cfg.projects is []any do
             var steps: []str = text.split(path, "/")
             for mark in cfg.projects as []any do
@@ -2584,10 +2617,13 @@ for entry in journal.read(1) do
     end
 end
 
-# sync open documents whenever zunk writes or removes a file
+# sync open documents whenever zunk writes or removes a file, and note the first file of a language
 journal.on("effect.write", fun(entry: any) do
     if not (entry.data is rec) or not (entry.data.path is str) do
         ret
+    end
+    if entry.data.after != nil and not path_is_outside(entry.data.path) do
+        kinds.file_seen(entry.data.path)
     end
     var uri: str = path_to_uri(entry.data.path as str)
     var changed: bool = false
@@ -2675,7 +2711,10 @@ var LINE_SCHEMA: rec = { type: "integer", description: "1-based line number" }
 var CHAR_SCHEMA: rec = { type: "integer", description: "1-based character column on the line" }
 var SERVER_SCHEMA: rec = { type: "string", description: "Optional configured server name override" }
 
+role.provide("applies.lsp", lsp_applies)
+
 role.provide("tool.lsp_diagnostics", noted(tool_diagnostics), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "Get language server diagnostics (errors, warnings, hints) grouped by file with 1-based line and column numbers. Pass path to check a file, or omit it to check again all files that were asked about so far.",
@@ -2689,6 +2728,7 @@ role.provide("tool.lsp_diagnostics", noted(tool_diagnostics), {
 })
 
 role.provide("tool.lsp_definition", noted(tool_definition), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "Go to definition for a symbol at a 1-based line and character position in a file.",
@@ -2705,6 +2745,7 @@ role.provide("tool.lsp_definition", noted(tool_definition), {
 })
 
 role.provide("tool.lsp_references", noted(tool_references), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "Find references to a symbol at a 1-based line and character position in a file.",
@@ -2722,6 +2763,7 @@ role.provide("tool.lsp_references", noted(tool_references), {
 })
 
 role.provide("tool.lsp_hover", noted(tool_hover), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "Get type signature and documentation hover info for a symbol at a 1-based line and character position in a file.",
@@ -2738,6 +2780,7 @@ role.provide("tool.lsp_hover", noted(tool_hover), {
 })
 
 role.provide("tool.lsp_symbols", noted(tool_symbols), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "List document symbols when path is provided, or search workspace symbols when query is provided.",
@@ -2752,6 +2795,7 @@ role.provide("tool.lsp_symbols", noted(tool_symbols), {
 })
 
 role.provide("tool.lsp_rename_preview", noted(tool_rename_preview), {
+    applies: "lsp",
     is_read_only: true,
     is_parallel: true,
     about: "Preview a symbol rename across files using textDocument/rename without modifying any files on disk. Takes 1-based line and character coordinates.",

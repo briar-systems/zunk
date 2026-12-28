@@ -28,6 +28,7 @@ use zunk.core.core.ExtensionHost;
 use zunk.core.ext.value.value_from_str;
 use zunk.core.ext.value.value_from_text;
 use zunk.core.role.role.ROLE_STOPPED;
+use zunk.util.clock.clock_now;
 use zunk.util.ignore.IgnoreList;
 use zunk.util.ignore.ignore_list_add;
 use zunk.util.ignore.ignore_list_add_all;
@@ -38,7 +39,9 @@ use zunk.util.ignore.ignore_list_make;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.memory_allocator;
+use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
+use zunk.util.memory.text_drop_n;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
@@ -71,9 +74,14 @@ def SearchVisitor: fun(*SearchWalk, str, str);
 # skip:    what is passed over, the lists of the folders on the way included
 # only:    what a file has to be in, when it says anything
 # is_git:  .gitignore files are followed
+# from:    the path of the file or folder it begins with, as it is shown, or nil for all of it
+# way:     what is left of the way there from the folder the walk is in, or "" once it was found
+# time:    how many milliseconds it may look at files, or below 0 for as long as it takes
+# until:   when they are over, by clock_now, or 0 as long as nothing was looked at
 # most:    how many results are enough
 # count:   how many there are
 # is_more: there would be more
+# next:    the path it would have gone on with, or nil when it saw all
 # has_end: the walk is over, for whatever reason
 # visit:   what is done with each file
 # found:   receives the results
@@ -87,9 +95,14 @@ rec SearchWalk {
     skip:    IgnoreList;
     only:    IgnoreList;
     is_git:  bool;
+    from:    str;
+    way:     str;
+    time:    i64;
+    until:   i64;
     most:    i64;
     count:   i64;
     is_more: bool;
+    next:    vm.Value;
     has_end: bool;
     visit:   SearchVisitor;
     found:   vm.Value;
@@ -162,6 +175,12 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
     if (sel got.err) { ret false; }
     fin { fs.entries_dnit(?got.ok); }
 
+    # on the way to where the walk begins, all that comes before it in the folder is passed over
+    val way:  str   = walk.way;
+    var step: usize = 0;
+    for (way[step] != 0 && way[step] != '/') { step = step + 1; }
+    walk.way = "";
+
     var items: Vector[SearchItem] = vector_make[SearchItem]();
     fin { vector_drop[SearchItem](?items); }
     var i: usize = 0;
@@ -169,7 +188,8 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
         val entry: *fs.Entry = ?got.ok.data[i];
         i = i + 1;
         if (sel entry.listed.name) {
-            val name: str     = entry.listed.name;
+            val name: str = entry.listed.name;
+            if (search_compare_step(name, way, step) < 0) { cnt; }
             val kind: fs.Kind = search_find_kind(folder, name, entry);
             if (kind != fs.KIND_OTHER) { vector_push[SearchItem](?items, SearchItem{name: name, is_folder: kind == fs.KIND_DIR, is_link: kind == fs.KIND_SYMLINK}); }
         }
@@ -179,10 +199,16 @@ fun search_walk_folder(walk: *SearchWalk, folder: str, depth: usize) bool {
     # what this folder passes over counts only in it
     val rules: usize = walk.skip.len;
     search_read_ignore(walk, folder);
+
+    # only the first item can be the folder the way leads through
     var k: usize = 0;
+    if (items.len > 0 && way[step] == '/' && items.data[0].is_folder && search_compare_step(items.data[0].name, way, step) == 0) {
+        walk.way = ?way[step + 1];
+    }
     for (k < items.len && !walk.has_end) {
         search_walk_item(walk, folder, ?items.data[k], depth);
-        k = k + 1;
+        walk.way = "";
+        k        = k + 1;
     }
     ignore_list_cut(?walk.skip, rules);
     ret true;
@@ -203,6 +229,42 @@ fun search_find_kind(folder: str, name: str, entry: *fs.Entry) fs.Kind {
     ret seen.ok.kind;
 }
 
+# compare a name with the next step of the way to where a walk begins
+# ---
+# name: the name
+# way:  the way
+# n:    how much of it the step is
+# ret:  below 0 when the name comes first, and 0 when it is the step
+fun search_compare_step(name: str, way: str, n: usize) i64 {
+    var i: usize = 0;
+    for (i < n && name[i] == way[i]) { i = i + 1; }
+    if (i == n) { ret name[i]::i64; }
+    ret name[i]::i64 - way[i]::i64;
+}
+
+# end a walk before it saw everything
+# ---
+# walk: the walk
+# name: the path it would have gone on with, as it is shown
+fun search_end(walk: *SearchWalk, name: str) {
+    walk.is_more = true;
+    walk.has_end = true;
+    walk.next    = value_from_str(walk.call.vm, name);
+}
+
+# whether the time of a walk is over. it begins with the first file or folder that is looked at, and
+# that one is always allowed, so a walk that goes on where another ended gets further every time
+# ---
+# walk: the walk
+# ret:  whether it is
+fun search_is_late(walk: *SearchWalk) bool {
+    if (walk.time < 0) { ret false; }
+    val now: i64 = clock_now();
+    if (walk.until != 0) { ret now >= walk.until; }
+    walk.until = now + walk.time;
+    ret false;
+}
+
 # look at a file, or go into a folder
 # ---
 # walk:   the walk
@@ -220,6 +282,12 @@ fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: u
     fin { text_drop(real); }
     val name: str = path_relative(walk.host.core.workspace, real);
     fin { text_drop(name); }
+
+    # a folder on the way was looked at before
+    if (walk.way[0] == 0 && search_is_late(walk)) {
+        search_end(walk, name);
+        ret;
+    }
     if (ignore_list_has(?walk.skip, name, item.is_folder) || !reach_can_read(walk.call, real)) { ret; }
 
     if (item.is_folder) {
@@ -234,11 +302,11 @@ fun search_walk_item(walk: *SearchWalk, folder: str, item: *SearchItem, depth: u
 # count a result
 # ---
 # walk: the walk
+# name: the path of the file it is from, as it is shown
 # ret:  whether there is still room for it. the walk ends when there is not
-fun search_count(walk: *SearchWalk) bool {
+fun search_count(walk: *SearchWalk, name: str) bool {
     if (walk.count >= walk.most) {
-        walk.is_more = true;
-        walk.has_end = true;
+        search_end(walk, name);
         ret false;
     }
     walk.count = walk.count + 1;
@@ -251,7 +319,7 @@ fun search_count(walk: *SearchWalk) bool {
 # real: the file's real path
 # name: its path as it is shown
 fun search_visit_name(walk: *SearchWalk, real: str, name: str) {
-    if (search_count(walk)) { vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name)); }
+    if (search_count(walk, name)) { vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name)); }
 }
 
 # keep the lines of a file that match
@@ -289,7 +357,7 @@ fun search_visit_lines(walk: *SearchWalk, real: str, name: str) {
         if (said.len > 0 && said.data[said.len - 1] == 13) { said.len = said.len - 1; }
         line = line + 1;
         from = to + 1;
-        if (!regex_matches(?walk.regex, said) || !search_count(walk)) { cnt; }
+        if (!regex_matches(?walk.regex, said) || !search_count(walk, name)) { cnt; }
 
         # a long line is cut where a character ends
         val is_cut: bool = said.len > walk.width;
@@ -334,11 +402,26 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
     walk.is_git = vm.as_bool(vm.at(call.vm, options, "git"));
     walk.skip   = ignore_list_make();
     walk.only   = ignore_list_make();
+    walk.way    = "";
     fin {
         ignore_list_drop(?walk.skip);
         ignore_list_drop(?walk.only);
     }
     if (!reach_allow_read(call, real)) { ret false; }
+
+    # find the way to where it begins
+    var way: str = nil;
+    fin { text_drop(way); }
+    if (walk.from != nil) {
+        val from: str = path_resolve(walk.host.core.workspace, walk.from);
+        fin { text_drop(from); }
+        if (!path_is_inside(real, from)) {
+            vm.fail(call, "from must be in the folder that is searched");
+            ret false;
+        }
+        way = path_relative(real, from);
+        if (!str_equals(way, ".")) { walk.way = way; }
+    }
 
     # the paths of a pattern are from the folder that is searched
     val name: str = path_relative(walk.host.core.workspace, real);
@@ -381,14 +464,25 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
 # ---
 # call: the native call
 # real: the real path of the folder
-# ret:  { files, more }
+# ret:  { files, more, next }
 pub fun search_find(call: *vm.Call, real: str) vm.Value {
-    var walk: SearchWalk = SearchWalk{visit: search_visit_name};
-    if (!search_walk(call, real, vm.arg(call, 1), ?walk)) { ret vm.NIL; }
+    val options: vm.Value   = vm.arg(call, 1);
+    var walk:    SearchWalk = SearchWalk{visit: search_visit_name, time: -1, next: vm.NIL};
+
+    val seconds: vm.Value = vm.at(call.vm, options, "seconds");
+    if (!vm.is_nil(seconds)) {
+        walk.time = (vm.as_num(seconds) * 1000.0)::i64;
+        if (walk.time < 0) { walk.time = 0; }
+    }
+    val from: View = vm.as_str(vm.at(call.vm, options, "from"));
+    if (from.len > 0) { walk.from = text_copy_n(from.data, from.len); }
+    fin { text_drop_n(walk.from, from.len); }
+    if (!search_walk(call, real, options, ?walk)) { ret vm.NIL; }
 
     val gave: vm.Value = vm.record(call.vm);
     vm.put(call.vm, gave, "files", walk.found);
     vm.put(call.vm, gave, "more", vm.bool(walk.is_more));
+    vm.put(call.vm, gave, "next", walk.next);
     ret gave;
 }
 
@@ -401,7 +495,7 @@ pub fun search_lines(call: *vm.Call, real: str) vm.Value {
     val pattern: str = call_copy_text(call, 1);
     fin { text_drop(pattern); }
     val options: vm.Value   = vm.arg(call, 2);
-    var walk:    SearchWalk = SearchWalk{visit: search_visit_lines};
+    var walk:    SearchWalk = SearchWalk{visit: search_visit_lines, time: -1};
     walk.width = search_read_number(call, options, "width", 300)::usize;
     walk.size  = search_read_number(call, options, "size", 4000000);
 
