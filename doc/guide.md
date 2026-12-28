@@ -164,7 +164,7 @@ When Claude declines a request, the API retries it on the model Anthropic recomm
 
 `/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
 
-Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`.
+Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`. They are inserted where the system prompt has `{instructions}`. A prompt without it, for example in a model override, leaves them out. `/context` shows for each file whether it is included, and if not, whether the prompt leaves it out, another file takes precedence, or it is missing or cannot be read.
 
 ### Skills
 

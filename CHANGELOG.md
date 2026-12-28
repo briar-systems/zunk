@@ -13,6 +13,8 @@
 ### Fixed
 
 - Compacting in the middle of a turn no longer puts the status note of `context.inject_status` into the summary request, and keeps the newest messages as it does without the note (#246).
+- The context page says when the system prompt has no `{instructions}` and leaves the instruction files out, also for a model override. It reported them as included (#242).
+- The context page shows why an instruction file could not be read. It said that the file was not found (#242).
 
 ## [0.1.1] - 2026-12-28
 

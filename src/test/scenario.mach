@@ -2324,6 +2324,85 @@ test context__follows_its_template_and_the_model {
     if (scenario_has_entry(?s, "effect.run", "") || !scenario_has_entry(?s, "message", "shell is turned off here"))                     { ret 17; }
 }
 
+# writes down what the context page last said of the instruction files
+#[testing]
+val CONTEXT_NOTES_MAIN: [_]u8 =
+    \\use std.text
+    \\use zunk.journal
+    \\use zunk.role
+    \\var items: []any = []
+    \\journal.on("page", fun(entry: any) do
+    \\    items = entry.data.items as []any
+    \\end)
+    \\role.provide("test.notes", fun(_: any) any do
+    \\    var lines: []str = []
+    \\    for item in items do
+    \\        if text.starts(item.id or "", "note.") do
+    \\            lines.push("{item.label}: {item.sum or item.value}, {item.about}")
+    \\        end
+    \\    end
+    \\    ret text.join(lines, "; ")
+    \\end)
+;
+
+# whether the context page says something of the instruction files
+# ---
+# s:    the session, with CONTEXT_NOTES_MAIN
+# said: what it says of each, as test.notes writes it
+# ret:  whether it says exactly that
+#[testing]
+fun context_notes_are(s: *Scenario, said: str) bool {
+    if (!scenario_call(s, "page.context", "{}") || !scenario_call(s, "test.notes", "{}")) { ret false; }
+
+    var wanted: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?wanted); }
+    json_write_string(?wanted, said);
+    ret str_equals(bytes_str(?s.why), bytes_str(?wanted));
+}
+
+test context__instruction_files_say_whether_the_prompt_has_them {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val manifest: str = "name = \"notes\"\nversion = \"1\"\nabout = \"\"\n";
+    if (!scenario_add_builtin(?s, "context", "user_instruction_files", "[\"mine.md\"]"))                                                                            { ret 2; }
+    if (!scenario_add(?s, manifest, str_len(manifest), ?CONTEXT_NOTES_MAIN[0], $length_of(CONTEXT_NOTES_MAIN), nil, nil))                                           { ret 3; }
+    if (!scenario_write(?s, "AGENTS.md", "be brief") || !scenario_write(?s, "CLAUDE.md", "be long") || !core_start(?s.core))                                        { ret 4; }
+    if (!context_notes_are(?s, "mine.md: Not found, nil; AGENTS.md: 8 characters, Included in the system prompt; CLAUDE.md: Not used, AGENTS.md takes precedence")) { ret 5; }
+
+    # a prompt without the placeholder leaves them out
+    val left: str = "mine.md: Not found, nil; AGENTS.md: Left out by the system prompt, The system prompt has no {instructions}, so instruction files are not included; CLAUDE.md: Not used, AGENTS.md takes precedence";
+    if (!core_change_setting(?s.core, "context", "system_prompt", "\"Answer briefly.\"", ?s.why)) { ret 6; }
+    if (!context_notes_are(?s, left))                                                             { ret 7; }
+    if (!scenario_call(?s, "context", "{}") || scenario_said(?s, "be brief"))                     { ret 8; }
+
+    # the placeholder counts wherever the whole template has it
+    val both: str = "mine.md: Not found, nil; AGENTS.md: 8 characters, Included in the system prompt; CLAUDE.md: 7 characters, Included in the system prompt";
+    if (!core_change_setting(?s.core, "context", "all_instruction_files", "true", ?s.why))              { ret 9; }
+    if (!core_change_setting(?s.core, "context", "append_system_prompt", "\"{instructions}\"", ?s.why)) { ret 10; }
+    if (!context_notes_are(?s, both))                                                                   { ret 11; }
+    if (!scenario_call(?s, "context", "{}") || !scenario_said(?s, "be brief"))                          { ret 12; }
+}
+
+test context__instruction_files_follow_the_override_of_the_model {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    val manifest: str = "name = \"notes\"\nversion = \"1\"\nabout = \"\"\n";
+    if (!scenario_add(?s, manifest, str_len(manifest), ?CONTEXT_NOTES_MAIN[0], $length_of(CONTEXT_NOTES_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_write(?s, "CLAUDE.md", "be long") || !core_start(?s.core))                                              { ret 3; }
+    if (!core_change_setting(?s.core, "context", "user_instruction_files", "[]", ?s.why))                                 { ret 4; }
+
+    val left: str = "AGENTS.md: Not found, nil; CLAUDE.md: Left out by the system prompt, The system prompt has no {instructions}, so instruction files are not included";
+    if (!core_change_setting(?s.core, "context", "model_overrides", "{\"script\":{\"system_prompt\":\"any\"}}", ?s.why)) { ret 5; }
+    if (!context_notes_are(?s, left))                                                                                    { ret 6; }
+
+    # one that is there and cannot be read says so, and the next one is used
+    if (!scenario_mkdir(?s, "AGENTS.md"))                                                                                                                            { ret 7; }
+    if (!core_change_setting(?s.core, "context", "model_overrides", "{\"script\":{\"system_prompt\":\"any\",\"append_system_prompt\":\"{instructions}\"}}", ?s.why)) { ret 8; }
+    if (!context_notes_are(?s, "AGENTS.md: AGENTS.md could not be read, nil; CLAUDE.md: 7 characters, Included in the system prompt"))                               { ret 9; }
+}
+
 test builtin__every_extension_loads {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
