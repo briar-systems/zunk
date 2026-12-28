@@ -36,12 +36,14 @@ Each entry under `[setting.mcp.servers.<name>]` supports:
 
 ## Model tools and UI
 
-When `mcp` is enabled, the model receives four tools:
+When `mcp` is enabled and at least one server is configured and not turned off with `enabled = false`, the model receives four tools:
 
 - `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (declared `is_harmless`, and to only read without `refresh`).
 - `mcp_call`: calls a tool on a server (`server`, `tool`, `arguments`), enforcing `allow_tools` and `deny_tools` and gated by `approve`.
 - `mcp_resource`: reads a resource URI from a server (`server`, `uri`).
 - `mcp_prompt`: fetches a prompt template from a server (`server`, `name`, `arguments`).
+
+Without such a server they are left out of the request, and `/context` shows why. Only the settings decide this, so a server that is offline, not connected yet or incompletely configured keeps the tools, and they report the error. You can add, enable or disable servers during a session: the next request follows. While `mcp` is busy, for example connecting to a slow server, a request waits up to two seconds for it. If its settings have changed since it last answered, the tools are then offered. `/mcp`, the sidebar view and the settings are always available.
 
 In the terminal interface:
 

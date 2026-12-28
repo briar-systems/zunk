@@ -315,7 +315,7 @@ This is from [example/recipes](../example/recipes/main.mevl). Any number of tool
 
 **Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, and note in a top-level variable after each step how far it got, so the next answer continues there. Or take the steps with `zunk.timer`, one per call so that your extension can answer in between, and return a text until something was found. Remember what a finished look found until the next one has finished.
 
-If the answer is late, fails, or is neither nil nor a text, the previous one stands. Before the first answer, the tools are offered. `/context` shows what went wrong.
+If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` shows what went wrong.
 
 The answer can only leave tools out. A tool that applies is still not offered if the user turned it off, `context.enabled_tools` or the type of a subagent does not include it, or Plan mode excludes it, and its calls still need approval. A group whose tools are all turned off is not asked. In a subagent, its own instance of your extension answers, for the folder the subagent works in.
 
