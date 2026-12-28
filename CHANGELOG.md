@@ -37,6 +37,7 @@
 - In the normal tool feed, the line of a file change keeps its line counts when the path is too long for it, and the path is cut instead (#259).
 - Settings in `zunk.toml` for an extension that is not installed are ignored with a warning. They used to block all tools. (#262)
 - Searching a project for files is several times faster, as the folder of secrets is looked up once per search. (#266)
+- Sizes are written the same way everywhere, such as `3.8 kB`, on `/context`, `/usage`, the extensions page and in diffs. (#268)
 
 ### Fixed
 
@@ -62,6 +63,9 @@
 - A comment or description by someone without write access can no longer contain something that looks like the end of its mark. (#264)
 - `lsp_symbols` with a query no longer misses a language whose files come late, and `lsp` answers others while it looks at a large project. (#266)
 - An extension that is busy or hangs no longer holds up a turn with its section of the prompt. (#265)
+- `/context` called the size of a text characters but counted bytes. (#268)
+- The sidebar shows the tags of items, such as where a skill is from. The selected item shows all of them. (#268)
+- `lsp_rename_preview` numbers lines as they are before the rename. (#268)
 
 ## [0.1.1] - 2026-12-28
 

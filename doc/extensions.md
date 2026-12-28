@@ -150,7 +150,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.setting` | Read and change the settings of all extensions |
 | `zunk.extension` | List, install and manage extensions, and tell what is wrong with them and what zunk.toml says in vain |
 | `zunk.file` | Read, write, move, remove, create, find and search files and folders. `replace` changes several files, all of them or none. All changes are journaled |
-| `zunk.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API |
+| `zunk.attachment` | Store files that go to the model with a message or a tool result, and encode them for an API. `size_write` writes a number of bytes the way it is shown everywhere |
 | `zunk.process` | Run programs and shell commands, in the foreground, background, bidirectional piped sessions (`start_pipe`, `close_input`), or an interactive PTY with VT screen snapshots |
 | `zunk.timer` | Call a function after a delay, without blocking the extension |
 | `zunk.turn` | Count turns started by an extension, to limit how many follow each other |
@@ -544,6 +544,7 @@ The metadata passed to `provide` can have:
 | `place` | `sidebar`, the default, or `main` for a view that opens in the conversation area |
 | `page` | The page that configures it, offered in its action menu |
 | `empty` | Text shown when it is opened with nothing in it |
+| `group` | The tab of the sidebar that has the view: `work`, `repo` or `services`, the default. The part above the tabs only shows the built-in `context` and `usage` |
 
 `list` returns the items, or `{ sum, items }` with a short text shown next to the title. A view without items is hidden. Items support:
 
@@ -557,7 +558,7 @@ The metadata passed to `provide` can have:
 | `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
 | `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |
-| `tags` | List of `{ text, fg }` shown with the label, for example branch names |
+| `tags` | List of `{ text, fg }` shown before the label, for example branch names. A narrow row, as in the sidebar, cuts or leaves out those it has no room for, and has them on the line below while the item is selected |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
 | `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, `kind: "prose"` for one with several lines, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
