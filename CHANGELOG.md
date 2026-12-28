@@ -15,6 +15,9 @@
 - The session details in `/usage` show the tool calls by extension: how many were made, failed or had invalid arguments, and the approximate size of their input and output (#257).
 - `edit` can change several files in one call, all of them or none. The approval prompt and the conversation show the lines of each file under its name, and `/undo` takes them back together (#259).
 - `file.replace` changes several files after checking all of them, and puts them back if one cannot be written. `diff.change_join` tells the changes of several files as one (#259).
+- The optional built-in extension `notes` remembers short notes across the sessions of a project. Save one with `/note`, or let the model suggest one, which is only saved after you approved its exact text. `/notes` shows, edits, pins, hides and forgets them. Enable it with `notes = true` under `[ext]` (#245).
+- `session.project` gives extensions the path a project is known by, which all worktrees of a repository share, and `session.path` makes a path that a person wrote absolute (#245).
+- An action of a view can ask for a text with several lines with `kind: "prose"`, and `date.show` writes a time as a date (#245).
 
 ### Changed
 

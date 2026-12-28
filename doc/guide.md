@@ -87,6 +87,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 | `/tasks` | Show and manage the session task checklist |
 | `/skills [query]` | Browse discovered local `SKILL.md` skills and manage opt-in |
 | `/skill <name> [note]` | Load an enabled skill into the conversation |
+| `/note <text>`, `/notes` | Save a note for later sessions of the project, and manage the saved ones, if [notes](#notes) are enabled |
 | `/agents`, `/jobs` | Show subagents and background jobs |
 | `/changes`, `/check` | Show the files changed in this session, and the result of the project check |
 | `/web` | Configure and test web search providers, inspect the cache and reset cooldowns |
@@ -173,6 +174,10 @@ Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the
 ### Skills
 
 zunk discovers local `SKILL.md` skills under project (`.zunk/skills`, `.agents/skills`) and user (`~/.zunk/skills`, `~/.agents/skills`) folders. Project skills stay disabled until explicitly enabled in `/skills` and are pinned by their SHA-256 hash so any edit on disk requires re-approval. Only enabled skills are listed to the model, and full instructions are loaded on demand via the `skill` tool or `/skill`. Without an enabled skill, the model is not offered the `skill` tool either. See [skills.md](skills.md).
+
+### Notes
+
+The optional `notes` extension remembers short notes for later sessions of a project, such as why a test needs a real host. Save one with `/note`. The model can suggest one too, and you are always asked before it is saved. Later sessions see a short list of the notes with their dates and sources, and read a whole note on demand. `/notes` shows them all, to edit, pin, hide or forget them. Enable it with `notes = true` under `[ext]`. See [notes.md](notes.md).
 
 ### Compaction
 
