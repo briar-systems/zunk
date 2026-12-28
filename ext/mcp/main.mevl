@@ -13,13 +13,14 @@ use std.text
 use stdio as mcp_stdio
 use zunk.journal
 use zunk.json
+use zunk.outside
 use zunk.role
 use zunk.session
 use zunk.utf8
 use zunk.view
 
-# maximum pagination pages fetched per discovery list request. a list that goes on after them is cut,
-# which server_state.cut tells
+# maximum pagination pages fetched per discovery list request. a list that goes on after them has a
+# gap, which server_state.gaps tells
 var MAX_LIST_PAGES: int = 50
 
 # live state of one configured MCP server
@@ -34,7 +35,8 @@ var MAX_LIST_PAGES: int = 50
 # tools:        filtered tool definitions
 # resources:    discovered resource descriptors
 # prompts:      discovered prompt descriptors
-# cut:          which of tools, resources and prompts the server has more of than were read
+# gaps:         why tools, resources or prompts are not all there are, by the name of the list. each is
+#               a clause on one line, and a list without an entry is complete
 def server_state as {
     name:         str
     transport:    str
@@ -46,7 +48,7 @@ def server_state as {
     tools:        []any = []
     resources:    []any = []
     prompts:      []any = []
-    cut:          []str = []
+    gaps:         rec = {}
 }
 
 # live server states keyed by server name
@@ -263,7 +265,7 @@ fun server_disconnect(name: str) do
     srv.tools = []
     srv.resources = []
     srv.prompts = []
-    srv.cut = []
+    srv.gaps = {}
     srv.error = ""
 end
 
@@ -281,39 +283,73 @@ fun server_rpc(srv: server_state, method: str, params: any, timeout: num) any do
     ret mcp_http.request(srv.conn as mcp_http.connection, method, params, timeout)
 end
 
-# fetch the pages of an MCP list method (tools/list, resources/list, prompts/list). a list that is
-# longer than MAX_LIST_PAGES is noted in srv.cut
+# fetch one page of a list
 # ---
 # srv:     connected server state
-# method:  JSON-RPC list method
-# key:     result field holding the items array
-# id:      field that identifies an item
+# one:     the kind that is listed
+# cursor:  where the page begins, or "" for the first one
+# items:   receives its items, without those that are no records or have no id, as nothing can use them
 # timeout: timeout in seconds
-# ret:     all collected items, without those that are no records or have no id, as nothing can use them
-fun list_paginated(srv: server_state, method: str, key: str, id: str, timeout: num) []any do
+# ret:     where the next page begins, or "" after the last one
+fun page_read(srv: server_state, one: inventory.kind, cursor: str, items: []any, timeout: num) str do
+    var params: rec = {}
+    if cursor != "" do
+        params.cursor = cursor
+    end
+    var res: any = server_rpc(srv, "{one.title}/list", params, timeout)
+
+    # some servers write null for a list without items
+    if not (res is rec) or res[one.title] != nil and not (res[one.title] is []any) do
+        fail "the server answered {one.title}/list without a list"
+    end
+    for item in (res[one.title] or []) as []any do
+        if item is rec and item[one.key] is str do
+            items.push(item)
+        end
+    end
+    ret "{res.nextCursor or ""}"
+end
+
+# whether a server that refused to list a kind of thing just does not have it. some offer one without
+# announcing it, so all are asked for every kind
+# ---
+# srv:     connected server state
+# one:     the kind
+# failure: why the first page could not be read
+# ret:     whether nothing is missing
+fun kind_is_missing(srv: server_state, one: inventory.kind, failure: err) bool do
+    var announced: any = srv.conn.capabilities
+    ret protocol.method_is_missing(failure) or not (announced is rec) or announced[one.title] == nil
+end
+
+# fetch everything of one kind that a server lists. when that ends early, what was read is kept and
+# srv.gaps says why there is no more
+# ---
+# srv:     connected server state
+# one:     the kind
+# timeout: timeout in seconds for each page
+# ret:     the items. fails when the connection is gone
+fun list_read(srv: server_state, one: inventory.kind, timeout: num) []any do
     var items: []any = []
     var cursor: str = ""
-    for _ in 1..MAX_LIST_PAGES do
-        var params: rec = {}
-        if cursor != "" do
-            params.cursor = cursor
+    for page in 1..MAX_LIST_PAGES do
+        var failure: err = try do
+            cursor = page_read(srv, one, cursor, items, timeout)
         end
-        var res: any = server_rpc(srv, method, params, timeout)
-        if not (res is rec) do
-            ret items
-        end
-        for one in (res[key] or []) as []any do
-            if one is rec and one[id] is str do
-                items.push(one)
+        if failure != nil do
+            if not server_is_connected(srv) do
+                fail failure
             end
-        end
-        var next: str = "{res.nextCursor or ""}"
-        if next == "" do
+            if page > 1 or not kind_is_missing(srv, one, failure) do
+                srv.gaps[one.title] = "the listing failed: {inventory.line_shorten(failure.message, inventory.REASON_MAX)}"
+            end
             ret items
         end
-        cursor = next
+        if cursor == "" do
+            ret items
+        end
     end
-    srv.cut.push(key)
+    srv.gaps[one.title] = "the server has more, which were not read"
     ret items
 end
 
@@ -323,31 +359,13 @@ end
 # cfg: server configuration record
 fun server_discover(srv: server_state, cfg: rec) do
     var timeout: num = cfg.timeout or 30
-    var caps: any = (srv.conn as any).capabilities or {}
-
-    var raw_tools: []any = []
-    try do
-        raw_tools = list_paginated(srv, "tools/list", "tools", "name", timeout)
+    var found: rec = {}
+    for one in inventory.KINDS do
+        found[one.title] = list_read(srv, one, timeout)
     end
-    srv.tools = protocol.tools_filter(raw_tools, cfg.allow_tools as []any, cfg.deny_tools as []any)
-
-    srv.resources = []
-    if caps.resources != nil or caps == nil do
-        try do
-            srv.resources = list_paginated(srv, "resources/list", "resources", "uri", timeout)
-        end
-    end
-    or do
-        # some minimal servers omit capabilities.resources while still supporting resources/list
-        try do
-            srv.resources = list_paginated(srv, "resources/list", "resources", "uri", timeout)
-        end
-    end
-
-    srv.prompts = []
-    try do
-        srv.prompts = list_paginated(srv, "prompts/list", "prompts", "name", timeout)
-    end
+    srv.tools = protocol.tools_filter(found.tools as []any, cfg.allow_tools as []any, cfg.deny_tools as []any)
+    srv.resources = found.resources as []any
+    srv.prompts = found.prompts as []any
 end
 
 # check whether a connected server is still usable
@@ -444,12 +462,12 @@ fun server_head(name: str, cfg: rec, srv: server_state) str do
     end
     if server_is_connected(srv) do
         if srv.server_info is rec and srv.server_info.name != nil do
-            ret "{name} [{transport}] connected ({inventory.line_make("{srv.server_info.name} {srv.server_info.version or ""}")})"
+            ret "{name} [{transport}] connected ({outside.line_clean("{srv.server_info.name} {srv.server_info.version or ""}")})"
         end
         ret "{name} [{transport}] connected"
     end
     if srv != nil and srv.error != "" do
-        ret "{name} [{transport}] error: {inventory.line_make(srv.error)}"
+        ret "{name} [{transport}] error: {inventory.line_shorten(srv.error, inventory.REASON_MAX)}"
     end
     ret "{name} [{transport}] disconnected"
 end
@@ -475,8 +493,8 @@ fun server_item_describe(name: str, cfg: rec, one: inventory.kind, id: str, srv:
         fail "tool \"{id}\" is not allowed on MCP server \"{name}\""
     end
     var item: any = inventory.item_find(one, server_lists(srv)[one.name] as []any, id)
-    if item == nil and list.find(srv.cut, one.title) != 0 do
-        fail "MCP server \"{name}\" lists no {one.name} \"{id}\" in the first {MAX_LIST_PAGES} pages of its {one.title}, and the pages after them were not read"
+    if item == nil and srv.gaps[one.title] != nil do
+        fail "MCP server \"{name}\" lists no {one.name} \"{id}\", but its {one.title} are not all known: {srv.gaps[one.title]}"
     end
     if item == nil do
         fail "MCP server \"{name}\" lists no {one.name} \"{id}\""
@@ -534,11 +552,11 @@ fun mcp_servers_tool(input: any) any do
 
         var srv: server_state = states[name]
         var lists: any = nil
-        var cut: []str = []
+        var gaps: rec = {}
         var notes: str = ""
         if cfg.enabled != false and server_is_connected(srv) do
             lists = server_lists(srv)
-            cut = srv.cut
+            gaps = srv.gaps
             if srv.instructions != "" and only != "" do
                 notes = protocol.instructions_format(srv.instructions)
             end
@@ -546,7 +564,7 @@ fun mcp_servers_tool(input: any) any do
                 notes = "  instructions: yes, name this server in mcp_servers to read them"
             end
         end
-        inventory.server_push(entries, name, server_head(name, cfg, srv), notes, lists, cut)
+        inventory.server_push(entries, name, server_head(name, cfg, srv), notes, lists, gaps)
     end
     ret inventory.page_make(entries, math.max(input.from or 1, 1) as int)
 end
@@ -554,7 +572,7 @@ end
 # tool.mcp_call: call a tool on a configured MCP server
 # ---
 # input: { server, tool, arguments }
-# ret:   tool output text
+# ret:   tool output text, marked as the server's
 fun mcp_call_tool(input: any) any do
     var server_name: str = text.trim("{input.server or ""}")
     var tool_name: str = text.trim("{input.tool or ""}")
@@ -582,7 +600,7 @@ fun mcp_call_tool(input: any) any do
     end
     var timeout: num = cfg_rec.timeout or 30
     var res: any = server_rpc(srv, "tools/call", { name: tool_name, arguments: args }, timeout)
-    var formatted: str = protocol.tool_result_format(res)
+    var formatted: str = outside.data_mark(protocol.server_say(server_name), protocol.tool_result_format(res))
     if res is rec and res.isError == true do
         if formatted == "" do
             fail "MCP tool \"{tool_name}\" returned an error"
@@ -595,7 +613,7 @@ end
 # tool.mcp_resource: read a resource URI from a configured MCP server
 # ---
 # input: { server, uri }
-# ret:   resource content text
+# ret:   resource content text, marked as the server's
 fun mcp_resource_tool(input: any) any do
     var server_name: str = text.trim("{input.server or ""}")
     var uri: str = text.trim("{input.uri or ""}")
@@ -610,13 +628,13 @@ fun mcp_resource_tool(input: any) any do
     var cfg: rec = configured_servers()[server_name] as rec
     var timeout: num = cfg.timeout or 30
     var res: any = server_rpc(srv, "resources/read", { uri: uri }, timeout)
-    ret protocol.resource_result_format(res)
+    ret outside.data_mark(protocol.server_say(server_name), protocol.resource_result_format(res))
 end
 
 # tool.mcp_prompt: fetch a prompt template from a configured MCP server
 # ---
 # input: { server, name, arguments }
-# ret:   formatted prompt text
+# ret:   formatted prompt text, marked as the server's
 fun mcp_prompt_tool(input: any) any do
     var server_name: str = text.trim("{input.server or ""}")
     var prompt_name: str = text.trim("{input.name or ""}")
@@ -639,7 +657,7 @@ fun mcp_prompt_tool(input: any) any do
     end
     var timeout: num = cfg.timeout or 30
     var res: any = server_rpc(srv, "prompts/get", { name: prompt_name, arguments: args }, timeout)
-    ret protocol.prompt_result_format(res)
+    ret outside.data_mark(protocol.server_say(server_name), protocol.prompt_result_format(res))
 end
 
 # actions offered for a server item in view.mcp
@@ -690,11 +708,15 @@ fun mcp_view_list() any do
                 status = "connected"
                 fg = "good"
                 about = "{transport} - {srv.tools.len} tools, {srv.resources.len} resources, {srv.prompts.len} prompts"
+                for title, why in srv.gaps do
+                    fg = "warn"
+                    about = "{about}. {title}: {outside.mark_drop(why as str)}"
+                end
             end
             or srv != nil and srv.error != "" do
                 status = "error"
                 fg = "bad"
-                about = srv.error
+                about = outside.mark_drop(srv.error)
             end
             or transport == "stdio" do
                 about = "stdio: {text.join(config_command(cfg), " ")}"
@@ -722,17 +744,28 @@ fun mcp_view_list() any do
     ret { sum: "{connected_count}/{enabled_count} connected", items: items }
 end
 
-# say how much of one kind a server offers
+# add what a server offers of one kind to its details, and why that is not all when it is not
 # ---
+# items: the details, which are added to
 # srv:   connected server state
+# label: the title above them
 # title: tools, resources or prompts
-# items: what is known of them
-# ret:   the count, and whether the server has more
-fun count_say(srv: server_state, title: str, items: []any) str do
-    if list.find(srv.cut, title) != 0 do
-        ret "{items.len} read, the server has more"
+# facts: what is known of them, as details. nothing is added when there are none and none are missing
+fun offer_push(items: []any, srv: server_state, label: str, title: str, facts: []any) do
+    var gap: any = srv.gaps[title]
+    if facts.len == 0 and gap == nil do
+        ret
     end
-    ret "{items.len} available"
+    if gap == nil do
+        items.push({ kind: "title", label: label, about: "{facts.len} available" })
+    end
+    or do
+        items.push({ kind: "title", label: label, about: "{facts.len} known, incomplete" })
+        items.push({ kind: "text", value: outside.mark_drop(gap) })
+    end
+    for one in facts do
+        items.push(one)
+    end
 end
 
 # details for one server in view.mcp
@@ -770,24 +803,21 @@ fun mcp_view_details(id: str) any do
             items.push({ kind: "title", label: "Instructions", about: "written by the server" })
             items.push({ kind: "text", value: utf8.start_keep(srv.instructions, protocol.INSTRUCTIONS_MAX) })
         end
-        if srv.tools.len > 0 do
-            items.push({ kind: "title", label: "Tools", about: count_say(srv, "tools", srv.tools) })
-            for t in srv.tools do
-                items.push({ kind: "fact", label: "{t.name}", value: "{t.description or ""}" })
-            end
+        var tools: []any = []
+        for t in srv.tools do
+            tools.push({ kind: "fact", label: "{t.name}", value: "{t.description or ""}" })
         end
-        if srv.resources.len > 0 do
-            items.push({ kind: "title", label: "Resources", about: count_say(srv, "resources", srv.resources) })
-            for r in srv.resources do
-                items.push({ kind: "fact", label: "{r.name or r.uri}", value: "{r.uri}" })
-            end
+        var resources: []any = []
+        for r in srv.resources do
+            resources.push({ kind: "fact", label: "{r.name or r.uri}", value: "{r.uri}" })
         end
-        if srv.prompts.len > 0 do
-            items.push({ kind: "title", label: "Prompts", about: count_say(srv, "prompts", srv.prompts) })
-            for p in srv.prompts do
-                items.push({ kind: "fact", label: "{p.name}", value: "{p.description or ""}" })
-            end
+        var prompts: []any = []
+        for p in srv.prompts do
+            prompts.push({ kind: "fact", label: "{p.name}", value: "{p.description or ""}" })
         end
+        offer_push(items, srv, "Tools", "tools", tools)
+        offer_push(items, srv, "Resources", "resources", resources)
+        offer_push(items, srv, "Prompts", "prompts", prompts)
         if srv.transport == "stdio" and srv.conn != nil do
             var err_tail: str = mcp_stdio.stderr_tail(srv.conn as mcp_stdio.connection)
             if err_tail != "" do
@@ -798,7 +828,7 @@ fun mcp_view_details(id: str) any do
     end
     or srv != nil and srv.error != "" do
         items.push({ kind: "fact", label: "Status", value: "error", fg: "bad" })
-        items.push({ kind: "text", value: srv.error })
+        items.push({ kind: "text", value: outside.mark_drop(srv.error) })
     end
     or do
         items.push({ kind: "fact", label: "Status", value: "disconnected", fg: "muted" })
@@ -865,7 +895,7 @@ fun mcp_command(sent: any) any do
                 server_ensure(name, sub == "refresh")
             end
             if failure != nil do
-                journal.append("note", { text: "MCP {name}: {failure.message}" })
+                journal.append("note", { text: "MCP {name}: {outside.mark_drop(failure.message)}" })
             end
         end
         shown.tell()
@@ -926,6 +956,7 @@ role.provide("tool.mcp_servers", mcp_servers_tool, {
 
 role.provide("tool.mcp_call", mcp_call_tool, {
     applies: "mcp",
+    is_marked: true,
     about: "Call a tool exposed by a configured MCP server.",
     input: {
         type: "object",
@@ -940,6 +971,7 @@ role.provide("tool.mcp_call", mcp_call_tool, {
 
 role.provide("tool.mcp_resource", mcp_resource_tool, {
     applies: "mcp",
+    is_marked: true,
     is_read_only: true,
     about: "Read a resource by URI from a configured MCP server.",
     input: {
@@ -954,6 +986,7 @@ role.provide("tool.mcp_resource", mcp_resource_tool, {
 
 role.provide("tool.mcp_prompt", mcp_prompt_tool, {
     applies: "mcp",
+    is_marked: true,
     is_read_only: true,
     about: "Get a prompt template from a configured MCP server.",
     input: {

@@ -20,6 +20,7 @@
 - An action of a view can ask for a text with several lines with `kind: "prose"`, and `date.show` writes a time as a date (#245).
 - A manifest can declare that a setting has to be a whole number with `whole = true`. (#262)
 - `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on. (#262)
+- `zunk.outside`, a module for extensions that marks text by somebody who must not be taken for the user or for zunk. The terminal leaves the mark out for tools that set `is_marked` in their metadata. (#263)
 
 ### Changed
 
@@ -52,6 +53,8 @@
 - Tables, keys and settings in `zunk.toml` that do not exist are reported with their name and file when zunk starts, and by `zunk doctor`, `zunk list` and `zunk approve`. (#262)
 - A fraction is refused where only a whole number makes sense. `loop.max_tokens = 0.5` was cut to 0, which means unlimited. (#262)
 - `on` in an `[ext]` entry has to be true or false. Any other value was ignored and the extension ran. (#262)
+- Results and errors of MCP servers are marked as the server's words for the model, and hidden characters in them are spelled out. (#263)
+- A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty. (#263)
 
 ## [0.1.1] - 2026-12-28
 

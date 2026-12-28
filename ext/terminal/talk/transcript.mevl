@@ -16,6 +16,8 @@ use talk.markdown
 use zunk.attachment
 use zunk.diff as comparison
 use zunk.json
+use zunk.outside
+use zunk.role
 use zunk.session
 use zunk.terminal
 
@@ -964,6 +966,22 @@ fun failure_lay(said: str, columns: int) []any do
     ret rows
 end
 
+# find what a call returned, as a person reads it. a tool that marks what somebody else wrote says so in
+# its metadata, and as its call tells whom it asked, the marks are left out. those in the result of any
+# other tool are part of what the model reads, and stay
+# ---
+# b:   the call, which has a result
+# ret: the text, or why it failed
+fun result_find_text(b: block) str do
+    var said: str = b.result.text
+    for provided in role.list("tool." + b.text) do
+        if provided.name == "tool." + b.text and provided.about is rec and provided.about.is_marked == true do
+            said = outside.mark_drop(said)
+        end
+    end
+    ret path_shorten(text.trim(said))
+end
+
 # whether only the lines of a result are counted, which says nothing about a single one
 # ---
 # b:    the call
@@ -997,7 +1015,7 @@ fun call_lay_body(b: block, columns: int) []any do
     end
 
     # one that failed changed nothing, so only its reason counts
-    var said: str = path_shorten(text.trim(b.result.text))
+    var said: str = result_find_text(b)
     if not b.result.ok do
         ret failure_lay(said, columns)
     end
@@ -1030,7 +1048,7 @@ fun result_describe(b: block) str do
         end
         ret text.join(said, ", ")
     end
-    var said: str = path_shorten(text.trim(b.result.text))
+    var said: str = result_find_text(b)
     var lines: int = text.split(said, "\n").len
     if result_is_counted(b, said) do
         ret "{lines} {TOOL_COUNTS[b.text]}"
@@ -1091,7 +1109,7 @@ fun compact_summary(b: block) []any do
     end
 
     if not b.result.ok do
-        var said: str = path_shorten(text.trim(b.result.text))
+        var said: str = result_find_text(b)
         var first: str = plain.hidden_reveal(text.split(said, "\n")[1])
         if first == "" do
             first = "failed"
@@ -1120,7 +1138,7 @@ fun compact_summary(b: block) []any do
         end
     end
 
-    var said: str = path_shorten(text.trim(b.result.text))
+    var said: str = result_find_text(b)
     if TOOL_COUNTS[b.text] != nil do
         if said == "" do
             ret [look.dim("0 {TOOL_COUNTS[b.text]}")]
