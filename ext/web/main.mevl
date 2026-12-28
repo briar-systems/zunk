@@ -6,6 +6,7 @@ use zunk.attachment
 use zunk.html
 use zunk.http
 use zunk.journal
+use zunk.outside
 use zunk.role
 use zunk.session
 use zunk.utf8
@@ -155,7 +156,7 @@ fun check_url(url: str, allow_local: bool) do
         fail "invalid URL: missing host"
     end
     if not allow_local and is_local_host(host) do
-        fail "blocked request to local or private address ({host}); enable web.allow_local to permit"
+        fail "blocked request to local or private address ({outside.line_mark("the URL", host)}); enable web.allow_local to permit"
     end
 end
 
@@ -220,13 +221,13 @@ fun web_search(input: any) any do
     var out: []str = []
     for i in 1..results.len do
         var item: rec = results[i]
-        var block: []str = ["{i}. {item.title}", "   {item.url}"]
+        var block: []str = ["{i}. {outside.line_clean(item.title)}", "   {outside.line_clean(item.url)}"]
         if item.snippet != "" do
-            block.push("   {item.snippet}")
+            block.push("   {outside.line_clean(item.snippet)}")
         end
         out.push(text.join(block, "\n"))
     end
-    ret text.join(out, "\n\n")
+    ret outside.data_mark("web search results", text.join(out, "\n\n"))
 end
 
 # truncate text strictly within budget, including any truncation notice
@@ -366,30 +367,25 @@ fun web_fetch(input: any) any do
         end
     end
     if got.status >= 400 do
-        fail "HTTP {got.status} fetching {final_url}"
+        fail "HTTP {got.status}, {outside.line_mark("the web server", final_url)}"
     end
 
     var title: str = ""
     var text_body: str = ""
     var page_links: []any = []
 
-    if mode == "raw" do
-        if not html_body and not is_text_type(ctype) do
-            fail "refused binary content-type {ctype} ({attachment.size_write(got.body.len)}) from {final_url}"
-        end
-        text_body = got.body
+    if not html_body and not is_text_type(ctype) do
+        var details: str = "{ctype} ({attachment.size_write(got.body.len)}) at {final_url}"
+        fail "refused binary content-type, {outside.line_mark("the web server", details)}"
     end
-    or html_body do
+    if html_body and mode != "raw" do
         var extracted: rec = html.extract(got.body, final_url, mode)
         title = extracted.title or ""
         text_body = extracted.text or ""
         page_links = extracted.links or []
     end
-    or is_text_type(ctype) do
-        text_body = got.body
-    end
     or do
-        fail "refused binary content-type {ctype} ({attachment.size_write(got.body.len)}) from {final_url}"
+        text_body = got.body
     end
 
     var artifact_note: str = ""
@@ -428,9 +424,9 @@ fun web_fetch(input: any) any do
 
     var head_lines: []str = []
     if title != "" do
-        head_lines.push("Title: {title}")
+        head_lines.push("Title: {outside.line_clean(title)}")
     end
-    head_lines.push("URL: {final_url}")
+    head_lines.push("URL: {outside.line_clean(final_url)}")
     if artifact_note != "" do
         head_lines.push(artifact_note)
     end
@@ -443,6 +439,36 @@ fun web_fetch(input: any) any do
     end
 
     var whole: str = "{header}\n\n{text_body}{full_links}"
+
+    # fit the page without cutting its mark, allowing for hidden characters to expand
+    var budget: int = limit_chars
+    for budget > 0 do
+        var page: str = page_within(whole, header, text_body, page_links, full_links, budget)
+        var marked: str = outside.data_mark("the web page", page)
+        if marked.len <= limit_chars do
+            ret marked
+        end
+        budget = math.max(page.len // 2, page.len - (marked.len - limit_chars)) as int
+    end
+
+    # when even the mark cannot fit, only the truncation notice is safe to return
+    var notice: str = text.trim(utf8.start_keep(whole, 0))
+    if notice.len <= limit_chars do
+        ret notice
+    end
+    ret ""
+end
+
+# fit the page and its optional links before marking it
+# ---
+# whole:       uncut output
+# header:      title, url and artifact notice
+# text_body:   extracted page
+# page_links:  links on it
+# full_links:  formatted links, or empty when not requested
+# limit_chars: byte budget without the mark
+# ret:         the bounded page
+fun page_within(whole: str, header: str, text_body: str, page_links: []any, full_links: str, limit_chars: int) str do
     if whole.len <= limit_chars do
         ret whole
     end
@@ -454,7 +480,7 @@ fun web_fetch(input: any) any do
     end
 
     var links_part: str = ""
-    if want_links do
+    if full_links != "" do
         var links_cap: int = rem // 3
         if full_links.len <= links_cap do
             links_part = full_links
@@ -474,6 +500,7 @@ fun web_fetch(input: any) any do
 end
 
 role.provide("tool.web_search", web_search, {
+    is_marked: true,
     is_read_only: true,
     is_parallel: true,
     about: "Search the web for information, documentation, or URLs.",
@@ -489,6 +516,7 @@ role.provide("tool.web_search", web_search, {
 })
 
 role.provide("tool.web_fetch", web_fetch, {
+    is_marked: true,
     is_read_only: true,
     about: "Fetch a URL and extract its readable text content.",
     input: {
