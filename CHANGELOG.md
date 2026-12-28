@@ -77,6 +77,7 @@
 - A file or folder change that failed no longer counts as changed in `/changes`, `/undo`, `/rewind` and the project check. If a delete or move fails half way, only what was really changed is listed and undone. (#269)
 - The details of a skill list hidden files beside `SKILL.md` too, and an approval is refused when any file changed since they were shown. (#270)
 - The approval question shows all fields of a call that has a `command`, not only the command. What fits on one row stands above a long command, and the command is set in below its name. (#286)
+- `/undo` and `/changes` no longer take the files of an agent in its own worktree for those of the project. (#287)
 
 ## [0.1.1] - 2026-12-28
 
