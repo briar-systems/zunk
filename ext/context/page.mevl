@@ -13,29 +13,34 @@ fun size_describe(said: str) str do
     ret "{said.len} characters"
 end
 
-# list the instruction files that were looked for
+# make the item of an instruction file
 # ---
-# items: receives an item for each
-# notes: the files, as note_list in main.mevl gives them
-fun note_items(items: []any, notes: []any) do
-    var first: str = ""
-    for note in notes do
-        if note.text == nil do
-            items.push({ kind: "fact", id: "note." + note.path, label: note.path, value: "Not found" })
-            cnt
-        end
-
-        var item: any = { kind: "view", id: "note." + note.path, label: note.path, about: "Included in the system prompt", sum: size_describe(note.text), fg: "text", value: note.text }
-        if not note.is_used do
-            item.sum = "Not used"
-            item.about = "{first} takes precedence"
-            item.fg = nil
-        end
-        or do
-            first = note.path
-        end
-        items.push(item)
+# note: the file, as note_list in main.mevl gives it
+# ret:  the item
+fun note_item(note: any) any do
+    var id: str = "note." + note.path
+    if note.state == "missing" do
+        ret { kind: "fact", id: id, label: note.path, value: "Not found" }
     end
+    if note.state == "failed" do
+        ret { kind: "fact", id: id, label: note.path, value: note.why, fg: "warn" }
+    end
+
+    var item: any = { kind: "view", id: id, label: note.path, value: note.text }
+    if note.state == "used" do
+        item.about = "Included in the system prompt"
+        item.sum = size_describe(note.text)
+        item.fg = "text"
+    end
+    or note.state == "behind" do
+        item.about = "{note.first} takes precedence"
+        item.sum = "Not used"
+    end
+    or do
+        item.about = "The system prompt has no \{instructions}, so instruction files are not included"
+        item.sum = "Left out by the system prompt"
+    end
+    ret item
 end
 
 # write the tools down as the model gets them
@@ -98,8 +103,10 @@ fun page_items(found: any) any do
         items.push({ kind: "fact", id: "rule", label: "", value: "Current model unknown: {found.model.why}" })
     end
 
-    items.push({ kind: "title", label: "Instruction files", about: "Inserted into the system prompt as \{instructions}" })
-    note_items(items, found.notes as []any)
+    items.push({ kind: "title", label: "Instruction files", about: "Inserted where the system prompt has \{instructions}" })
+    for note in found.notes as []any do
+        items.push(note_item(note))
+    end
     items.push({ kind: "setting", setting: "context.instruction_files" })
     items.push({ kind: "setting", setting: "context.all_instruction_files" })
     items.push({ kind: "setting", setting: "context.user_instruction_files" })

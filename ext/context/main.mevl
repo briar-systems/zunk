@@ -328,35 +328,57 @@ end
 # read an instruction file
 # ---
 # path: its path
-# ret:  { path, text, why }, the text being nil when it is not there or cannot be read
+# ret:  { path, text, why }, the text being nil when it was not read, and why the reason, or nil when
+#       there is no such file
 fun note_read(path: str) any do
     var note: any = { path: path }
     var failure: err = try do
         note.text = file.read(path)
     end
-    if failure != nil do
+    if failure != nil and file.look(path).kind != "none" do
         note.why = failure.message
     end
     ret note
 end
 
-# look for every instruction file
+# look for every instruction file, and settle which of them the model is told
 # ---
-# ret: what note_read says of each, with is_used, whether the model is told what it says
-fun note_list() []any do
+# has_place: whether the system prompt has a place for them
+# ret:       what note_read says of each, with state: "missing" when there is no such file, "failed" when
+#            it could not be read, "behind" when an earlier one is used instead, whose path is in first,
+#            "omitted" when only the prompt leaves it out, and "used" when it is in the prompt
+fun note_list(has_place: bool) []any do
     var notes: []any = []
     for path in session.setting("user_instruction_files") as []any do
+        notes.push(note_read(path))
+    end
+
+    var first: str = nil
+    for path in session.setting("instruction_files") as []any do
         var note: any = note_read(path)
-        note.is_used = note.text != nil
+        if note.text != nil and first == nil do
+            first = path
+        end
+        or note.text != nil and not session.setting("all_instruction_files") do
+            note.first = first
+        end
         notes.push(note)
     end
 
-    var is_found: bool = false
-    for path in session.setting("instruction_files") as []any do
-        var note: any = note_read(path)
-        note.is_used = note.text != nil and (not is_found or session.setting("all_instruction_files"))
-        is_found = is_found or note.text != nil
-        notes.push(note)
+    for note in notes do
+        note.state = "used"
+        if note.why != nil do
+            note.state = "failed"
+        end
+        or note.text == nil do
+            note.state = "missing"
+        end
+        or note.first != nil do
+            note.state = "behind"
+        end
+        or not has_place do
+            note.state = "omitted"
+        end
     end
     ret notes
 end
@@ -496,14 +518,13 @@ fun section_list(name: str, tools: []any) []str do
     ret out
 end
 
-# fill in the system prompt
+# put the template of the system prompt together, and fill in all of it but the instructions
 # ---
 # rule:  what is different for the model
 # name:  the model
-# notes: the instruction files
 # tools: the tools
-# ret:   the prompt
-fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
+# ret:   the template, which has {instructions} wherever they go
+fun template_build(rule: any, name: str, tools: []any) str do
     var said: str = rule.system_prompt or session.setting("system_prompt")
     for more in [rule.append_system_prompt or "", session.setting("append_system_prompt")] do
         if more != "" do
@@ -511,31 +532,46 @@ fun system_build(rule: any, name: str, notes: []any, tools: []any) str do
         end
     end
 
-    var told: []str = []
-    for note in notes do
-        if note.is_used do
-            told.push(text.replace(session.setting("instruction_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
-        end
-    end
-    var sections: []str = section_list(name, tools)
-    for sec in sections do
-        told.push(sec)
-    end
     var names: []str = []
     for tool in tools do
         if tool.is_on do
             names.push(tool.name)
         end
     end
-
-    # the files come last, so nothing in them is taken for a name to fill in
-    var has_placeholder: bool = text.find(said, "\{instructions}") != 0
     said = text.replace(said, "\{folder}", session.folder())
     said = text.replace(said, "\{model}", name)
     said = text.replace(said, "\{tools}", text.join(names, ", "))
-    said = text.replace(said, "\{date}", date_show(time.now()))
-    said = text.replace(said, "\{instructions}", text.join(told, "\n\n"))
-    if not has_placeholder and sections.len > 0 do
+    ret text.replace(said, "\{date}", date_show(time.now()))
+end
+
+# whether a template has a place for the instructions
+# ---
+# template: the template, as template_build gives it
+# ret:      whether it has
+fun template_has_place(template: str) bool do
+    ret text.find(template, "\{instructions}") != 0
+end
+
+# write the system prompt
+# ---
+# template: its template, as template_build gives it
+# notes:    the instruction files, as note_list gives them
+# sections: what extensions add, as section_list gives it
+# ret:      the prompt
+fun system_build(template: str, notes: []any, sections: []str) str do
+    var told: []str = []
+    for note in notes do
+        if note.state == "used" do
+            told.push(text.replace(session.setting("instruction_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
+        end
+    end
+    for sec in sections do
+        told.push(sec)
+    end
+
+    # the files come last, so nothing in them is taken for a name to fill in
+    var said: str = text.replace(template, "\{instructions}", text.join(told, "\n\n"))
+    if not template_has_place(template) and sections.len > 0 do
         said = said + "\n\n" + text.join(sections, "\n\n")
     end
     said = text.trim(said)
@@ -557,9 +593,10 @@ fun context_find() any do
     turn_read_new()
     var model: any = model_find()
     var rule: any = rule_find(model.name)
-    var notes: []any = note_list()
     var tools: []any = tool_list(rule)
-    var system: str = system_build(rule, model.name, notes, tools)
+    var template: str = template_build(rule, model.name, tools)
+    var notes: []any = note_list(template_has_place(template))
+    var system: str = system_build(template, notes, section_list(model.name, tools))
 
     # what the person says comes first, then what the model can take
     var window: num = windows[model.name]
