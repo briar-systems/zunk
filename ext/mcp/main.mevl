@@ -5,8 +5,10 @@
 # user confirmation via the ask role before any child process is started.
 
 use http as mcp_http
+use inventory
 use protocol
 use std.list
+use std.math
 use std.text
 use stdio as mcp_stdio
 use zunk.journal
@@ -16,7 +18,8 @@ use zunk.session
 use zunk.utf8
 use zunk.view
 
-# maximum pagination pages fetched per discovery list request
+# maximum pagination pages fetched per discovery list request. a list that goes on after them is cut,
+# which server_state.cut tells
 var MAX_LIST_PAGES: int = 50
 
 # live state of one configured MCP server
@@ -31,6 +34,7 @@ var MAX_LIST_PAGES: int = 50
 # tools:        filtered tool definitions
 # resources:    discovered resource descriptors
 # prompts:      discovered prompt descriptors
+# cut:          which of tools, resources and prompts the server has more of than were read
 def server_state as {
     name:         str
     transport:    str
@@ -42,6 +46,7 @@ def server_state as {
     tools:        []any = []
     resources:    []any = []
     prompts:      []any = []
+    cut:          []str = []
 }
 
 # live server states keyed by server name
@@ -258,6 +263,7 @@ fun server_disconnect(name: str) do
     srv.tools = []
     srv.resources = []
     srv.prompts = []
+    srv.cut = []
     srv.error = ""
 end
 
@@ -275,14 +281,16 @@ fun server_rpc(srv: server_state, method: str, params: any, timeout: num) any do
     ret mcp_http.request(srv.conn as mcp_http.connection, method, params, timeout)
 end
 
-# fetch all pages of an MCP list method (tools/list, resources/list, prompts/list)
+# fetch the pages of an MCP list method (tools/list, resources/list, prompts/list). a list that is
+# longer than MAX_LIST_PAGES is noted in srv.cut
 # ---
 # srv:     connected server state
 # method:  JSON-RPC list method
 # key:     result field holding the items array
+# id:      field that identifies an item
 # timeout: timeout in seconds
-# ret:     all collected items
-fun list_paginated(srv: server_state, method: str, key: str, timeout: num) []any do
+# ret:     all collected items, without those that are no records or have no id, as nothing can use them
+fun list_paginated(srv: server_state, method: str, key: str, id: str, timeout: num) []any do
     var items: []any = []
     var cursor: str = ""
     for _ in 1..MAX_LIST_PAGES do
@@ -292,17 +300,20 @@ fun list_paginated(srv: server_state, method: str, key: str, timeout: num) []any
         end
         var res: any = server_rpc(srv, method, params, timeout)
         if not (res is rec) do
-            brk
+            ret items
         end
         for one in (res[key] or []) as []any do
-            items.push(one)
+            if one is rec and one[id] is str do
+                items.push(one)
+            end
         end
         var next: str = "{res.nextCursor or ""}"
         if next == "" do
-            brk
+            ret items
         end
         cursor = next
     end
+    srv.cut.push(key)
     ret items
 end
 
@@ -316,26 +327,26 @@ fun server_discover(srv: server_state, cfg: rec) do
 
     var raw_tools: []any = []
     try do
-        raw_tools = list_paginated(srv, "tools/list", "tools", timeout)
+        raw_tools = list_paginated(srv, "tools/list", "tools", "name", timeout)
     end
     srv.tools = protocol.tools_filter(raw_tools, cfg.allow_tools as []any, cfg.deny_tools as []any)
 
     srv.resources = []
     if caps.resources != nil or caps == nil do
         try do
-            srv.resources = list_paginated(srv, "resources/list", "resources", timeout)
+            srv.resources = list_paginated(srv, "resources/list", "resources", "uri", timeout)
         end
     end
     or do
         # some minimal servers omit capabilities.resources while still supporting resources/list
         try do
-            srv.resources = list_paginated(srv, "resources/list", "resources", timeout)
+            srv.resources = list_paginated(srv, "resources/list", "resources", "uri", timeout)
         end
     end
 
     srv.prompts = []
     try do
-        srv.prompts = list_paginated(srv, "prompts/list", "prompts", timeout)
+        srv.prompts = list_paginated(srv, "prompts/list", "prompts", "name", timeout)
     end
 end
 
@@ -420,100 +431,64 @@ fun server_ensure(name: str, force: bool = false) server_state do
     ret srv
 end
 
-# format one server's status, tools, resources, and prompts for tool.mcp_servers
+# say what state a server is in
 # ---
-# name:     server name
-# cfg:      server configuration record
-# srv:      connected state or nil
-# is_named: the server was asked for by name, so its instructions are given and not only announced
-# ret:      formatted multi-line section
-fun server_describe(name: str, cfg: rec, srv: server_state, is_named: bool) str do
+# name: server name
+# cfg:  server configuration record
+# srv:  its state, or nil
+# ret:  the line its part of the inventory begins with
+fun server_head(name: str, cfg: rec, srv: server_state) str do
     var transport: str = resolve_transport(cfg) or "unconfigured"
-    var lines: []str = []
     if cfg.enabled == false do
-        lines.push("{name} [{transport}] disabled")
-        ret text.join(lines, "\n")
+        ret "{name} [{transport}] disabled"
     end
-
-    var status: str = "disconnected"
     if server_is_connected(srv) do
-        status = "connected"
         if srv.server_info is rec and srv.server_info.name != nil do
-            status = "connected ({srv.server_info.name} {srv.server_info.version or ""})"
+            ret "{name} [{transport}] connected ({inventory.line_make("{srv.server_info.name} {srv.server_info.version or ""}")})"
         end
+        ret "{name} [{transport}] connected"
     end
-    or srv != nil and srv.error != "" do
-        status = "error: {srv.error}"
+    if srv != nil and srv.error != "" do
+        ret "{name} [{transport}] error: {inventory.line_make(srv.error)}"
     end
-    lines.push("{name} [{transport}] {status}")
-
-    if srv == nil or not server_is_connected(srv) do
-        ret text.join(lines, "\n")
-    end
-
-    if srv.instructions != "" do
-        if is_named do
-            lines.push(protocol.instructions_format(srv.instructions))
-        end
-        or do
-            lines.push("  instructions: yes, name this server in mcp_servers to read them")
-        end
-    end
-
-    if srv.tools.len > 0 do
-        lines.push("  tools ({srv.tools.len}):")
-        for t in srv.tools do
-            var desc: str = ""
-            if t.description != nil and t.description != "" do
-                desc = " - {text.replace("{t.description}", "\n", " ")}"
-            end
-            var schema: str = ""
-            if t.inputSchema != nil do
-                schema = " schema: {json.write(t.inputSchema)}"
-            end
-            lines.push("    * {t.name}{desc}{schema}")
-        end
-    end
-    or do
-        lines.push("  tools: none")
-    end
-
-    if srv.resources.len > 0 do
-        lines.push("  resources ({srv.resources.len}):")
-        for r in srv.resources do
-            var meta: str = ""
-            if r.mimeType != nil and r.mimeType != "" do
-                meta = " ({r.mimeType})"
-            end
-            lines.push("    * {r.uri}{meta} - {r.name or ""}")
-        end
-    end
-
-    if srv.prompts.len > 0 do
-        lines.push("  prompts ({srv.prompts.len}):")
-        for p in srv.prompts do
-            var arg_names: []str = []
-            for a in (p.arguments or []) as []any do
-                if a is rec and a.name != nil do
-                    arg_names.push("{a.name}")
-                end
-            end
-            var sig: str = ""
-            if arg_names.len > 0 do
-                sig = " ({text.join(arg_names, ", ")})"
-            end
-            lines.push("    * {p.name}{sig}")
-        end
-    end
-
-    ret text.join(lines, "\n")
+    ret "{name} [{transport}] disconnected"
 end
 
-# tool.mcp_servers: list configured/connected MCP servers and their tools, resources, and prompts,
-# with the instructions of a server that is named
+# what a connected server offers, without the tools its settings leave out
 # ---
-# input: { server, refresh }
-# ret:   formatted server inventory
+# srv: connected server state
+# ret: the lists, by the names in inventory.KINDS
+fun server_lists(srv: server_state) rec do
+    ret { tool: srv.tools, resource: srv.resources, prompt: srv.prompts }
+end
+
+# describe one tool, resource or prompt in full, and nothing else its server has
+# ---
+# name: server name
+# cfg:  server configuration record
+# one:  its kind
+# id:   its name or uri
+# srv:  connected server state
+# ret:  the server, what it is, and everything the server says about it
+fun server_item_describe(name: str, cfg: rec, one: inventory.kind, id: str, srv: server_state) str do
+    if one.name == "tool" and not protocol.tool_is_allowed(id, cfg.allow_tools as []any, cfg.deny_tools as []any) do
+        fail "tool \"{id}\" is not allowed on MCP server \"{name}\""
+    end
+    var item: any = inventory.item_find(one, server_lists(srv)[one.name] as []any, id)
+    if item == nil and list.find(srv.cut, one.title) != 0 do
+        fail "MCP server \"{name}\" lists no {one.name} \"{id}\" in the first {MAX_LIST_PAGES} pages of its {one.title}, and the pages after them were not read"
+    end
+    if item == nil do
+        fail "MCP server \"{name}\" lists no {one.name} \"{id}\""
+    end
+    ret text.trim("{name} [{srv.transport}] {one.name} {utf8.line_reveal(id)}\n{one.describe(item)}")
+end
+
+# tool.mcp_servers: list what the configured MCP servers have, with the instructions of a server that
+# is named, or describe one tool, resource or prompt of a server
+# ---
+# input: { server, tool, resource, prompt, from, refresh }
+# ret:   a page of the inventory, or the description
 fun mcp_servers_tool(input: any) any do
     var all: rec = configured_servers()
     var names: []str = sorted_server_names(all)
@@ -530,7 +505,25 @@ fun mcp_servers_tool(input: any) any do
         names = [only]
     end
 
-    var sections: []str = []
+    # one thing in full. a server that cannot be reached is a failure here, as nothing is known of it
+    var asked: inventory.kind = nil
+    for one in inventory.KINDS do
+        if text.trim("{input[one.name] or ""}") != "" do
+            if asked != nil do
+                fail "name either a {asked.name} or a {one.name}, not both"
+            end
+            asked = one
+        end
+    end
+    if asked != nil do
+        if only == "" do
+            fail "server is required with {asked.name}"
+        end
+        var srv: server_state = server_ensure(only, refresh)
+        ret server_item_describe(only, all[only] as rec, asked, text.trim("{input[asked.name]}"), srv)
+    end
+
+    var entries: []inventory.entry = []
     for name in names do
         var cfg: rec = all[name] as rec
         if cfg.enabled != false do
@@ -538,9 +531,24 @@ fun mcp_servers_tool(input: any) any do
                 server_ensure(name, refresh)
             end
         end
-        sections.push(server_describe(name, cfg, states[name], only != ""))
+
+        var srv: server_state = states[name]
+        var lists: any = nil
+        var cut: []str = []
+        var notes: str = ""
+        if cfg.enabled != false and server_is_connected(srv) do
+            lists = server_lists(srv)
+            cut = srv.cut
+            if srv.instructions != "" and only != "" do
+                notes = protocol.instructions_format(srv.instructions)
+            end
+            or srv.instructions != "" do
+                notes = "  instructions: yes, name this server in mcp_servers to read them"
+            end
+        end
+        inventory.server_push(entries, name, server_head(name, cfg, srv), notes, lists, cut)
     end
-    ret text.join(sections, "\n\n")
+    ret inventory.page_make(entries, math.max(input.from or 1, 1) as int)
 end
 
 # tool.mcp_call: call a tool on a configured MCP server
@@ -714,6 +722,19 @@ fun mcp_view_list() any do
     ret { sum: "{connected_count}/{enabled_count} connected", items: items }
 end
 
+# say how much of one kind a server offers
+# ---
+# srv:   connected server state
+# title: tools, resources or prompts
+# items: what is known of them
+# ret:   the count, and whether the server has more
+fun count_say(srv: server_state, title: str, items: []any) str do
+    if list.find(srv.cut, title) != 0 do
+        ret "{items.len} read, the server has more"
+    end
+    ret "{items.len} available"
+end
+
 # details for one server in view.mcp
 # ---
 # id:  server name
@@ -750,19 +771,19 @@ fun mcp_view_details(id: str) any do
             items.push({ kind: "text", value: utf8.start_keep(srv.instructions, protocol.INSTRUCTIONS_MAX) })
         end
         if srv.tools.len > 0 do
-            items.push({ kind: "title", label: "Tools", about: "{srv.tools.len} available" })
+            items.push({ kind: "title", label: "Tools", about: count_say(srv, "tools", srv.tools) })
             for t in srv.tools do
                 items.push({ kind: "fact", label: "{t.name}", value: "{t.description or ""}" })
             end
         end
         if srv.resources.len > 0 do
-            items.push({ kind: "title", label: "Resources", about: "{srv.resources.len} available" })
+            items.push({ kind: "title", label: "Resources", about: count_say(srv, "resources", srv.resources) })
             for r in srv.resources do
                 items.push({ kind: "fact", label: "{r.name or r.uri}", value: "{r.uri}" })
             end
         end
         if srv.prompts.len > 0 do
-            items.push({ kind: "title", label: "Prompts", about: "{srv.prompts.len} available" })
+            items.push({ kind: "title", label: "Prompts", about: count_say(srv, "prompts", srv.prompts) })
             for p in srv.prompts do
                 items.push({ kind: "fact", label: "{p.name}", value: "{p.description or ""}" })
             end
@@ -888,12 +909,16 @@ role.provide("applies.mcp", servers_apply)
 role.provide("tool.mcp_servers", mcp_servers_tool, {
     applies: "mcp",
     is_harmless: true,
-    reads: { input: { server: true, refresh: [nil, false] } },
-    about: "List configured MCP servers and their discovered tools, resources, and prompts. Name a server to also read the instructions it gives for its use.",
+    reads: { input: { server: true, tool: true, resource: true, prompt: true, from: true, refresh: [nil, false] } },
+    about: "List the configured MCP servers with the names and short descriptions of their tools, resources, and prompts. Name a server to also read the instructions it gives for its use. Name a server and one of its tools before you call that tool, to get its full description and input schema. A resource or prompt can be looked up in the same way.",
     input: {
         type: "object",
         properties: {
             server: { type: "string", description: "Optional server name to inspect" },
+            tool: { type: "string", description: "Name of a tool of the server to describe in full" },
+            resource: { type: "string", description: "URI of a resource of the server to describe in full" },
+            prompt: { type: "string", description: "Name of a prompt of the server to describe in full" },
+            from: { type: "integer", description: "First entry of the list to give, starting at 1. A list that is cut says where to go on" },
             refresh: { type: "boolean", description: "Force reconnect and refresh instructions, tools, resources, and prompts" }
         }
     }

@@ -38,7 +38,7 @@ Each entry under `[setting.mcp.servers.<name>]` supports:
 
 When `mcp` is enabled and at least one server is configured and not turned off with `enabled = false`, the model receives four tools:
 
-- `mcp_servers`: lists configured servers and discovers their available tools, resources, and prompts (declared `is_harmless`, and to only read without `refresh`). With `server` it also gives the instructions of that server, see below.
+- `mcp_servers`: lists configured servers and what they offer, or describes one tool, resource, or prompt in full, see [Discovery](#discovery) (declared `is_harmless`, and to only read without `refresh`).
 - `mcp_call`: calls a tool on a server (`server`, `tool`, `arguments`), enforcing `allow_tools` and `deny_tools` and gated by `approve`.
 - `mcp_resource`: reads a resource URI from a server (`server`, `uri`).
 - `mcp_prompt`: fetches a prompt template from a server (`server`, `name`, `arguments`).
@@ -49,6 +49,24 @@ In the terminal interface:
 
 - The **MCP** sidebar view shows configured servers, connection status, server instructions, discovered tools, resources, prompts, and stderr diagnostics.
 - `/mcp` focuses the MCP view. Subcommands `/mcp connect [server]`, `/mcp refresh [server]`, and `/mcp disconnect [server]` manage live connections.
+
+### Discovery
+
+`mcp_servers` never returns the schemas of all tools at once, as these can take more of the conversation than the work itself:
+
+| Input | Result |
+|---|---|
+| none | Every server with its status and the names of its tools, resources, and prompts, each with a description of at most 120 bytes |
+| `server` | The same for one server, with its [instructions](#server-instructions) |
+| `server` and `tool` | The full description, input and output schema, and hints of that tool, and nothing about others |
+| `server` and `resource` | The name, type, size, and full description of the resource with that URI |
+| `server` and `prompt` | The full description and the arguments of that prompt |
+
+The list is given in pages of about 8000 bytes, not counting instructions. A page that is not the last one ends with the number to continue from, which goes into `from`. `refresh` reconnects first and works with all of these.
+
+`zunk` reads at most 50 pages of a list from a server. When the server has more, the list and a lookup that finds nothing in it say so. Items that have no name, or no URI for a resource, are left out.
+
+Tools that `allow_tools` and `deny_tools` leave out are not listed, and asking for one fails as calling it does. Names and descriptions are written by the server, so control and invisible characters in them are spelled out, and a full description is marked like the instructions.
 
 ### Server instructions
 

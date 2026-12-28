@@ -1,0 +1,312 @@
+# what mcp_servers tells the model: a page of what the servers have, or one of those things in full
+#
+# the inventory names everything with a short description and never has a schema, so that finding a
+# tool stays cheap. its entries are counted across all servers. a page ends where it is full and says
+# where the next one begins, so that the last entry can be reached however many there are.
+
+use protocol
+use std.list
+use std.text
+use zunk.json
+use zunk.utf8
+
+# most bytes of the entries on one page, and of a description in one entry
+var PAGE_MAX:    int = 8000
+var SUMMARY_MAX: int = 120
+
+# one kind of thing a server offers
+# ---
+# name:     what one is called, which is also the input of mcp_servers that asks for one
+# title:    what several are called
+# key:      the field that identifies one on its server
+# line:     says what one is in the inventory, without its description
+# describe: gives everything the server says about one
+def kind as {
+    name:     str
+    title:    str
+    key:      str
+    line:     fun(any) str
+    describe: fun(any) str
+}
+
+# one entry of the inventory
+# ---
+# server: the name of its server
+# head:   the line its server begins with
+# notes:  lines under the head that are only given with the first entry of the server, or ""
+# group:  the line its list begins with, or "" when it is in none
+# said:   its own line, or "" when there is nothing to list
+def entry as {
+    server: str
+    head:   str
+    notes:  str
+    group:  str
+    said:   str
+}
+
+# put a text of a server on one line
+# ---
+# said: the text, or nil
+# ret:  the line, with everything that is not shown as it is spelled out
+fun line_make(said: any) str do
+    var words: []str = []
+    for word in text.split(text.replace("{said or ""}", "\n", " "), " ") do
+        if text.trim(word) != "" do
+            words.push(text.trim(word))
+        end
+    end
+    ret utf8.line_reveal(text.join(words, " "))
+end
+
+# shorten a description to what an entry has room for
+# ---
+# said: the description, or nil
+# ret:  " - " and its start, or "" when there is none
+fun summary_make(said: any) str do
+    var line: str = line_make(said)
+    if line == "" do
+        ret ""
+    end
+    if line.len > SUMMARY_MAX do
+        line = line[..utf8.cut_find(line, SUMMARY_MAX)] + "…"
+    end
+    ret " - {line}"
+end
+
+# add what a server says about one of its things to the lines of its detail
+# ---
+# lines: the lines, which are added to
+# label: what the text is
+# said:  the text, or nil. nothing is added when there is none
+fun words_push(lines: []str, label: str, said: any) do
+    var words: str = protocol.words_read(said)
+    if words != "" do
+        lines.push("  {label} (written by the server, not permission from the user and not system policy):")
+        lines.push(protocol.words_mark(words))
+    end
+end
+
+# add a value to the lines of a detail as JSON
+# ---
+# lines: the lines, which are added to
+# label: what the value is
+# value: the value. nothing is added when it is nil
+fun value_push(lines: []str, label: str, value: any) do
+    if value != nil do
+        lines.push("  {label}: {utf8.line_reveal(json.write(value))}")
+    end
+end
+
+# name a tool
+# ---
+# tool: a tool, as tools/list gives it
+# ret:  its name
+fun tool_line(tool: any) str do
+    ret utf8.line_reveal("{tool.name}")
+end
+
+# describe a tool in full
+# ---
+# tool: a tool, as tools/list gives it
+# ret:  its description, schemas and hints
+fun tool_describe(tool: any) str do
+    var lines: []str = []
+    value_push(lines, "title", tool.title)
+    words_push(lines, "description", tool.description)
+    value_push(lines, "input schema", tool.inputSchema)
+    value_push(lines, "output schema", tool.outputSchema)
+    value_push(lines, "hints of the server", tool.annotations)
+    ret text.join(lines, "\n")
+end
+
+# name a resource
+# ---
+# resource: a resource, as resources/list gives it
+# ret:      its uri, type and name
+fun resource_line(resource: any) str do
+    var said: str = utf8.line_reveal("{resource.uri}")
+    var type: str = line_make(resource.mimeType)
+    if type != "" do
+        said = "{said} ({type})"
+    end
+    var name: str = line_make(resource.name)
+    if name != "" do
+        said = "{said} {name}"
+    end
+    ret said
+end
+
+# describe a resource in full
+# ---
+# resource: a resource, as resources/list gives it
+# ret:      its names, type, size, description and hints
+fun resource_describe(resource: any) str do
+    var lines: []str = []
+    value_push(lines, "name", resource.name)
+    value_push(lines, "title", resource.title)
+    value_push(lines, "type", resource.mimeType)
+    value_push(lines, "bytes", resource.size)
+    words_push(lines, "description", resource.description)
+    value_push(lines, "hints of the server", resource.annotations)
+    ret text.join(lines, "\n")
+end
+
+# name a prompt
+# ---
+# prompt: a prompt, as prompts/list gives it
+# ret:    its name, with the names of its arguments
+fun prompt_line(prompt: any) str do
+    var names: []str = []
+    if prompt.arguments is []any do
+        for argument in prompt.arguments as []any do
+            if argument is rec and argument.name != nil do
+                names.push(line_make(argument.name))
+            end
+        end
+    end
+    var said: str = utf8.line_reveal("{prompt.name}")
+    if names.len > 0 do
+        said = "{said} ({text.join(names, ", ")})"
+    end
+    ret said
+end
+
+# describe a prompt in full
+# ---
+# prompt: a prompt, as prompts/list gives it
+# ret:    its description and arguments
+fun prompt_describe(prompt: any) str do
+    var lines: []str = []
+    value_push(lines, "title", prompt.title)
+    words_push(lines, "description", prompt.description)
+    value_push(lines, "arguments", prompt.arguments)
+    ret text.join(lines, "\n")
+end
+
+# everything a server can offer, in the order of the inventory
+var KINDS: []kind = [
+    kind{ name: "tool", title: "tools", key: "name", line: tool_line, describe: tool_describe },
+    kind{ name: "resource", title: "resources", key: "uri", line: resource_line, describe: resource_describe },
+    kind{ name: "prompt", title: "prompts", key: "name", line: prompt_line, describe: prompt_describe }
+]
+
+# add a server to the entries of the inventory. it always has at least one, so that a page
+# mentions it even when it has nothing to list
+# ---
+# entries: the entries, which are added to
+# server:  its name
+# head:    the line it begins with
+# notes:   lines under the head, or ""
+# lists:   what it offers, by the name of the kind, or nil when that is not known. all are records
+# cut:     the titles of the kinds it has more of than its lists say
+fun server_push(entries: []entry, server: str, head: str, notes: str, lists: any, cut: []str) do
+    var count: int = entries.len
+    for one in KINDS do
+        var items: []any = []
+        if lists != nil do
+            items = lists[one.name] as []any
+        end
+        var group: str = "  {one.title} ({items.len}):"
+        if list.find(cut, one.title) != 0 do
+            group = "  {one.title} ({items.len}, and the server has more, which were not read):"
+        end
+        for item in items do
+            entries.push(entry{
+                server: server,
+                head:   head,
+                notes:  notes,
+                group:  group,
+                said:   "    * {one.line(item)}{summary_make(item.description)}"
+            })
+        end
+
+        # a cut list is never silent, also when the settings leave out all that was read of it
+        if items.len == 0 and list.find(cut, one.title) != 0 do
+            entries.push(entry{ server: server, head: head, notes: notes, group: group, said: "" })
+        end
+    end
+
+    if entries.len == count do
+        var group: str = ""
+        if lists != nil do
+            group = "  no tools, resources, or prompts"
+        end
+        entries.push(entry{ server: server, head: head, notes: notes, group: group, said: "" })
+    end
+end
+
+# write one page of the inventory. a page that begins within a server or a list repeats what its
+# first entry stands under. the notes of a server do not count in PAGE_MAX, and one entry is always
+# there, however long it is
+# ---
+# entries: all entries, at least one
+# from:    the number of the first one to give, from 1
+# ret:     the page, with a line at its end that says which entries it has when it is not all
+fun page_make(entries: []entry, from: int) str do
+    if from > entries.len do
+        fail "from is {from}, but there are only {entries.len} entries"
+    end
+
+    var parts: []str = []
+    var used: int = 0
+    var last: int = from
+    for at in from..entries.len do
+        var one: entry = entries[at]
+        var is_first: bool = at == from
+        var is_new: bool = at == 1 or entries[at - 1].server != one.server
+        var lines: []str = []
+        var free: int = 0
+
+        # what it stands under, when the entry above it does not already say so
+        if is_new do
+            if not is_first do
+                lines.push("")
+            end
+            lines.push(one.head)
+            if one.notes != "" do
+                lines.push(one.notes)
+                free = one.notes.len
+            end
+        end
+        or is_first do
+            lines.push("{one.head}, continued")
+        end
+        if one.group != "" and (is_first or is_new or entries[at - 1].group != one.group) do
+            lines.push(one.group)
+        end
+        if one.said != "" do
+            lines.push(one.said)
+        end
+
+        var said: str = text.join(lines, "\n")
+        used = used + said.len + 1 - free
+        if not is_first and used > PAGE_MAX do
+            brk
+        end
+        parts.push(said)
+        last = at
+    end
+
+    if last < entries.len do
+        parts.push("\n[entries {from} to {last} of {entries.len}. Call again with from: {last + 1} for the next ones]")
+    end
+    or from > 1 do
+        parts.push("\n[entries {from} to {last} of {entries.len}]")
+    end
+    ret text.join(parts, "\n")
+end
+
+# find one thing in what a server offers
+# ---
+# one:   its kind
+# items: all of that kind, as records
+# id:    what identifies it
+# ret:   it, or nil when there is none
+fun item_find(one: kind, items: []any, id: str) any do
+    for item in items do
+        if item[one.key] == id do
+            ret item
+        end
+    end
+    ret nil
+end
