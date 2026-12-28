@@ -2397,13 +2397,13 @@ test setting__is_kept_in_the_file_of_the_person {
     if (!core_start(?s.core)) { ret 2; }
 
     # the change counts more than the command line, which still has its say on the rest
-    if (!core_change_setting(?s.core, "loop", "check_retries", "7", ?s.why))                               { ret 3; }
-    if (!scenario_file_is(?s, "person/zunk.toml", "[setting.loop]\ncheck_retries = 7\n"))                  { ret 4; }
-    if (!scenario_has_entry(?s, "setting", "\"value\":7,\"origin\":\"person\""))                           { ret 5; }
-    if (!core_change_setting(?s.core, "loop", "check_retries", nil, ?s.why))                               { ret 6; }
-    if (!scenario_file_is(?s, "person/zunk.toml", ""))                                                     { ret 7; }
-    if (!core_change_setting(?s.core, "loop", "max_steps", nil, ?s.why))                                   { ret 8; }
-    if (!scenario_has_entry(?s, "setting", "\"name\":\"max_steps\",\"value\":100,\"origin\":\"default\"")) { ret 9; }
+    if (!core_change_setting(?s.core, "loop", "check_retries", "7", ?s.why))                             { ret 3; }
+    if (!scenario_file_is(?s, "person/zunk.toml", "[setting.loop]\ncheck_retries = 7\n"))                { ret 4; }
+    if (!scenario_has_entry(?s, "setting", "\"value\":7,\"origin\":\"person\""))                         { ret 5; }
+    if (!core_change_setting(?s.core, "loop", "check_retries", nil, ?s.why))                             { ret 6; }
+    if (!scenario_file_is(?s, "person/zunk.toml", ""))                                                   { ret 7; }
+    if (!core_change_setting(?s.core, "loop", "max_steps", nil, ?s.why))                                 { ret 8; }
+    if (!scenario_has_entry(?s, "setting", "\"name\":\"max_steps\",\"value\":0,\"origin\":\"default\"")) { ret 9; }
 }
 
 test setting__default_is_one_it_can_have {
@@ -8172,6 +8172,51 @@ test loop__enforces_token_cost_and_time_budgets {
     if (!core_start(?t.core))                                                               { ret 17; }
     if (!core_change_setting(?t.core, "loop", "max_seconds", "0.000001", ?t.why))           { ret 18; }
     if (!scenario_call(?t, "loop", "{\"text\":\"slow\"}") || !scenario_said(?t, "seconds")) { ret 19; }
+}
+
+test loop__steps_have_no_limit_by_default {
+    if (!memory_test_init()) { ret 1; }
+
+    # 102 requests, the last call of which reads the status
+    var steps: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?steps); }
+    bytes_append_str(?steps, "[");
+    var i: usize = 0;
+    for (i < 100) {
+        bytes_append_str(?steps, "{\"calls\":[{\"id\":\"a\",\"name\":\"list\",\"input\":{\"path\":\".\"}}]},");
+        i = i + 1;
+    }
+    bytes_append_str(?steps, "{\"calls\":[{\"id\":\"b\",\"name\":\"status\",\"input\":{}}]},{\"echo\":\"meta\"}]");
+
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", bytes_str(?steps))) { ret 2; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core))                                                                        { ret 3; }
+    if (!core_change_setting(?s.core, "context", "inject_status", "\"warn\"", ?s.why))               { ret 4; }
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "\"ended\":\"done\"")) { ret 5; }
+    if (!scenario_has_entry(?s, "message", "Turn budget: step 101"))                                 { ret 6; }
+    if (scenario_has_entry(?s, "message", "step 101/"))                                              { ret 7; }
+
+    # what was asked, and an answer and a result for each call, with no warning after them
+    if (!scenario_said(?s, "msgs=203")) { ret 8; }
+}
+
+test loop__steps_stop_at_a_limit_that_is_set {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"1","name":"write","input":{"path":"a.txt","text":"one"}},{"id":"2","name":"write","input":{"path":"b.txt","text":"two"}},{"id":"3","name":"status","input":{}}]},
+        \\{"calls":[{"id":"4","name":"write","input":{"path":"c.txt","text":"three"}}]},{"text":"never"}]
+    ;
+    if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!core_start(?s.core) || !core_change_setting(?s.core, "loop", "max_steps", "2", ?s.why))   { ret 2; }
+    if (!scenario_call(?s, "tool.status", "{}") || !scenario_said(?s, "Turn budget: max 2 steps")) { ret 3; }
+
+    # calls made together are one step, and those of the last step still run
+    if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "limit of 2 steps")) { ret 4; }
+    if (!scenario_has_entry(?s, "message", "Turn budget: step 1/2"))                               { ret 5; }
+    if (!scenario_file_is(?s, "b.txt", "two") || !scenario_file_is(?s, "c.txt", "three"))          { ret 6; }
+    if (scenario_has_entry(?s, "message", "never"))                                                { ret 7; }
 }
 
 test context__inject_status_off_warn_and_always {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A turn may ask the model as often as it needs. `loop.max_steps` is 0 by default, which leaves it unlimited, where it used to end a turn after 100 requests. Set it to a positive number to keep a limit, for example for unattended work (#249).
+
 ## [0.1.1] - 2026-12-28
 
 ### Added
