@@ -12,6 +12,8 @@ use slab.core.core.ExtensionSwitch;
 use slab.core.core.core_change_extension;
 use slab.core.core.core_reopen;
 use slab.core.core.core_write_problems;
+use slab.core.ext.library.library_write;
+use slab.core.ext.value.value_from_str;
 use slab.core.ext.value.value_read;
 use slab.core.grant.GRANT_EXTENSION;
 use slab.core.grant.grant_list_allows;
@@ -33,6 +35,7 @@ use slab.util.memory.bytes_append_str;
 use slab.util.memory.text_drop;
 use slab.util.memory.vector_drop;
 use slab.util.memory.vector_make;
+use slab.util.path.path_resolve;
 use std.sync.mutex;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -58,6 +61,24 @@ fun extension_api_may(call: *vm.Call, name: str) bool {
     if (host.core.store.context != nil)                { ret true; }
     vm.fail(call, CORE_NO_STORE);
     ret false;
+}
+
+# where the modules are written, from the workspace
+val EXTENSION_MODULES: str = ".slab/modules";
+
+# slab.extension.modules
+# ---
+# call: the native call
+# ret:  the folder. the call fails when it cannot be written
+fun extension_api_modules(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    val dir:  str            = path_resolve(host.core.workspace, EXTENSION_MODULES);
+    var why:  Bytes          = vector_make[u8]();
+    fin { text_drop(dir); }
+
+    if (!library_write(dir, host.core.modules, host.core.count, ?why)) { ret call_fail(call, ?why); }
+    vector_drop[u8](?why);
+    ret value_from_str(call.vm, dir);
 }
 
 # slab.extension.list
@@ -278,6 +299,7 @@ fun extension_api_apply(call: *vm.Call) vm.Value {
 # ---
 # program: the vm to register the functions with
 pub fun extension_api_bind(program: *vm.Vm) {
+    vm.native(program, "slab.extension.modules", extension_api_modules);
     vm.native(program, "slab.extension.list", extension_api_list);
     vm.native(program, "slab.extension.problems", extension_api_problems);
     vm.native(program, "slab.extension.files", extension_api_files);
