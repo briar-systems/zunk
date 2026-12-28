@@ -50,6 +50,7 @@ use zunk.core.ext.setting.SETTING_FROM_RUN;
 use zunk.core.ext.setting.SETTING_ORIGIN_NAMES;
 use zunk.core.ext.setting.Setting;
 use zunk.core.ext.setting.setting_accepts;
+use zunk.core.ext.setting.setting_accepts_override;
 use zunk.core.ext.setting.setting_list_find;
 use zunk.core.ext.setting.setting_list_set;
 use zunk.core.grant.GRANT_TERMINAL;
@@ -439,28 +440,18 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
         ret false;
     }
 
-    # one the manifest does not declare was renamed or mistyped. in a file that is no reason to go
-    # without the extension, and whoever read the file warns of it. on the command line it was typed
-    # just now
+    # whoever read the file warns of settings the manifest does not declare
     if (given != nil) {
         var i: usize = 0;
         for (i < given.len) {
             val one:     *Setting = ?given.data[i];
             val setting: *Setting = setting_list_find(?manifest.settings, one.name);
             i = i + 1;
-            if (setting == nil && one.origin != SETTING_FROM_RUN) { cnt; }
-
-            var ok: bool = setting != nil;
-            if (ok) { ok = setting_accepts(setting, one.json, why); }
-            or {
-                bytes_append_str(why, "unknown setting ");
-                bytes_append_str(why, one.name);
-            }
-            if (!ok) {
+            if (!setting_accepts_override(setting, one, why)) {
                 manifest_drop(?manifest);
                 ret false;
             }
-            setting_list_set(?manifest.settings, one.name, one.json, one.origin);
+            if (setting != nil) { setting_list_set(?manifest.settings, one.name, one.json, one.origin); }
         }
     }
 
@@ -718,6 +709,16 @@ pub fun core_describe_problem(problem: *ExtensionProblem, out: *Bytes) {
     core_append_reason(problem, out);
 }
 
+# say what is wrong and what to do about it, without the compiler's extra lines
+# ---
+# problem: the problem
+# out:     receives the reason and the fix, appended
+pub fun core_describe_problem_with_fix(problem: *ExtensionProblem, out: *Bytes) {
+    core_describe_problem(problem, out);
+    bytes_append_str(out, ". ");
+    bytes_append_str(out, problem.fix);
+}
+
 # tell everybody what is wrong with the extensions, as a fault entry. it is not stored, since it is
 # told each time zunk starts for as long as it is so
 # ---
@@ -731,9 +732,7 @@ fun core_tell_problem(core: *Core, problem: *ExtensionProblem) {
         vector_drop[u8](?data);
     }
     bytes_append_str(?said, "Tools are blocked: ");
-    core_describe_problem(problem, ?said);
-    bytes_append_str(?said, ". ");
-    bytes_append_str(?said, problem.fix);
+    core_describe_problem_with_fix(problem, ?said);
 
     # the rest of the reason follows, which the terminal only shows when it is asked for
     var rest: Bytes = vector_make[u8]();

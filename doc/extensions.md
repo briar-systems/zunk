@@ -78,7 +78,8 @@ The more a setting declares about its values, the better its editor and validati
 | `kind` | any | Type of the value, if the default does not determine it |
 | `label` | settings, `fields` | Name shown to users, if the one from the key, such as "Max tokens" for `max_tokens`, does not say enough. Refer to a setting by it in texts |
 | `choices` | any | Allowed values |
-| `min`, `max`, `step`, `unit` | `number` | Range, increment and unit |
+| `min`, `max`, `step` | `number` | Bounds and increment, each a finite number |
+| `unit` | `number` | What the number counts, such as `"seconds"` |
 | `whole` | `number` | `true` if the number cannot have a fraction, such as a number of lines or tokens. Without it, `0.5` is accepted. `1e5` and `2.0` are whole |
 | `empty` | strings, lists, numbers | Text shown for an empty value or 0, such as "None" or "Unlimited". If `min` is 0, decreasing the number stops above 0, which has to be entered |
 | `item` | `list`, `table` | Definition of each list item, or of each table value with an arbitrary key |

@@ -216,7 +216,9 @@ zunk keeps your personal files in `~/.zunk` on every platform: settings, instruc
 
 Settings are read from `~/.zunk/zunk.toml` and from `zunk.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 
-If you edit a file by hand, `zunk doctor` tells you what is wrong with it. A table, key or setting that does not exist is ignored with a warning when zunk starts, and `zunk list` and `zunk approve` show it too. A value that a setting cannot have, such as half a token, blocks all tools until you change it.
+If you edit a file by hand, `zunk doctor` tells you what is wrong with it. zunk ignores unknown top-level tables and keys and unknown setting names in the file with a warning. `zunk list` and `zunk approve` show these warnings too. On the command line, `-s` requires a known extension and setting.
+
+A key inside a setting is part of its value. For example, an unrecognized shortcut name under `[setting.terminal.keys]` is invalid, just like `margin = 2.5` under `[setting.terminal]`. An invalid value prevents the extension from loading and blocks all tools. If the terminal cannot load, zunk tells you what to change at startup.
 
 ```toml
 [setting.models]
