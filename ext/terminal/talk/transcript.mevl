@@ -52,7 +52,9 @@ var CHIP_STEP: int = 6
 #         payload
 # rows:   its rows as last laid out, or nil
 # width:  the width they were laid out for
+# laid:   the same rows, still there when rows is dropped to have it laid out again
 # space:  how many free rows are above it, 0 or 1
+# first:  which row of the conversation its first one was then, 0 until it is laid out
 # override_mode: per-block feed mode override ("compact" or "verbose"), or "" to follow feed_mode
 # turn:   the id of the turn it came in, 0 between turns
 # from:   the session a message is from, { id, name, folder }
@@ -71,7 +73,9 @@ def block as {
     result: any
     rows:   []any = nil
     width:  int
+    laid:   []any = []
     space:  int
+    first:  int
     override_mode: str
     turn:   int
     from:   any
@@ -94,6 +98,7 @@ var NAME_COLUMNS: int = 40
 # is_compacting:   whether it is being compacted, which is not a part of it
 # compact_started: when that began
 # laid_columns:    the width its blocks were last laid out for, 0 until row_count has run
+# laid_rows:       how many rows it had then
 def conversation as {
     blocks:          []block
     turn_now:        int
@@ -102,6 +107,29 @@ def conversation as {
     is_compacting:   bool
     compact_started: num
     laid_columns:    int
+    laid_rows:       int
+}
+
+# a row of the conversation that is held on to while the rows around it change, or are laid out
+# for another width
+# ---
+# block: the block it is in, or nil when no block has rows
+# row:   which of the block's rows it is, 0 for the free one above it
+# is_below: whether it is the end of the conversation below that row, and not the row itself. what
+#        is written there later comes after it
+# rows:  the block's rows it was last found in
+# width: the width they were laid out for
+# said:  how much text the block has before it, -1 until that is needed
+# free:  how many rows without text there are from the text before it up to it, 0 when it has text
+#        itself, known with said
+def place as {
+    block: block = nil
+    row:   int
+    is_below: bool
+    rows:  []any = nil
+    width: int
+    said:  int = -1
+    free:  int
 }
 
 # the conversation of the session, below the title it starts with
@@ -1525,19 +1553,23 @@ fun conversation.row_count(columns: int) int do
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns
+            b.laid = b.rows
         end
         if b.rows.len == 0 do
             b.space = 0
+            b.first = count + 1
             cnt
         end
         b.space = 1
         if above == nil or (block_is_line(above) and block_is_line(b)) do
             b.space = 0
         end
+        b.first = count + b.space + 1
         count = count + b.space + b.rows.len
         above = b
     end
-    ret count + 1
+    this.laid_rows = count + 1
+    ret this.laid_rows
 end
 
 # whether any block lacks laid-out rows
@@ -1591,4 +1623,145 @@ fun conversation.row_slice(from: int, to: int) []any do
         rows.push("")
     end
     ret rows
+end
+
+# measure the text of a row, which is as much at any width. what is only drawn does not count, nor
+# does the line of a rule, and neither do spaces, since a row may be broken at each
+# ---
+# row: the row
+# ret: how many bytes of text it has
+fun row_measure(row: any) int do
+    var size: int = 0
+    for p in look.row_join([], row) do
+        var said: str = ""
+        if p is str do
+            said = p
+        end
+        or not p.quiet do
+            said = p.text
+        end
+        size = size + text.replace(text.replace(said, " ", ""), "─", "").len
+    end
+    ret size
+end
+
+# hold on to a row, by the rows as they were last laid out
+# ---
+# row: the row, from 1
+# ret: its place. every row below the last block is the same one, the end of what there is now
+fun conversation.place_at(row: int) place do
+    var last: block = nil
+    for b in this.blocks do
+        if b.laid.len > 0 do
+            if row < b.first + b.laid.len do
+                ret place{ block: b, row: row - b.first + 1, rows: b.laid, width: b.width }
+            end
+            last = b
+        end
+    end
+    if last == nil do
+        ret place{ is_below: true }
+    end
+    ret place{ block: last, row: last.laid.len, is_below: true, rows: last.laid, width: last.width }
+end
+
+# find a place again, after row_count laid the blocks out
+# ---
+# at:  the place, which has to be in this conversation still
+# ret: the row that is there now, from 1. for the end below a row it is the next one
+fun conversation.place_find(at: place) int do
+    if at.block == nil do
+        ret 1
+    end
+    # one that shows nothing any more leaves its place to what comes after it
+    if at.block.rows.len == 0 do
+        ret at.block.first
+    end
+    at.row_update()
+    var row: int = at.block.first + (math.max(at.row, 1 - at.block.space) as int) - 1
+    if at.is_below do
+        row = row + 1
+    end
+    ret row
+end
+
+# find out which row of its block a place is, after the block was laid out again
+fun place.row_update() do
+    var b: block = this.block
+    var rows: []any = b.rows
+    if this.rows == rows do
+        ret
+    end
+
+    # at the same width only an answer is laid out in another way, as its text goes on. the other
+    # blocks show a part of what they have, such as the last lines a program wrote, and that part
+    # stays where it is while its text changes
+    if this.width != b.width do
+        this.row = this.row_search(rows)
+    end
+    or b.kind != "answer" do
+        this.row = math.min(this.row, rows.len) as int
+        this.said = -1
+    end
+    or this.row > 0 and not this.row_is_kept(rows) do
+        this.row = this.row_search(rows)
+        this.said = -1
+    end
+    this.rows = rows
+    this.width = b.width
+end
+
+# whether a place still has the very same row, as the start of a text does that only grows
+# ---
+# rows: the rows of its block, laid out again for the same width
+# ret:  whether it does
+fun place.row_is_kept(rows: []any) bool do
+    ret this.row <= rows.len and this.rows[this.row] == rows[this.row]
+end
+
+# search the row with the text that is at a place. one without text is found by the text before it
+# and by how many such rows follow that. what is before the place is only measured when it is not
+# known, so from another width the way back leads to the row it was
+# ---
+# rows: the rows of its block, laid out in another way
+# ret:  which of them it is, the last one when the text is not there any more
+fun place.row_search(rows: []any) int do
+    if this.row < 1 do
+        ret this.row
+    end
+    if this.said < 0 do
+        this.said = 0
+        this.free = 0
+        for i in 1..this.row do
+            var size: int = row_measure(this.rows[i])
+            this.free = this.free + 1
+            if size > 0 do
+                this.free = 0
+            end
+            if i < this.row do
+                this.said = this.said + size
+            end
+        end
+    end
+
+    var said: int = 0
+    var free: int = 0
+    for i, row in rows do
+        var size: int = row_measure(row)
+        if size > 0 and said + size > this.said do
+            # it had fewer rows without text, and the end was above this text
+            if this.is_below and this.free > 0 do
+                ret math.max(i - 1, 1) as int
+            end
+            ret i
+        end
+        said = said + size
+        if size == 0 and said == this.said do
+            free = free + 1
+            if free == this.free do
+                ret i
+            end
+        end
+    end
+    ret rows.len
 end

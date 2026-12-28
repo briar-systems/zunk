@@ -33,6 +33,9 @@
 - `mcp_servers` says when an MCP server has more tools, resources or prompts than were read, and one malformed resource or prompt no longer makes it fail for all servers (#244).
 - The diff in an approval prompt has the line numbers of the file as it is, and not of the file after the change (#241).
 - Rows of tools with six letters, such as `delete` and `search`, line up with the others, and so do those with longer names among each other (#241).
+- Text you scrolled back to read stays in place while a reply streams, when the draft or the window changes size, and when something above it changes (#250).
+- A selection in the conversation stays on its text when something above it changes (#250).
+- The number of new lines below no longer counts rows that only come from resizing the window or expanding output (#250).
 
 ## [0.1.1] - 2026-12-28
 

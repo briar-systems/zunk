@@ -24,6 +24,7 @@ use std.time
 use talk.editor
 use talk.question
 use talk.queue
+use talk.scroll
 use talk.transcript
 use talk.work
 use view.area
@@ -63,12 +64,6 @@ var is_begun: bool = false
 # the terminal's size
 var screen_width: int = 0
 var screen_height: int = 0
-
-# how many rows the conversation is scrolled back from its end, how many it had when last
-# drawn, and how many were added below since it was scrolled back
-var scroll_back: int = 0
-var scroll_rows: int = 0
-var scroll_unseen: int = 0
 
 # a turn runs, since when, and whether it was told to stop
 var turn_is_running: bool = false
@@ -804,7 +799,7 @@ fun draft_send() do
         queue_press()
         ret
     end
-    scroll_back = 0
+    scroll.scroll_end()
 
     # a command takes nothing but its line, so files stay for the message after it
     if text.starts(said, "/") do
@@ -850,11 +845,7 @@ fun screen_scroll(rows: int) do
     if question.question_scroll(rows) or area.main_scroll(rows) do
         ret
     end
-    if scroll_back == 0 do
-        scroll_unseen = 0
-    end
-    # what is above the first row is taken back when the conversation is laid out
-    scroll_back = math.max(scroll_back - rows, 0) as int
+    scroll.scroll_by(rows)
 end
 
 # do what ctrl+c does: stop the turn, or clear the draft, or leave
@@ -991,6 +982,7 @@ fun key_take_global(event: any) bool do
     or key.key_does(event, "expand") do
         talk_span_clear()
         notice = "Tool feed: " + transcript.feed_cycle()
+        scroll.scroll_change()
         details.details_refresh(true)
     end
     or key.key_does(event, "settings") do
@@ -1302,6 +1294,7 @@ end
 # y:      the row, from 0
 # clicks: how often it was clicked, 2 for a word and 3 for a line
 fun talk_press(x: int, y: int, clicks: int) do
+    talk_update()
     var row: int = view_first + y
     var rows: []any = talk_slice(row, row)
     if rows.len == 0 do
@@ -1357,6 +1350,7 @@ fun talk_click(row: int, column: int) do
         end
     end
     transcript.main.block_toggle_at(row)
+    scroll.scroll_change()
 end
 
 # take a press on what is shown at the place of the conversation
@@ -1386,6 +1380,7 @@ fun mouse_release() do
     var was_moved: bool = drag_is_moved
     var was_held: bool = drag != nil
     drag_clear()
+    talk_update()
     if talk_span != nil and talk_span.is_empty() do
         var row: int = talk_span.row
         var drag_column: int = talk_span.column as int
@@ -1587,6 +1582,7 @@ fun selection_read() str do
     if area.main_describe() == "views" or talk_span == nil or talk_span.is_empty() do
         ret ""
     end
+    talk_update()
     var from: int = math.min(talk_span.row, talk_span.to_row) as int
     var to: int = math.max(talk_span.row, talk_span.to_row) as int
     ret talk_span.read(talk_slice(from, to))
@@ -1751,6 +1747,7 @@ fun event_take(event: any) do
         # the rows are others after it
         talk_span_clear()
         drag_clear()
+        scroll.scroll_change()
         screen_width = event.width as int
         screen_height = event.height as int
         # nothing can be called before the first event
@@ -1813,6 +1810,7 @@ fun setting_take(data: any) do
         drag_clear()
         screen_load()
         transcript.main.block_refresh()
+        scroll.scroll_change()
         details.details_refresh(data.name == "tool_feed")
     end
     or do
@@ -1889,7 +1887,7 @@ end
 fun undo_take(turn: int) do
     talk_span_clear()
     drag_clear()
-    scroll_back = 0
+    scroll.scroll_end()
     size_forget()
     var message: transcript.block = transcript.main.message_find(turn)
     if editor.draft_is_empty() and message != nil do
@@ -2089,7 +2087,7 @@ end
 # q:   the question
 # ret: nil
 fun screen_ask(q: any) any do
-    scroll_back = 0
+    scroll.scroll_end()
     transcript.asked_set(q)
     question.question_open(q, editor.draft_is_empty() and not pages.is_open and area.focus == "input")
     screen_draw()
@@ -2323,10 +2321,10 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     or draft_cut != "" do
         right = [look.part(draft_cut, look.color.accent)]
     end
-    or scroll_back > 0 and scroll_unseen > 0 do
-        right = [look.part("{scroll_unseen} new lines below", look.color.accent)]
+    or scroll.scroll_is_back() and scroll.unseen > 0 do
+        right = [look.part("{scroll.unseen} new lines below", look.color.accent)]
     end
-    or scroll_back > 0 do
+    or scroll.scroll_is_back() do
         right = [look.dim("Scrolled up")]
     end
     var left: []any = look.row_join(state_describe(), work_show())
@@ -2492,6 +2490,44 @@ fun details_show(columns: int, room: int) []any do
     ret head
 end
 
+# lay out the conversation, so that what is selected in it stays on its text whatever has changed
+# above that, or is written below it
+# ---
+# columns: how wide a row may be
+# ret:     how many rows there are in all
+fun talk_lay(columns: int) int do
+    var talk: transcript.conversation = transcript.main
+    if talk_span == nil do
+        ret talk.row_count(columns)
+    end
+    var from: transcript.place = talk.place_at(talk_span.row)
+    var to: transcript.place = talk.place_at(talk_span.to_row)
+    var count: int = talk.row_count(columns)
+    talk_span.row = talk.place_find(from)
+    talk_span.to_row = talk.place_find(to)
+
+    # one that goes on below the last text has all of that, and nothing of what is written next
+    if from.is_below do
+        talk_span.column = 0
+    end
+    if to.is_below do
+        talk_span.to_column = 0
+    end
+    ret count
+end
+
+# lay out what has changed in the conversation since it was drawn. what is on the screen is found by
+# the first row in sight, so that one stays on its text too
+fun talk_update() do
+    var talk: transcript.conversation = transcript.main
+    if area.main_describe() != "" or talk.laid_columns == 0 or not talk.rows_need_layout() do
+        ret
+    end
+    var first: transcript.place = talk.place_at(view_first)
+    talk_lay(talk.laid_columns)
+    view_first = talk.place_find(first)
+end
+
 # lay out the part of the conversation that is in sight, or what is in its place
 # ---
 # columns: how wide a row may be
@@ -2506,18 +2542,13 @@ fun conversation_lay(columns: int, room: int) []any do
         ret details_show(columns, room)
     end
 
-    # what is read stays in place while rows are added below it
-    var count: int = transcript.main.row_count(columns)
-    if scroll_back > 0 and count > scroll_rows do
-        scroll_back = scroll_back + count - scroll_rows
-        scroll_unseen = scroll_unseen + count - scroll_rows
+    # the sidebar can change the width too
+    if columns != transcript.main.laid_columns do
+        scroll.scroll_change()
     end
-    scroll_rows = count
-    scroll_back = math.min(scroll_back, math.max(count - room, 0)) as int
-    scroll_unseen = math.min(scroll_unseen, scroll_back) as int
-
-    view_first = math.max(count - scroll_back - room + 1, 1) as int
-    var rows: []any = transcript.main.row_slice(view_first, count - scroll_back)
+    var count: int = talk_lay(columns)
+    view_first = scroll.scroll_find(count, room)
+    var rows: []any = transcript.main.row_slice(view_first, math.min(view_first + room - 1, count) as int)
     if talk_span != nil do
         talk_span.paint(rows, view_first)
     end
