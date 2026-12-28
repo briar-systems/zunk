@@ -8533,8 +8533,8 @@ test mcp__failed_lists_over_http {
     if (!scenario_call(?s, "tool.mcp_servers", "{}") || scenario_said(?s, "no such method")) { ret 11; }
 
     # so does the user, in the list and in the details
-    if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "0 prompts. tools: the listing failed"))               { ret 12; }
-    if (!scenario_call(?s, "view.mcp", "{\"id\":\"remote\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "2 known, incomplete")) { ret 13; }
+    if (!scenario_call(?s, "view.mcp", "{}") || !scenario_gets_entry(?s, "seen", "tools: lost the index") || !scenario_gets_entry(?s, "seen", "0 prompts")) { ret 12; }
+    if (!scenario_call(?s, "view.mcp", "{\"id\":\"remote\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "2 known, incomplete"))                     { ret 13; }
 
     # what was listed can still be called
     if (!scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"ping\"}") || !scenario_said(?s, "from MCP server \\\"remote\\\", not the user or zunk: pong-sse")) { ret 14; }
@@ -8707,6 +8707,10 @@ test mcp__stdio_mock_server_and_approval_gate {
         if (!scenario_call(?s2, "view.mcp", "{}") || !scenario_gets_entry(?s2, "seen", "\"name\":\"mcp\""))                                  { ret 25; }
         if (!scenario_call(?s2, "view.mcp", "{\"id\":\"mock\",\"open\":true}") || !scenario_gets_entry(?s2, "seen", "mock-mcp initialized")) { ret 26; }
         if (!scenario_call(?s2, "command.mcp", "{}") || !scenario_gets_entry(?s2, "seen", "\"name\":\"mcp\""))                               { ret 27; }
+
+        # losing the process during a call leaves the reason on the server too
+        if (scenario_call(?s2, "tool.mcp_call", "{\"server\":\"mock\",\"tool\":\"exit_tool\"}") || !scenario_said(?s2, "code 23")) { ret 46; }
+        if (!scenario_call(?s2, "view.mcp", "{}") || !scenario_gets_entry(?s2, "seen", "code 23"))                                 { ret 47; }
 
         # allow_tools filter updates on setting change, closing old process and launching with approved session command
         var servers_allow: Bytes = vector_make[u8]();
@@ -9232,7 +9236,7 @@ test loop__stop_reaches_every_call_of_one_extension_but_not_unrelated_work {
 test loop__parallel_reads_see_the_write_before_them {
     var s:     Scenario;
     val steps: str =
-        \\[{"calls":[{"id":"a","name":"read","input":{"path":"a.txt"}},
+        \\[{"calls":[{"id":"a","name":"read","input":{"path":"a.txt","count":1}},
         \\{"id":"b","name":"search","input":{"path":".","pattern":"old"}},
         \\{"id":"c","name":"write","input":{"path":"a.txt","text":"new text"}},
         \\{"id":"d","name":"read","input":{"path":"a.txt"}},
@@ -9242,8 +9246,9 @@ test loop__parallel_reads_see_the_write_before_them {
     ;
     if (!scenario_open_turns(?s, "\"allow\"", steps)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_write(?s, "a.txt", "old text") || !core_start(?s.core))                  { ret 2; }
+    if (!scenario_write(?s, "a.txt", "old text\nsecond line") || !core_start(?s.core))     { ret 2; }
     if (!scenario_call(?s, "loop", "{\"text\":\"go\"}") || !scenario_said(?s, "all done")) { ret 3; }
+    if (!scenario_has_entry(?s, "message", "\"line_count\":1"))                            { ret 11; }
 
     val ids:   [7]str = [7]str{"\"call\":\"a\"", "\"call\":\"b\"", "\"call\":\"c\"", "\"call\":\"d\"", "\"call\":\"e\"", "\"call\":\"f\"", "\"call\":\"g\""};
     val wants: [7]str = [7]str{"old text", "1: old text", "wrote a.txt", "new text", "1: new text", "a.txt", "a.txt"};
@@ -10170,7 +10175,7 @@ val SKILLS_UNIT_TEST: [_]u8 =
     \\
     \\# UTF-8 fit_within guarantees len <= budget
     \\var utf8_long: str = "Header\n" + text.repeat("café ", 150)
-    \\var clipped: str = fit_within(utf8_long, 120)
+    \\var clipped: str = utf8.fit_within(utf8_long, 120)
     \\skills_expect(clipped.len <= 120 and text.find(clipped, "characters truncated") != 0, "fit_within budget: {clipped.len}")
     \\
     \\# user + project discovery, auto_enable_user, store toggle, and precedence

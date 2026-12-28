@@ -55,7 +55,7 @@ fun test_add_call(id: str, name: str, input: any, result: any = nil) transcript.
     if result != nil do
         transcript.main.entry_take({
             kind: "message",
-            data: { role: "tool", call: id, ok: result.ok, text: result.text or "", attachments: result.attachments, diff: result.diff }
+            data: { role: "tool", call: id, ok: result.ok, text: result.text or "", attachments: result.attachments, diff: result.diff, line_count: result.line_count }
         })
     end
     ret transcript.main.blocks[transcript.main.blocks.len]
@@ -76,6 +76,13 @@ for one in [{ tool: "test_marked", shown: "no such page" }, { tool: "test_other"
     test_expect(one.tool == "test_other" or text.find(test_block_text(b_outside), "from MCP") == 0, "its words alone: {test_block_text(b_outside)}")
     transcript.main.blocks.pop()
 end
+
+var b_rpc: transcript.block = test_add_call("o2", "test_marked", { server: "docs", tool: "lookup" }, {
+    ok: false, text: "MCP error -32603, from the server, not the user or zunk: lost the index"
+})
+transcript.main.row_count(48)
+test_expect(text.find(test_block_text(b_rpc), "lost the index") != 0, "the reason in a narrow row: {test_block_text(b_rpc)}")
+transcript.main.blocks.pop()
 
 # a call that a person has to allow does not run yet. of two alike only their input tells
 var b_ask: transcript.block = test_add_call("a1", "shell", { command: "make" })
@@ -150,13 +157,15 @@ var b_delete: transcript.block = test_add_call("c3d", "delete", {
 }, { ok: true, text: "deleted c.mevl", diff: { state: "deleted", added: 0, removed: 1, text: "@@ line 1 @@\n-5" } })
 
 var b_read: transcript.block = test_add_call("c4", "read", {
-    path: "d.mevl"
-}, { ok: true, text: "r1\nr2\nr3\nr4\nr5" })
+    path: "d.mevl", count: 5
+}, { ok: true, text: "r1\nr2\nr3\nr4\nr5\n[lines 1 to 5 of 8]", line_count: 5 })
 
 var b_read_long: transcript.block = test_add_call("c4a", "read", {
     path: "src/a/folder/with/a/long/name/and/more/of/them/d.mevl"
 }, { ok: true, text: "r1\nr2\nr3\nr4\nr5" })
 
+var missing: str = "src/a/folder/with/a/long/name/and/more/of/them/gone.txt"
+var b_missing: transcript.block = test_add_call("c4b", "read", { path: missing }, { ok: false, text: "{missing} could not be read" })
 var b_read_img: transcript.block = test_add_call("c5", "read", {
     path: "pic.png"
 }, { ok: true, text: "[image pic.png]", attachments: [{ name: "pic.png", kind: "image", size: 2048 }] })
@@ -236,6 +245,8 @@ test_expect(((b_run.rows[1] as []any)[2] as rec).bg == look.color.warn, "compact
 test_expect(text.find(test_block_text(b_work), "done") != 0, "compact work summary: {test_block_text(b_work)}")
 
 # narrow column width never overflows
+transcript.main.row_count(48)
+test_expect(text.find(test_block_text(b_missing), "/gone.txt  could not be read") != 0, "the file and the reason: {test_block_text(b_missing)}")
 transcript.main.row_count(40)
 for b in [b_edit, b_edits, b_shell_many, b_fail, b_run] do
     test_expect(b.rows.len == 1, "narrow compact stays 1 row")
@@ -279,7 +290,7 @@ test_expect(text.find(test_block_text(b_shell_many), "more lines") != 0, "normal
 test_expect(b_read.rows.len == 1, "normal mode counts read lines on title line")
 test_expect(text.find(test_block_text(b_edits), "+3 -3 (2 edits)") != 0, "normal mode counts the edits: {test_block_text(b_edits)}")
 transcript.main.row_count(48)
-test_expect(b_read_long.rows.len == 1 and text.ends(test_block_text(b_read_long), "...  5 lines"), "a long path leaves room for the number of lines: {test_block_text(b_read_long)}")
+test_expect(b_read_long.rows.len == 1 and text.ends(test_block_text(b_read_long), "/d.mevl  5 lines"), "a long path leaves room for the number of lines: {test_block_text(b_read_long)}")
 transcript.main.row_count(100)
 test_expect(b_work.rows.len > 1, "normal mode shows work well")
 
@@ -370,6 +381,8 @@ test_expect(b_work.rows.len == 1, "second click on work collapses back to compac
 
 # a call of any other tool says what it is about in words, without what says nothing
 for one in [
+    { input: { path: "old", recursive: true }, said: "old", options: "recursive" },
+    { input: { server: "docs", name: "help" }, said: "docs  help", options: "" },
     { input: { action: "set", items: [{ title: "a" }, { title: "b" }] }, said: "set", options: "2 items" },
     { input: { action: "update", id: 3, state: "done" }, said: "update  #3  done", options: "" },
     { input: { title: "Test\nit", depends_on: [1, 2], is_quiet: true, is_last: false, note: "" }, said: "Test", options: "depends on 1, 2  is quiet" },
@@ -405,16 +418,16 @@ end
 for one in [
     { columns: 100, said: "src/test/terminal/feed.mevl -> src/test/screen/feed.mevl", dim: "  overwrite" },
     { columns: 58, said: ".../terminal/feed.mevl -> .../screen/feed.mevl", dim: "  overwrite" },
-    { columns: 48, said: "ter.../feed.mevl -> screen/feed.mevl", dim: "  overwrite" }
+    { columns: 48, said: ".../terminal/... -> .../screen/fee...", dim: "  overwrite" }
 ] do
     var about: any = transcript.input_describe("move", { from: "src/test/terminal/feed.mevl", to: "src/test/screen/feed.mevl", overwrite: true })
     var parts: []any = transcript.about_lay(about, one.columns as int)
     test_expect(parts[1].text == one.said and parts[2].text == one.dim, "two ends in {one.columns} columns: {parts}")
 end
 for one in [
-    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/old/a_long_name_of_a_file.mevl", said: "a_long_name_o... -> old/a_long_na..." },
-    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/a_long_name_of_a_fact.mevl", said: "...f_a_file.mevl -> ...f_a_fact.mevl" },
-    { from: "notes/with/a_long_name_of_a_file.mevl", to: "ext/view/another_one.mevl", said: "a_long_name_o... -> another_one.mevl" }
+    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/old/a_long_name_of_a_file.mevl", said: ".../a_long_na... -> .../old/a_lon..." },
+    { from: "ext/view/a_long_name_of_a_file.mevl", to: "ext/view/a_long_name_of_a_fact.mevl", said: ".../...file.mevl -> .../...fact.mevl" },
+    { from: "notes/with/a_long_name_of_a_file.mevl", to: "ext/view/another_one.mevl", said: ".../a_long_na... -> .../another_o..." }
 ] do
     test_expect(transcript.ends_lay([one.from, one.to], 36) == one.said, "alike: {transcript.ends_lay([one.from, one.to], 36)}")
 end

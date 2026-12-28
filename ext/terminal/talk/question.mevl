@@ -545,6 +545,26 @@ fun text_reveal(content: any, said: str) str do
     ret shown
 end
 
+# describe the part of a question in sight
+# ---
+# first: the first row
+# last:  the last one
+# count: how many there are
+# keys:  what scrolls
+# room:  how wide a row may be
+# ret:   the note, shorter on a narrow screen
+fun scroll_note(first: int, last: int, count: int, keys: str, room: int) str do
+    var full: str = "{first}-{last} of {count} rows, {keys} to scroll"
+    if terminal.width(full) <= room do
+        ret full
+    end
+    var brief: str = "{first}-{last}/{count}  {keys} to scroll"
+    if terminal.width(brief) + 5 <= room do
+        ret "rows " + brief
+    end
+    ret brief
+end
+
 # lay out the question: what would run in full, or a part of it that says so, and the
 # choices
 # ---
@@ -579,42 +599,35 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
         end
     end
 
-    # free rows go first when there is little room: at the top, around the choices, at the end
+    # first see if everything fits without padding or a scroll note
     var headline: []any = laid.headline
     var lines: []any = laid.rows
     var choices: []any = choice_lay(room)
-    var least: int = choices.len + 9
-    if headline.len > 0 do
-        least = least + headline.len + 1
-    end
-    var is_padded: bool = height >= least
     var left: int = height - choices.len - head.len
-    if is_padded do
-        left = left - 4
+    var total: int = headline.len + lines.len
+    var is_padded: bool = total + 4 <= left
+    var gap: int = 0
+    if is_padded and total + 5 <= left and headline.len > 0 and lines.len > 0 do
+        gap = 1
+    end
+
+    # measure with the widest range so paging cannot change how many lines fit
+    var keys: str = "{key.key_show(key.keys.page_up)}/{key.key_show(key.keys.page_down)}"
+    var widest: str = scroll_note(total, total, total, keys, room)
+    var beside: bool = look.row_width(title) + 2 + terminal.width(widest) <= room
+    if total > left and not beside do
+        left = left - terminal.wrap(widest, room).len
     end
     left = math.max(left, 1) as int
 
-    # what the call would do stays above what scrolls. one that is too long for that takes half of the
-    # room at most, and the rest of it scrolls
+    # pin a short headline in full. a longer one scrolls as part of the question
     var fixed: int = headline.len
-    var gap: int = 0
-    if is_padded and headline.len > 0 and lines.len > 0 do
-        gap = 1
-    end
-    if headline.len + lines.len > left do
-        left = math.max(left - 1, 1) as int
-        fixed = math.min(headline.len, left // 2) as int
-        if fixed < headline.len or left - fixed < 4 do
-            gap = 0
-        end
-    end
-    or do
-        gap = math.min(gap, left - headline.len - lines.len) as int
-        left = headline.len + gap + lines.len
+    if total > left and fixed > left // 2 do
+        fixed = 0
     end
     var rest: int = headline.len - fixed
     var count: int = rest + lines.len
-    lines_shown = left - fixed - gap
+    lines_shown = math.min(count, left - fixed) as int
     top_last = count - lines_shown + 1
     top = math.min(top, top_last) as int
 
@@ -626,13 +639,14 @@ fun question_lay(rows: []any, columns: int, height: int, is_away: bool = false) 
 
     # that some of it is out of sight is always said, on a row of its own if it has to be
     if top_last > 1 do
-        var scroll: str = "{key.key_show(key.keys.page_up)}/{key.key_show(key.keys.page_down)}"
-        var note: any = look.part("{top}-{top + lines_shown - 1} of {count} lines, {scroll} to scroll", look.color.warn)
-        if look.row_width([note]) + look.row_width(title) + 2 > room do
-            head.push([note])
+        var note: str = scroll_note(top, top + lines_shown - 1, count, keys, room)
+        if beside do
+            head[1] = look.row_split(title, [look.part(note, look.color.warn)], room)
         end
         or do
-            head[1] = look.row_split(title, [note], room)
+            for line in terminal.wrap(note, room) do
+                head.push([look.part(line, look.color.warn)])
+            end
         end
     end
 
