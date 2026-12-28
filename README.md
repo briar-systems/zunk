@@ -80,6 +80,7 @@ Attachments are copied to `.slab/blob` in the project, so a session still has th
 | Command | Action |
 |---|---|
 | `/model` | Switch models |
+| `/effort` | Change the reasoning effort |
 | `/mode` | Choose Plan, Build or Autonomous working mode for this session |
 | `/retry` | Restore a failed turn's prompt to the input box for review |
 | `/attach` | Attach a file to your message |
