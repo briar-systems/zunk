@@ -3133,6 +3133,64 @@ test usage__counts_what_is_told_and_guesses_nothing {
     if (!scenario_call(?s, "view.usage", "{\"id\":\"month\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "\"label\":\"one/x\""))    { ret 10; }
 }
 
+test usage__tool_cost_counts_calls_from_the_journal {
+    var s:     Scenario;
+    val steps: str =
+        \\[{"calls":[{"id":"a","name":"read","input":{"path":"a.txt"}},
+        \\{"id":"a","name":"read","input":{"path":"a.txt"}},
+        \\{"id":"c","name":"read","input":{"path":"nowhere"}},
+        \\{"id":"d","name":"read","raw":"{\"path"},
+        \\{"id":"e","name":"write","input":{"path":"b.txt","text":"b"}},
+        \\{"id":"f","name":"missing","input":{}}]}, {"text":"done"}]
+    ;
+    if (!scenario_open_turns(?s, "\"allow\"", steps) || !scenario_write(?s, "a.txt", "hello")) { ret 1; }
+    fin { scenario_close(?s); }
+    s.core.shared = path_resolve(s.root, "shared");
+    if (!scenario_add_builtin(?s, "usage", nil, nil))                                                                                { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core) || !scenario_call(?s, "loop", "{\"text\":\"go\"}"))                                                     { ret 4; }
+
+    # a model that reports no tokens has no session to open, so the calls are there themselves
+    if (!scenario_call(?s, "view.usage", "{}") || !scenario_gets_entry(?s, "seen", "\"id\":\"tools\",\"label\":\"Tool calls\",\"value\":\"6\"")) { ret 5; }
+    if (!scenario_call(?s, "view.usage", "{\"id\":\"tools\",\"open\":true}"))                                                                    { ret 6; }
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"Failed\",\"value\":\"3, 1 of them with invalid arguments\""))                              { ret 7; }
+    if (!scenario_has_entry(?s, "seen", "\"label\":\"read\",\"value\":\"4 calls, 2 failed (1 invalid) · "))                                      { ret 8; }
+    if (!scenario_has_entry(?s, "seen", "\"label\":\"write\",\"value\":\"1 call · 27 B in, "))                                                   { ret 9; }
+    if (!scenario_has_entry(?s, "seen", "\"label\":\"Other\"") || !scenario_has_entry(?s, "seen", "\"value\":\"1 call, 1 failed · 2 B in, "))    { ret 10; }
+
+    # a call without a result has no output, which is not the same as an empty one
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"text\":\"\",\"calls\":[{\"id\":\"g\",\"name\":\"shell\",\"input\":{}},{\"id\":\"h\",\"name\":\"list\",\"input\":{}}]}");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"tool\",\"call\":\"h\",\"name\":\"list\",\"text\":\"\",\"ok\":true}");
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"shell\",\"value\":\"1 call, 1 without result · 2 B in, unknown out\"")) { ret 11; }
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"list\",\"value\":\"1 call · 2 B in, 0 B out\""))                        { ret 12; }
+
+    # opened again it counts the same calls once, and none of those a fork copied from elsewhere
+    if (!scenario_reopen(?s)) { ret 13; }
+    s.core.shared = path_resolve(s.root, "shared");
+    if (!scenario_add_builtin(?s, "usage", nil, nil)) { ret 16; }
+    journal_append(?s.core.journal, "sessions", "fork", "{\"session\":\"other\"}");
+    journal_append(?s.core.journal, "sessions", "message", "{\"role\":\"assistant\",\"text\":\"\",\"calls\":[{\"id\":\"i\",\"name\":\"shell\",\"input\":{}}]}");
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil) || !core_start(?s.core)) { ret 14; }
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"text\":\"\",\"calls\":[{\"id\":\"j\",\"name\":\"shell\",\"input\":{}}]}");
+    if (!scenario_call(?s, "view.usage", "{}") || !scenario_gets_entry(?s, "seen", "\"label\":\"Tool calls\",\"value\":\"9\"")) { ret 15; }
+}
+
+test context__tool_cost_measures_definitions_by_extension {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "context", nil, nil))                                                                                                      { ret 2; }
+    if (!scenario_add(?s, ?TOOLS_ORDER_A_MANIFEST[0], $length_of(TOOLS_ORDER_A_MANIFEST), ?TOOLS_ORDER_A_MAIN[0], $length_of(TOOLS_ORDER_A_MAIN), nil, nil)) { ret 3; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                         { ret 4; }
+    if (!core_start(?s.core) || !scenario_call(?s, "page.context", "{}"))                                                                                    { ret 5; }
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"order-a\",\"value\":\"2 tools, 201 bytes\""))                                                          { ret 6; }
+
+    # one that is not offered takes no room
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"zebra\"]", ?s.why))                { ret 7; }
+    if (!scenario_gets_entry(?s, "seen", "\"label\":\"order-a\",\"value\":\"1 of 2 tools, 130 bytes\"")) { ret 8; }
+    if (!scenario_has_entry(?s, "seen", "\"label\":\"context\",\"value\":\"0 of 2 tools, 0 bytes\""))    { ret 9; }
+}
+
 test usage__of_a_plan_costs_nothing {
     var s: Scenario;
     if (!scenario_open_usage(?s, "\"plan\"")) { ret 1; }

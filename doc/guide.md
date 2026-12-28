@@ -166,6 +166,8 @@ When Claude declines a request, the API retries it on the model Anthropic recomm
 
 `/context` shows exactly what is sent to the model: the complete system prompt, the instruction files, and every tool. A tool that is "Not offered" is left out of the request, because it has nothing to work with in this project or is not available in Plan mode. Select it to see why. The system prompt is a single template with nothing added behind the scenes, and all of it can be edited. Prompts, limits and tools can be overridden per model with patterns such as `qwen*`.
 
+"Tool definitions" on that page shows what the tools add to every request: for each extension, how many of its tools are offered and how many bytes their definitions have, and the same for each tool. The size is that of the name, description and input schema as compact JSON, which every API receives. Each API adds a few bytes of its own. A tool that is not offered, because it is turned off, not available in Plan mode or has nothing to work with, adds nothing.
+
 Personal instructions go into `~/.zunk/AGENTS.md`, project instructions into the project's `AGENTS.md` or `CLAUDE.md`. They are inserted where the system prompt has `{instructions}`. A prompt without it, for example in a model override, leaves them out. `/context` shows for each file whether it is included, and if not, whether the prompt leaves it out, another file takes precedence, or it is missing or cannot be read.
 
 ### Skills
@@ -200,6 +202,8 @@ A turn has no limit unless you set one. Set one for work nobody watches. `loop.m
 To limit what a turn uses, set `loop.max_cost` in dollars or `loop.max_tokens`. zunk checks the limit after each response, before it runs the tools the model asked for. If it cannot tell what a model costs or how many tokens it used, it ends the turn there and says so, since the limit would do nothing. Models that are free or part of a plan never reach a cost limit.
 
 OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
+
+"Tool calls" in the details of the session shows how often each tool was called, by extension, and which tools were not. For each it has the failed calls, those whose arguments were not a JSON object, and the approximate size of the arguments and results. What cannot be measured, such as the result of a call that was interrupted, is shown as unknown and not as 0. Calls that were undone count, those that a fork copied from another session do not, and calls by subagents are not included.
 
 ## Configuration
 

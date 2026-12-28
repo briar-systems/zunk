@@ -4,6 +4,7 @@
 # them by name. what an agent used is kept in the journal of its session as a usage entry, so the
 # session has all of it when it is opened again.
 
+use calls
 use count
 use ledger
 use std.list
@@ -129,6 +130,7 @@ end
 fun session_read() do
     for entry in journal.read(last_read + 1) do
         last_read = entry.id as int
+        calls.entry_take(entry)
         if entry.kind == "turn.start" do
             turn = count.count_make()
             unpriced = []
@@ -391,6 +393,11 @@ fun usage_list() any do
     if total.answers > 0 do
         items.push(count_item("session", "This session", total))
     end
+
+    # the calls are in the details of the session, which has none while nobody reports its tokens
+    or calls.total.calls > 0 do
+        items.push({ id: "tools", label: "Tool calls", value: "{calls.total.calls}", has_details: true })
+    end
     for one in limit_list() do
         if one.used == nil or one.used * 100 < session.setting("warn_at") do
             cnt
@@ -486,7 +493,8 @@ fun session_details() any do
     if rate != nil do
         items.push({ kind: "fact", label: "Rate", value: "{rate_write(rate)}, over the last {count.until_write(time.now() + rate.seconds)}" })
     end
-    items.push({ kind: "fact", label: "", value: "Subagents are included." })
+    items.push({ kind: "link", id: "tools", label: "Tool calls", value: calls.tally_write(calls.total) })
+    items.push({ kind: "fact", label: "", value: "Subagents are included, except in the tool calls." })
 
     items.push({ kind: "title", label: "Limits" })
     var is_unknown: bool = true
@@ -512,9 +520,13 @@ end
 
 # tell what was used
 # ---
-# id:  session, or the name of a span for all sessions
+# id:  session, tools for the tool calls of this session, or the name of a span for all sessions
 # ret: the details
 fun usage_details(id: str) any do
+    session_read()
+    if id == "tools" do
+        ret { title: "Tool calls of this session", items: calls.call_items() }
+    end
     if id == "session" do
         ret session_details()
     end
@@ -566,6 +578,17 @@ fun total_tell() do
     journal.tell("usage.total", { days: 30, providers: said })
 end
 
+# tell again what has the tool calls in it
+fun calls_tell() do
+    session_read()
+    if total.answers == 0 do
+        shown.list_tell()
+    end
+    for id in ["session", "tools"] do
+        shown.details_tell(id)
+    end
+end
+
 # take in an answer of this session, or one of an agent that was written down
 # ---
 # entry: the entry
@@ -573,6 +596,12 @@ fun answer_take(entry: any) do
     # what a turn is told first says whether it is a new one for the person
     if entry.kind == "message" and entry.data.role == "user" do
         shown.tell()
+        ret
+    end
+
+    # a result, and a response whose tokens nobody reports, only change the calls
+    if entry.kind == "message" and entry.data.usage == nil do
+        calls_tell()
         ret
     end
     if entry.data == nil or entry.data.usage == nil or (entry.kind != "message" and entry.kind != "usage") do
