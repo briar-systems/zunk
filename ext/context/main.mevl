@@ -14,6 +14,7 @@
 
 use applies
 use page
+use sections
 use used
 use zunk.attachment
 use zunk.date
@@ -368,11 +369,12 @@ end
 # them brings back what another one left out
 # ---
 # rule: what is different for the model, as rule_find gives it
-# ret:  the tools by their names, each { name, by, given, about, input, is_on, is_allowed, why, trouble,
-#       is_changed }: given is what its extension says about it, about what the model is told, is_on
-#       whether it is offered, is_allowed whether the person's settings let it be, why what the model
-#       is told when it calls one that is not on, trouble why nobody could say whether it applies, ""
-#       when that is known, and is_changed whether somebody chose any of that
+# ret:  the tools by their names, each { name, by, given, about, input, is_on, is_allowed, is_fit, why,
+#       trouble, is_changed }: given is what its extension says about it, about what the model is told, is_on
+#       whether it is offered, is_allowed whether the person's settings let it be, is_fit whether it applies,
+#       which nobody is asked about one that is not allowed, why what the model is told when it calls one
+#       that is not on, trouble why nobody could say whether it applies, "" when that is known, and
+#       is_changed whether somebody chose any of that
 fun tool_list(rule: any) []any do
     var tools: []any = []
     var changes: any = session.setting("tools")
@@ -391,7 +393,7 @@ fun tool_list(rule: any) []any do
         var tool: any = {
             name: name, by: provided.by, given: provided.about.about,
             about: change.about or provided.about.about, input: provided.about.input,
-            is_on: is_allowed, is_allowed: is_allowed, trouble: "", is_changed: not is_allowed or changes[name] != nil
+            is_on: is_allowed, is_allowed: is_allowed, is_fit: true, trouble: "", is_changed: not is_allowed or changes[name] != nil
         }
         tools.push(tool)
         if not is_allowed do
@@ -408,6 +410,7 @@ fun tool_list(rule: any) []any do
             tool.trouble = found.trouble
             if found.why != "" do
                 tool.is_on = false
+                tool.is_fit = false
                 tool.why = found.why
                 cnt
             end
@@ -470,59 +473,6 @@ fun token_count(size: num) int do
     ret (counted.tokens + more // TOKEN_SIZE) as int
 end
 
-# collect optional system prompt sections from extensions in alphabetical role order
-# ---
-# name:  active model name
-# tools: discovered tools list from tool_list
-# ret:   trimmed non-empty formatted sections
-fun section_list(name: str, tools: []any) []str do
-    var tool_names: []str = []
-    for tool in tools do
-        if tool.is_on do
-            tool_names.push(tool.name as str)
-        end
-    end
-    var provided: []any = role.list("context.section.")
-    list.sort(provided, fun(a: any, b: any) bool do
-        ret (a.name as str) < (b.name as str)
-    end)
-
-    var asked: rec = { folder: session.folder(), model: name, tools: tool_names }
-    var out: []str = []
-    for one in provided do
-        var got: any = nil
-        var failure: err = try do
-            got = role.call(one.name as str, asked)
-        end
-        if failure != nil or got == nil do
-            cnt
-        end
-        var items: []any = [got]
-        if got is []any do
-            items = got as []any
-        end
-        for item in items do
-            if item is str do
-                var s: str = text.trim(item as str)
-                if s != "" do
-                    out.push(s)
-                end
-            end
-            or item is rec do
-                var body: str = text.trim((item.text or "") as str)
-                var head: str = text.trim((item.heading or "") as str)
-                if body != "" and head != "" do
-                    out.push("{head}\n\n{body}")
-                end
-                or body != "" do
-                    out.push(body)
-                end
-            end
-        end
-    end
-    ret out
-end
-
 # put the template of the system prompt together, and fill in all of it but the instructions
 # ---
 # rule:  what is different for the model
@@ -561,23 +511,27 @@ end
 # ---
 # template: its template, as template_build gives it
 # notes:    the instruction files, as note_list gives them
-# sections: what extensions add, as section_list gives it
+# added:    what extensions add, as sections.section_list gives it
 # ret:      the prompt
-fun system_build(template: str, notes: []any, sections: []str) str do
+fun system_build(template: str, notes: []any, added: []any) str do
     var told: []str = []
     for note in notes do
         if note.state == "used" do
             told.push(text.replace(session.setting("instruction_heading"), "\{path}", note.path) + "\n\n" + text.trim(note.text))
         end
     end
-    for sec in sections do
-        told.push(sec)
+    var texts: []str = []
+    for section in added do
+        for said in section.texts do
+            texts.push(said)
+            told.push(said)
+        end
     end
 
     # the files come last, so nothing in them is taken for a name to fill in
     var said: str = text.replace(template, "\{instructions}", text.join(told, "\n\n"))
-    if not template_has_place(template) and sections.len > 0 do
-        said = said + "\n\n" + text.join(sections, "\n\n")
+    if not template_has_place(template) and texts.len > 0 do
+        said = said + "\n\n" + text.join(texts, "\n\n")
     end
     said = text.trim(said)
     if terminal_mode == "plan" do
@@ -591,8 +545,8 @@ end
 
 # work out all there is to know about what the model is told
 # ---
-# ret: { model, rule, notes, tools, system, limit, window, told, first, size, is_cut }: the model as
-#      model_find gives it, told the summary or nil, first the index of the first turn that is shown,
+# ret: { model, rule, notes, sections, tools, system, limit, window, told, first, size, is_cut }: the model as
+#      model_find gives it, sections what extensions add to the prompt, told the summary or nil, first the index of the first turn that is shown,
 #      and the rest as context returns it
 fun context_find() any do
     turn_read_new()
@@ -601,7 +555,14 @@ fun context_find() any do
     var tools: []any = tool_list(rule)
     var template: str = template_build(rule, model.name, tools)
     var notes: []any = note_list(template_has_place(template))
-    var system: str = system_build(template, notes, section_list(model.name, tools))
+    var tool_names: []str = []
+    for tool in tools do
+        if tool.is_on do
+            tool_names.push(tool.name)
+        end
+    end
+    var added: []any = sections.section_list({ folder: session.folder(), model: model.name, tools: tool_names })
+    var system: str = system_build(template, notes, added)
 
     # what the person says comes first, then what the model can take
     var window: num = windows[model.name]
@@ -634,7 +595,7 @@ fun context_find() any do
         limit = nil
     end
     ret {
-        model: model, rule: rule, notes: notes, tools: tools, system: system, limit: limit, window: window,
+        model: model, rule: rule, notes: notes, sections: added, tools: tools, system: system, limit: limit, window: window,
         told: told, first: shown.first, size: size + shown.size, is_cut: shown.is_cut
     }
 end
@@ -677,6 +638,19 @@ fun context_build(_: any) any do
         system: found.system, messages: messages, tools: tools, withheld: withheld,
         size: found.size, limit: found.limit, tokens: tokens, window: found.window, is_cut: found.is_cut
     }
+end
+
+# the context.tools role: tell which tools a model is offered, and why it is not offered the others. which
+# model is asked is not looked up, as that can take a request to every provider
+# ---
+# input: { model }, the name of the model, or nothing when it is not known
+# ret:   each { name, by, is_on, is_allowed, is_fit, why, trouble }, as tool_list gives them
+fun tool_tell(input: any) any do
+    var told: []any = []
+    for tool in tool_list(rule_find((input or {}).model or "")) do
+        told.push({ name: tool.name, by: tool.by, is_on: tool.is_on, is_allowed: tool.is_allowed, is_fit: tool.is_fit, why: tool.why, trouble: tool.trouble })
+    end
+    ret told
 end
 
 # tell which models the setting model_overrides can name
@@ -1379,6 +1353,7 @@ end
 
 role.provide("context", context_build)
 role.provide("context.model", model_tell)
+role.provide("context.tools", tool_tell)
 role.provide("context.enabled_tools", fun(_: any) any do
     ret session.setting("enabled_tools")
 end)
@@ -1429,6 +1404,7 @@ journal.on("loop.status", fun(entry: any) do
 end)
 journal.on("setting", fun(entry: any) do
     applies.answers_forget(entry.data.extension)
+    sections.answers_forget(entry.data.extension)
     page.shown.tell()
 end)
 journal.on("", used.entry_take)

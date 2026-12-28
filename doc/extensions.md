@@ -183,7 +183,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 |---|---|---|
 | `loop` | `{ text, attachments, hold }`. `text` is empty if all input is in `say` entries. With `hold`, the turn waits for background work | `{ turn, ended, text, why, failed }`, where `ended` is `done`, `stopped` or `failed`. If the model gave no answer, `failed` is what the `model` role returned for it, see [Failures](#failures), and `why` its message. Any other failure only has `why` |
 | `context` | none | `{ system, messages, tools, withheld, size, limit, tokens, window, is_cut }`. Each message has the `id` of its entry. One with `is_ephemeral` has none, since it is only for this request, such as the note that a turn has only its final response left. It comes last, so that what is before it can be cached. `size` is the approximate size in characters and `limit` the maximum, `tokens` the approximate token count and `window` the context window. `is_cut` is set when older turns were dropped. `withheld` has the tools that exist but are not offered, for example in Plan mode or because they [do not apply](#tools-that-do-not-always-apply), each by its name with the text that `loop` answers a call of it with. It should tell the model what to do instead. Unknown values are omitted |
-| `context.section.*` | `{ folder, model, tools }`. `tools` has the names of the tools that are offered | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order |
+| `context.section.*` | `{ folder, model, tools }`. `tools` has the names of the tools that are offered | Optional string, `{ heading, text }`, list of those, or nil to append to `{instructions}` in alphabetical role order. An answer may take two seconds, see [Sections of the system prompt](#sections-of-the-system-prompt) |
 | `lsp.server.*` | `{ op: "describe" \| "start" \| "write" \| "look" \| "wait_output" \| "close_input" \| "stop", ... }` | Allows an extension to register and host a scoped stdio language server under `lsp` (overridable via `setting.lsp.servers.<name>`). `zunk.language` handles this |
 | `language.*` | none | What there is to know of a language: `{ name, title, files, projects }`, `files` being the ends of their names and each project `{ file, check }`. `zunk.language` handles this |
 | `step.*` | `{ turn, size, limit, tokens, window, is_cut }`, before each model request | Whether the context changed and has to be rebuilt, for example after compaction. `{ failed }` ends the turn without a request, if a [failure](#failures) of the `model` role shows that it could only fail too |
@@ -198,6 +198,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `provider.*.page` | Same as `page.*`, except that it is never told that the page was closed | none. Responds with a `provider` entry |
 | `usage.look` | none | none. Responds with a `usage.total` entry |
 | `context.model` | none | none. Responds with a `model` entry |
+| `context.tools` | `{ model }`, the name of a model, if it is known | Every tool as `{ name, by, is_on, is_allowed, is_fit, why, trouble }`. `is_on` is whether the model is offered it, `is_allowed` whether the settings let it be, `is_fit` whether it [applies](#tools-that-do-not-always-apply), `why` what the model is told if it calls one it is not offered, and `trouble` why it could not be checked whether it applies, or empty. `/doctor` uses it |
 | `model.list` | none | Names of all available models |
 | `tool.*` | Tool input from the model | Text returned to the model, or `{ text, attachments, diff }`. `diff` is what the call changed in a file, as `diff.change_tell` of `zunk.diff` returns it, or in several files, as `diff.change_join` does. The terminal shows it, and the model does not receive it. A tool can also tell what a call would do before it is allowed, see [Previews](#previews). Its metadata has `about`, the description, `input`, a JSON schema, and `is_read_only` if the tool changes nothing, in which case it runs without approval by default. For a tool that only sometimes changes something, see [Tools that sometimes only read](#tools-that-sometimes-only-read). `applies` names the group whose `applies.*` role says whether the tool can work here, see [Tools that do not always apply](#tools-that-do-not-always-apply). Setting `is_parallel` as well lets it run beside other tools, see [Tools that run together](#tools-that-run-together). If everything a tool returns from outside is marked with `zunk.outside`, set `is_marked`, and the terminal leaves the first mark of a result out, as the row already says what was asked. A tool that runs shell commands has `runs` as `{ field, shell }`: the input with the command, and `sh` or `cmd`. The user can then allow commands by how they start |
 | `applies.*` | none | nil if the tools of this group can work here, or a text for the model on why not. The group is named after the extension. See [Tools that do not always apply](#tools-that-do-not-always-apply) |
@@ -330,7 +331,7 @@ role.provide("tool.recipe_list", recipe_list, {
 })
 ```
 
-This is from [example/recipes](../example/recipes/main.mevl). Any number of tools can share a group. Name it after your extension, because all extensions share these names: if two installed ones answer for the same group, all tools are blocked until the user selects one, and its answer then counts for the tools of both. The role returns nil if they apply, or a text on why they do not. The model receives that text if it calls one of them anyway, and `/context` shows it, so say what would help. A tool without `applies` is always offered.
+This is from [example/recipes](../example/recipes/main.mevl). Any number of tools can share a group. Name it after your extension, because all extensions share these names: if two installed ones answer for the same group, all tools are blocked until the user selects one, and its answer then counts for the tools of both. The role returns nil if they apply, or a text on why they do not. The model receives that text if it calls one of them anyway, and `/context` and `/doctor` show it, so say what would help. A tool without `applies` is always offered.
 
 `context` asks each group when it builds a request, which can be more than once per step, and offers all of its tools or none. The tools in the request, `{tools}` in the system prompt and the `tools` passed to `context.section.*` always match. If a section belongs to your tools, leave it out when `tools` does not have them.
 
@@ -342,13 +343,21 @@ This is from [example/recipes](../example/recipes/main.mevl). Any number of tool
 
 **Keep it fast.** An answer may take two seconds, including the time your extension is busy with something else. A late answer is stopped, and the next request asks from the beginning. A look that always takes longer would therefore hold up every request and never have a result to remember. Split it into short steps, such as one folder each, or a tenth of a second each with `seconds` of `file.find`, and note in a top-level variable after each step how far it got, such as `next` of its result for the next `from`, so the next answer continues there. To answer others between the steps, return a function for the next one, see [Answers in steps](#answers-in-steps). For a look that can take longer than two seconds, take the steps with `zunk.timer`, one per call, and return a text until something was found. Remember what a finished look found until the next one has finished.
 
-If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` shows what went wrong.
+If the answer is late, fails, or is neither nil nor a text, the previous one stands, unless a setting of your extension has changed since. Then, as before the first answer, the tools are offered. `/context` and `/doctor` show what went wrong.
 
 The answer can only leave tools out. A tool that applies is still not offered if the user turned it off, `context.enabled_tools` or the type of a subagent does not include it, or Plan mode excludes it, and its calls still need approval. A group whose tools are all turned off is not asked. In a subagent, its own instance of your extension answers, for the folder the subagent works in.
 
 It does not protect anything either. Other extensions can call the tool, and things can change between a request and the call, so the tool still has to check what it needs.
 
 If an extension overrides a tool, its own metadata counts. It can name the same group to follow the answer of the original.
+
+### Sections of the system prompt
+
+A role that starts with `context.section.` adds text to the system prompt. `context` asks each of them whenever it builds a request. An answer may take two seconds, including the time your extension is busy with something else, and is stopped after that.
+
+The system prompt comes before the conversation, so each change of it makes the provider process all of the conversation again instead of reading it from its cache. Keep the text the same as long as nothing changed that matters to the model, and leave out times, counters and the like.
+
+For the same reason a section stays when its answer is late, fails or is not of a kind described above. The model then gets the text of the last answer. That one only counts for the same `folder`, `model` and `tools`, and until a setting of your extension changes. Without such an answer the section is missing from the request. `/context` lists all sections and shows for each whether its last answer failed, and why.
 
 ### Tools that sometimes only read
 

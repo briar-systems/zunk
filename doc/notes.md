@@ -68,7 +68,7 @@ The view is in the sidebar if there are notes, and says which are pinned or hidd
 - **Hide from the model** keeps the note without using it.
 - **Forget** deletes it. It is gone from the next request on, in every session. What was already said about it in a conversation stays there.
 
-A change counts in all open sessions from the next request to the model. A list that another session already shows is updated when you open `/notes` there.
+A change counts in all open sessions from the next request to the model. If `notes` does not answer that request within two seconds, the request has the notes as they were before, and `/context` says so. A list that another session already shows is updated when you open `/notes` there.
 
 ## Settings
 

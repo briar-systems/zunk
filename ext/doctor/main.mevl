@@ -174,6 +174,67 @@ fun tool_check(cfg: rec, model: str) str do
     ret line
 end
 
+# how many seconds context has to say which tools apply, which it asks other extensions about
+var TOOLS_SECONDS: num = 10
+
+# say something about tools, in one line for all it is the same for, as for those of one group
+# ---
+# said:   what the line starts with
+# tools:  the tools
+# reason: the field of a tool that has the rest of the line
+# ret:    the lines
+fun tools_describe(said: str, tools: []any, reason: str) []str do
+    var reasons: []str = []
+    var names: rec = {}
+    for tool in tools do
+        var why: str = tool[reason]
+        if names[why] == nil do
+            names[why] = []
+            reasons.push(why)
+        end
+        names[why].push(tool.name)
+    end
+
+    var lines: []str = []
+    for why in reasons do
+        lines.push(utf8.line_reveal("{said}: {text.join(names[why], ", ")}. {why}"))
+    end
+    ret lines
+end
+
+# say which tools are left out because they have nothing to work with, as context decides it for a request
+# ---
+# model: the name of the model, or "" when it is not known
+# ret:   the lines
+fun fit_check(model: str) []str do
+    if role.list("context.tools").len == 0 do
+        ret []
+    end
+    var tools: []any = []
+    var failure: err = try do
+        tools = role.call("context.tools", { model: model }, TOOLS_SECONDS)
+    end
+    if failure != nil do
+        ret [utf8.line_reveal("Could not check which tools apply. {failure.message}")]
+    end
+
+    var unfit: []any = []
+    var unknown: []any = []
+    for tool in tools do
+        if not tool.is_fit do
+            unfit.push(tool)
+        end
+        if tool.trouble != "" do
+            unknown.push(tool)
+        end
+    end
+    var lines: []str = tools_describe("Not offered, as they do not apply", unfit, "why")
+    for line in tools_describe("Could not check whether these apply", unknown, "trouble") do
+        lines.push(line)
+    end
+    ret lines
+end
+
 # whether a role is a part of another one that the same extension answers, as model.about is of model
 # ---
 # one:   the role, as role.list gives it
@@ -353,6 +414,9 @@ fun report(arg: str) str do
     end
     lines.push(model_check(cfg, roles, provider, model, false))
     lines.push(tool_check(cfg, model))
+    for line in fit_check(model) do
+        lines.push(line)
+    end
     if roles["gate.approve"] == nil do
         lines.push("Approval gate missing. Check /extensions before running tools.")
     end

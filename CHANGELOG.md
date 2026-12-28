@@ -22,6 +22,8 @@
 - `extension.warnings()` in `zunk.extension` returns what a person should put right although zunk goes on. (#262)
 - `zunk.outside`, a module for extensions that marks text by somebody who must not be taken for the user or for zunk. The terminal leaves the mark out for tools that set `is_marked` in their metadata. (#263)
 - A role of an extension can return a function as its next step, so the extension answers others in between. (#266)
+- `/context` lists the sections that extensions add to the system prompt. (#265)
+- `/doctor` lists tools that are not offered because they do not apply, with the reason. (#265)
 
 ### Changed
 
@@ -59,6 +61,7 @@
 - A listing of an MCP server that fails gives its reason and keeps the pages before it, instead of looking empty. (#263)
 - A comment or description by someone without write access can no longer contain something that looks like the end of its mark. (#264)
 - `lsp_symbols` with a query no longer misses a language whose files come late, and `lsp` answers others while it looks at a large project. (#266)
+- An extension that is busy or hangs no longer holds up a turn with its section of the prompt. (#265)
 
 ## [0.1.1] - 2026-12-28
 

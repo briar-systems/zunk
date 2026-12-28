@@ -5916,7 +5916,7 @@ test doctor__reports_lsp_extension_servers_and_guards_config {
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!scenario_add_builtin(?s, "doctor", nil, nil) || !scenario_add_builtin(?s, "lsp", nil, nil))                                     { ret 2; }
-    if (!scenario_add_builtin(?s, "openai", nil, nil))                                                                                   { ret 3; }
+    if (!scenario_add_builtin(?s, "openai", nil, nil) || !scenario_add_builtin(?s, "context", nil, nil))                                 { ret 3; }
     if (!scenario_add_builtin(?s, "models", "model", "\"org/slash-model\""))                                                             { ret 4; }
     if (!scenario_add_builtin(?s, "mcp", nil, nil))                                                                                      { ret 5; }
     if (!scenario_add(?s, ?LANGUAGE_MANIFEST[0], $length_of(LANGUAGE_MANIFEST), ?LANGUAGE_MAIN[0], $length_of(LANGUAGE_MAIN), nil, nil)) { ret 6; }
@@ -5926,7 +5926,10 @@ test doctor__reports_lsp_extension_servers_and_guards_config {
 
     if (!scenario_call(?s, "command.doctor", "{}") || !scenario_said(?s, "LSP: 1/1 servers enabled (not contacted): mock"))      { ret 8; }
     if (!scenario_said(?s, "MCP: 0/0 servers enabled (not contacted)") || !scenario_said(?s, "Model: automatic or unqualified")) { ret 9; }
-    if (!scenario_call(?s, "command.doctor", "{\"text\":\"model ollama\"}") || !scenario_said(?s, "No probe"))                   { ret 10; }
+
+    # which tools apply is found out without looking for the model at any provider
+    if (!scenario_said(?s, "Not offered, as they do not apply: lsp_") || scenario_has_entry(?s, "effect.send", "")) { ret 16; }
+    if (!scenario_call(?s, "command.doctor", "{\"text\":\"model ollama\"}") || !scenario_said(?s, "No probe"))      { ret 10; }
 
     # missing url key on ollama falls back to built-in loopback URL
     if (!core_change_setting(?s.core, "openai", "providers", "{\"ollama\":{\"key\":\"OLLAMA_KEY\"}}", ?s.why))                                            { ret 11; }
@@ -9666,6 +9669,99 @@ test context__appends_extension_sections_in_sorted_order {
 
     if (!scenario_call(?s, "context", "null"))                                                      { ret 6; }
     if (!scenario_said(?s, "## Alpha Section\\n\\nalpha body\\n\\n## Zeta Section\\n\\nzeta body")) { ret 7; }
+}
+
+# a section that is answered as the last entry test.mood says
+#[testing]
+val SECTION_MOOD_MANIFEST: [_]u8 =
+    \\name = "secmood"
+    \\version = "0.1.0"
+    \\about = "A section that is answered in every way there is"
+    \\[setting.bell]
+    \\about = "The bell."
+    \\default = "small"
+;
+#[testing]
+val SECTION_MOOD_MAIN: [_]u8 =
+    \\use zunk.journal
+    \\use zunk.role
+    \\use zunk.session
+    \\var mood: str = "asleep"
+    \\journal.on("test.mood", fun(entry: any) do
+    \\    mood = entry.data as str
+    \\end)
+    \\role.provide("context.section.mood", fun(_: any) any do
+    \\    if mood == "asleep" do
+    \\        session.sleep(60)
+    \\    end
+    \\    if mood == "broken" do
+    \\        fail "the bell broke"
+    \\    end
+    \\    if mood == "odd" do
+    \\        ret 7
+    \\    end
+    \\    if mood == "none" do
+    \\        ret nil
+    \\    end
+    \\    ret "The bell rings"
+    \\end)
+;
+
+# whether the system prompt has the section while it is answered in some way
+# ---
+# s:    the session
+# mood: how it is answered, as json text
+# ret:  whether it has. false as well when the context cannot be built
+#[testing]
+fun scenario_has_section(s: *Scenario, mood: str) bool {
+    core_tell(?s.core, "test", "test.mood", mood);
+    ret scenario_call(s, "context", "{}") && scenario_said(s, "The bell rings");
+}
+
+test section__stands_while_it_is_unanswered {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?SECTION_MOOD_MANIFEST[0], $length_of(SECTION_MOOD_MANIFEST), ?SECTION_MOOD_MAIN[0], $length_of(SECTION_MOOD_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                     { ret 3; }
+    if (!core_start(?s.core))                                                                                                                            { ret 4; }
+
+    # nobody is held up for long, and the page tells what is missing
+    val began: i64 = clock_now();
+    if (scenario_has_section(?s, "\"asleep\"") || !scenario_said(?s, "\"system\""))                                                      { ret 5; }
+    if (clock_now() - began > 10000)                                                                                                     { ret 6; }
+    if (scenario_has_section(?s, "\"broken\"") || !scenario_said(?s, "\"system\""))                                                      { ret 7; }
+    if (!scenario_call(?s, "page.context", "{}") || !scenario_gets_entry(?s, "seen", "Missing, secmood gave no answer: the bell broke")) { ret 8; }
+
+    # once it was answered it stays the same whatever goes wrong, and the page tells of that too
+    if (!scenario_has_section(?s, "\"well\"") || !scenario_has_section(?s, "\"asleep\"") || !scenario_has_section(?s, "\"odd\""))               { ret 9; }
+    if (!scenario_call(?s, "page.context", "{}") || !scenario_gets_entry(?s, "seen", "secmood gave no answer now: it returned neither a text")) { ret 10; }
+
+    # what was said for other tools or before its own setting changed says nothing any more
+    if (!core_change_setting(?s.core, "context", "enabled_tools", "[\"read\"]", ?s.why) || scenario_has_section(?s, "\"broken\"")) { ret 11; }
+    if (!scenario_has_section(?s, "\"well\"") || !core_change_setting(?s.core, "secmood", "bell", "\"large\"", ?s.why))            { ret 12; }
+    if (scenario_has_section(?s, "\"broken\""))                                                                                    { ret 13; }
+
+    # that there is none is an answer
+    if (!scenario_has_section(?s, "\"well\"") || scenario_has_section(?s, "\"none\"") || scenario_has_section(?s, "\"broken\"")) { ret 14; }
+}
+
+test doctor__tells_what_does_not_apply_or_is_unanswered {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "doctor", nil, nil))                                                                                       { ret 2; }
+    if (!scenario_add(?s, ?MOOD_TEST_MANIFEST[0], $length_of(MOOD_TEST_MANIFEST), ?MOOD_TEST_MAIN[0], $length_of(MOOD_TEST_MAIN), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                                                                                { ret 4; }
+
+    core_tell(?s.core, "test", "test.mood", "\"no\"");
+    if (!scenario_call(?s, "command.doctor", "{}") || !scenario_said(?s, "Not offered, as they do not apply: ring. There is no bell.")) { ret 5; }
+    if (!scenario_said(?s, "Could not check whether these apply: lost. no extension provides role applies.nobody"))                     { ret 6; }
+
+    # nothing is said of what is offered, nor of what a person turned off
+    core_tell(?s.core, "test", "test.mood", "\"yes\"");
+    if (!core_change_setting(?s.core, "context", "tools", "{\"lost\":{\"on\":false}}", ?s.why))                                        { ret 7; }
+    if (!scenario_call(?s, "command.doctor", "{}") || scenario_said(?s, "apply:") || !scenario_said(?s, "disabled in /context: lost")) { ret 8; }
 }
 
 #[testing]
