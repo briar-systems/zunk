@@ -65,7 +65,7 @@ fun describe(one: watch, home: any) str do
         said = "{text.replace(one.kind, "_", " ")} #{one.ref}"
     end
     or one.kind == "branch" do
-        said = "CI on {one.ref}"
+        said = "CI on {outside.line_clean(one.ref)}"
     end
     or one.kind == "run" do
         said = "CI run {one.ref}"
@@ -102,6 +102,19 @@ fun title_quote(said: str, who: str, is_out: bool) str do
     ret outside.line_mark(who, said)
 end
 
+# the pull request supplies a review path, even when the reviewer can write to the repository
+# ---
+# place:    the path and line number
+# is_model: whether to include the mark
+# ret:      one line, keeping spaces in the path
+fun place_quote(place: str, is_model: bool) str do
+    var path: str = utf8.line_reveal(place)
+    if is_model do
+        ret "{outside.label("the pull request")}: {path}"
+    end
+    ret path
+end
+
 # add what somebody wrote to a report
 # ---
 # to:     the report
@@ -130,7 +143,7 @@ fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str
             said = "{note.author.name} {verbs[note.state] or "reviewed"} {name}"
         end
         if note.place != nil do
-            said = "{said}, {note.place}"
+            said = "{said}, {place_quote(note.place, true)}"
         end
         var is_shown: bool = from == "everyone" or from == "write_access" and (note.is_writer or note.author.is_bot)
         if not is_shown do
@@ -148,13 +161,18 @@ end
 
 # list what failed, for the model to look at
 # ---
-# jobs: { name, state, id } each, or checks with job in the place of id
-# ret:  a line for each that failed
-fun failure_describe(jobs: []any) str do
+# jobs:      { name, state, id } each, or checks with job in the place of id
+# is_marked: whether the whole report gets a mark
+# ret:       a line for each that failed
+fun failure_describe(jobs: []any, is_marked: bool = false) str do
     var said: str = ""
     for one in jobs do
         if one.state == "failed" or one.state == "cancelled" do
-            said = "{said}\n- {words.line(one.name)} {one.state}"
+            var name: str = outside.line_clean(one.name)
+            if not is_marked do
+                name = "{outside.label("CI")}: {name}"
+            end
+            said = "{said}\n- {name} {one.state}"
             var id: any = one.job or one.id
             if id != nil do
                 said = "{said} (job {id as int})"
@@ -166,14 +184,15 @@ end
 
 # list what failed in some runs
 # ---
-# on:   the place
-# runs: the runs
-# ret:  a line for each job that failed
-fun run_describe(on: forge.place, runs: []any) str do
+# on:        the place
+# runs:      the runs
+# is_marked: whether the whole report gets a mark
+# ret:       a line for each job that failed
+fun run_describe(on: forge.place, runs: []any, is_marked: bool = false) str do
     var said: str = ""
     for one in runs do
         if one.state == "failed" or one.state == "cancelled" do
-            said = said + failure_describe(forge.ask(on, "run", { run: one.id }).jobs)
+            said = said + failure_describe(forge.ask(on, "run", { run: one.id }).jobs, is_marked)
         end
     end
     ret said
@@ -283,7 +302,7 @@ fun branch_look(one: watch, on: forge.place, to: report) do
         settled = "{sum.head} {sum.state}"
     end
     if settled != "" and settled != one.seen.ci do
-        to.news.push("CI {sum.state} on branch {one.ref} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+        to.news.push("CI {sum.state} on branch {outside.line_mark("CI", one.ref)} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
         to.has_ended = one.until == "ci"
     end
     one.seen = { ci: settled }
@@ -303,7 +322,8 @@ fun run_look(one: watch, on: forge.place, to: report) do
     end
     found = found or forge.ask(on, "run", { run: one.ref })
     if found.state != "queued" and found.state != "running" do
-        to.news.push("CI run {one.ref}, {words.line(found.name)} on {found.branch}: {found.state}{run_describe(on, [found])}")
+        var name: str = outside.line_mark("CI", "{found.name} on {found.branch}")
+        to.news.push("CI run {one.ref}, {name}: {found.state}{run_describe(on, [found])}")
         to.has_ended = true
     end
 end
@@ -372,7 +392,7 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
     if sum != nil and sum.state != "pending" do
         settled = "{sum.head} {sum.state}"
         if settled != one.seen.ci and sum.state == "failed" do
-            to.news.push("CI failed on branch {on.known.branch} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+            to.news.push("CI failed on branch {outside.line_mark("CI", on.known.branch)} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
         end
     end
     one.seen = { at: newest, ci: settled }
