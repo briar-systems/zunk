@@ -216,6 +216,8 @@ zunk keeps your personal files in `~/.zunk` on every platform: settings, instruc
 
 Settings are read from `~/.zunk/zunk.toml` and from `zunk.toml` in the project, which takes precedence. Everything can be changed on the settings page, which applies changes immediately and saves them to the right file.
 
+If you edit a file by hand, `zunk doctor` tells you what is wrong with it. A table, key or setting that does not exist is ignored with a warning when zunk starts, and `zunk list` and `zunk approve` show it too. A value that a setting cannot have, such as half a token, blocks all tools until you change it.
+
 ```toml
 [setting.models]
 model = "box/qwen3-coder"

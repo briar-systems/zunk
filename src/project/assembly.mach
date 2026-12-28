@@ -22,24 +22,37 @@ use zunk.core.core.core_describe_problem;
 use zunk.core.core.core_find_instance;
 use zunk.core.core.core_find_problem;
 use zunk.core.core.core_note_failure;
+use zunk.core.core.core_note_warning;
 use zunk.core.core.core_open;
 use zunk.core.core.core_resolve_agent_folder;
 use zunk.core.core.core_settle_roles;
 use zunk.core.core.core_start;
 use zunk.core.core.core_take_kept;
+use zunk.core.ext.bundle.BUNDLE_MANIFEST;
 use zunk.core.ext.bundle.Bundle;
+use zunk.core.ext.bundle.BundleFile;
 use zunk.core.ext.bundle.bundle_drop;
+use zunk.core.ext.bundle.bundle_find;
 use zunk.core.ext.instance.Module;
 use zunk.core.ext.instance.instance_check;
+use zunk.core.ext.manifest.Manifest;
+use zunk.core.ext.manifest.manifest_drop;
+use zunk.core.ext.manifest.manifest_read;
+use zunk.core.ext.setting.SETTING_FROM_RUN;
+use zunk.core.ext.setting.Setting;
+use zunk.core.ext.setting.setting_accepts;
+use zunk.core.ext.setting.setting_list_find;
 use zunk.core.journal.journal.journal_is_saved;
 use zunk.core.role.role.RoleChoice;
 use zunk.core.role.role.RoleFlaw;
 use zunk.core.role.role.role_copy_about;
 use zunk.project.config.config.Config;
+use zunk.project.config.config.ConfigMention;
 use zunk.project.config.config.ConfigSources;
 use zunk.project.config.config.ExtensionConfig;
 use zunk.project.config.config.config_drop;
 use zunk.project.config.config.config_find_extension;
+use zunk.project.config.config.config_find_setting_file;
 use zunk.project.config.config.config_home_path;
 use zunk.project.config.config.config_sources_drop;
 use zunk.project.ext.approved.approved_keep;
@@ -48,6 +61,7 @@ use zunk.project.ext.builtin.BUILTIN_NAMES;
 use zunk.project.ext.builtin.builtin_exists;
 use zunk.project.ext.describe.extension_describe_role;
 use zunk.project.ext.describe.extension_is_approved;
+use zunk.project.ext.describe.extension_is_missing;
 use zunk.project.ext.describe.extension_open_files;
 use zunk.project.ext.describe.extension_read_config;
 use zunk.project.history.HISTORY_UNLOCKED;
@@ -147,13 +161,116 @@ fun assembly_find_shared() str {
 # what a person does about an extension whose files are wrong
 val ASSEMBLY_FIX: str = "Fix its files, or disable it in /extensions";
 
+# warn of the settings the files of the config have for an extension without any use
+# ---
+# core:     the core
+# config:   the config
+# name:     the extension
+# manifest: its manifest, or nil when it is not installed
+fun assembly_note_unknown(core: *Core, config: *Config, name: str, manifest: *Manifest) {
+    var told: str   = nil;
+    var i:    usize = 0;
+    for (i < config.mentions.len) {
+        val one: *ConfigMention = ?config.mentions.data[i];
+        i = i + 1;
+        if (!str_equals(one.extension, name)) { cnt; }
+
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        if (manifest != nil) {
+            if (setting_list_find(?manifest.settings, one.name) != nil) { cnt; }
+            bytes_append_str(?said, "ignoring unknown setting ");
+            bytes_append_str(?said, name);
+            bytes_append_str(?said, ".");
+            bytes_append_str(?said, one.name);
+            bytes_append_str(?said, " in ");
+            bytes_append_str(?said, one.file);
+        }
+        or {
+            # each file once, however many settings are in it
+            if (told != nil && str_equals(told, one.file)) { cnt; }
+            told = one.file;
+            bytes_append_str(?said, "ignoring [setting.");
+            bytes_append_str(?said, name);
+            bytes_append_str(?said, "] in ");
+            bytes_append_str(?said, one.file);
+            bytes_append_str(?said, ", as ");
+            bytes_append_str(?said, name);
+            bytes_append_str(?said, " is not installed");
+        }
+        core_note_warning(core, bytes_str(?said));
+    }
+}
+
+# check what the config sets for an extension against its manifest. a setting that does not exist is
+# warned of. a value the extension cannot have is a problem, since what a person limited or refused
+# with it would not count
+# ---
+# core:      the core
+# config:    the config
+# extension: what the config says about it. of one that is off only the names are checked
+# files:     its files
+# ret:       whether it can have every value
+fun assembly_check_settings(core: *Core, config: *Config, extension: *ExtensionConfig, files: *Bundle) bool {
+    val file:     *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
+    var why:      Bytes       = vector_make[u8]();
+    var manifest: Manifest;
+    fin {
+        vector_drop[u8](?why);
+        manifest_drop(?manifest);
+    }
+
+    # a manifest that is wrong is told of when the extension is added
+    if (!manifest_read(file.text, file.len, ?manifest, ?why)) { ret true; }
+    assembly_note_unknown(core, config, extension.name, ?manifest);
+    if (extension.off) { ret true; }
+
+    var is_sound: bool  = true;
+    var i:        usize = 0;
+    for (i < extension.settings.len) {
+        val given:   *Setting = ?extension.settings.data[i];
+        val setting: *Setting = setting_list_find(?manifest.settings, given.name);
+        i       = i + 1;
+        why.len = 0;
+        if (setting == nil || setting_accepts(setting, given.json, ?why)) { cnt; }
+        is_sound = false;
+
+        var fix: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?fix); }
+        bytes_append_str(?fix, "Change it ");
+        if (given.origin == SETTING_FROM_RUN) { bytes_append_str(?fix, "on the command line"); }
+        or {
+            bytes_append_str(?fix, "in ");
+            bytes_append_str(?fix, config_find_setting_file(config, extension.name, given.name));
+        }
+        core_note_failure(core, extension.name, bytes_str(?why), bytes_str(?fix));
+    }
+    ret is_sound;
+}
+
 # add an extension to a core, unless the config leaves it out. one that cannot run is noted as a
 # problem
 # ---
 # core:      the core
+# config:    the config
 # extension: what the config says about it
-fun assembly_add_extension(core: *Core, extension: *ExtensionConfig) {
-    if (extension.off) { ret; }
+fun assembly_add_extension(core: *Core, config: *Config, extension: *ExtensionConfig) {
+    if (extension_is_missing(extension)) {
+        assembly_note_unknown(core, config, extension.name, nil);
+        ret;
+    }
+    if (extension.off) {
+        # without its files nobody knows which settings it has
+        var unread: Bytes = vector_make[u8]();
+        var there:  Bundle;
+        fin { vector_drop[u8](?unread); }
+        if (extension.settings.len > 0 && extension_open_files(extension, ?there, ?unread)) {
+            assembly_check_settings(core, config, extension, ?there);
+            bundle_drop(?there);
+        }
+        ret;
+    }
+
     var fix:   str   = ASSEMBLY_FIX;
     var said:  Bytes = vector_make[u8]();
     var files: Bundle;
@@ -172,6 +289,8 @@ fun assembly_add_extension(core: *Core, extension: *ExtensionConfig) {
             fix = "Review it in /extensions or with zunk approve";
         }
         or {
+            if (!assembly_check_settings(core, config, extension, ?files)) { ret; }
+
             # without them a person only sees later that it changed, and not what
             approved_keep(?files);
             if (core_add_extension(core, ?files, ?extension.settings, ?said)) { ret; }
@@ -488,8 +607,8 @@ fun assembly_find_agent_file(context: ptr, owner: *Core, id: i64) str {
 fun assembly_find_flaw(config: *Config, name: str) RoleFlaw {
     var i: usize = 0;
     for (i < config.all.len && !str_equals(config.all.data[i].name, name)) { i = i + 1; }
-    if (i == config.all.len)    { ret RoleFlaw.absent{}; }
-    if (config.all.data[i].off) { ret RoleFlaw.disabled{}; }
+    if (i == config.all.len || extension_is_missing(?config.all.data[i])) { ret RoleFlaw.absent{}; }
+    if (config.all.data[i].off)                                           { ret RoleFlaw.disabled{}; }
     ret RoleFlaw.none{};
 }
 
@@ -497,16 +616,21 @@ fun assembly_find_flaw(config: *Config, name: str) RoleFlaw {
 val ASSEMBLY_CHOOSE: str = "Choose one in /extensions, or name it under [role] in zunk.toml";
 
 # add the extensions the config asks for and settle who answers each role. whatever is wrong with
-# them is noted as a problem
+# them is noted as a problem, and what the config says in vain as a warning
 # ---
 # core:   the core
 # config: the config
 pub fun assembly_add_extensions(core: *Core, config: *Config) {
     core.roles.describe = extension_describe_role;
+    var i: usize = 0;
+    for (i < config.warnings.len) {
+        core_note_warning(core, config.warnings.data[i]);
+        i = i + 1;
+    }
 
     # one that is not enabled cannot answer, and must not keep another from a role either. it goes
     # along all the same, since a person has to be told when that is not what they meant
-    var i: usize = 0;
+    i = 0;
     for (i < config.choices.len) {
         val one: RoleChoice = config.choices.data[i];
         i = i + 1;
@@ -518,7 +642,7 @@ pub fun assembly_add_extensions(core: *Core, config: *Config) {
     i = 0;
     for (i < BUILTIN_COUNT) {
         val extension: *ExtensionConfig = config_find_extension(config, BUILTIN_NAMES[i]);
-        if (extension.dir == nil) { assembly_add_extension(core, extension); }
+        if (extension.dir == nil) { assembly_add_extension(core, config, extension); }
         i = i + 1;
     }
 
@@ -526,7 +650,7 @@ pub fun assembly_add_extensions(core: *Core, config: *Config) {
     for (i < config.all.len) {
         val extension:  *ExtensionConfig = ?config.all.data[i];
         val is_carried: bool             = extension.dir == nil && builtin_exists(extension.name);
-        if (!is_carried) { assembly_add_extension(core, extension); }
+        if (!is_carried) { assembly_add_extension(core, config, extension); }
         i = i + 1;
     }
     core_settle_roles(core, ASSEMBLY_CHOOSE);

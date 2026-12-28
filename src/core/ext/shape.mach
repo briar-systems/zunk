@@ -10,6 +10,7 @@
 #                               # does not have it
 #     choices = ["a", "b"]      # the only values it can have
 #     min, max, step            # of a number
+#     whole   = true            # a number cannot have a fraction
 #     unit    = "seconds"       # what a number counts
 #     empty   = "all of them"   # what it means when nothing is set, shown in the place of nothing
 #     key     = "a model"       # what the names in a table are
@@ -38,6 +39,7 @@ use zunk.util.json.json_doc_parse;
 use zunk.util.json.json_doc_root;
 use zunk.util.json.json_value_append_key;
 use zunk.util.json.json_value_at;
+use zunk.util.json.json_value_bool;
 use zunk.util.json.json_value_copy_text;
 use zunk.util.json.json_value_count;
 use zunk.util.json.json_value_float;
@@ -47,6 +49,7 @@ use zunk.util.json.json_value_is_bool;
 use zunk.util.json.json_value_is_null;
 use zunk.util.json.json_value_is_object;
 use zunk.util.json.json_value_is_string;
+use zunk.util.json.json_value_is_whole;
 use zunk.util.json.json_write_bool;
 use zunk.util.json.json_write_close;
 use zunk.util.json.json_write_float;
@@ -74,9 +77,9 @@ val SHAPE_KIND_COUNT: usize = 11;
 val SHAPE_KINDS: [SHAPE_KIND_COUNT]str = [SHAPE_KIND_COUNT]str{"switch", "choice", "number", "text", "prose", "color", "path", "key", "list", "table", "any"};
 
 # how many things a shape can say
-val SHAPE_PART_COUNT: usize = 13;
+val SHAPE_PART_COUNT: usize = 14;
 # everything it can say
-val SHAPE_PARTS: [SHAPE_PART_COUNT]str = [SHAPE_PART_COUNT]str{"kind", "about", "label", "default", "choices", "min", "max", "step", "unit", "empty", "key", "item", "fields"};
+val SHAPE_PARTS: [SHAPE_PART_COUNT]str = [SHAPE_PART_COUNT]str{"kind", "about", "label", "default", "choices", "min", "max", "step", "whole", "unit", "empty", "key", "item", "fields"};
 
 # whether a name is in a list of names
 # ---
@@ -195,7 +198,8 @@ pub fun shape_write(out: *Bytes, t: *value.Table, name: str, why: *Bytes) bool {
             bytes_append_str(why, name);
             ret shape_refuse(why, " has an invalid key: ", k.some);
         }
-        if (str_equals(k.some, "kind")) { cnt; }
+        if (str_equals(k.some, "kind"))                              { cnt; }
+        if (str_equals(k.some, "whole") && v.tag != value.TYPE_BOOL) { ret shape_refuse(why, name, " has a whole that is not true or false"); }
 
         json_write_key(out, k.some);
         if (str_equals(k.some, "item")) {
@@ -368,7 +372,7 @@ fun shape_accepts_choice(choices: *JsonValue, v: *JsonValue, name: str, why: *By
     ret false;
 }
 
-# whether a value is a number between the shape's ends
+# whether a value is a number between the shape's ends, and a whole one when the shape says so
 # ---
 # shape: the shape
 # v:     the value
@@ -379,6 +383,7 @@ fun shape_accepts_number(shape: *JsonValue, v: *JsonValue, name: str, why: *Byte
     if (json_value_is_null(v) || json_value_is_bool(v) || json_value_is_string(v) || json_value_is_array(v) || json_value_is_object(v)) {
         ret shape_refuse(why, name, " must be a number");
     }
+    if (json_value_bool(json_value_get(shape, "whole")) && !json_value_is_whole(v)) { ret shape_refuse(why, name, " must be a whole number"); }
 
     val least: *JsonValue = json_value_get(shape, "min");
     val most:  *JsonValue = json_value_get(shape, "max");
@@ -496,6 +501,9 @@ test shape_accepts__goes_by_the_kind {
     if (shape_test("{\"kind\":\"number\",\"min\":0}", "-1"))                { ret 4; }
     if (shape_test("{\"kind\":\"number\"}", "\"5\""))                       { ret 5; }
     if (shape_test("{\"kind\":\"number\"}", "null"))                        { ret 6; }
+    if (shape_test("{\"kind\":\"number\",\"whole\":true}", "0.5"))          { ret 12; }
+    if (!shape_test("{\"kind\":\"number\",\"whole\":true}", "1e5"))         { ret 13; }
+    if (shape_test("{\"kind\":\"number\",\"whole\":true}", "1e30"))         { ret 14; }
     if (!shape_test("{\"kind\":\"choice\",\"choices\":[\"a\",2]}", "2"))    { ret 7; }
     if (shape_test("{\"kind\":\"choice\",\"choices\":[\"a\",2]}", "\"b\"")) { ret 8; }
     if (!shape_test("{\"kind\":\"color\"}", "\"#fF00ff\""))                 { ret 9; }

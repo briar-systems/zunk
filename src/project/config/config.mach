@@ -84,20 +84,52 @@ pub rec ExtensionConfig {
     settings: Vector[Setting];
 }
 
+# where a zunk.toml gives a setting
+# ---
+# extension: the extension it is for
+# name:      the setting's name
+# file:      the path of the file
+pub rec ConfigMention {
+    extension: str;
+    name:      str;
+    file:      str;
+}
+
 # what every config file and option adds up to
 # ---
-# all:     the extensions, in the order they were first named
-# choices: which extension provides which role
+# all:      the extensions, in the order they were first named
+# choices:  which extension provides which role
+# mentions: every setting of every file, the file that counts more last
+# warnings: what the files say that zunk does not read, each a sentence without its end. whether a
+#           setting exists is not known here, since only its extension's manifest tells
 pub rec Config {
-    all:     Vector[ExtensionConfig];
-    choices: Vector[RoleChoice];
+    all:      Vector[ExtensionConfig];
+    choices:  Vector[RoleChoice];
+    mentions: Vector[ConfigMention];
+    warnings: Vector[str];
 }
 
 # make an empty config
 # ---
 # ret: the config, released with config_drop
 pub fun config_make() Config {
-    ret Config{all: vector_make[ExtensionConfig](), choices: vector_make[RoleChoice]()};
+    ret Config{all: vector_make[ExtensionConfig](), choices: vector_make[RoleChoice](), mentions: vector_make[ConfigMention](), warnings: vector_make[str]()};
+}
+
+# find the file whose value of a setting counts
+# ---
+# config:    the config
+# extension: the extension it is for
+# name:      the setting's name
+# ret:       the file's path, valid as long as the config, or nil when no file gives it
+pub fun config_find_setting_file(config: *Config, extension: str, name: str) str {
+    var i: usize = config.mentions.len;
+    for (i > 0) {
+        i = i - 1;
+        val one: *ConfigMention = ?config.mentions.data[i];
+        if (str_equals(one.extension, extension) && str_equals(one.name, name)) { ret one.file; }
+    }
+    ret nil;
 }
 
 # look up what is said about an extension, adding an empty entry when nothing is
@@ -168,14 +200,100 @@ pub fun config_read_text(config: *Config, text: *Bytes, file: str, origin: Setti
 
     val dir: str = path_resolve(file, "..");
     fin { text_drop(dir); }
-    val extensions: opt[*value.Table] = lookup.get_table(t, "ext");
-    if (sel extensions.some && !config_take_extensions(config, extensions.some, dir, origin, why)) { ret false; }
+    config_note_unknown(config, t, ?CONFIG_TABLES[0], CONFIG_TABLE_COUNT, "", file);
 
-    val choices: opt[*value.Table] = lookup.get_table(t, "role");
-    if (sel choices.some) { config_take_choices(config, choices.some); }
-    val settings: opt[*value.Table] = lookup.get_table(t, "setting");
-    if (sel settings.some) { config_take_settings(config, settings.some, origin); }
+    val extensions: *value.Table = config_find_table(config, t, "ext", file);
+    if (extensions != nil && !config_take_extensions(config, extensions, dir, file, origin, why)) { ret false; }
+
+    val choices: *value.Table = config_find_table(config, t, "role", file);
+    if (choices != nil) { config_take_choices(config, choices, file); }
+    val settings: *value.Table = config_find_table(config, t, "setting", file);
+    if (settings != nil) { config_take_settings(config, settings, file, origin); }
     ret true;
+}
+
+# how many tables a zunk.toml can have
+val CONFIG_TABLE_COUNT: usize = 3;
+# the tables a zunk.toml can have
+val CONFIG_TABLES: [CONFIG_TABLE_COUNT]str = [CONFIG_TABLE_COUNT]str{"ext", "role", "setting"};
+
+# how many things can be said about an extension in a folder
+val CONFIG_FOLDER_PART_COUNT: usize = 3;
+# what can be said about an extension in a folder
+val CONFIG_FOLDER_PARTS: [CONFIG_FOLDER_PART_COUNT]str = [CONFIG_FOLDER_PART_COUNT]str{"path", "from", "on"};
+
+# find a table at the top of a zunk.toml, and warn when something else is there
+# ---
+# config: the config
+# t:      the whole file
+# name:   the table's name
+# file:   the path of the file
+# ret:    the table, or nil when there is none
+fun config_find_table(config: *Config, t: *value.Table, name: str, file: str) *value.Table {
+    val held: opt[*value.Value] = lookup.get(t, name);
+    if (sel held.none) { ret nil; }
+    val v: *value.Value = held.some;
+    if (v.tag == value.TYPE_TABLE) { ret ?v.data.table; }
+    config_note_wrong(config, "", name, file, "a table");
+    ret nil;
+}
+
+# warn of the names in a table that zunk does not read
+# ---
+# config: the config
+# t:      the table
+# known:  the names it reads
+# count:  how many those are
+# under:  the names that lead to the table, each with a dot after it, or ""
+# file:   the path of the file
+fun config_note_unknown(config: *Config, t: *value.Table, known: *str, count: usize, under: str, file: str) {
+    var i: usize = 0;
+    for (i < lookup.table_len(t)) {
+        val name: opt[str]          = lookup.table_key(t, i);
+        val held: opt[*value.Value] = lookup.table_value(t, i);
+        i = i + 1;
+        if (sel name.none) { cnt; }
+        if (sel held.none) { cnt; }
+
+        var k: usize = 0;
+        for (k < count && !str_equals(known[k], name.some)) { k = k + 1; }
+        if (k < count) { cnt; }
+
+        # a table is most likely the settings of an extension
+        val v:        *value.Value = held.some;
+        val is_table: bool         = v.tag == value.TYPE_TABLE && under[0] == 0;
+        var said:     Bytes        = vector_make[u8]();
+        if (is_table) { bytes_append_str(?said, "ignoring unknown table ["); }
+        or            { bytes_append_str(?said, "ignoring unknown key "); }
+        bytes_append_str(?said, under);
+        bytes_append_str(?said, name.some);
+        if (is_table) { bytes_append_str(?said, "]"); }
+        bytes_append_str(?said, " in ");
+        bytes_append_str(?said, file);
+        if (is_table) { bytes_append_str(?said, ". The settings of an extension belong under [setting.NAME]"); }
+        vector_push[str](?config.warnings, text_copy(bytes_str(?said)));
+        vector_drop[u8](?said);
+    }
+}
+
+# warn of a value zunk does not read since it is of the wrong type
+# ---
+# config: the config
+# under:  the names that lead to it, each with a dot after it, or ""
+# name:   its name
+# file:   the path of the file
+# want:   what it has to be
+fun config_note_wrong(config: *Config, under: str, name: str, file: str, want: str) {
+    var said: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?said); }
+    bytes_append_str(?said, "ignoring ");
+    bytes_append_str(?said, under);
+    bytes_append_str(?said, name);
+    bytes_append_str(?said, " in ");
+    bytes_append_str(?said, file);
+    bytes_append_str(?said, ", which must be ");
+    bytes_append_str(?said, want);
+    vector_push[str](?config.warnings, text_copy(bytes_str(?said)));
 }
 
 # where the parts of a config are from
@@ -234,10 +352,11 @@ pub fun config_is_approved(text: *Bytes) bool {
 # config: the config
 # t:      the table
 # dir:    the folder its paths are relative to
-# origin: whose file it is in
+# file:   the path of the file it is in
+# origin: whose file that is
 # why:    receives the reason on failure, appended
 # ret:    whether every value is a bool or a folder
-fun config_take_extensions(config: *Config, t: *value.Table, dir: str, origin: SettingOrigin, why: *Bytes) bool {
+fun config_take_extensions(config: *Config, t: *value.Table, dir: str, file: str, origin: SettingOrigin, why: *Bytes) bool {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val name: opt[str]          = lookup.table_key(t, i);
@@ -255,12 +374,25 @@ fun config_take_extensions(config: *Config, t: *value.Table, dir: str, origin: S
         var is_off: bool = false;
         if (v.tag == value.TYPE_STRING) { folder = v.data.string; }
         if (v.tag == value.TYPE_TABLE) {
+            var under: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?under); }
+            bytes_append_str(?under, "ext.");
+            bytes_append_str(?under, name.some);
+            bytes_append_str(?under, ".");
+            config_note_unknown(config, ?v.data.table, ?CONFIG_FOLDER_PARTS[0], CONFIG_FOLDER_PART_COUNT, bytes_str(?under), file);
+
             val path: opt[str]  = lookup.get_str(?v.data.table, "path");
             val git:  opt[str]  = lookup.get_str(?v.data.table, "from");
             val on:   opt[bool] = lookup.get_bool(?v.data.table, "on");
             if (sel path.some) { folder = path.some; }
             if (sel git.some)  { from = git.some; }
             if (sel on.some)   { is_off = !on.some; }
+
+            # one that is meant to be off must not run because of how that is written
+            val switch: opt[*value.Value] = lookup.get(?v.data.table, "on");
+            if (sel on.none && sel switch.some) { folder = nil; }
+            val source: opt[*value.Value] = lookup.get(?v.data.table, "from");
+            if (sel git.none && sel source.some) { config_note_wrong(config, bytes_str(?under), "from", file, "the address of a git repository"); }
         }
 
         extension.is_said = true;
@@ -277,6 +409,8 @@ fun config_take_extensions(config: *Config, t: *value.Table, dir: str, origin: S
         or {
             bytes_append_str(why, "[ext] ");
             bytes_append_str(why, name.some);
+            bytes_append_str(why, " in ");
+            bytes_append_str(why, file);
             bytes_append_str(why, " must be true, false, a folder path, or { path, on }");
             ret false;
         }
@@ -288,7 +422,8 @@ fun config_take_extensions(config: *Config, t: *value.Table, dir: str, origin: S
 # ---
 # config: the config
 # t:      the table
-fun config_take_choices(config: *Config, t: *value.Table) {
+# file:   the path of the file it is in
+fun config_take_choices(config: *Config, t: *value.Table, file: str) {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val name: opt[str]          = lookup.table_key(t, i);
@@ -303,6 +438,7 @@ fun config_take_choices(config: *Config, t: *value.Table) {
         if (v.tag == value.TYPE_STRING) {
             vector_insert[RoleChoice](?config.choices, 0, RoleChoice{role: text_copy(name.some), name: text_copy(v.data.string)});
         }
+        or { config_note_wrong(config, "role.", name.some, file, "the name of an extension"); }
     }
 }
 
@@ -310,8 +446,9 @@ fun config_take_choices(config: *Config, t: *value.Table) {
 # ---
 # config: the config
 # t:      the table
-# origin: whose file it is in
-fun config_take_settings(config: *Config, t: *value.Table, origin: SettingOrigin) {
+# file:   the path of the file it is in
+# origin: whose file that is
+fun config_take_settings(config: *Config, t: *value.Table, file: str, origin: SettingOrigin) {
     var i: usize = 0;
     for (i < lookup.table_len(t)) {
         val name: opt[str]          = lookup.table_key(t, i);
@@ -321,7 +458,18 @@ fun config_take_settings(config: *Config, t: *value.Table, origin: SettingOrigin
         if (sel held.none) { cnt; }
 
         val v: *value.Value = held.some;
-        if (v.tag == value.TYPE_TABLE) { setting_list_take_table(?config_find_extension(config, name.some).settings, ?v.data.table, origin); }
+        if (v.tag != value.TYPE_TABLE) {
+            config_note_wrong(config, "setting.", name.some, file, "a table");
+            cnt;
+        }
+        setting_list_take_table(?config_find_extension(config, name.some).settings, ?v.data.table, origin);
+
+        var k: usize = 0;
+        for (k < lookup.table_len(?v.data.table)) {
+            val setting: opt[str] = lookup.table_key(?v.data.table, k);
+            if (sel setting.some) { vector_push[ConfigMention](?config.mentions, ConfigMention{extension: text_copy(name.some), name: text_copy(setting.some), file: text_copy(file)}); }
+            k = k + 1;
+        }
     }
 }
 
@@ -390,6 +538,22 @@ pub fun config_drop(config: *Config) {
         i = i + 1;
     }
     vector_drop[RoleChoice](?config.choices);
+
+    i = 0;
+    for (i < config.mentions.len) {
+        text_drop(config.mentions.data[i].extension);
+        text_drop(config.mentions.data[i].name);
+        text_drop(config.mentions.data[i].file);
+        i = i + 1;
+    }
+    vector_drop[ConfigMention](?config.mentions);
+
+    i = 0;
+    for (i < config.warnings.len) {
+        text_drop(config.warnings.data[i]);
+        i = i + 1;
+    }
+    vector_drop[str](?config.warnings);
 }
 
 test config_read_text__says_where_a_file_is_wrong {

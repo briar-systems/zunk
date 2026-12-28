@@ -48,6 +48,8 @@ use zunk.cli.options.CliOptions;
 #[testing]
 use zunk.core.core.Core;
 #[testing]
+use zunk.core.core.core_change_setting;
+#[testing]
 use zunk.core.core.core_close;
 #[testing]
 use zunk.core.ext.approval.approval_add;
@@ -579,4 +581,110 @@ $if ($mach.build.sys != $mach.sys.windows) {
         address.len = str_len(from) - str_len("/mine");
         if (ext_install(?options, bytes_str(?address), answer_yes) || project_has_copy(?project)) { ret 12; }
     }
+}
+
+# write the config files of a project and approve the project's
+# ---
+# project: the project
+# person:  the text of the person's zunk.toml
+# own:     the text of the project's
+# ret:     whether they are there
+#[testing]
+fun project_write_config(project: *Project, person: str, own: str) bool {
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    blob_hash(own, str_len(own), ?hash);
+    if (!project_write(project.root, "person/zunk.toml", person) || !project_write(project.root, "project/zunk.toml", own)) { ret false; }
+    ret approval_add(bytes_str(?hash), "zunk.toml");
+}
+
+# whether a core has a warning about a config file
+# ---
+# core: the core
+# said: the warning up to the path of the file
+# name: the file, from the project's root
+# ret:  whether it has
+#[testing]
+fun project_warns(core: *Core, said: str, name: str) bool {
+    var i: usize = 0;
+    for (i < core.warnings.len) {
+        if (str_contains(core.warnings.data[i], said) && str_contains(core.warnings.data[i], name)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+test config_mistake__is_reported_with_its_name_and_file {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+    val approved: str = path_resolve(project.root, "approved");
+    fin {
+        approval_test_keep(nil);
+        text_drop(approved);
+    }
+    approval_test_keep(approved);
+
+    # git is off and known, late is off and unknown, and weather is not there at all
+    val person: str =
+        \\theme = "dark"
+        \\[context]
+        \\max_chars = 1
+        \\[ext]
+        \\late = false
+        \\[role]
+        \\loop = 3
+        \\[setting]
+        \\max_steps = 5
+        \\[setting.loop]
+        \\max_token = 5
+        \\[setting.git]
+        \\remot = "x"
+        \\remote = "x"
+        \\[setting.late]
+        \\some = 1
+        \\[setting.weather]
+        \\unit = "c"
+        \\city = "x"
+    ;
+    if (!project_write_config(?project, person, "[setting.loop]\nmax_token = 6\n")) { ret 2; }
+
+    var core: Core;
+    if (!assembly_open_command(?core, ?project.options, "command.doctor", ?project.why)) { ret 3; }
+    fin { core_close(?core); }
+    if (core.problems.len != 0 || core.warnings.len != 8)                                          { ret 4; }
+    if (!project_warns(?core, "ignoring unknown key theme in ", "person/zunk.toml"))               { ret 5; }
+    if (!project_warns(?core, "ignoring unknown table [context] in ", "person/zunk.toml"))         { ret 6; }
+    if (!project_warns(?core, "ignoring role.loop in ", "person/zunk.toml"))                       { ret 7; }
+    if (!project_warns(?core, "ignoring setting.max_steps in ", "person/zunk.toml"))               { ret 8; }
+    if (!project_warns(?core, "ignoring unknown setting loop.max_token in ", "person/zunk.toml"))  { ret 9; }
+    if (!project_warns(?core, "ignoring unknown setting loop.max_token in ", "project/zunk.toml")) { ret 10; }
+    if (!project_warns(?core, "ignoring unknown setting git.remot in ", "person/zunk.toml"))       { ret 11; }
+    if (!project_warns(?core, "ignoring [setting.weather] in ", "person/zunk.toml"))               { ret 12; }
+
+    if (!role_call(?core.roles, nil, "command.doctor", "{\"text\":\"\"}", ?project.why))                { ret 13; }
+    if (!str_contains(bytes_str(?project.why), "Warning: ignoring unknown setting loop.max_token in ")) { ret 14; }
+}
+
+test config_mistake__fraction_of_a_whole_number_is_refused {
+    var project: Project;
+    if (!project_make(?project)) { ret 1; }
+    fin { project_drop(?project); }
+    if (!project_write(project.root, "person/zunk.toml", "[setting.loop]\nmax_tokens = 0.5\nmax_steps = 1.5\nmax_cost = 0.5\n")) { ret 2; }
+
+    # each is a problem of its own, with the file to change
+    var core: Core;
+    if (!assembly_look(?core, ?project.options, ?project.why)) { ret 3; }
+    val count:   usize = core.problems.len;
+    val is_said: bool  = count == 2 && str_equals(core.problems.data[0].why, "max_tokens must be a whole number") && str_contains(core.problems.data[0].fix, "person/zunk.toml");
+    core_close(?core);
+    if (!is_said) { ret 4; }
+
+    # one that is whole counts however it is written, and a change in the settings is checked alike
+    if (!project_write(project.root, "person/zunk.toml", "[setting.loop]\nmax_tokens = 1e5\nmax_cost = 0.5\n")) { ret 5; }
+    if (!assembly_look(?core, ?project.options, ?project.why))                                                  { ret 6; }
+    fin { core_close(?core); }
+    if (core.problems.len != 0)                                                      { ret 7; }
+    if (core_change_setting(?core, "loop", "max_tokens", "0.5", ?project.why))       { ret 8; }
+    if (!str_contains(bytes_str(?project.why), "max_tokens must be a whole number")) { ret 9; }
 }
