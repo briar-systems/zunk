@@ -1,0 +1,217 @@
+# adding a language: its files, its projects and its language server
+#
+# an extension says what there is to know of a language, and add makes roles of that: language.NAME,
+# which tells it to others, and lsp.server.NAME, which runs the server for the lsp extension. the
+# server is a process of the extension that adds it, so it runs with the grants of that one:
+#
+#     [setting.server]
+#     about   = "The language server's program."
+#     default = "rust-analyzer"
+#
+#     [grant]
+#     run = ["$server"]
+#
+# an extension can add several.
+
+use slab.journal
+use slab.process
+use slab.role
+use slab.session
+use std.list
+use std.text
+
+# what a folder has that is a project of the language
+# ---
+# file:  the name of a file in it, * standing for anything, as in "Cargo.toml" or "*.csproj"
+# check: a command for the host's shell that checks the project for errors without changing its
+#        files, run in its folder, or "" when there is none that works for most. a person is offered it for
+#        check.command, and nothing runs it before they chose it
+def project as {
+    file:  str
+    check: str
+}
+
+# a language, or several that share a server
+# ---
+# name:      its name, which its server is found under
+# title:     what a person calls it
+# files:     the id the server knows a file by, for the end of its name, as in { rs: "rust" }
+# projects:  what makes a folder a project, the best first
+# server:    the setting that has the server's program, "" for a language without one
+# arguments: what the program is started with
+# options:   the initializationOptions for the server
+# timeout:   how many seconds an answer of the server may take, its start included
+# runs:      a sentence on what the server runs of a project by itself and what it downloads, as
+#            "Runs the project's build scripts". a person reads it before they allow the server in
+#            a project, so leave nothing out. for one that only reads, say that. without it they
+#            read that it is not known
+# install:   a sentence on how to get the server, for when its program is not there
+def language as {
+    name:      str
+    title:     str
+    files:     rec
+    projects:  []project
+    server:    str = "server"
+    arguments: []str
+    options:   rec
+    timeout:   num = 30
+    runs:      str
+    install:   str
+}
+
+# the servers this extension runs, by their number
+var jobs: []int = []
+
+# list the ends of the names of a language's files
+# ---
+# of:  the language
+# ret: each with its dot
+fun file_list(of: language) []str do
+    var ends: []str = []
+    for name, _ in of.files do
+        ends.push("." + name)
+    end
+    ret ends
+end
+
+# answer the role language.NAME
+# ---
+# of:  the language
+# ret: { name, title, files, projects }, files being the ends of their names and each project
+#      { file, check }
+fun about_answer(of: language) rec do
+    var projects: []any = []
+    for one in of.projects do
+        projects.push({ file: one.file, check: one.check })
+    end
+    ret { name: of.name, title: of.title, files: file_list(of), projects: projects }
+end
+
+# build the command that starts a server
+# ---
+# of:  the language
+# ret: the program and its arguments
+fun server_command(of: language) []str do
+    var command: []str = [text.trim(session.setting(of.server))]
+    for one in of.arguments do
+        command.push(one)
+    end
+    ret command
+end
+
+# say what the lsp extension has to know of a server
+# ---
+# of:  the language
+# ret: what an entry of lsp.servers has, with projects, the files that mark one
+fun server_describe(of: language) rec do
+    var marks: []str = []
+    for one in of.projects do
+        marks.push(one.file)
+    end
+    ret {
+        command: server_command(of),
+        extensions: file_list(of),
+        language_ids: of.files,
+        projects: marks,
+        initialization_options: of.options,
+        timeout: of.timeout,
+        runs: of.runs,
+        enabled: true
+    }
+end
+
+# start a server, which then runs until it is stopped
+# ---
+# of:  the language
+# ret: { job }, its number
+fun server_start(of: language) rec do
+    var command: []str = server_command(of)
+    if command[1] == "" do
+        fail "no language server is set for {of.title}. Choose its program in the settings of the extension"
+    end
+    var job: int = 0
+    var failure: err = try do
+        job = process.start_pipe(command)
+    end
+    if failure != nil and of.install != "" do
+        fail "{failure.message}. {of.install}"
+    end
+    if failure != nil do
+        fail failure
+    end
+    process.keep(job)
+    jobs.push(job)
+    ret { job: job }
+end
+
+# end a server with everything it started
+# ---
+# job: its number
+fun server_stop(job: int) do
+    list.remove(jobs, list.find(jobs, job))
+    try do
+        process.stop(job)
+        process.wait(job)
+    end
+end
+
+# answer the role lsp.server.NAME
+# ---
+# of:    the language
+# asked: { op }, with job and what the operation needs: describe, start, write with data, look with
+#        offset, wait_output with wait_ms and poll_ms, close_input or stop
+# ret:   what the operation gives
+fun server_answer(of: language, asked: any) any do
+    if asked.op == "describe" do
+        ret server_describe(of)
+    end
+    if asked.op == "start" do
+        ret server_start(of)
+    end
+
+    # the rest is about a server that runs, and only one of these
+    if not (asked.job is int) or list.find(jobs, asked.job) == 0 do
+        fail "{of.title} has no language server {asked.job}"
+    end
+    var job: int = asked.job as int
+    if asked.op == "write" do
+        process.write(job, asked.data)
+    end
+    or asked.op == "look" do
+        ret process.look(job, asked.offset as int)
+    end
+    or asked.op == "wait_output" do
+        process.wait_output(job, asked.wait_ms as int, asked.poll_ms as int)
+    end
+    or asked.op == "close_input" do
+        process.close_input(job)
+    end
+    or asked.op == "stop" do
+        server_stop(job)
+    end
+    or do
+        fail "lsp.server.{of.name} has no operation {asked.op}"
+    end
+    ret {}
+end
+
+# add a language
+# ---
+# of: the language
+fun add(of: language) do
+    role.provide("language." + of.name, fun(_: any) any do
+        ret about_answer(of)
+    end)
+    if of.server != "" do
+        role.provide("lsp.server." + of.name, fun(asked: any) any do
+            ret server_answer(of, asked)
+        end)
+    end
+end
+
+# a server does not outlive the session it was started in
+journal.on("reopen", fun(_: any) do
+    for job in jobs[..] do
+        server_stop(job)
+    end
+end)

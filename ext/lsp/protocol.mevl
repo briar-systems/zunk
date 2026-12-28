@@ -12,6 +12,12 @@ use std.parse
 use std.text
 use std.time
 
+# the codes of the errors with which a server asks for a request to be sent again
+var CONTENT_MODIFIED: num = -32801
+var SERVER_CANCELLED: num = -32802
+# how long to wait before that
+var RETRY_SECONDS: num = 0.1
+
 # encode a JSON-RPC payload with its Content-Length byte header
 # ---
 # payload: the JSON-RPC message record
@@ -304,14 +310,13 @@ fun client.pump(wait_ms: int = 0) bool do
     ret this.drain_once()
 end
 
-# send a JSON-RPC request and wait for its matching response while dispatching other messages
+# send a JSON-RPC request without waiting for its response
 # ---
-# method:      LSP request method name
-# params:      request parameters, or nil
-# timeout_sec: override timeout in seconds when > 0
-# raw_params:  optional pre-serialized JSON for params (used when explicit null fields matter)
-# ret:         response result value
-fun client.request(method: str, params: any, timeout_sec: num = 0, raw_params: str = "") any do
+# method:     LSP request method name
+# params:     request parameters, or nil
+# raw_params: params as JSON text, used in place of params when not ""
+# ret:        the id its response will have
+fun client.request_send(method: str, params: any, raw_params: str) int do
     var id: int = this.next_id
     this.next_id = this.next_id + 1
 
@@ -324,6 +329,18 @@ fun client.request(method: str, params: any, timeout_sec: num = 0, raw_params: s
     or do
         this.send({ jsonrpc: "2.0", id: id, method: method, params: params })
     end
+    ret id
+end
+
+# send a JSON-RPC request and wait for its matching response while dispatching other messages
+# ---
+# method:      LSP request method name
+# params:      request parameters, or nil
+# timeout_sec: override timeout in seconds when > 0
+# raw_params:  optional pre-serialized JSON for params (used when explicit null fields matter)
+# ret:         response result value
+fun client.request(method: str, params: any, timeout_sec: num = 0, raw_params: str = "") any do
+    var id: int = this.request_send(method, params, raw_params)
 
     var limit: num = timeout_sec
     if limit <= 0 do
@@ -340,6 +357,13 @@ fun client.request(method: str, params: any, timeout_sec: num = 0, raw_params: s
             this.pending[key] = nil
             if not resp.ok do
                 var err_code: any = (resp.error or {}).code or -32603
+
+                # the server dropped the request because something changed under it, so it is asked again
+                if (err_code == CONTENT_MODIFIED or err_code == SERVER_CANCELLED) and time.clock() + RETRY_SECONDS < deadline do
+                    this.pump((RETRY_SECONDS * 1000) as int)
+                    id = this.request_send(method, params, raw_params)
+                    cnt
+                end
                 var err_msg: str = (resp.error or {}).message or "unknown LSP error"
                 fail "LSP {method} failed ({err_code}): {err_msg}"
             end

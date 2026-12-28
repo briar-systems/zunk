@@ -2973,7 +2973,7 @@ test browser__takes_the_answer_of_its_address {
 
 # keeps what is told of views, pages and providers, so a test can find it
 #[testing]
-val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"view\", \"details\", \"page\", \"provider\", \"models\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
+val WATCHER_MAIN: [_]u8 = "use slab.journal\nfor kind in [\"view\", \"details\", \"page\", \"provider\", \"models\", \"choice\"] do\n    journal.on(kind, fun(entry: any) do\n        journal.append(\"seen\", entry.data)\n    end)\nend\n";
 # its manifest
 #[testing]
 val WATCHER_MANIFEST: [_]u8 = "name = \"watcher\"\nversion = \"1\"\nabout = \"\"\n";
@@ -4937,11 +4937,11 @@ test doctor__reports_lsp_extension_servers_and_guards_config {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_add_builtin(?s, "doctor", nil, nil) || !scenario_add_builtin(?s, "lsp", nil, nil))                                                     { ret 2; }
-    if (!scenario_add_builtin(?s, "openai", nil, nil))                                                                                                   { ret 3; }
-    if (!scenario_add_builtin(?s, "models", "model", "\"org/slash-model\""))                                                                             { ret 4; }
-    if (!scenario_add_builtin(?s, "mcp", nil, nil))                                                                                                      { ret 5; }
-    if (!scenario_add(?s, ?LSP_PROVIDER_MANIFEST[0], $length_of(LSP_PROVIDER_MANIFEST), ?LSP_PROVIDER_MAIN[0], $length_of(LSP_PROVIDER_MAIN), nil, nil)) { ret 6; }
+    if (!scenario_add_builtin(?s, "doctor", nil, nil) || !scenario_add_builtin(?s, "lsp", nil, nil))                                     { ret 2; }
+    if (!scenario_add_builtin(?s, "openai", nil, nil))                                                                                   { ret 3; }
+    if (!scenario_add_builtin(?s, "models", "model", "\"org/slash-model\""))                                                             { ret 4; }
+    if (!scenario_add_builtin(?s, "mcp", nil, nil))                                                                                      { ret 5; }
+    if (!scenario_add(?s, ?LANGUAGE_MANIFEST[0], $length_of(LANGUAGE_MANIFEST), ?LANGUAGE_MAIN[0], $length_of(LANGUAGE_MAIN), nil, nil)) { ret 6; }
     setting_list_set(?core_find_instance(?s.core, "openai").about.settings, "providers", "{\"Bad\":\"not-a-rec\",\"ollama\":{\"url\":\"\"}}", SETTING_FROM_RUN);
     setting_list_set(?core_find_instance(?s.core, "mcp").about.settings, "servers", "\"not-a-rec\"", SETTING_FROM_RUN);
     if (!core_start(?s.core)) { ret 7; }
@@ -7268,6 +7268,7 @@ test lsp__is_optional_and_gates_unapproved_servers {
     if (!scenario_write(?s2, "src/a.mach", "fun f() {}\n"))                                                                                                                      { ret 16; }
 
     if (scenario_call(?s2, "tool.lsp_hover", "{\"path\":\"src/a.mach\",\"line\":1,\"character\":1}") || !scenario_said(?s2, "not trusted")) { ret 17; }
+    if (!scenario_has_entry(?s2, "ask", "Not known. Language servers can run code of the project"))                                         { ret 20; }
     if (scenario_has_entry(?s2, "effect.run", ""))                                                                                          { ret 18; }
     if (!scenario_call(?s2, "command.lsp", "{\"text\":\"status\"}") || !scenario_has_entry(?s2, "note", "mock: denied"))                    { ret 19; }
     ret 0;
@@ -7891,95 +7892,210 @@ test agent__overrides_status_tool_and_parent_visibility {
     if (!scenario_gets_end(?s, scenario_find_last(?s, "work.start")))                                                                              { ret 24; }
 }
 
+# a language whose server is the mock one. how that behaves is set, and is what its arguments say
 #[testing]
-val LSP_PROVIDER_MANIFEST: [_]u8 =
-    \\name    = "mocklsp"
-    \\version = "0.1.0"
-    \\about   = "Extension providing lsp.server.mock"
+val LANGUAGE_MANIFEST: [_]u8 =
+    \\name     = "mocklang"
+    \\version  = "0.1.0"
+    \\about    = "A language for tests"
+    \\requires = ["lsp"]
+    \\
+    \\[setting.server]
+    \\about   = "The server's program."
+    \\default = "python3"
+    \\
+    \\[setting.mode]
+    \\about   = "How the server behaves."
+    \\default = ""
+    \\
+    \\[setting.timeout]
+    \\about   = "How long it may take."
+    \\default = 15
     \\
     \\[grant]
-    \\run = ["python3"]
+    \\run = ["$server"]
 ;
 
 #[testing]
-val LSP_PROVIDER_MAIN: [_]u8 =
-    \\use slab.process
-    \\use slab.role
-    \\var jobs: rec = {}
-    \\role.provide("lsp.server.mock", fun(asked: any) any do
-    \\    var op: str = asked.op as str
-    \\    if op == "describe" do
-    \\        ret { command: ["python3", "mock_lsp.py"], extensions: [".mach"], language_ids: { mach: "mach" }, enabled: true, timeout: 15 }
-    \\    end
-    \\    if op == "start" do
-    \\        var cmd: []str = []
-    \\        for arg in asked.command as []any do
-    \\            cmd.push(arg as str)
-    \\        end
-    \\        var job: int = process.start_pipe(cmd, 0)
-    \\        process.keep(job)
-    \\        jobs["{job}"] = true
-    \\        ret { job: job }
-    \\    end
-    \\    var job: int = asked.job as int
-    \\    if jobs["{job}"] != true do
-    \\        fail "unknown job {job}"
-    \\    end
-    \\    if op == "write" do
-    \\        process.write(job, asked.data as str)
-    \\        ret {}
-    \\    end
-    \\    if op == "look" do
-    \\        ret process.look(job, asked.offset as int)
-    \\    end
-    \\    if op == "wait_output" do
-    \\        process.wait_output(job, asked.wait_ms as int, asked.poll_ms as int)
-    \\        ret {}
-    \\    end
-    \\    if op == "close_input" do
-    \\        process.close_input(job)
-    \\        ret {}
-    \\    end
-    \\    if op == "stop" do
-    \\        try do
-    \\            process.stop(job)
-    \\        end
-    \\        try do
-    \\            process.wait(job)
-    \\        end
-    \\        jobs["{job}"] = nil
-    \\        ret {}
-    \\    end
-    \\    fail "unknown lsp.server op: {op}"
-    \\end)
+val LANGUAGE_MAIN: [_]u8 =
+    \\use slab.language
+    \\use slab.session
+    \\
+    \\language.add(language.language{
+    \\    name: "mock",
+    \\    title: "Mock",
+    \\    files: { mach: "mach" },
+    \\    projects: [
+    \\        language.project{ file: "mach.toml", check: "mach check ." },
+    \\        language.project{ file: "*.proj", check: "" }
+    \\    ],
+    \\    arguments: ["mock_lsp.py", session.setting("mode")],
+    \\    timeout: session.setting("timeout"),
+    \\    runs: "Runs the mock build scripts",
+    \\    install: "Install it with the mock installer"
+    \\})
+    \\# only the roles, for a language without a server
+    \\language.add(language.language{
+    \\    name: "plain",
+    \\    title: "Plain",
+    \\    files: { pl: "plain" },
+    \\    projects: [language.project{ file: "plain.toml", check: "plain check" }],
+    \\    server: ""
+    \\})
 ;
 
-test lsp__uses_extension_provided_server_and_user_overrides {
+# open a session with the mock language, whose server a person allows
+# ---
+# s:       receives the session, released with scenario_close when it is open
+# setting: one of the language's settings, or nil
+# value:   its value, as json text
+# ret:     0, or the step that failed
+#[testing]
+fun scenario_open_language(s: *Scenario, setting: str, value: str) i64 {
+    if (!scenario_open(s)) { ret 101; }
+    val mock_path: str             = path_resolve(s.root, "mock_lsp.py");
+    val wrote:     err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path, ?LSP_MOCK_SCRIPT[0], $length_of(LSP_MOCK_SCRIPT), 0o700, 0o700);
+    text_drop(mock_path);
+    if (sel wrote.err)                                                                                                                                     { ret 102; }
+    if (!scenario_write(s, "src/main.mach", "fun helper(x: i64) i64 { ret x; }\n"))                                                                        { ret 103; }
+    if (!scenario_add_builtin(s, "lsp", nil, nil) || !scenario_add_builtin(s, "check", nil, nil))                                                          { ret 104; }
+    if (!scenario_add(s, ?LANGUAGE_MANIFEST[0], $length_of(LANGUAGE_MANIFEST), ?LANGUAGE_MAIN[0], $length_of(LANGUAGE_MAIN), setting, value))              { ret 105; }
+    if (!scenario_add(s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"session\"}]")) { ret 106; }
+    if (!scenario_add(s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil))                        { ret 107; }
+    if (!core_start(?s.core))                                                                                                                              { ret 108; }
+    ret 0;
+}
+
+test lsp__uses_the_server_of_a_language_and_what_a_person_sets_for_it {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        # lsp has no servers configured, and may not run python3 itself
+        var s: Scenario;
+        if (scenario_open_language(?s, nil, nil) != 0) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5}")) { ret 2; }
+        if (!scenario_said(?s, "fun helper(x: i64) i64"))                                                    { ret 3; }
+
+        # the question said what is agreed to, and where
+        if (!scenario_has_entry(?s, "ask", "\"runs\":\"Runs the mock build scripts\"") || !scenario_has_entry(?s, "ask", s.root)) { ret 9; }
+
+        # a person's own settings for it count, and shut down the one that runs
+        if (!core_change_setting(?s.core, "lsp", "servers", "{\"mock\":{\"enabled\":false}}", ?s.why))     { ret 4; }
+        if (scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\"}"))                     { ret 5; }
+        if (!scenario_said(?s, "no enabled language server"))                                              { ret 6; }
+        if (scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\",\"server\":\"mock\"}")) { ret 7; }
+        if (!scenario_said(?s, "disabled"))                                                                { ret 8; }
+    }
+}
+
+test lsp__says_how_to_get_a_server_that_is_not_there {
     var s: Scenario;
-    if (!scenario_open(?s)) { ret 1; }
+    if (scenario_open_language(?s, "server", "\"no-such-server\"") != 0) { ret 1; }
     fin { scenario_close(?s); }
+    if (scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5}"))   { ret 2; }
+    if (!scenario_said(?s, "no-such-server") || !scenario_said(?s, "Install it with the mock installer")) { ret 3; }
+}
 
-    val mock_path: str = path_resolve(s.root, "mock_lsp.py");
-    fin { text_drop(mock_path); }
-    val wrote_mock: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, mock_path, ?LSP_MOCK_SCRIPT[0], $length_of(LSP_MOCK_SCRIPT), 0o700, 0o700);
-    if (sel wrote_mock.err)                                                          { ret 2; }
-    if (!scenario_write(?s, "src/main.mach", "fun helper(x: i64) i64 { ret x; }\n")) { ret 3; }
+test lsp__tells_nothing_wrong_from_nothing_known {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        val ask: str = "{\"path\":\"src/main.mach\"}";
 
-    # lsp has no servers configured (so lsp itself lacks python3 run grant); mocklsp owns the transport
-    if (!scenario_add_builtin(?s, "lsp", nil, nil))                                                                                                         { ret 4; }
-    if (!scenario_add(?s, ?LSP_PROVIDER_MANIFEST[0], $length_of(LSP_PROVIDER_MANIFEST), ?LSP_PROVIDER_MAIN[0], $length_of(LSP_PROVIDER_MAIN), nil, nil))    { ret 5; }
-    if (!scenario_add(?s, ?ASKER_MANIFEST[0], $length_of(ASKER_MANIFEST), ?ASKER_MAIN[0], $length_of(ASKER_MAIN), "answers", "[{\"choice\":\"session\"}]")) { ret 6; }
-    if (!core_start(?s.core))                                                                                                                               { ret 7; }
+        # one that is asked for diagnostics, and says no word before
+        var pull: Scenario;
+        if (scenario_open_language(?pull, "mode", "\"pull\"") != 0) { ret 1; }
+        fin { scenario_close(?pull); }
+        if (!scenario_call(?pull, "tool.lsp_diagnostics", ask) || !scenario_said(?pull, "No diagnostics for src/main.mach"))                                 { ret 2; }
+        if (!scenario_write(?pull, "src/main.mach", "ERROR_TOKEN\n") || !scenario_call(?pull, "tool.lsp_diagnostics", ask) || !scenario_said(?pull, "E100")) { ret 3; }
 
-    if (!scenario_call(?s, "tool.lsp_hover", "{\"path\":\"src/main.mach\",\"line\":1,\"character\":5}")) { ret 8; }
-    if (!scenario_said(?s, "fun helper(x: i64) i64"))                                                    { ret 9; }
+        # one that never says anything has not found the file to be right
+        var mute: Scenario;
+        if (scenario_open_language(?mute, "mode", "\"mute\"") != 0) { ret 4; }
+        fin { scenario_close(?mute); }
+        if (!core_change_setting(?mute.core, "lsp", "servers", "{\"mock\":{\"timeout\":1}}", ?mute.why))             { ret 5; }
+        if (!scenario_call(?mute, "tool.lsp_diagnostics", ask))                                                      { ret 6; }
+        if (!scenario_said(?mute, "has said nothing about src/main.mach") || scenario_said(?mute, "No diagnostics")) { ret 7; }
 
-    # user setting lsp.servers overrides extension-provided server config and shuts it down
-    if (!core_change_setting(?s.core, "lsp", "servers", "{\"mock\":{\"enabled\":false}}", ?s.why))     { ret 10; }
-    if (scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\"}"))                     { ret 11; }
-    if (!scenario_said(?s, "no enabled language server"))                                              { ret 12; }
-    if (scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\",\"server\":\"mock\"}")) { ret 13; }
-    if (!scenario_said(?s, "disabled"))                                                                { ret 14; }
+        # work with an end is waited for, and work without one is told
+        var load: Scenario;
+        if (scenario_open_language(?load, "mode", "\"load\"") != 0) { ret 8; }
+        fin { scenario_close(?load); }
+        if (!scenario_call(?load, "tool.lsp_diagnostics", ask) || scenario_said(?load, "not ready")) { ret 9; }
+        var stuck: Scenario;
+        if (scenario_open_language(?stuck, "mode", "\"stuck\"") != 0) { ret 10; }
+        fin { scenario_close(?stuck); }
+        if (!core_change_setting(?stuck.core, "lsp", "servers", "{\"mock\":{\"timeout\":1}}", ?stuck.why)) { ret 11; }
+        if (!scenario_call(?stuck, "tool.lsp_symbols", ask) || !scenario_said(?stuck, "not ready yet"))    { ret 12; }
+        if (!scenario_said(?stuck, "Loading crates") || !scenario_said(?stuck, "[Function] helper"))       { ret 13; }
+    }
+}
+
+test lsp__tells_a_server_what_changed_on_disk {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        var s: Scenario;
+        if (scenario_open_language(?s, nil, nil) != 0) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_write(?s, "src/lib.mach", "one\n") || !scenario_write(?s, "src/old.mach", "one\n")) { ret 2; }
+        if (!scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"src/main.mach\"}"))                   { ret 3; }
+        if (!scenario_call(?s, "tool.lsp_symbols", "{\"query\":\"what do you know\"}"))                   { ret 4; }
+        if (scenario_said(?s, "told"))                                                                    { ret 5; }
+
+        # nothing of this goes through slab, as with a command or an editor
+        val old:     str                 = path_resolve(s.root, "src/old.mach");
+        val removed: err[io_error.Error] = fs.remove_file(old);
+        text_drop(old);
+        if (sel removed.err)                                                                                                             { ret 6; }
+        if (!scenario_write(?s, "src/lib.mach", "two\n") || !scenario_write(?s, "src/new.mach", "") || !scenario_write(?s, "a.txt", "")) { ret 7; }
+        if (!scenario_write(?s, "src/main.mach", "ERROR_TOKEN\n"))                                                                       { ret 8; }
+        if (!scenario_call(?s, "tool.lsp_symbols", "{\"query\":\"what do you know\"}"))                                                  { ret 9; }
+        if (!scenario_said(?s, "told 1:new.mach") || !scenario_said(?s, "told 2:lib.mach") || !scenario_said(?s, "told 3:old.mach"))     { ret 10; }
+        if (scenario_said(?s, "a.txt"))                                                                                                  { ret 11; }
+
+        # without a path every file that was asked about is looked at again
+        if (!scenario_call(?s, "tool.lsp_diagnostics", "{}") || !scenario_said(?s, "src/main.mach:") || !scenario_said(?s, "E100")) { ret 12; }
+    }
+}
+
+test lsp__works_on_the_project_a_file_is_in {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        # one that takes folders while it runs, and one that has to be started again
+        val modes: [2]str = [2]str{nil, "\"alone\""};
+        val know:  str    = "{\"query\":\"what do you know\"}";
+        var i:     usize  = 0;
+        for (i < $length_of(modes)) {
+            var s:    Scenario;
+            var name: str = "mode";
+            if (modes[i] == nil)                                 { name = nil; }
+            if (scenario_open_language(?s, name, modes[i]) != 0) { ret 1; }
+            fin { scenario_close(?s); }
+
+            # the outermost folder with a mark counts, as for a workspace of several packages
+            if (!scenario_write(?s, "api/mach.toml", "") || !scenario_write(?s, "api/sub/mach.toml", "") || !scenario_write(?s, "api/sub/a.mach", "x\n")) { ret 2; }
+            if (!scenario_write(?s, "web/site.proj", "") || !scenario_write(?s, "web/b.mach", "x\n"))                                                     { ret 3; }
+            if (!scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"api/sub/a.mach\"}") || !scenario_call(?s, "tool.lsp_symbols", know))              { ret 4; }
+            if (!scenario_said(?s, "folder api") || scenario_said(?s, "folder sub") || scenario_said(?s, "folder web"))                                   { ret 5; }
+            if (!scenario_call(?s, "tool.lsp_diagnostics", "{\"path\":\"web/b.mach\"}") || !scenario_call(?s, "tool.lsp_symbols", know))                  { ret 6; }
+            if (!scenario_said(?s, "folder api") || !scenario_said(?s, "folder web"))                                                                     { ret 7; }
+            i = i + 1;
+        }
+    }
+}
+
+test check__offers_the_checks_of_languages_and_runs_none {
+    var s: Scenario;
+    if (scenario_open_language(?s, nil, nil) != 0) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "language.mock", "null") || !scenario_said(?s, "\".mach\"") || !scenario_said(?s, "mach check ."))       { ret 2; }
+    if (!scenario_call(?s, "language.plain", "null") || scenario_call(?s, "lsp.server.plain", "{\"op\":\"describe\"}"))             { ret 3; }
+    if (!scenario_write(?s, "plain.toml", "") || !scenario_write(?s, "api/mach.toml", "") || !scenario_write(?s, "api/x.proj", "")) { ret 4; }
+
+    # a folder's name can be anything, and what is offered is for a shell
+    if (!scenario_write(?s, "a;b/mach.toml", "") || !scenario_write(?s, "far/away/mach.toml", ""))                                   { ret 5; }
+    if (!scenario_call(?s, "choice.check.command", "null"))                                                                          { ret 6; }
+    if (!scenario_gets_entry(?s, "seen", "\"choices\":[\"plain check\",\"cd api && mach check .\"]"))                                { ret 7; }
+    if (scenario_has_entry(?s, "seen", "a;b") || scenario_has_entry(?s, "seen", "away") || scenario_has_entry(?s, "effect.run", "")) { ret 8; }
 }
 
 #[testing]
