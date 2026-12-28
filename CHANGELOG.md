@@ -8,6 +8,7 @@
 - Extensions can leave tools out of requests while they have nothing to work with. A tool names a group with `applies` in its metadata, and the role `applies.*` says whether that group can work here (#255).
 - `role.call` takes an optional time limit in seconds (#255).
 - `zunk.file.find` can stop after some `seconds` and continue later: pass `next` of its result as `from`. An extension can go through a large project in steps this way (#238).
+- `mcp_servers` describes one tool, resource or prompt of an MCP server in full with `tool`, `resource` or `prompt`, without the schemas of the others (#244).
 
 ### Changed
 
@@ -15,6 +16,7 @@
 - `/context` shows tools that are left out because of Plan mode or because they do not apply as "Not offered", with the reason. "Off" now only means turned off in the settings (#255).
 - The MCP tools are only offered to the model when at least one MCP server is configured and enabled. `/mcp`, the MCP view and the settings stay available, and `/context` shows why the tools are left out (#247).
 - The model is offered the `skill` tool only while at least one enabled skill can be loaded, and the Skills section of the prompt is left out when the tool is not offered (#256).
+- `mcp_servers` lists MCP tools, resources and prompts with short descriptions and without schemas, in pages that continue with `from` (#244).
 
 ### Fixed
 
@@ -24,6 +26,7 @@
 - `mcp_servers` says what is missing when a server is configured without a transport, command or url, instead of listing it as disconnected (#247).
 - The `lsp` tools are only sent to the model once the project has a file for a language server that is set up. `/context` shows why they are left out (#238).
 - `mcp_servers` shows the instructions an MCP server gives for its use when that server is named, and so do its details in the MCP view. They are labeled as the server's own words, bounded, and read again on refresh (#243).
+- `mcp_servers` says when an MCP server has more tools, resources or prompts than were read, and one malformed resource or prompt no longer makes it fail for all servers (#244).
 
 ## [0.1.1] - 2026-12-28
 
