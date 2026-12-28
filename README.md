@@ -28,6 +28,7 @@ slab undo                 # undo the last turn and its file changes
 slab log                  # show the session journal
 slab doctor               # check the configuration and extensions, also while slab is open
 slab list                 # list extensions, their permissions and what is wrong with them
+slab install ~/my-ext     # review and install an extension, or update it
 ```
 
 ### Interface
@@ -236,16 +237,14 @@ A project's `slab.toml` may come from someone else's repository, so slab does no
 
 ## Extensions
 
-`/extensions` opens the extension catalog alongside your installed, project, optional, and built-in extensions. The catalog lists curated extensions (`mach` at `https://github.com/briar-systems/slab-ext-mach`), the example extensions (`atomic`, `clock`, `parrot`, and `provider-check`, which adds `/provider-check` to test a model provider), and any saved entries from `extensions.sources`. Everything in the catalog is displayed as metadata only and is never fetched automatically.
+`/extensions` lists your extensions and installs more. An extension is installed by its address: a folder, or a git repository with `#folder` at the end for a folder in it. The command line does the same:
 
-To install an extension, pick an entry from the catalog or enter a folder path or Git URL, adding `#folder` for an extension in a subfolder. slab fetches it into a review view where you can inspect its permissions, requirements, the parts of slab it takes over, and individual files before confirming installation. If two installed extensions take over the same part, choose one on the same page. Tools are blocked until you do, and only the chosen one is used for that part. Built-in extensions can also be ejected to edit them.
-
-Save frequently used folders or Git URLs under `extensions.sources` using `Edit saved sources` on the extensions page or in `slab.toml`:
-
-```toml
-[setting.extensions]
-sources = { custom = "~/dev/my-ext", team = "https://github.com/org/extensions.git#review" }
+```sh
+slab install ~/dev/my-ext
+slab install https://github.com/briar-systems/slab.git#example/clock
 ```
+
+slab shows what the extension asks for, what it requires and which parts of slab it takes over, and installs it once you agree. The extensions page also shows its files. To update an extension, install it from the same address again, or choose "Check for updates" on the page. If two installed extensions take over the same part, choose one on the page. Tools are blocked until you do, and only the chosen one is used for that part.
 
 An extension is a folder with an `extension.toml` and a `main.mevl`. This one wraps the agent loop, which its `extension.toml` declares with `overrides = ["loop"]`, and undoes every failed turn:
 

@@ -1,11 +1,12 @@
 # looking at an extension that is not here yet, in a folder or a git repository
 #
-# it happens on a thread of its own, as a repository can take a while. nothing that is found runs:
-# its files are read, and a person decides then.
+# fetch_look does it, and whoever cannot wait has fetch_start do it on a thread of its own, as a
+# repository can take a while. nothing that is found runs: its files are read, and a person decides then.
 
 use slab.core.core.CORE_NAME;
 use slab.core.core.Core;
 use slab.core.core.core_tell;
+use slab.core.ext.bundle.BUNDLE_MANIFEST;
 use slab.core.ext.bundle.Bundle;
 use slab.core.ext.bundle.bundle_drop;
 use slab.core.ext.bundle.bundle_hash;
@@ -40,7 +41,8 @@ use slab.util.process.ProcessCommand;
 use slab.util.process.ProcessEnd;
 use slab.util.process.process_run;
 use std.collections.vector.Vector;
-use fs: std.filesystem;
+use fs:       std.filesystem;
+use io_error: std.io.error;
 use std.sync.atomic;
 use std.sync.mutex;
 use std.sync.thread;
@@ -68,7 +70,7 @@ val FETCH_COPY_LIFE_MS: i64 = 86400000;
 
 # an extension that is looked at
 # ---
-# core:    the core to tell what was found
+# core:    the core to tell what was found, or nil when nobody is told
 # worker:  the thread that looks
 # started: the thread was started and not joined yet
 # busy:    nonzero while it looks
@@ -131,6 +133,37 @@ pub fun fetch_drop(fetch: *Fetch) {
     fetch.base = nil;
 }
 
+# say where to look, and forget what was found before
+# ---
+# fetch: the fetch, whose thread is not running
+# from:  a folder or the address of a git repository, with #folder at its end for a folder in it
+# base:  the folder extensions are kept in
+pub fun fetch_aim(fetch: *Fetch, from: str, base: str) {
+    mutex.lock(?fetch.lock);
+    fetch_forget(fetch);
+    mutex.unlock(?fetch.lock);
+    text_drop(fetch.from);
+    text_drop(fetch.base);
+    fetch.from = text_copy(from);
+    fetch.base = text_copy(base);
+    fetch_sweep(base);
+}
+
+# look at the extension fetch_aim named, and wait for it
+# ---
+# fetch: the fetch, which has its name, hash and dir afterwards, or none of them
+# root:  the workspace's folder, which a relative folder and the paths it asks for start at
+# files: receives the files that were read, released with bundle_drop
+# why:   receives why there is no extension, appended
+# ret:   whether there is one
+pub fun fetch_look(fetch: *Fetch, root: str, files: *Bundle, why: *Bytes) bool {
+    mutex.lock(?fetch.lock);
+    fin { mutex.unlock(?fetch.lock); }
+    if (fetch_find_folder(fetch, root, why) && fetch_read(fetch, root, files, why)) { ret true; }
+    fetch_forget(fetch);
+    ret false;
+}
+
 # start to look at an extension. what is found is told as an extension entry
 # ---
 # fetch: the fetch
@@ -149,15 +182,8 @@ pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Byte
     if (fetch.started) { val joined: thread.Operation = thread.join(?fetch.worker); }
     fetch.started = false;
 
-    mutex.lock(?fetch.lock);
-    fetch_forget(fetch);
-    mutex.unlock(?fetch.lock);
-    text_drop(fetch.from);
-    text_drop(fetch.base);
+    fetch_aim(fetch, from, base);
     fetch.core = core;
-    fetch.from = text_copy(from);
-    fetch.base = text_copy(base);
-    fetch_sweep(base);
     if (from[0] == 0) { ret true; }
 
     atomic.store(?fetch.busy, 1);
@@ -241,10 +267,15 @@ fun fetch_run(arg: *u8) {
     json_write_key(?out, "from");
     json_write_string(?out, fetch.from);
 
-    mutex.lock(?fetch.lock);
-    val found: bool = fetch_find_folder(fetch, ?why) && fetch_read(fetch, ?out, ?why);
-    if (!found) { fetch_forget(fetch); }
-    mutex.unlock(?fetch.lock);
+    val root:  str  = fetch.core.workspace;
+    var files: Bundle;
+    val found: bool = fetch_look(fetch, root, ?files, ?why);
+    if (found) {
+        # its manifest was read already, so there is nothing more to refuse
+        extension_write_files(?files, nil, root, ?out, ?why);
+        extension_write_problem(fetch.core, ?files, ?out);
+        bundle_drop(?files);
+    }
 
     json_write_key(?out, "found");
     json_write_bool(?out, found);
@@ -260,11 +291,12 @@ fun fetch_run(arg: *u8) {
 # find the folder an extension is in, which a repository is copied into first
 # ---
 # fetch: the fetch, whose dir and copy are set
+# root:  the folder a relative one starts at
 # why:   receives why there is none
 # ret:   whether there may be one
-fun fetch_find_folder(fetch: *Fetch, why: *Bytes) bool {
+fun fetch_find_folder(fetch: *Fetch, root: str, why: *Bytes) bool {
     if (!fetch_is_repository(fetch.from)) {
-        fetch.dir = path_resolve_written(fetch.core.workspace, fetch.from);
+        fetch.dir = path_resolve_written(root, fetch.from);
         ret true;
     }
 
@@ -294,9 +326,19 @@ fun fetch_find_folder(fetch: *Fetch, why: *Bytes) bool {
 
     if (!fetch_clone(fetch, url, why)) { ret false; }
     fetch.dir = path_resolve(fetch.copy, sub);
-    if (path_is_inside(fetch.copy, fetch.dir)) { ret true; }
-    bytes_append_str(why, sub);
-    bytes_append_str(why, " does not exist in the repository");
+    if (!path_is_inside(fetch.copy, fetch.dir)) {
+        bytes_append_str(why, sub);
+        bytes_append_str(why, " does not exist in the repository");
+        ret false;
+    }
+
+    # said by its address, since the copy means nothing to a person
+    val manifest: str                       = path_resolve(fetch.dir, BUNDLE_MANIFEST);
+    val there:    res[bool, io_error.Error] = fs.exists(manifest);
+    text_drop(manifest);
+    if (sel there.ok && there.ok) { ret true; }
+    bytes_append_str(why, "no extension found in ");
+    bytes_append_str(why, fetch.from);
     ret false;
 }
 
@@ -334,25 +376,25 @@ fun fetch_on_output(context: ptr, text: View) {}
 # read the extension in the folder that was found
 # ---
 # fetch: the fetch, whose name and hash are set
-# out:   receives what it is, as members of an open json object
+# root:  the workspace's folder
+# files: receives its files, released with bundle_drop
 # why:   receives why it is none
 # ret:   whether there is one
-fun fetch_read(fetch: *Fetch, out: *Bytes, why: *Bytes) bool {
-    var files: Bundle;
-    if (!bundle_open(fetch.dir, ?files, why)) { ret false; }
-    fin { bundle_drop(?files); }
+fun fetch_read(fetch: *Fetch, root: str, files: *Bundle, why: *Bytes) bool {
+    if (!bundle_open(fetch.dir, files, why)) { ret false; }
 
     var manifest: Manifest;
     fin { manifest_drop(?manifest); }
-    if (!extension_read_manifest(?files, nil, fetch.core.workspace, ?manifest, why)) { ret false; }
+    if (!extension_read_manifest(files, nil, root, ?manifest, why)) {
+        bundle_drop(files);
+        ret false;
+    }
     fetch.name = text_copy(manifest.name);
 
     var hash: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?hash); }
-    bundle_hash(?files, ?hash);
+    bundle_hash(files, ?hash);
     fetch.hash = text_copy(bytes_str(?hash));
-    if (!extension_write_files(?files, nil, fetch.core.workspace, out, why)) { ret false; }
-    extension_write_problem(fetch.core, ?files, out);
     ret true;
 }
 
