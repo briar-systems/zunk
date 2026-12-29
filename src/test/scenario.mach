@@ -367,6 +367,10 @@ val LSP_UNIT_TEST: [_]u8 =
 #[testing]
 #[embed("../../test/terminal/text.mevl")]
 val TERMINAL_TEXT_TEST: [_]u8;
+# tests of the theme picker and colors, appended to it
+#[testing]
+#[embed("../../test/terminal/theme.mevl")]
+val TERMINAL_THEME_TEST: [_]u8;
 # tests of keys, the mouse and dialogs, appended to it
 #[testing]
 #[embed("../../test/terminal/input.mevl")]
@@ -4709,6 +4713,35 @@ test terminal__shows_any_text_safely {
     if (!scenario_add_terminal(?s, ?TERMINAL_TEXT_TEST[0], $length_of(TERMINAL_TEXT_TEST))) { ret 2; }
 }
 
+test terminal__picks_themes_from_extensions_without_screen_access {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_terminal(?s, ?TERMINAL_THEME_TEST[0], $length_of(TERMINAL_THEME_TEST))) { ret 2; }
+
+    # a palette loads after the terminal, has no grants and need never answer a call
+    val manifest: str = "name = \"sky\"\nversion = \"1\"\nabout = \"Sky colors\"\n";
+    val main:     str =
+        \\use zunk.role
+        \\fun unused(_: any) any do
+        \\    fail "not callable"
+        \\end
+        \\role.provide("theme.sky", unused, { base: "light", colors: { accent: "#004488" } })
+        \\role.provide("theme.dark", unused, { base: "light", colors: { accent: "#004488" } })
+        \\role.provide("theme.invalid", unused, { base: "dark", colors: { muted: "#xxxxxx" } })
+        \\role.provide("theme.wrong", unused, { base: "keys", colors: { page: "#000000" } })
+    ;
+    if (!scenario_add(?s, manifest, str_len(manifest), main, str_len(main), nil, nil)) { ret 3; }
+    if (!core_start(?s.core))                                                          { ret 4; }
+
+    # the saved theme must be ready on the very first frame
+    if (!core_change_setting(?s.core, "terminal", "theme", "\"sky\"", ?s.why))  { ret 5; }
+    if (!scenario_call(?s, "test.theme", "\"sky\""))                            { ret 6; }
+    if (!scenario_call(?s, "test.theme", "\"ember\""))                          { ret 7; }
+    if (!core_change_setting(?s.core, "terminal", "theme", "\"gone\"", ?s.why)) { ret 8; }
+    if (!scenario_call(?s, "test.theme", "\"gone\""))                           { ret 9; }
+}
+
 test terminal__takes_keys_and_the_mouse_in_dialogs {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -7746,21 +7779,28 @@ fun scenario_open_sidebar(s: *Scenario) bool {
     ret opened;
 }
 
-test terminal__sidebar_hud_tabs_dense_and_autofold {
+test terminal__cycles_main_views_and_shows_only_pins {
     var s: Scenario;
     if (!scenario_open_sidebar(?s)) { ret 1; }
     fin { scenario_close(?s); }
-    if (!scenario_call(?s, "test.sidebar_redesign", "{}")) { ret 2; }
+    if (!scenario_call(?s, "test.pins", "{}")) { ret 2; }
 }
 
-test terminal__sidebar_has_tabs_in_a_narrow_window {
+test terminal__resizes_pins_from_chat_and_remembers_the_share {
+    var s: Scenario;
+    if (!scenario_open_sidebar(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_call(?s, "test.sidebar_width", "{}")) { ret 2; }
+}
+
+test terminal__shows_pins_on_request_in_a_narrow_window {
     var s: Scenario;
     if (!scenario_open_sidebar(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!scenario_call(?s, "test.sidebar_narrow", "{}")) { ret 2; }
 }
 
-test terminal__shows_the_sidebar_with_what_is_in_it {
+test terminal__waits_for_pins_before_showing_them {
     var s: Scenario;
     if (!scenario_open_sidebar(?s)) { ret 1; }
     fin { scenario_close(?s); }
@@ -7774,12 +7814,11 @@ test terminal__shows_the_sidebar_with_what_is_in_it {
         os.sleep(20000000);
         tries = tries + 1;
     }
-    if (tries == 100)               { ret 4; }
-    if (!scenario_said(?s, "Work")) { ret 5; }
+    if (tries == 100)                { ret 4; }
+    if (!scenario_said(?s, "Bells")) { ret 5; }
 }
 
-# extension whose views count how often they are listed: near and far are on two tabs of the sidebar,
-# big is one for the conversation area, and sessions takes the place of the built-in one
+# count views as they enter and leave sight, including the sessions list on the welcome panel
 #[testing]
 val COUNTED_VIEWS_MANIFEST: [_]u8 =
     \\name = "counted"
@@ -7794,7 +7833,7 @@ val COUNTED_VIEWS_MAIN: [_]u8 =
     \\use zunk.view
     \\var counts: any = {}
     \\var all: []view.view = []
-    \\fun view_make(name: str, about: any) do
+    \\fun view_make(name: str) do
     \\    var one: view.view = view.view{ name: name, act: fun(_: str, _: str, _: any) do
     \\    end }
     \\    one.list = fun() any do
@@ -7808,7 +7847,7 @@ val COUNTED_VIEWS_MAIN: [_]u8 =
     \\    one.shown = fun() do
     \\        counts.shown = counts.shown + 1
     \\    end
-    \\    one.provide(about)
+    \\    one.provide({})
     \\    all.push(one)
     \\end
     \\fun count_take() str do
@@ -7817,10 +7856,10 @@ val COUNTED_VIEWS_MAIN: [_]u8 =
     \\    ret "near {was.near} far {was.far} big {was.big} sessions {was.sessions} details {was.details} shown {was.shown}"
     \\end
     \\count_take()
-    \\view_make("near", { group: "work" })
-    \\view_make("far", { group: "repo" })
-    \\view_make("big", { place: "main" })
-    \\view_make("sessions", { place: "main" })
+    \\view_make("near")
+    \\view_make("far")
+    \\view_make("big")
+    \\view_make("sessions")
     \\role.provide("command.open", fun(_: any) any do
     \\    ret nil
     \\end, { is_leaving: true })
@@ -7882,16 +7921,16 @@ test terminal__lets_go_of_views_nobody_can_see {
     if (!scenario_add_terminal(?s, ?TERMINAL_SIGHT_TEST[0], $length_of(TERMINAL_SIGHT_TEST)))                                                                { ret 3; }
     if (!core_start(?s.core))                                                                                                                                { ret 4; }
 
-    # both tabs of the sidebar count, and the welcome panel has the sessions until something is said
-    if (!sight_is(?s, "{\"size\":[140,40]}", "near 1 far 1 big 0 sessions 1", "near 1 far 1 big 0 sessions 1"))                                                                 { ret 5; }
+    # both pins are in sight, and the welcome panel has the sessions until something is said
+    if (!sight_is(?s, "{\"size\":[140,40],\"pins\":[\"near\",\"far\"],\"keys\":[\"alt+b\"]}", "near 1 far 1 big 0 sessions 1", "near 1 far 1 big 0 sessions 1"))                { ret 5; }
     if (!sight_is(?s, "{\"entries\":[{\"kind\":\"message\",\"data\":{\"role\":\"user\",\"text\":\"hi\"}}]}", "near 0 far 0 big 0 sessions 0", "near 1 far 1 big 0 sessions 0")) { ret 6; }
 
     # the launcher has them too, while it is open
     if (!sight_is(?s, "{\"keys\":[\"ctrl+p\"]}", "near 0 far 0 big 0 sessions 1", "near 1 far 1 big 0 sessions 1")) { ret 7; }
     if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "near 0 far 0 big 0 sessions 0", "near 1 far 1 big 0 sessions 0")) { ret 8; }
 
-    # a folded section has a summary
-    if (!sight_is(?s, "{\"fold\":\"near\"}", "near 0 far 0 big 0", "near 1 far 1 big 0")) { ret 9; }
+    # opening a pin as a tab does not ask for it twice
+    if (!sight_is(?s, "{\"tabs\":[\"near\"],\"keys\":[\"tab\"]}", "near 0 far 0 big 0", "near 1 far 1 big 0")) { ret 9; }
 
     # one in the conversation area is let go with its details once it is closed, not when it is covered
     if (!sight_is(?s, "{\"command\":\"big\"}", "near 0 far 0 big 1", "near 1 far 1 big 1"))                                                             { ret 10; }
@@ -7900,40 +7939,48 @@ test terminal__lets_go_of_views_nobody_can_see {
     if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "near 0 far 0 big 0", "near 1 far 1 big 0"))                                                           { ret 13; }
     if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"told\":\"far near\""))                                                          { ret 14; }
 
-    # details that are left open keep the view they are of, whose list made room for the sidebar
-    if (!sight_is(?s, "{\"command\":\"big\"}", "big 1", "big 1") || !sight_is(?s, "{\"keys\":[\"enter\",\"f3\"],\"details\":true}", "details 1", "big 1 sessions 0 details 1")) { ret 15; }
-    if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "near 0 far 0 big 0", "near 1 far 1 big 0 sessions 0 details 0"))                                                              { ret 16; }
+    # hiding pins leaves the view and its details in sight
+    if (!sight_is(?s, "{\"command\":\"big\"}", "big 1", "big 1"))                                                                   { ret 15; }
+    if (!sight_is(?s, "{\"keys\":[\"enter\",\"alt+b\"],\"details\":true}", "details 1", "near 0 far 0 big 1 sessions 0 details 1")) { ret 16; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\",\"escape\"]}", "near 0 far 0 big 0", "near 0 far 0 big 0 sessions 0 details 0"))       { ret 17; }
 }
 
-test terminal__asks_the_sidebar_again_when_it_is_back {
+test terminal__asks_for_pins_again_when_they_return {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
     fin { scenario_close(?s); }
     if (!scenario_add(?s, ?COUNTED_VIEWS_MANIFEST[0], $length_of(COUNTED_VIEWS_MANIFEST), ?COUNTED_VIEWS_MAIN[0], $length_of(COUNTED_VIEWS_MAIN), nil, nil)) { ret 2; }
     if (!scenario_add_terminal(?s, ?TERMINAL_SIGHT_TEST[0], $length_of(TERMINAL_SIGHT_TEST)))                                                                { ret 3; }
     if (!core_start(?s.core))                                                                                                                                { ret 4; }
-    if (!sight_is(?s, "{\"size\":[140,40]}", "near 1 far 1", "near 1 far 1"))                                                                                { ret 5; }
-    if (!scenario_call(?s, "test.sight", "{\"keys\":[\"f3\",\"down\"]}") || !scenario_said(?s, "\"marked\":\"near/2\""))                                     { ret 6; }
 
-    # hidden, it is not told, and nothing of it is left to be shown when it is back
-    if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "near 0 far 0", "near 0 far 0"))                             { ret 7; }
-    if (!scenario_call(?s, "test.sight", "{}") || scenario_said(?s, "near ") || scenario_said(?s, "far")) { ret 8; }
+    # neither listing a tab nor pinning a view asks for it until it becomes visible
+    if (!sight_is(?s, "{\"size\":[140,40],\"tabs\":[\"near\",\"far\"],\"pins\":[\"near\",\"far\"]}", "near 0 far 0", "near 0 far 0")) { ret 5; }
+    if (!sight_is(?s, "{\"keys\":[\"alt+b\"]}", "near 1 far 1", "near 1 far 1"))                                                      { ret 6; }
+    if (!sight_is(?s, "{\"keys\":[\"tab\",\"down\"]}", "near 0 far 0", "near 1 far 1"))                                               { ret 7; }
+    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"marked\":\"near/2\""))                                        { ret 8; }
 
-    # back, it is asked once, and what was marked still is
-    if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "near 1 far 1", "near 1 far 1"))                  { ret 9; }
-    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"marked\":\"near/2\"")) { ret 10; }
-    if (!scenario_said(?s, "far near"))                                                        { ret 11; }
+    # hiding pins drops far but not the main view. leaving the main view then drops near too
+    if (!sight_is(?s, "{\"keys\":[\"alt+b\"]}", "near 0 far 0", "near 1 far 0"))               { ret 9; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "near 0 far 0", "near 0 far 0"))              { ret 10; }
+    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"told\":\"sessions\"")) { ret 11; }
 
-    # a narrow window has it only while it has the keyboard, or leads to the details that have it
-    if (!sight_is(?s, "{\"keys\":[\"escape\"],\"size\":[60,30]}", "near 0 far 0", "near 0 far 0"))                                                      { ret 12; }
-    if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "near 1 far 1", "near 1 far 1"))                                                                           { ret 13; }
-    if (!sight_is(?s, "{\"keys\":[\"enter\"],\"details\":true}", "near 0 far 0 big 0 sessions 0 details 1", "near 1 far 1 big 0 sessions 1 details 1")) { ret 14; }
-    if (!sight_is(?s, "{\"keys\":[\"escape\",\"escape\"]}", "near 0 far 0", "near 0 far 0"))                                                            { ret 15; }
+    # fresh lists, same selection
+    if (!sight_is(?s, "{\"keys\":[\"alt+b\",\"tab\"]}", "near 1 far 1", "near 1 far 1"))       { ret 12; }
+    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"marked\":\"near/2\"")) { ret 13; }
+    if (!scenario_said(?s, "far near"))                                                        { ret 14; }
 
-    # and one that is hidden by itself is let go by itself
-    if (!sight_is(?s, "{\"size\":[140,40]}", "near 1 far 1", "near 1 far 1"))             { ret 16; }
-    if (!core_change_setting(?s.core, "terminal", "sidebar_hidden", "[\"far\"]", ?s.why)) { ret 17; }
-    if (!sight_is(?s, "{}", "near 0 far 0", "near 1 far 0"))                              { ret 18; }
+    # a narrow window shows pins only by explicit request
+    if (!sight_is(?s, "{\"size\":[60,30],\"keys\":[\"escape\"]}", "near 0 far 0", "near 0 far 0"))                                                      { ret 15; }
+    if (!sight_is(?s, "{\"keys\":[\"alt+b\"]}", "near 1 far 1", "near 1 far 1"))                                                                        { ret 16; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\"]}", "near 0 far 0", "near 0 far 0"))                                                                       { ret 17; }
+    if (!sight_is(?s, "{\"keys\":[\"tab\"]}", "near 1 far 0", "near 1 far 0"))                                                                          { ret 18; }
+    if (!sight_is(?s, "{\"keys\":[\"enter\"],\"details\":true}", "near 0 far 0 big 0 sessions 0 details 1", "near 1 far 0 big 0 sessions 1 details 1")) { ret 19; }
+    if (!sight_is(?s, "{\"keys\":[\"escape\",\"escape\"]}", "near 0 far 0", "near 0 far 0"))                                                            { ret 20; }
+
+    # removing one pin lets go of just that view
+    if (!sight_is(?s, "{\"size\":[140,40]}", "near 1 far 1", "near 1 far 1"))    { ret 21; }
+    if (!core_change_setting(?s.core, "terminal", "pins", "[\"near\"]", ?s.why)) { ret 22; }
+    if (!sight_is(?s, "{}", "near 0 far 0", "near 1 far 0"))                     { ret 23; }
 }
 
 test terminal__asks_what_was_in_sight_after_a_reopen {
@@ -7948,14 +7995,15 @@ test terminal__asks_what_was_in_sight_after_a_reopen {
         if (next)                                                                                                                                                { brk; }
 
         # the sidebar is hidden, and a view with details of an item is open
-        if (!scenario_call(?s, "test.sight", "{\"size\":[140,40],\"keys\":[\"f3\",\"f3\"]}"))                                        { ret 5; }
-        if (!sight_is(?s, "{\"command\":\"big\"}", "big 1", "near 0 far 0 big 1"))                                                   { ret 6; }
-        if (!scenario_call(?s, "test.sight", "{\"keys\":[\"enter\"],\"details\":true}") || !scenario_said(?s, "\"open\":\"big/1\"")) { ret 7; }
-        if (!scenario_reopen_kept(?s, false))                                                                                        { ret 8; }
+        if (!scenario_call(?s, "test.sight", "{\"size\":[140,40]}"))                                                                          { ret 5; }
+        if (!sight_is(?s, "{\"command\":\"big\"}", "big 1", "near 0 far 0 big 1"))                                                            { ret 6; }
+        if (!scenario_call(?s, "test.sight", "{\"keys\":[\"down\",\"enter\"],\"details\":true}") || !scenario_said(?s, "\"open\":\"big/2\"")) { ret 7; }
+        if (!scenario_reopen_kept(?s, false))                                                                                                 { ret 8; }
         next = true;
     }
     if (!sight_is(?s, "{\"size\":[140,40],\"details\":true}", "near 0 far 0 big 1", "near 0 far 0 big 1 sessions 1 details 1")) { ret 9; }
-    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"open\":\"big/1\""))                                     { ret 10; }
+    if (!scenario_call(?s, "test.sight", "{}") || !scenario_said(?s, "\"open\":\"big/2\""))                                     { ret 10; }
+    if (!scenario_said(?s, "\"current\":\"big\"") || !scenario_said(?s, "\"marked\":\"big/2\""))                                { ret 11; }
 }
 
 # an extension whose pages count how often they are listed
@@ -8119,9 +8167,10 @@ test terminal__lets_go_of_pages_that_are_closed {
         if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))     { ret 10; }
         if (!sight_is(?s, "{\"command\":\"settings\"}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 11; }
 
-        # the key of the sidebar closes it as well
-        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0")) { ret 12; }
-        if (!sight_is(?s, "{\"keys\":[\"f3\"]}", "here 0 there 0 opened 0", "here 0 there 0"))    { ret 13; }
+        # workspace shortcuts leave full pages alone, but cancel releases the page
+        if (!sight_is(?s, "{\"command\":\"here\"}", "here 1 there 0 opened 1", "here 1 there 0"))  { ret 12; }
+        if (!sight_is(?s, "{\"keys\":[\"alt+b\"]}", "here 0 there 0 opened 0", "here 1 there 0"))  { ret 18; }
+        if (!sight_is(?s, "{\"keys\":[\"ctrl+c\"]}", "here 0 there 0 opened 0", "here 0 there 0")) { ret 13; }
 
         # one that is open while zunk opens the session again is open after that
         if (!sight_is(?s, "{\"command\":\"there\"}", "here 0 there 1 opened 1", "here 0 there 1")) { ret 14; }

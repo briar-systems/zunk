@@ -5,10 +5,21 @@
 # it and holds something quoted: output, code, a command. a chip is a word that has a state.
 
 use draw.rgb
+use std.list
 use std.math
 use std.text
+use zunk.role
 use zunk.session
 use zunk.terminal
+
+# each theme starts with a palette from the manifest. only these names may index the settings
+var BUILTIN_THEMES: []str = ["dark", "light", "classic", "tide", "ember", "paper"]
+
+# the themes in picker order, each { base, colors } by name
+var themes: any = {}
+for name in BUILTIN_THEMES do
+    themes[name] = { base: name, colors: {} }
+end
 
 # the colors in use, by what they are for. the manifest says what each is, and faint is what a
 # screen below a modal is written in
@@ -17,11 +28,72 @@ var color: any = color_make()
 # how far text is from the edges of the screen
 var margin: str = text.repeat(" ", session.setting("margin") as int)
 
+# whether a theme name or a color code uses only the characters allowed for it
+# ---
+# said:    the text
+# allowed: its possible characters
+# ret:     whether every character is one of them
+fun theme_text_fits(said: str, allowed: str) bool do
+    for i in 1..said.len do
+        if text.find(allowed, said[i]) == 0 do
+            ret false
+        end
+    end
+    ret true
+end
+
+# check a contribution before it can be picked, including one already saved in zunk.toml
+# ---
+# name:   the part of the role name after theme.
+# about:  the metadata of the role
+# fields: the colors of a built-in theme, by name
+# ret:    whether it adds a usable theme
+fun theme_fits(name: str, about: any, fields: any) bool do
+    if name == "" or name.len > 64 or themes[name] != nil do
+        ret false
+    end
+    if not theme_text_fits(name, "abcdefghijklmnopqrstuvwxyz0123456789_-.") do
+        ret false
+    end
+    if not (about is rec) or not (about.colors is rec) or list.find(BUILTIN_THEMES, about.base) == 0 do
+        ret false
+    end
+
+    var has_color: bool = false
+    for key, shade in about.colors as rec do
+        if fields[key] == nil or not (shade is str) do
+            ret false
+        end
+        if shade.len != 7 or shade[1] != "#" or not theme_text_fits(shade[2..], "0123456789abcdefABCDEF") do
+            ret false
+        end
+        has_color = true
+    end
+    ret has_color
+end
+
+# the terminal loads before other extensions. read their palettes once all roles are known
+fun themes_load() do
+    var fields: any = session.setting("dark")
+    for provided in role.list("theme.") do
+        var name: str = (provided.name as str)[7..]
+        if theme_fits(name, provided.about, fields) do
+            themes[name] = provided.about
+        end
+    end
+    look_load()
+end
+
 # get the colors of the theme in use
 # ---
 # ret: the colors, each #rrggbb or a name
 fun color_make() any do
-    var colors: any = session.setting(session.setting("theme"))
+    # if the extension is gone, leave the saved name alone so it works again when it returns
+    var theme: any = themes[session.setting("theme")] or themes.dark
+    var colors: any = session.setting(theme.base)
+    for key, shade in theme.colors as rec do
+        colors[key] = shade
+    end
     colors.faint = rgb.rgb_mix(colors.muted, colors.page, 0.6)
     ret colors
 end

@@ -1,5 +1,5 @@
 
-# views in the sidebar and details, driven with keys and without a terminal
+# views, pins and details, driven with keys and without a terminal
 
 fun test_expect(is_ok: bool, what: str) do
     if not is_ok do
@@ -25,9 +25,9 @@ fun test_press(names: []str) do
     end
 end
 
-# what is marked in the sidebar, as VIEW/ITEM
+# what is marked in the main view, as VIEW/ITEM
 fun test_marked() str do
-    var entry: any = area.side.find()
+    var entry: any = area.main.find()
     if entry == nil do
         ret ""
     end
@@ -76,7 +76,11 @@ end
 # all of it, once the terminal can see its own view
 role.provide("test.views", fun(_: any) any do
     event_take({ kind: "size", width: 140, height: 40 })
+    setting.change("terminal", "tabs", ["bells"])
     test_draw()
+    test_expect(area.current() == "" and area.focus == "input" and not area.is_on, "start in Chat without pins")
+    test_press(["tab"])
+    test_expect(area.current() == "bells" and area.focus == "views", "tab opens the first view in place of Chat")
     var items: []any = [{ kind: "title", label: "Doors" }]
     for i in 1..8 do
         items.push({ id: "d{i}", label: "door {i}", has_details: true, mention: "@d{i}", actions: [{ id: "ring", label: "Ring" }] })
@@ -84,18 +88,16 @@ role.provide("test.views", fun(_: any) any do
     views.view_take({ name: "bells", sum: "8", items: items })
     screen_draw()
 
-    # into the sidebar and down, past the heading and the title
-    test_press(["f3"])
-    test_expect(area.focus == "views", "f3 goes to the sidebar: {area.focus}")
+    # move past the heading and the title
     test_expect(test_marked() == "bells/d1", "the first item is marked: {test_marked()}")
     test_press(["down"])
     test_expect(test_marked() == "bells/d2", "down goes to the next: {test_marked()}")
 
-    # details open, are filled, and scroll while the sidebar has the keys
+    # details open, are filled, and scroll
     test_press(["enter"])
     var on: any = details.details_find()
     test_expect(on != nil and on.id == "d2", "enter opens the details")
-    test_expect(area.focus == "views", "the sidebar keeps the keys")
+    test_expect(area.focus == "details" and area.current() == "bells", "details take the keys within the same view")
     var long: []str = []
     for i in 1..100 do
         long.push("line {i}")
@@ -129,50 +131,110 @@ role.provide("test.views", fun(_: any) any do
     details.details_take({ view: "bells", id: "d7", title: "door 7", items: [], actions: [] })
     test_expect(details.details_find().title == "door 2", "others are not taken for it")
 
-    # tab stays in views; second enter focuses details, f3 returns to views, esc closes details
-    test_press(["tab"])
-    test_expect(area.focus == "views", "tab stays in the sidebar: {area.focus}")
-    test_press(["enter"])
-    test_expect(area.focus == "details", "enter focuses open details: {area.focus}")
-    test_press(["f3"])
-    test_expect(area.focus == "views" and details.details_find() != nil, "f3 returns to views with details open: {area.focus}")
-    test_press(["enter"])
-    test_expect(area.focus == "details", "enter returns to open details: {area.focus}")
     test_press(["escape"])
-    test_expect(details.details_find() == nil, "esc closes the details")
-    test_expect(area.focus == "views" and test_marked() == "bells/d2", "and is back at the item: {area.focus} {test_marked()}")
-    test_press(["tab"])
-    test_expect(area.focus == "views", "tab without details stays in views: {area.focus}")
-
-    # typing searches everything, also what was not in sight
+    test_expect(details.details_find() == nil and area.focus == "views" and test_marked() == "bells/d2", "back at the same item")
     test_press(["8"])
-    test_expect(area.side.filter == "8" and test_marked() == "bells/d8", "typing searches: {test_marked()}")
+    test_expect(area.main.filter == "8" and test_marked() == "bells/d8", "typing searches: {test_marked()}")
     test_press(["escape"])
-    test_expect(area.side.filter == "" and area.focus == "views", "esc ends the search first")
+    test_expect(area.main.filter == "" and area.focus == "views", "esc ends the search first")
 
-    # a section folds, and its heading can be reached then; unfolding advances to its first item
-    test_press(["left"])
-    test_expect(test_marked() == "bells", "left folds the section: {test_marked()}")
-    test_press(["enter"])
-    test_expect(area.side.entry_list().len > 5 and test_marked() == "bells/d1", "enter unfolds to first item: {test_marked()}")
-
-    # the actions of an item, and what the view is sent
-    area.side.mark("bells")
-    test_press(["down", "right"])
+    test_press(["right"])
     test_expect(layer.layers.len == 1, "right opens the actions")
     test_press(["enter"])
     test_expect(layer.layers.len == 0, "an action closes the menu")
 
+    # click the row, not the heading or the whitespace around it
+    for i, row in area.main_lay(80, 30) do
+        if text.find(test_row_text(row), "door 3") != 0 do
+            area.main_click(4, i - 1, false)
+            brk
+        end
+    end
+    test_expect(area.open_key() == "bells/d3" and test_marked() == "bells/d3", "a click selects and opens the item")
+    editor.draft.insert("draft")
+    turn_is_running = true
     test_press(["escape"])
-    test_expect(area.focus == "input", "esc goes back to the message: {area.focus}")
+    test_expect(area.current() == "bells" and area.focus == "views", "escape dismisses just the details")
+    test_press(["escape"])
+    test_expect(turn_is_running and area.current() == "" and area.focus == "input" and editor.draft.said == "draft", "back to Chat without interrupting")
+    turn_is_running = false
+    test_press(["tab"])
+    views.view_take({ name: "bells", items: items })
+    test_press(["enter"])
+    test_expect(area.open_key() == "bells/d3", "selection survives leaving the view")
+    mention_give("@d3")
+    test_expect(area.main_describe() == "" and editor.draft.said == "draft @d3 ", "mentions return to the draft")
+    ret nil
+end)
 
-    # what is sent is answered in the conversation
-    test_press(["f3", "enter"])
-    area.area_leave()
-    test_expect(area.focus == "input" and details.details_find() == nil, "sending shows the conversation")
+role.provide("test.pins", fun(_: any) any do
+    event_take({ kind: "size", width: 140, height: 40 })
+    setting.change("terminal", "tabs", ["tasks", "missing", "tasks", "custom_repo"])
+    setting.change("terminal", "pins", ["bells", "missing", "tasks", "bells"])
+    test_draw()
+    var tabs: []any = views.configured("tabs")
+    var installed: []any = views.configured("pins")
+    test_expect(tabs.len == 2 and tabs[1].name == "tasks" and tabs[2].name == "custom_repo", "only installed tabs, in order")
+    test_expect(installed.len == 2 and installed[1].name == "bells" and installed[2].name == "tasks", "only installed pins, in order")
+    test_expect(view_columns == 140, "configuring pins does not take space by itself")
+    test_press(["shift+tab"])
+    test_expect(area.current() == "custom_repo", "back from Chat wraps to the last tab")
+    test_press(["tab", "alt+b"])
+    test_expect(area.current() == "" and area.focus == "input" and view_columns < 140, "pins beside Chat do not take the keys")
+    var items: []any = []
+    for i in 1..45 do
+        items.push({ id: "t{i}", label: "Task {i}", has_details: true })
+    end
+    views.view_take({ name: "tasks", items: items })
+    views.view_take({ name: "bells", items: [{ id: "b1", label: "Ring", part: 0.5, pin: { about: "At noon" }, has_details: true }] })
+    test_draw()
+    test_expect(test_rows_count(area.side_rows, "Bells") == 1 and test_rows_have(area.side_rows, "Ring"), "the first pin appears once")
+    test_expect(test_rows_have(area.side_rows, "Task 5") and not test_rows_have(area.side_rows, "Task 6"), "pins limit long lists")
+    test_expect(not test_rows_have(area.side_rows, "Work") and not test_rows_have(area.side_rows, "Usage"), "no groups or automatic views")
+    editor.draft.start("draft")
+    test_press(["alt+i", "d"])
+    test_expect(area.inspecting and test_rows_have(area.side_rows, "At noon") and test_rows_have(area.side_rows, "━"), "a detailed pin has a meter and secondary text")
+    test_press(["tab", "right"])
+    test_expect(test_rows_have(area.side_rows, "6–10 of 45") and test_rows_count(area.side_rows, "Task ") == 5, "page through five at a time")
+    for i, row in area.side_rows do
+        if text.find(test_row_text(row), "6–10 of 45") != 0 do
+            area.side_click(4, i - 1)
+        end
+    end
+    test_draw()
+    test_expect(test_rows_have(area.side_rows, "1–5 of 45"), "click back a page")
+    test_press(["+", "alt+up"])
+    var names: []any = session.setting("pins")
+    test_expect(names[1] == "tasks" and names[2] == "missing" and names[3] == "bells", "move across unavailable pins without removing them")
+    test_expect(test_rows_have(area.side_rows, "1–6 of 45") and test_rows_have(area.side_rows, "At noon"), "independent pin overrides survive reordering")
+    test_press(["m", "right", "escape", "s"])
+    test_expect(not test_rows_have(area.side_rows, "Task ") and test_rows_have(area.side_rows, "Tasks"), "summary keeps just the heading")
+    event_take({ kind: "paste", text: "ignored" })
+    test_press(["c", "left", "down", "enter"])
+    test_expect(area.open_key() == "tasks/t43" and not area.inspecting and editor.draft.said == "draft", "last short page opens the right item and preserves the draft")
+    test_press(["escape", "escape", "alt+i", "r", "escape"])
+    test_expect(test_rows_have(area.side_rows, "1–5 of 45") and test_rows_have(area.side_rows, "At noon"), "reset just this pin")
+    event_take({ kind: "size", width: 140, height: 10 })
+    test_draw()
+    test_press(["ctrl+down"])
+    test_expect(area.side.top == 2 and area.focus == "input", "scroll tall pins without taking focus")
+    test_press(["ctrl+up"])
+    event_take({ kind: "size", width: 140, height: 40 })
+    test_draw()
+    for i, row in area.side_rows do
+        if text.find(test_row_text(row), "Ring") != 0 do
+            area.side_click(4, i - 1)
+        end
+    end
+    test_expect(area.current() == "bells" and area.open_key() == "bells/b1", "clicking a pin opens the item in the main area")
+    test_press(["escape", "escape", "tab", "4", "5"])
+    test_expect(area.current() == "tasks" and test_marked() == "tasks/t45", "a pinned tab opens and filters in main")
+    test_expect(test_rows_have(area.side_rows, "Task 1"), "filtering the tab leaves the pin alone")
+    test_press(["tab", "shift+tab"])
+    test_expect(area.main.filter == "45" and test_marked() == "tasks/t45", "returning restores the search and mark")
+    test_press(["escape"])
 
     # its edge moves with keys and with the mouse, up to where the conversation needs the room
-    test_press(["f3"])
     var wide: int = screen_width - view_columns
     test_press(["ctrl+left"])
     test_expect(screen_width - view_columns == wide + 2, "a key makes it wider: {screen_width - view_columns}")
@@ -190,284 +252,75 @@ role.provide("test.views", fun(_: any) any do
     test_expect(view_columns == 40, "the conversation keeps some room: {view_columns}")
     test_press(["escape"])
 
-    # f3 in the sidebar hides it
-    test_press(["f3", "f3"])
-    test_expect(not area.is_on and area.focus == "input", "f3 hides it")
+    test_press(["alt+b"])
+    test_expect(not area.is_on and area.focus == "input", "hide pins from Chat")
     ret nil
 end)
 
-# redesigned sidebar: hud, tabs, group classification, dense rows, smart auto-folding, and view_focus
-role.provide("test.sidebar_redesign", fun(_: any) any do
-    event_take({ kind: "size", width: 140, height: 40 })
+role.provide("test.sidebar_width", fun(_: any) any do
+    event_take({ kind: "size", width: 200, height: 30 })
+    setting.change("terminal", "pins", ["bells"])
+    test_press(["alt+b"])
+    key_take(key.key_make("ctrl+left"))
+    test_press(["ctrl+left"])
+    test_expect(area.focus == "input" and view_columns == 126, "two keys before a draw move the divider four columns")
+    editor.draft.start("one two")
+    test_press(["ctrl+left"])
+    test_expect(editor.draft.cursor == 4 and view_columns == 126, "move by word in a draft")
+    test_press(["alt+i", "ctrl+right", "m"])
+    test_expect(editor.draft.cursor == 4 and session.setting("sidebar_width") == 36, "pin options inherit the new width without moving the cursor")
+    test_press(["down", "down", "enter", "8", "0", "enter", "escape"])
+    test_expect(view_columns == 40 and session.setting("sidebar_width") == 80, "set an exact share from pin options")
+
+    # a smaller window can limit the width, but not change the preferred share
+    event_take({ kind: "size", width: 120, height: 30 })
     test_draw()
-
-    # verify group classification across hud, work, repo (explicit override), and services
-    test_expect(views.view_find("context").group == "hud", "context in hud")
-    test_expect(views.view_find("usage").group == "hud", "usage in hud")
-    test_expect(views.view_find("tasks").group == "work", "tasks in work")
-    test_expect(views.view_find("agents").group == "work", "agents in work")
-    test_expect(views.view_find("jobs").group == "work", "jobs in work")
-    test_expect(views.view_find("check").group == "work", "check in work")
-    test_expect(views.view_find("changes").group == "work", "changes in work")
-    test_expect(views.view_find("custom_repo").group == "repo", "custom_repo explicit group")
-    test_expect(views.view_find("artifacts").group == "services", "artifacts default services")
-    test_expect(views.view_find("bells").group == "services", "bells default services")
-
-    # context and usage are in hud list, never repeated in tabbed boards
-    test_expect(views.view_list_hud().len == 2, "two hud views")
-    test_expect(not views.view_is_beside("context") and not views.view_is_beside("usage"), "hud views excluded from beside boards")
-    var tabs: []str = views.view_tab_groups()
-    test_expect(tabs.len == 3 and tabs[1] == "work" and tabs[2] == "repo" and tabs[3] == "services", "three active tabs")
-
-    # feed model, context usage, session usage + limit warning, and work/repo items
-    entry_take({ kind: "model", data: { name: "claude-sonnet-4-6", note: "claude" } })
-    entry_take({ kind: "message", data: { role: "assistant", text: "ok", calls: [], usage: { input: 42000, output: 0, window: 272000 } } })
-    views.view_take({ name: "usage", sum: "", items: [
-        { id: "recent", label: "Last 5 hours", value: "412k tokens", about: "8.1M cached", has_details: true },
-        { id: "session", label: "This session", value: "1.1M tokens", about: "9M cached", has_details: true }
-    ] })
-    screen_draw()
-    test_expect(test_rows_have(area.side_rows[1..area.header_rows], "Last 5h 412k tokens + 8.1M cached"), "hud tells recent use and cached tokens apart")
-    var hud_rows: int = area.header_rows
-
-    # what the turn uses takes the place of what is told more than once, and adds no row
-    views.view_take({ name: "usage", sum: "", items: [
-        { id: "recent", label: "Last 5 hours", value: "412k tokens", about: "8.1M cached", has_details: true },
-        { id: "turn", label: "This turn", value: "96.5k tokens", about: "67% subagents" }
-    ] })
-    screen_draw()
-    test_expect(area.header_rows == hud_rows, "a turn adds no hud row: {area.header_rows}")
-    test_expect(test_rows_have(area.side_rows[1..area.header_rows], "turn 96.5k, 67% subagents"), "hud tells how much of the turn is from subagents")
-    var narrow: str = test_row_text(hud.usage_row_lay(38, 34))
-    test_expect(text.find(narrow, "Last 5h 412k ") != 0 and text.find(narrow, "turn 67% subagents") != 0, "hud shortens both: {narrow}")
-
-    # costs come first, and a limit stays when there is no room for all
-    views.view_take({ name: "usage", sum: "", items: [
-        { id: "recent", label: "Last 7 days", value: "$4.20 · 412k tokens", about: "8.1M cached", has_details: true },
-        { id: "turn", label: "This turn", value: "96.5k tokens", about: "67% subagents" },
-        { label: "Demo plan", value: "100% used", part: 1, fg: "bad" }
-    ] })
-    var costly: str = test_row_text(hud.usage_row_lay(49, 45))
-    test_expect(text.find(costly, "Last 7d $4.20 ") != 0 and text.find(costly, "turn 67% subagents") == 0 and text.find(costly, "100% limit") != 0, "hud keeps the limit: {costly}")
-    for wide in 24..60 do
-        var row: str = test_row_text(hud.usage_row_lay(wide + 4, wide))
-        test_expect(text.find(row, "Last 7d $4.20") != 0 and text.find(row, "100%") != 0, "hud has both with {wide} columns: {row}")
-    end
-    views.view_take({ name: "usage", sum: "", items: [
-        { id: "recent", label: "Last 5 hours", value: "412k tokens", about: "8.1M cached", has_details: true },
-        { label: "Budget", value: "85% used", part: 0.85, fg: "warn" }
-    ] })
-
-    views.view_take({ name: "tasks", sum: "1/2 done", items: [
-        { id: "1", label: "Build a very long task label that should stay on one tight row", lead: [{ text: "[~] ", fg: "accent" }], value: "doing", part: 0.5, tags: [{ text: "agent 1 " }], about: "first detail line\nsecond detail line", has_details: true },
-        { id: "2", label: "Finished setup", lead: [{ text: "[x] ", fg: "good" }], value: "done", about: "hidden unselected about", has_details: true }
-    ] })
-    views.view_take({ name: "agents", sum: "", items: [
-        { id: "a1", label: "researcher 1", value: "done", has_details: true },
-        { id: "a2", label: "researcher 2", value: "done", has_details: true },
-        { id: "a3", label: "researcher 3", value: "done", has_details: true },
-        { id: "a4", label: "researcher 4", value: "done", has_details: true }
-    ] })
-    views.view_take({ name: "check", sum: "", items: [
-        { id: "last", label: "mach test .", value: "passed", has_details: true }
-    ] })
-    views.view_take({ name: "custom_repo", sum: "1", items: [
-        { id: "r1", label: "feat/112", value: "↑1", has_details: true }
-    ] })
-    views.view_take({ name: "artifacts", sum: "", items: [
-        { id: "art1", label: "report.md", value: "2 kB", has_details: true }
-    ] })
-    views.view_take({ name: "changes", sum: "+1", items: [{ id: "a.txt", label: "a.txt", value: "new +1", has_details: true }] })
-    screen_draw()
-
-    # verify pinned hud rows and tab strip content
-    var header: []any = area.side_rows[1..area.header_rows]
-    test_expect(test_rows_have(header, "claude-sonnet-4-6"), "hud model row")
-    test_expect(test_rows_have(header, "42k / 272k") and test_rows_have(header, "15%") and test_rows_have(header, "━"), "hud context bar row")
-    test_expect(test_rows_have(header, "Last 5h 412k tokens") and test_rows_have(header, "85% budget"), "hud usage row + limit tag")
-    test_expect(test_rows_have(header, "───"), "hud subtle divider")
-    var tab_row: str = test_row_text(area.side_rows[area.header_rows])
-    test_expect(text.trim(tab_row) == "Work 1   Repo   Services", "only what is active is counted: {tab_row}")
-    views.view_take({ name: "artifacts", sum: "", items: [
-        { id: "art1", label: "report.md", value: "2 kB", has_details: true },
-        { id: "art2", label: "upload", value: "connected", is_running: true, has_details: true },
-        { id: "art3", label: "copy", value: "failed", fg: "bad", has_details: true }
-    ] })
-    screen_draw()
-    tab_row = test_row_text(area.side_rows[area.header_rows])
-    test_expect(text.trim(tab_row) == "Work 1   Repo   Services 2", "what runs and what failed is counted: {tab_row}")
-    test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "claude-sonnet-4-6"), "context not repeated in board")
-    test_expect(not test_rows_have(area.side_rows[(area.header_rows + 1)..], "Last 5h"), "usage not repeated in board")
-
-    # smart auto-folding: idle agents & passing check auto-fold, active tasks stays unfolded
-    test_expect(area.side.is_folded("agents") == true, "idle agents auto-folded")
-    test_expect(area.side.is_folded("check") == true, "passing check auto-folded")
-    test_expect(area.side.is_folded("tasks") == false, "active tasks unfolded")
-    test_expect(test_rows_have(area.side_rows, "▸ Agents") and test_rows_have(area.side_rows, "4 done"), "folded agents 1-line summary")
-    test_expect(test_rows_have(area.side_rows, "▸ Check") and test_rows_have(area.side_rows, "passed"), "folded check 1-line summary")
-    test_expect(not test_rows_have(area.side_rows, "researcher 1"), "folded agents items hidden")
-
-    # dense single-line rows when unfocused: no about, no meters, and a tag beside a label that keeps half of the row
-    test_expect(not test_rows_have(area.side_rows, "first detail line"), "unselected item suppresses about")
-    test_expect(test_rows_have(area.side_rows, "[~] agent 1 Build a very long task...  doing"), "a tag leaves the label its half of the row")
-    test_expect(not test_rows_have(area.side_rows, "hidden unselected about"), "second item suppresses about")
-    test_expect(test_rows_count(area.side_rows, "Finished setup") == 1, "item stays 1 row")
-
-    # focusing sidebar marks tasks/1 and shows at most 1 concise about line for selected item only
-    test_press(["f3"])
-    test_expect(area.focus == "views" and test_marked() == "tasks/1", "f3 marks tasks/1: {test_marked()}")
-    test_expect(test_rows_have(area.side_rows, "first detail line second detail line"), "marked item shows 1 concise about line")
-    test_expect(not test_rows_have(area.side_rows, "hidden unselected about"), "non-marked item still suppresses about")
-
-    # user fold override takes precedence over auto-folding in both directions
-    area.side.fold("agents", false)
-    screen_draw()
-    test_expect(area.side.is_folded("agents") == false and test_rows_have(area.side_rows, "researcher 1"), "user unfold overrides auto-fold")
-    area.side.fold("tasks", true)
-    screen_draw()
-    test_expect(area.side.is_folded("tasks") == true and not test_rows_have(area.side_rows, "Finished setup"), "user fold overrides active section")
-    area.side.fold("tasks", false)
-    screen_draw()
-
-    # running jobs stay unfolded, finished jobs auto-fold
-    views.view_take({ name: "jobs", sum: "", items: [{ id: "j1", label: "mach test", since: time.now(), has_details: true }] })
-    screen_draw()
-    test_expect(area.side.is_folded("jobs") == false, "running job stays unfolded")
-    views.view_take({ name: "jobs", sum: "", items: [{ id: "j1", label: "mach test", value: "done", has_details: true }] })
-    screen_draw()
-    test_expect(area.side.is_folded("jobs") == true, "finished job auto-folds")
-
-    # keyboard tab switching with tab and shift+tab while focused stays in views
-    var views_bar: str = test_row_text(bar_row)
-    test_expect(text.find(views_bar, "tab next tab") != 0, "views shortcut bar shows tab next tab: {views_bar}")
-    test_expect(text.find(views_bar, "next area") == 0 and text.find(views_bar, "alt+") == 0, "views shortcut bar omits old next area and alt+ tab hint: {views_bar}")
-    test_expect(area.side.tab == "work", "starts on work tab")
-    test_press(["down"])
-    test_expect(test_marked() == "tasks/2", "moved to second item before tab switch")
-    test_press(["tab"])
-    test_expect(area.focus == "views" and area.side.tab == "repo" and test_marked() == "custom_repo/r1" and test_rows_have(area.side_rows, "feat/112"), "tab switches to repo at first item: {area.focus} {area.side.tab} {test_marked()}")
-    test_press(["tab"])
-    test_expect(area.focus == "views" and area.side.tab == "services" and test_rows_have(area.side_rows, "report.md"), "tab switches to services: {area.focus} {area.side.tab}")
-    test_press(["tab"])
-    test_expect(area.focus == "views" and area.side.tab == "work", "tab wraps back to work: {area.focus} {area.side.tab}")
-    test_press(["shift+tab"])
-    test_expect(area.focus == "views" and area.side.tab == "services", "shift+tab wraps back to services: {area.focus} {area.side.tab}")
-    test_press(["shift+tab"])
-    test_expect(area.focus == "views" and area.side.tab == "repo", "shift+tab switches back to repo: {area.focus} {area.side.tab}")
-
-    # search-as-you-type works on active tab without conflicting with tab navigation
-    test_press(["f"])
-    test_expect(area.side.filter == "f" and test_marked() == "custom_repo/r1", "typing filters active tab")
-    test_press(["escape"])
-    test_expect(area.side.filter == "", "esc clears filter")
-
-    # mouse click on tab strip switches tab
-    var tab_y: int = area.header_rows - 1
-    var svc_pos: int = text.find(test_row_text(area.side_rows[area.header_rows]), "Services")
-    test_expect(svc_pos > 0, "found Services in tab strip")
-    area.side_click(svc_pos, tab_y, false)
-    screen_draw()
-    test_expect(area.side.tab == "services", "clicking Services tab switches tab: {area.side.tab}")
-
-    # view_focus automatically switches to the tab containing the target view
-    area.view_focus("tasks")
-    screen_draw()
-    test_expect(area.side.tab == "work" and text.starts(test_marked(), "tasks/"), "view_focus(tasks) switches to work tab: {area.side.tab} {test_marked()}")
-    area.view_focus("custom_repo")
-    screen_draw()
-    test_expect(area.side.tab == "repo" and text.starts(test_marked(), "custom_repo/"), "view_focus(custom_repo) switches to repo tab: {area.side.tab} {test_marked()}")
-
-    # persistence across session reload (area_keep / area_restore)
-    area.side.fold("agents", false)
-    var kept_area: any = area.area_keep()
-    area.side_tab_set("work")
-    area.side.fold("agents", true)
-    area.area_restore(kept_area)
-    test_expect(area.side.tab == "repo", "area_restore restores active tab: {area.side.tab}")
-    test_expect(area.side.user_folded["agents"] == false and area.side.is_folded("agents") == false, "area_restore restores user_folded")
-
-    # clicking hud rows: usage opens usage details, model/context opens /context, missing model opens /provider
-    var usage_y: int = 0
-    for idx, r in area.side_rows[1..area.header_rows] do
-        if text.find(test_row_text(r), "Last 5h") != 0 do
-            usage_y = idx - 1
-        end
-    end
-    test_expect(usage_y > 0, "found usage hud row")
-    area.side_click(4, usage_y, false)
-    screen_draw()
-    test_expect(details.details_find() != nil and details.details_find().view == "usage" and details.details_find().id == "session", "clicking hud usage row opens usage details")
-    test_press(["escape"])
-
-    var ctx_y: int = 0
-    for idx, r in area.side_rows[1..area.header_rows] do
-        if text.find(test_row_text(r), "42k / 272k") != 0 do
-            ctx_y = idx - 1
-        end
-    end
-    test_expect(ctx_y > 0, "found context hud row")
-    area.side_click(4, ctx_y, false)
-    screen_draw()
-    test_expect(pages.is_open and pages.page_name == "context", "clicking hud context row opens /context")
-    pages.page_close()
-
-    entry_take({ kind: "model", data: { name: "", why: "no key" } })
-    screen_draw()
-    test_expect(test_rows_have(area.side_rows[1..area.header_rows], "No model"), "hud shows No model warning")
-    var model_y: int = 0
-    for idx, r in area.side_rows[1..area.header_rows] do
-        if text.find(test_row_text(r), "No model") != 0 do
-            model_y = idx - 1
-        end
-    end
-    area.side_click(4, model_y, false)
-    screen_draw()
-    test_expect(pages.is_open and pages.page_name == "provider", "clicking No model opens /provider")
-    pages.page_close()
+    test_press(["ctrl+left"])
+    test_expect(view_columns == 40, "the divider stops at the conversation minimum")
+    setting.change("terminal", "sidebar_position", "left")
+    event_take({ kind: "size", width: 200, height: 30 })
+    test_draw()
+    test_expect(view_from == 160, "the full share returns on the other side")
+    test_press(["ctrl+left"])
+    test_expect(view_from == 158, "left still moves the divider left")
+    event_take({ kind: "mouse", act: "press", button: "left", x: view_from - 1, y: 5, clicks: 1 })
+    event_take({ kind: "mouse", act: "move", button: "left", x: 1, y: 5 })
+    test_draw()
+    test_expect(view_from == 24 and session.setting("sidebar_width") == 80, "preview the minimum width before release")
+    event_take({ kind: "mouse", act: "release", button: "left", x: 99, y: 5 })
+    test_draw()
+    test_expect(view_from == 100 and session.setting("sidebar_width") == 50, "save the final position on release")
+    event_take({ kind: "mouse", act: "press", button: "left", x: 99, y: 5, clicks: 2 })
+    test_draw()
+    test_expect(view_from == 70 and session.setting("sidebar_width") == 35, "double-click restores the default")
     ret nil
 end)
 
-# a window without room for the sidebar beside the conversation has its tabs all the same
 role.provide("test.sidebar_narrow", fun(_: any) any do
-    event_take({ kind: "size", width: 100, height: 30 })
-    test_press(["f3"])
-    views.view_take({ name: "tasks", items: [{ id: "1", label: "Build", has_details: true }, { id: "2", label: "Test", has_details: true }] })
-    views.view_take({ name: "custom_repo", items: [{ id: "r1", label: "main", has_details: true }] })
-    screen_draw()
-    test_expect(area.main_describe() == "views" and not view_has_side(), "the views are in place of the conversation")
-
-    # with what is above them beside the conversation, which the row at the bottom does not repeat
-    entry_take({ kind: "message", data: { role: "assistant", text: "Hi", calls: [], usage: { input: 34000, output: 1000, window: 100000 } } })
-    views.view_take({ name: "context", items: [{ label: "35k of 100k", value: "35%", part: 0.35 }] })
-    screen_draw()
-    test_expect(test_rows_have(area.side_rows, "35k / 100k"), "the size of the context is above the tabs")
-    test_expect(area.hud_is_in_sight(), "the hud is in sight")
-
-    # a size that does not count any more is not 0
-    views.view_take({ name: "context", items: [] })
-    entry_take({ kind: "compact", data: { text: "Before" } })
-    screen_draw()
-    test_expect(test_rows_have(area.side_rows, "known after the next reply") and not test_rows_have(area.side_rows, "0 tokens"), "the size is not known")
-    entry_take({ kind: "message", data: { role: "assistant", text: "Hi", calls: [], usage: { input: 11000, output: 1000, window: 100000 } } })
-    screen_draw()
-    test_expect(test_rows_have(area.side_rows, "12k / 100k") and not test_rows_have(area.side_rows, "known after"), "until the next answer")
-
-    # the tabs are above the list, and switch with the same key
-    test_expect(text.trim(test_row_text(area.side_rows[area.header_rows])) == "Work   Repo   Services", "it has the tabs: {test_row_text(area.side_rows[area.header_rows])}")
-    test_expect(text.find(test_row_text(bar_row), "tab next tab") != 0, "and says how to switch them")
+    event_take({ kind: "size", width: 60, height: 30 })
+    setting.change("terminal", "tabs", ["tasks"])
+    setting.change("terminal", "pins", ["bells"])
+    test_draw()
     test_press(["tab"])
-    test_expect(area.side.tab == "repo" and test_rows_have(area.side_rows, "main") and not test_rows_have(area.side_rows, "Build"), "tab goes to the next: {area.side.tab}")
-
-    # a click counts from below them, and on them switches
-    mouse_press(text.find(test_row_text(area.side_rows[area.header_rows]), "Work"), area.header_rows - 1, 1)
-    screen_draw()
-    test_expect(area.side.tab == "work", "a click on a tab goes there: {area.side.tab}")
-    for i, row in area.side_rows do
-        if text.find(test_row_text(row), "Test") != 0 do
-            press_right(10, i - 1)
-        end
-    end
-    test_expect(test_marked() == "tasks/2" and layer.layers.len == 0, "a click marks the row it is on: {test_marked()}")
+    test_expect(area.current() == "tasks" and test_rows_have(header.rows, "Tasks"), "tabs still open in a narrow window")
+    test_press(["alt+b"])
+    test_expect(pins_over and area.inspecting and test_rows_have(area.side_rows, "Bells"), "pins take the width and keyboard on request")
+    setting.change("terminal", "sidebar_min_window", 60)
+    screen_load()
+    test_press(["ctrl+left"])
+    test_expect(pins_over and width.wanted == nil, "never split or resize when the two panes cannot fit")
+    views.view_take({ name: "bells", items: [{ kind: "title", label: "Today" }, { label: "First" }, { label: "Second" }] })
+    test_press(["-", "-", "-", "-", "right"])
+    test_expect(test_rows_have(area.side_rows, "Today") and test_rows_have(area.side_rows, "Second") and not test_rows_have(area.side_rows, "First"), "titles follow their items without using up page space")
+    event_take({ kind: "size", width: 140, height: 30 })
+    test_draw()
+    test_expect(not pins_over and area.inspecting and area.current() == "tasks", "widening keeps pin focus and the underlying tab")
+    event_take({ kind: "size", width: 60, height: 30 })
+    test_draw()
+    test_press(["escape"])
+    test_expect(not area.side_is_shown() and area.current() == "tasks", "dismiss pins without losing the view")
+    test_press(["escape"])
+    test_expect(area.current() == "" and area.focus == "input", "back to Chat")
     ret nil
 end)
 
@@ -484,13 +337,13 @@ end)
 role.provide("test.sidebar_waits", fun(_: any) any do
     event_take({ kind: "size", width: 140, height: 40 })
     test_draw()
-    test_press(["f3", "f3"])
+    setting.change("terminal", "pins", ["tasks", "bells"])
     test_expect(view_columns == 140, "it is hidden: {view_columns}")
-    key_take(key.key_make("f3"))
+    key_take(key.key_make("alt+b"))
     screen_draw()
     views.view_take({ name: "tasks", items: [{ id: "1", label: "Build", has_details: true }] })
     screen_draw()
-    test_expect(view_columns == 140 and test_marked() == "tasks/1", "nothing changes before all views answered: {view_columns}")
+    test_expect(view_columns == 140 and area.focus == "input", "nothing changes before all views answered: {view_columns}")
     test_draw()
     test_expect(view_columns < 140 and test_rows_have(area.side_rows, "Build"), "then it has what they told: {view_columns}")
 
@@ -500,8 +353,8 @@ role.provide("test.sidebar_waits", fun(_: any) any do
     test_expect(view_columns < 140, "it stays: {view_columns}")
 
     # left to itself it waits for views that do not answer, but not for long
-    test_press(["f3"])
-    key_take(key.key_make("f3"))
+    test_press(["alt+b"])
+    key_take(key.key_make("alt+b"))
     screen_draw()
     test_expect(view_columns == 140, "it waits again: {view_columns}")
     ret nil

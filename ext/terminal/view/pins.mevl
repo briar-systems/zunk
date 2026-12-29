@@ -1,0 +1,209 @@
+# keyboard navigation and layout controls for the pinned views
+
+use input.key
+use menu.layer
+use page.settings
+use std.list
+use std.math
+use view.area
+use view.views
+use view.width
+use zunk.session
+use zunk.setting
+
+# the same membership change as in the Views picker
+var toggle: fun(str, str) = nil
+
+# give the keyboard back without changing the sidebar's scroll position
+fun leave() do
+    area.inspecting = false
+    area.side.is_following = false
+end
+
+# move to another pin, or move the pin itself without discarding unavailable views
+# ---
+# name:       name of the current pin
+# step:       one place forward or backward
+# is_moving:  reorder instead of cycling the selection
+fun step_take(name: str, step: int, is_moving: bool) do
+    var shown: []any = views.configured("pins")
+    for i, one in shown do
+        if one.name != name do
+            cnt
+        end
+        var at: int = i + step
+        if not is_moving do
+            area.side.mark(shown[(at - 1 + shown.len) % shown.len + 1].name)
+            ret
+        end
+        if at < 1 or at > shown.len do
+            ret
+        end
+        var other: str = shown[at].name
+        var names: []any = session.setting("pins")[..]
+        var from: int = list.find(names, name)
+        var to: int = list.find(names, other)
+        names[from] = other
+        names[to] = name
+        setting.change("terminal", "pins", names)
+        area.side.mark(name)
+        ret
+    end
+end
+
+# change one override, or remove just this pin's overrides
+# ---
+# name:  the pin
+# field: items, style or reset
+# value: the new value
+fun configure(name: str, field: str, value: any = nil) do
+    var layouts: any = {}
+    for k, v in session.setting("pin_layout") do
+        if k != name do
+            layouts[k] = v
+        end
+        or field != "reset" do
+            layouts[k] = area.copy_map(v)
+        end
+    end
+    if field != "reset" do
+        var own: any = layouts[name] or {}
+        own[field] = value
+        layouts[name] = own
+    end
+    setting.change("terminal", "pin_layout", layouts)
+    if field != "style" do
+        area.side.pages[name] = 1
+    end
+    area.side.mark(name)
+end
+
+# edit the shared setting without changing this pin's layout
+# ---
+# ret: the width control for the pin options
+fun width_option() any do
+    width.width_save()
+    var one: any = settings.setting_place([{ kind: "setting", setting: "terminal.sidebar_width" }])[1]
+    var keys: str = "{key.key_show(key.keys.sidebar_left)} and {key.key_show(key.keys.sidebar_right)}"
+    one.about = "For all pins. Drag the divider or use {keys} with pins focused. Double-click the divider to reset."
+    one.apply = fun(wanted: any) do
+        setting.change("terminal", "sidebar_width", wanted)
+        one.value = wanted
+        one.is_changed = true
+    end
+    one.reset = fun() do
+        width.width_reset()
+        one.value = session.setting("sidebar_width")
+        one.is_changed = false
+        one.note = ""
+    end
+    ret one
+end
+
+# show the same controls as the keyboard, including direct entry of a page size
+# ---
+# entry: the heading or an item of the pin
+fun options(entry: any) do
+    var name: str = entry.view.name
+    var size: any = { kind: "number", id: "items", label: "Items per page", value: entry.pin.size, min: 1, max: 200, whole: true, step: 1 }
+    size.apply = fun(wanted: any) do
+        configure(name, "items", wanted)
+        size.value = wanted
+    end
+    var style: any = { kind: "choice", id: "style", label: "Display", value: entry.pin.style, choices: ["compact", "detail", "summary"] }
+    style.apply = fun(wanted: any) do
+        configure(name, "style", wanted)
+        style.value = wanted
+    end
+    var choices: []any = [size, style, width_option()]
+    var shown: []any = views.configured("pins")
+    for one in [["alt+up", "Move up"], ["alt+down", "Move down"], ["r", "Restore pin defaults"], ["p", "Unpin"]] do
+        if one[1] == "alt+up" and shown[1].name == name or one[1] == "alt+down" and shown[shown.len].name == name do
+            cnt
+        end
+        var action: any = { kind: "action", id: one[1], label: one[2] }
+        action.act = fun() do
+            layer.layer_close()
+            change(entry, one[1])
+        end
+        choices.push(action)
+    end
+    views.action_open("Pin: " + entry.view.title, choices)
+end
+
+# handle a command local to a pin
+# ---
+# entry: the current heading or item
+# cmd:   the key name
+fun change(entry: any, cmd: str) do
+    var name: str = entry.view.name
+    if cmd == "m" do
+        options(entry)
+    end
+    or cmd == "enter" do
+        area.entry_choose(area.side, entry, false)
+    end
+    or cmd == "a" and entry.kind == "item" do
+        area.entry_act(entry)
+    end
+    or cmd == "p" do
+        step_take(name, 1, false)
+        toggle("pins", name)
+    end
+    or cmd == "r" do
+        configure(name, "reset")
+    end
+    or cmd == "alt+up" or cmd == "shift+tab" do
+        step_take(name, -1, cmd == "alt+up")
+    end
+    or cmd == "alt+down" or cmd == "tab" do
+        step_take(name, 1, cmd == "alt+down")
+    end
+    or cmd == "right" do
+        area.side.turn(entry, 1)
+    end
+    or cmd == "left" do
+        area.side.turn(entry, -1)
+    end
+    or cmd == "+" or cmd == "=" do
+        configure(name, "items", math.min(200, entry.pin.size + 1))
+    end
+    or cmd == "-" do
+        configure(name, "items", math.max(1, entry.pin.size - 1))
+    end
+    or cmd == "d" do
+        configure(name, "style", "detail")
+    end
+    or cmd == "c" do
+        configure(name, "style", "compact")
+    end
+    or cmd == "s" do
+        configure(name, "style", "summary")
+    end
+end
+
+# take a key without passing text, paste or enter to the draft
+# ---
+# event: a terminal key
+fun key_take(event: any) do
+    var cmd: str = key.key_name(event)
+    if cmd == "escape" or key.key_does(event, "cancel") or key.key_does(event, "inspect") do
+        leave()
+        ret
+    end
+    if cmd == "j" or cmd == "down" do
+        area.side.move(1)
+    end
+    or cmd == "k" or cmd == "up" do
+        area.side.move(-1)
+    end
+    or cmd == "home" or cmd == "end" do
+        area.side.key_take(event)
+    end
+    or do
+        var entry: any = area.side.find()
+        if entry != nil do
+            change(entry, cmd)
+        end
+    end
+end

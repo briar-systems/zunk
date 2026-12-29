@@ -7,7 +7,6 @@
 # { id, act, value } for one of its actions.
 
 use menu.layer
-use std.list
 use zunk.role
 use zunk.session
 
@@ -16,46 +15,15 @@ use zunk.session
 var told: any = {}
 var asked: any = {}
 
+# positions of group headings, which do not use up a place on a pin's page
+var titles: any = {}
+
 # puts a text on the clipboard, which main.mevl sets
 var copy: fun(str) = nil
 
-# the known view groups, the sidebar tabs in order, and their titles
-var GROUPS: []str = ["hud", "work", "repo", "services"]
-var TAB_GROUPS: []str = ["work", "repo", "services"]
-var TAB_TITLES: any = { work: "Work", repo: "Repo", services: "Services" }
-
-# default group assignment by view name when a view does not declare one
-var DEFAULT_GROUPS: any = {
-    context: "hud",
-    usage:   "hud",
-    tasks:   "work",
-    agents:  "work",
-    jobs:    "work",
-    check:   "work",
-    changes: "work",
-    git:     "repo",
-    pulls:   "repo",
-    issues:  "repo",
-    log:     "repo"
-}
-
-# resolve a view's group from optional registration metadata or default mapping
+# list installed views, regardless of where they are shown
 # ---
-# name:  the view's name
-# about: the role registration metadata
-# ret:   "hud", "work", "repo", or "services"
-fun view_group(name: str, about: any) str do
-    var declared: any = about.group
-    if declared is str and list.find(GROUPS, declared) != 0 do
-        ret declared
-    end
-    ret DEFAULT_GROUPS[name] or "services"
-end
-
-# list the views
-# ---
-# ret: the views, each { name, title, page, place, empty, group }: the page about it, where it
-#      wants to be, "sidebar" or "main", what to say when nothing is in it, and its sidebar group
+# ret: each view's name, title, associated page and message when empty
 fun view_list() []any do
     var found: []any = []
     for provided in role.list("view.") do
@@ -63,8 +31,7 @@ fun view_list() []any do
         var name: str = provided.name[6..]
         found.push({
             name: name, title: about.title or name, page: about.page,
-            place: about.place or "sidebar", empty: about.empty or "Empty",
-            group: view_group(name, about)
+            empty: about.empty or "Empty", pin: about.pin or "compact"
         })
     end
     ret found
@@ -83,92 +50,24 @@ fun view_find(name: str) any do
     ret nil
 end
 
-# list non-hidden sidebar views matching an allowed group predicate
+# resolve a setting against the installed views. taking each name once preserves the
+# configured order even if an extension is missing or the same name occurs twice.
 # ---
-# group:     specific group name, or "" for all non-hud sidebar views
-# only_hud:  whether to select hud views instead of tabbed sidebar views
-# ret:       the matching views in configured order
-fun view_list_filtered(group: str, only_hud: bool) []any do
-    var all: []any = view_list()
-    var first: []any = session.setting("sidebar_order")
-    var hidden: []any = session.setting("sidebar_hidden")
-    var chosen: []any = []
-    var seen: any = {}
-
-    for name in first do
-        for one in all do
-            if one.name == name and list.find(hidden, name) == 0 and not seen[one.name] do
-                var matches_kind: bool = (only_hud and one.group == "hud") or (not only_hud and one.group != "hud")
-                if matches_kind and (group == "" or one.group == group) do
-                    seen[one.name] = true
-                    chosen.push(one)
-                end
-            end
-        end
+# setting_name: "tabs" or "pins"
+# ret:          the selected views as view_list gives them
+fun configured(setting_name: str) []any do
+    var available: any = {}
+    for one in view_list() do
+        available[one.name] = one
     end
-    for one in all do
-        if one.place == "sidebar" and list.find(hidden, one.name) == 0 and not seen[one.name] do
-            var matches_kind: bool = (only_hud and one.group == "hud") or (not only_hud and one.group != "hud")
-            if matches_kind and (group == "" or one.group == group) do
-                seen[one.name] = true
-                chosen.push(one)
-            end
+    var chosen: []any = []
+    for name in session.setting(setting_name) as []any do
+        if available[name] != nil do
+            chosen.push(available[name])
+            available[name] = nil
         end
     end
     ret chosen
-end
-
-# list the views of the scrolling tabbed sidebar boards, excluding hud views
-# ---
-# group: optional group filter ("work", "repo", "services"), or "" for all tabs
-# ret:   the views
-fun view_list_beside(group: str = "") []any do
-    ret view_list_filtered(group, false)
-end
-
-# list the non-hidden views assigned to the pinned hud
-# ---
-# ret: the hud views
-fun view_list_hud() []any do
-    ret view_list_filtered("", true)
-end
-
-# list the sidebar tab groups that have at least one non-hidden view
-# ---
-# ret: ordered subset of ["work", "repo", "services"]
-fun view_tab_groups() []str do
-    var beside: []any = view_list_beside()
-    var tabs: []str = []
-    for g in TAB_GROUPS do
-        for one in beside do
-            if one.group == g do
-                tabs.push(g)
-                brk
-            end
-        end
-    end
-    ret tabs
-end
-
-# display label for a tab group
-# ---
-# group: the group key
-# ret:   its title
-fun view_tab_title(group: str) str do
-    ret TAB_TITLES[group] or group
-end
-
-# whether a view is shown in the scrolling tabbed sidebar
-# ---
-# name: its name
-# ret:  whether it is
-fun view_is_beside(name: str) bool do
-    for one in view_list_beside() do
-        if one.name == name do
-            ret true
-        end
-    end
-    ret false
 end
 
 # send something to a view, which takes itself to be in sight from then on
@@ -202,6 +101,7 @@ fun view_sight(names: []str) do
     for name in gone do
         asked[name] = nil
         told[name] = nil
+        titles[name] = nil
         role.send("view." + name, { shown: false })
     end
 end
@@ -219,6 +119,13 @@ end
 fun view_take(said: any) do
     if asked[said.name] do
         told[said.name] = said
+        var at: []int = []
+        for i, item in said.items do
+            if item.kind == "title" do
+                at.push(i)
+            end
+        end
+        titles[said.name] = at
     end
 end
 

@@ -7,8 +7,11 @@ use zunk.view
 # the model that is asked, as context.model tells it
 var model: any = { name: "" }
 
-# what the last answer took, { input, output, window }, or nil
+# the last reported size since undo or compaction, { input, output, window }, or nil
 var usage: any = nil
+
+# whether a reply or a change of history has left the size unknown
+var is_size_lost: bool = false
 
 # the view with it
 var shown: view.view = view.view{ name: "context", list: model_list }
@@ -29,7 +32,7 @@ end
 
 # list the model and what is used
 # ---
-# ret: the items
+# ret: the provider and the items
 fun model_list() any do
     var items: []any = []
     if model.why != nil do
@@ -40,17 +43,27 @@ fun model_list() any do
     end
 
     # the answer is part of what is sent next
-    if usage != nil and usage.input != nil do
+    if usage != nil do
         var used: num = usage.input + (usage.output or 0)
-        var item: any = { label: "{count_write(used)} tokens" }
+        var item: any = { id: "size", label: "{count_write(used)} tokens", page: "context" }
+        var pinned: str = item.label
         if usage.window != nil and usage.window > 0 do
             item.label = "{count_write(used)} of {count_write(usage.window)}"
             item.value = "{math.round(used * 100 / usage.window) as int}%"
-            item.part = used / usage.window
+            item.part = math.clamp(used / usage.window, 0, 1)
+            pinned = "{count_write(used)} / {count_write(usage.window)}"
         end
+        if is_size_lost do
+            item.about = "Last reported size"
+            pinned = "Last: {pinned}"
+        end
+        item.pin = { label: pinned }
         items.push(item)
     end
-    ret items
+    or is_size_lost do
+        items.push({ id: "size", label: "Context size unknown", page: "context" })
+    end
+    ret { sum: model.provider or "", items: items }
 end
 
 # take in what the journal says of the model and what it took
@@ -62,9 +75,15 @@ fun entry_take(entry: any) do
     end
     or entry.kind == "undo" or entry.kind == "compact" do
         usage = nil
+        is_size_lost = true
     end
-    or entry.kind == "message" and entry.data.role == "assistant" and entry.data.usage != nil do
-        usage = entry.data.usage
+    or entry.kind == "message" and entry.data.role == "assistant" do
+        # a follow-up answer may omit counts without invalidating the last measurement
+        var latest: any = entry.data.usage
+        is_size_lost = latest == nil or latest.input == nil
+        if not is_size_lost do
+            usage = latest
+        end
     end
     or do
         ret

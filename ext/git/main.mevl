@@ -127,6 +127,46 @@ fun input_has(said: str) bool do
     ret false
 end
 
+# the status asks only for the working tree, never the forge
+var status_is_shown: bool = false
+var status_last: any = nil
+
+# tell a change in the short description of the branch, including leaving the repository
+# ---
+# read: the local state
+fun status_tell(read: repo.state) do
+    if not status_is_shown do
+        ret
+    end
+    var said: str = read.branch
+    if said == "" do
+        said = words.head(read.head)
+    end
+    if read.changes > 0 do
+        said = said + " *{read.changes}"
+    end
+    if read.ahead > 0 do
+        said = said + " ↑{read.ahead}"
+    end
+    if read.behind > 0 do
+        said = said + " ↓{read.behind}"
+    end
+    if said != status_last do
+        status_last = said
+        journal.tell("status", { name: "git", text: said })
+    end
+end
+
+# share a recent reading with tools and views, but do not discover remotes for the status
+fun status_look() do
+    if is_stale do
+        status_tell(repo.status_read())
+    end
+    or do
+        status_tell(now)
+    end
+end
+
 # bring the repository on this computer up to date
 fun repo_look() do
     if not is_stale do
@@ -134,6 +174,7 @@ fun repo_look() do
     end
     is_stale = false
     var read: repo.state = repo.state_read()
+    status_tell(read)
     if repo.state_is_same(read, now) and forge.home != nil do
         ret
     end
@@ -339,6 +380,12 @@ var clock: int = timer.make(poll)
 
 # the repository changes with what the model does, so it is read again once that is over
 var soon: int = timer.make(fun() do
+    if not view_is_used() and not log.shown.is_shown do
+        if status_is_shown do
+            status_look()
+        end
+        ret
+    end
     var had: str = "{now}"
     repo_look()
     if "{now}" != had do
@@ -688,9 +735,9 @@ fun entry_hear(entry: any) do
     # a command or an edit can have changed the branch, and undo the files
     var is_change: bool = entry.kind == "effect.run" or entry.kind == "effect.write" or entry.kind == "effect.dir" or entry.kind == "turn.end" or entry.kind == "undo"
     if (is_change or entry.kind == "message" and entry.data.role == "tool") and entry.by != "git" do
-        # with no view in sight it is read again once a tool or a view needs it
+        # status alone needs no refresh after read-only tools
         is_stale = true
-        if view_is_used() or log.shown.is_shown do
+        if view_is_used() or log.shown.is_shown or status_is_shown and is_change do
             timer.set(soon, 0.5)
         end
     end
@@ -752,6 +799,14 @@ if not is_agent do
             }
         }
     })
+    role.provide("status.git", fun(sent: any) any do
+        status_is_shown = sent.shown != false
+        status_last = nil
+        if status_is_shown do
+            status_look()
+        end
+        ret nil
+    end)
     view_provide(branch.shown, "Git", "Show the current branch, its CI and what is being watched", "Not a git repository")
     view_provide(items.pulls, "Pull requests", "Show pull requests and their checks", "No pull requests")
     view_provide(items.issues, "Issues", "Show issues", "No issues")

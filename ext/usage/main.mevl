@@ -357,15 +357,15 @@ end
 # ---
 # ret: as 67% subagents, or "" when there were none
 fun agents_write() str do
-    if asked_agents.answers == 0 do
+    if asked_agents.answers == 0 or count.count_tokens(asked) <= 0 do
         ret ""
     end
-    ret "{math.round(count.count_tokens(asked_agents) * 100 / math.max(count.count_tokens(asked), 1)) as int}% subagents"
+    ret "{math.round(count.count_tokens(asked_agents) * 100 / count.count_tokens(asked)) as int}% subagents"
 end
 
-# make the item for a count: the tokens and the cost, and the cached tokens next to them
+# make the item for a count: net tokens and cost, with a breakdown for its period
 # ---
-# id:    its id
+# id:    turn, session or recent
 # label: what it is of
 # one:   the count
 # ret:   the item
@@ -375,39 +375,60 @@ fun count_item(id: str, label: str, one: any) any do
     if cost != "" do
         value = "{cost} · {value}"
     end
-    var about: str = ""
-    if one.cached > 0 do
-        about = "{count.tokens_write(one.cached)} cached"
+    var item: any = { id: id, label: label, value: value }
+    if id == "turn" do
+        item.about = agents_write()
+        ret item
     end
-    ret { id: id, label: label, value: value, about: about, has_details: true }
+
+    item.has_details = true
+    if id == "session" do
+        item.about = count.count_parts_write(one)
+        item.pin = { label: "Session" }
+    end
+    or one.cached > 0 do
+        item.about = "{count.tokens_write(one.cached)} cached"
+    end
+    ret item
 end
 
 # list what was used, and the limits that are close
 # ---
-# ret: the items
+# ret: the response count or closest warning, and the items
 fun usage_list() any do
     session_read()
     var items: []any = []
-    var used: any = ledger.ledger_sum(span_hours("recent")).sum
-    if used.answers > 0 or total.answers > 0 do
-        items.push(count_item("recent", span_title("recent"), used))
-    end
+    var sum: str = ""
     if (is_running or helpers.len > 0) and asked.answers > 0 do
-        items.push({ id: "turn", label: "This turn", value: "{count.tokens_write(count.count_tokens(asked))} tokens", about: agents_write() })
+        items.push(count_item("turn", "This turn", asked))
     end
     if total.answers > 0 do
         items.push(count_item("session", "This session", total))
+        sum = count.answers_write(total.answers)
     end
 
     # the calls are in the details of the session, which has none while nobody reports its tokens
     or calls.total.calls > 0 do
         items.push({ id: "tools", label: "Tool calls", value: "{calls.total.calls}", has_details: true })
     end
+
+    var used: any = ledger.ledger_sum(span_hours("recent")).sum
+    if used.answers > 0 or total.answers > 0 do
+        items.push(count_item("recent", span_title("recent"), used))
+    end
+
+    # keep the closest warning visible even if it is on another page of the pin
+    var closest: num = -1
     for one in limit_list() do
         if one.used == nil or one.used * 100 < session.setting("warn_at") do
             cnt
         end
-        var item: any = { label: one.title, value: "{math.round(one.used * 100) as int}% used", part: math.clamp(one.used, 0, 1), fg: limit_color(one) }
+        var pct: str = "{math.round(one.used * 100) as int}%"
+        if one.used > closest do
+            closest = one.used
+            sum = "{pct} {one.title}"
+        end
+        var item: any = { label: one.title, value: "{pct} used", part: math.clamp(one.used, 0, 1), fg: limit_color(one) }
         var more: []str = []
         if one.left != nil do
             more.push(one.left)
@@ -418,7 +439,7 @@ fun usage_list() any do
         item.about = text.join(more, ", ")
         items.push(item)
     end
-    ret items
+    ret { items: items, sum: sum }
 end
 
 # list the models by what they took, the most first
@@ -484,8 +505,9 @@ fun session_details() any do
     var items: []any = []
     if asked.answers > 0 do
         var said: []str = [count.count_write(asked), count.answers_write(asked.answers)]
-        if asked_agents.answers > 0 do
-            said.push(agents_write())
+        var share: str = agents_write()
+        if share != "" do
+            said.push(share)
         end
         items.push({ kind: "fact", label: "Last turn", value: text.join(said, ", ") })
     end

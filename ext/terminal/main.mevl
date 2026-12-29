@@ -30,7 +30,10 @@ use talk.work
 use view.area
 use view.board
 use view.details
-use view.hud
+use view.header
+use view.picker
+use view.pins
+use view.status
 use view.views
 use view.width
 use zunk.attachment
@@ -46,6 +49,9 @@ use zunk.timer
 # be for the sidebar, and whether there is a bar with the keys
 var draft_lines: int = 0
 var side_from: int = 0
+
+# a narrow window shows pins in place of the body only on explicit request
+var pins_over: bool = false
 var bar_is_shown: bool = true
 
 # how much of its first message stands in for the name of a session
@@ -139,6 +145,9 @@ var drag_from: int = 0
 
 # stop any active mouse drag
 fun drag_clear() do
+    if drag_kind == "side" do
+        width.width_save()
+    end
     drag = nil
     drag_kind = ""
     drag_is_moved = false
@@ -167,6 +176,7 @@ var is_exhausted: bool = false
 
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
+    width.width_save()
     var farewell: str = ""
     if transcript.main.blocks.len > 1 do
         farewell = "Resume this session with: zunk -c"
@@ -364,10 +374,9 @@ fun effort_current() str do
     ret setting_str(provider_active(), "effort")
 end
 
-# refresh the mirrored reasoning effort and HUD
+# refresh the active model's reasoning effort
 fun effort_refresh() do
     model_effort = effort_current()
-    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
 end
 
 # apply or reset an effort setting and clear any shadowing models override
@@ -600,7 +609,7 @@ fun welcome_build() any do
     end
 
     var actions: []any = [
-        { key: key.key_show(key.keys.launcher), label: "Find commands, sessions, settings and extensions", act: fun(_: int) do
+        { key: key.key_show(key.keys.launcher), label: "Find commands, sessions, settings and extensions", short: "Find commands and sessions", act: fun(_: int) do
             talk_span_clear()
             drag_clear()
             launcher.open(destination_take)
@@ -613,7 +622,7 @@ fun welcome_build() any do
         providers = command_find_exact("provider")
     end
     if providers != nil do
-        actions.push({ key: "/provider", label: providers.about, act: fun(_: int) do
+        actions.push({ key: "/provider", label: providers.about, short: "Set up a provider", act: fun(_: int) do
             page_run_command("provider")
         end })
     end
@@ -623,18 +632,19 @@ fun welcome_build() any do
         end })
     end
     if modes_available do
-        actions.push({ key: "/mode", label: "Choose Plan, Build or Autonomous for this session", act: fun(_: int) do
+        actions.push({ key: "/mode", label: "Choose Plan, Build or Autonomous for this session", short: "Change mode", act: fun(_: int) do
             mode_choose()
         end })
     end
     actions.push({ key: "/settings", label: "Open settings", act: fun(_: int) do
         page_run_command("settings")
     end })
+    var labels: any = { doctor: "Check setup", skills: "Browse skills" }
     for optional in ["doctor", "skills"] do
         var found: any = command_find_exact(optional)
         if found != nil do
             var cmd_name: str = found.name
-            actions.push({ key: "/" + cmd_name, label: found.about or "Run /{cmd_name}", act: fun(_: int) do
+            actions.push({ key: "/" + cmd_name, label: found.about or "Run /{cmd_name}", short: labels[optional], act: fun(_: int) do
                 page_run_command(cmd_name)
             end })
         end
@@ -679,6 +689,7 @@ end
 fun page_open(name: str, mark: any = nil) do
     talk_span_clear()
     drag_clear()
+    width.width_save()
     pages.page_open(name, mark)
 end
 
@@ -893,15 +904,138 @@ fun question_return() do
     end
 end
 
-# do what the key of the sidebar does. it works from everywhere, a page too
+# leave a temporary panel without changing which views are pinned
+fun workspace_clear() do
+    pins.leave()
+    talk_span_clear()
+    drag_clear()
+    rewind_is_asked = false
+    quit_is_asked = false
+end
+
+# open a view without changing the tab list or the message being written
+# ---
+# name: view name or the empty string for Chat
+fun workspace_open(name: str) do
+    workspace_clear()
+    if name == "" do
+        area.area_leave()
+        question_return()
+    end
+    or do
+        area.view_focus(name)
+    end
+end
+
+# manage views from anywhere in the workspace
+fun views_choose() do
+    workspace_clear()
+    picker.show(area.current())
+end
+
+# toggle membership, preserving the order and any temporarily unavailable extensions
+# ---
+# group: tabs or pins
+# name:  view name
+fun view_toggle(group: str, name: str) do
+    var updated: []any = []
+    var found: bool = false
+    for old in session.setting(group) as []any do
+        if old == name do
+            found = true
+        end
+        or do
+            updated.push(old)
+        end
+    end
+    if not found do
+        updated.push(name)
+    end
+    setting.change("terminal", group, updated)
+    if group == "pins" and not found do
+        area.side_switch(true)
+    end
+end
+
+# toggle the pins, offering the picker instead of an empty panel
 fun side_take_key() do
-    if pages.is_open do
-        pages.page_close()
-        area.side_focus()
+    if views.configured("pins").len == 0 do
+        views_choose()
         ret
     end
-    area.side_key()
-    question_return()
+    var show: bool = not area.side_is_shown()
+    workspace_clear()
+    area.side_switch(show)
+    if show and screen_width < side_from do
+        inspect_pins("")
+    end
+end
+
+# borrow the keyboard without changing the draft or the active view
+# ---
+# name: pin to select, or empty to keep the last position
+fun inspect_pins(name: str) do
+    if views.configured("pins").len == 0 do
+        views_choose()
+        ret
+    end
+    workspace_clear()
+    area.side_switch(true)
+    area.inspecting = true
+    area.side.is_following = true
+    if name != "" do
+        area.side.mark(name)
+    end
+end
+
+# route navigation before a view can interpret a key as search text
+# ---
+# event: key pressed outside pages and modals
+# ret:   whether the workspace took it
+fun workspace_key(event: any) bool do
+    if key.key_does(event, "views") do
+        views_choose()
+    end
+    or key.key_does(event, "sidebar") do
+        side_take_key()
+    end
+    or key.key_does(event, "inspect") do
+        inspect_pins("")
+    end
+    or key.key_does(event, "pin") do
+        if area.current() == "" do
+            views_choose()
+        end
+        or do
+            view_toggle("pins", area.current())
+        end
+    end
+    or area.side_is_shown() and key.key_does(event, "pins_up") do
+        area.side.scroll(-1)
+    end
+    or area.side_is_shown() and key.key_does(event, "pins_down") do
+        area.side.scroll(1)
+    end
+    or key.key_does(event, "focus") or key.key_does_back(event, "focus") do
+        if area.focus == "input" and question.asked != nil do
+            ret false
+        end
+        workspace_clear()
+        if area.current() == "" and views.configured("tabs").len == 0 do
+            views_choose()
+        end
+        or key.key_does_back(event, "focus") do
+            area.cycle(-1)
+        end
+        or do
+            area.cycle(1)
+        end
+        question_return()
+    end
+    or do
+        ret false
+    end
+    ret true
 end
 
 # run a command that was picked on a page, which makes room for what it says
@@ -991,9 +1125,6 @@ fun key_take_global(event: any) bool do
     or key.key_does(event, "help") do
         page_open("help")
     end
-    or key.key_does(event, "sidebar") do
-        side_take_key()
-    end
     or key.key_name(event) == "escape" and not turn_is_running and area.main_close() do
         question_return()
     end
@@ -1076,11 +1207,33 @@ fun key_take(event: any) do
         leave_asked = ""
     end
 
+    if picker.is_open do
+        if key.key_does(event, "paste") do
+            clipboard_take()
+        end
+        or key.key_does(event, "cancel") or key.key_does(event, "views") do
+            picker.is_open = false
+        end
+        or do
+            picker.key_take(event)
+        end
+        ret
+    end
+
     # while a shortcut is recorded, every key is one that can be meant
     if layer.layers.len > 0 and modal.modal_place() == "press" do
         quit_is_asked = false
         rewind_is_asked = false
         modal.modal_key_take(event)
+        ret
+    end
+    if area.inspecting and layer.layers.len == 0 and not pages.is_open and not key.key_does(event, "quit") do
+        if key.key_does(event, "sidebar") or key.key_does(event, "views") or key.key_does(event, "pins_up") or key.key_does(event, "pins_down") do
+            workspace_key(event)
+        end
+        or not side_edge_take_key(event) do
+            pins.key_take(event)
+        end
         ret
     end
     if key_take_clipboard(event) do
@@ -1109,17 +1262,17 @@ fun key_take(event: any) do
         end
         ret
     end
-    if not pages.is_open and side_edge_take_key(event) do
+    if suggest_take_key(event) do
+        quit_is_asked = false
+        rewind_is_asked = false
+        ret
+    end
+    if not pages.is_open and (workspace_key(event) or side_edge_take_key(event)) do
         ret
     end
     if not pages.is_open and not is_way_out and area.area_key_take(event) do
         quit_is_asked = false
         question_return()
-        ret
-    end
-    if suggest_take_key(event) do
-        quit_is_asked = false
-        rewind_is_asked = false
         ret
     end
     if key_take_global(event) or pages.is_open or area.focus != "input" do
@@ -1155,8 +1308,15 @@ end
 # said: the text
 fun paste_take(said: str) do
     var pasted: str = text.replace(text.replace(said, "\r\n", "\n"), "\r", "\n")
+    if picker.is_open do
+        picker.paste_take(pasted)
+        ret
+    end
     if layer.layers.len > 0 do
         modal.modal_paste_take(pasted)
+        ret
+    end
+    if area.inspecting do
         ret
     end
     if pages.is_open do
@@ -1187,7 +1347,7 @@ end
 # take what is on the clipboard: a text as if the terminal had pasted it, or an image
 fun clipboard_take() do
     var held: any = terminal.paste()
-    if held.image != nil and layer.layers.len == 0 and not pages.is_open do
+    if held.image != nil and layer.layers.len == 0 and not pages.is_open and not picker.is_open do
         area.input_focus()
         var failure: err = try do
             attach.image_paste(held.image)
@@ -1408,6 +1568,9 @@ var is_menu_pressed: bool = false
 # x:   the column, from 0
 # ret: whether it is
 fun side_edge_is_at(x: int) bool do
+    if screen_width < side_from or not view_has_side() do
+        ret false
+    end
     if view_from > 0 do
         ret x == view_from or x == view_from - 1
     end
@@ -1416,31 +1579,28 @@ end
 
 # take a press on the edge of the sidebar, which moves with the mouse from then on
 # ---
+# x:      the column that was grabbed, from 0
 # clicks: how often it was clicked, 2 for the width it has when nobody changed it
-fun side_edge_press(clicks: int) do
+fun side_edge_press(x: int, clicks: int) do
     if clicks == 2 do
         width.width_reset()
         ret
     end
+
+    # keep the grabbed column under the mouse on either side of the divider
+    var start: int = screen_width - view_columns
+    var is_left: bool = view_from > 0
     drag_kind = "side"
     drag = fun(to_x: int, _: int) do
-        side_edge_set(to_x)
+        var change: int = to_x - x
+        if not is_left do
+            change = -change
+        end
+        width.width_set(start + change, screen_width, true)
     end
 end
 
-# move the edge of the sidebar
-# ---
-# x: the column it goes to, from 0
-fun side_edge_set(x: int) do
-    if view_from > 0 do
-        width.width_set(x, screen_width)
-    end
-    or do
-        width.width_set(screen_width - x, screen_width)
-    end
-end
-
-# take a key that moves the edge of the sidebar while the sidebar or details are in use
+# move the divider without taking word navigation from the draft or a question
 # ---
 # event: the key event
 # ret:   whether it was one
@@ -1452,15 +1612,20 @@ fun side_edge_take_key(event: any) bool do
     or key.key_does(event, "sidebar_right") do
         step = width.KEY_COLUMNS
     end
-    if step == 0 or area.focus == "input" or not view_has_side() do
+    if step == 0 or screen_width < side_from or not view_has_side() do
         ret false
     end
-
-    var edge: int = view_from
-    if edge == 0 do
-        edge = view_columns
+    if area.focus == "input" and not area.inspecting do
+        if editor.draft.said != "" or (question.asked != nil and question.is_focused) do
+            ret false
+        end
     end
-    side_edge_set(edge + step)
+
+    # several keys can arrive before the next draw
+    if session.setting("sidebar_position") == "right" do
+        step = -step
+    end
+    width.width_set(width.width_find(screen_width) + step, screen_width)
     ret true
 end
 
@@ -1472,7 +1637,7 @@ end
 fun mouse_press(x: int, y: int, clicks: int) do
     notice = ""
     talk_span_clear()
-    if y >= view_height() do
+    if y >= bar_top() do
         look.row_click(bar_row, x)
         ret
     end
@@ -1504,19 +1669,31 @@ fun mouse_press(x: int, y: int, clicks: int) do
         end
         ret
     end
+    if y < header_height() do
+        if y < header.rows.len do
+            look.row_click(header.rows[y + 1], x)
+        end
+        ret
+    end
+    y = y - header_height()
+    if pins_over do
+        area.side_click(x, y, false)
+        ret
+    end
     if side_edge_is_at(x) do
-        side_edge_press(clicks)
+        side_edge_press(x, clicks)
         ret
     end
     if x < view_from or x >= view_from + view_columns do
         var side_x: int = x
         if view_from == 0 do
-            side_x = x - view_columns
+            side_x = x - view_columns - 1
         end
         area.side_click(side_x, y, false)
         ret
     end
 
+    pins.leave()
     # the conversation counts from its own first column
     drag_from = view_from
     x = x - view_from
@@ -1533,10 +1710,20 @@ end
 # x: the column, from 0
 # y: the row, from 0
 fun press_right(x: int, y: int) do
-    if x < view_from or x >= view_from + view_columns do
+    if y < header_height() or y >= bar_top() do
+        ret
+    end
+    y = y - header_height()
+    if pins_over or x < view_from or x >= view_from + view_columns do
+        var entry: any = area.side.entry_at(y)
+        if entry != nil and entry.kind == "heading" do
+            inspect_pins(entry.view.name)
+            pins.options(entry)
+            ret
+        end
         var side_x: int = x
-        if view_from == 0 do
-            side_x = x - view_columns
+        if not pins_over and view_from == 0 do
+            side_x = x - view_columns - 1
         end
         area.side_click(side_x, y, true)
     end
@@ -1551,6 +1738,12 @@ end
 fun mouse_take(event: any) do
     var x: int = event.x as int
     var y: int = event.y as int
+    if picker.is_open do
+        if event.act == "press" and event.button == "left" do
+            picker.press(x, y)
+        end
+        ret
+    end
     if event.act == "press" and event.button == "left" do
         drag_clear()
         mouse_press(x, y, event.clicks as int)
@@ -1561,7 +1754,14 @@ fun mouse_take(event: any) do
     end
     or event.act == "move" and drag != nil do
         drag_is_moved = true
+        if drag_kind != "modal" do
+            y = y - header_height()
+        end
         drag(x - drag_from, y)
+    end
+    or event.act == "release" and drag_kind == "side" do
+        drag(x, y)
+        drag_clear()
     end
     or event.act == "release" do
         mouse_release()
@@ -1665,14 +1865,31 @@ fun key_take_clipboard(event: any) bool do
     ret true
 end
 
-# say how many rows there are above the bar, which the first thing to go in a small window
+# rows above the body. a full-screen page supplies its own navigation
 # ---
-# ret: how many
-fun view_height() int do
+# ret: the height of the workspace header
+fun header_height() int do
+    if pages.is_open or screen_height < 12 or look.band_room(screen_width) < 12 do
+        ret 0
+    end
+    ret 2
+end
+
+# locate the shortcuts, the first thing to go in a small window
+# ---
+# ret: row from zero or the screen height if hidden
+fun bar_top() int do
     if bar_is_shown and screen_height >= 14 do
         ret screen_height - 1
     end
     ret screen_height
+end
+
+# how many rows the body has between the header and shortcuts
+# ---
+# ret: body height
+fun view_height() int do
+    ret bar_top() - header_height()
 end
 
 # take a turn of the wheel, which scrolls what is under the pointer
@@ -1684,6 +1901,10 @@ fun wheel_take(event: any) do
     if event.up do
         rows = -3 * count
     end
+    if picker.is_open do
+        picker.scroll(rows)
+        ret
+    end
     if layer.layers.len > 0 do
         modal.modal_scroll(rows)
         ret
@@ -1692,8 +1913,11 @@ fun wheel_take(event: any) do
         pages.page.scroll(rows)
         ret
     end
+    if event.y < header_height() or event.y >= bar_top() do
+        ret
+    end
     var x: int = event.x as int
-    if x < view_from or x >= view_from + view_columns do
+    if pins_over or x < view_from or x >= view_from + view_columns do
         area.side.scroll(rows)
         ret
     end
@@ -1713,7 +1937,7 @@ fun screen_keep(is_other: bool) do
 
     # what is open is about this one
     or do
-        held.area = { is_on: area.is_on, tab: area.side.tab, user_folded: area.side.user_folded, folded: area.side.folded, whole: area.side.whole, marked: "", focus: "input" }
+        held.area = { is_on: area.is_on }
         if transcript.main.blocks.len > 1 do
             held.from = session.id()
         end
@@ -1755,12 +1979,14 @@ fun event_take(event: any) do
         # nothing can be called before the first event
         if not is_begun do
             is_begun = true
+            look.themes_load()
             modes_available = command.has_modes()
             if modes_available do
                 configured_allow = setting_str("approve", "mode") == "allow"
             end
             area.side_switch(session.setting("sidebar"))
             screen_restore()
+            status.start()
             model_ask()
             effort_refresh()
             transcript.main.title_refresh()
@@ -1783,10 +2009,11 @@ end
 # take the screen's own settings again
 fun screen_load() do
     draft_lines = session.setting("input_max_lines")
-    side_from = session.setting("sidebar_min_window")
+    side_from = width.window_least()
     bar_is_shown = session.setting("show_shortcuts")
     look.look_load()
     key.key_load()
+    status.load()
 
     # the terminal selects text by itself while nobody listens to the mouse
     var track: str = "off"
@@ -1805,11 +2032,23 @@ fun setting_take(data: any) do
         transcript.main.title_refresh()
     end
     if data.extension == "terminal" do
+        if data.name == "sidebar" do
+            area.side_switch(data.value)
+            pins.leave()
+        end
+        if data.name == "pins" and views.configured("pins").len == 0 do
+            area.side_switch(false)
+            pins.leave()
+        end
         if data.name == "tool_feed" do
             transcript.feed_set(data.value)
         end
         talk_span_clear()
-        drag_clear()
+
+        # a width saved just before a new drag must not release the divider
+        if data.name != "sidebar_width" or drag_kind != "side" do
+            drag_clear()
+        end
         screen_load()
         transcript.main.block_refresh()
         scroll.scroll_change()
@@ -1851,7 +2090,6 @@ fun session_take(entry: any) do
         model_note = entry.data.note or ""
         model_problem = entry.data.why or ""
         model_effort = effort_current()
-        hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
         transcript.main.title_refresh()
         ret
     end
@@ -1876,13 +2114,11 @@ fun session_take(entry: any) do
         model_tokens = entry.data.usage.input + (entry.data.usage.output or 0)
         model_window = entry.data.usage.window
     end
-    hud.model_set(model_name, model_note, model_problem, model_tokens, model_window, model_effort)
 end
 
 # forget how much is sent to the model, since a part of it is gone. the next answer tells
 fun size_forget() do
     model_tokens = nil
-    hud.size_forget()
 end
 
 # take in that turns were undone, before they go from the conversation. the message is handed
@@ -1973,6 +2209,7 @@ fun entry_take(entry: any) do
     session_take(entry)
     queue.entry_take(entry)
     work.entry_take(entry)
+    status.take(entry)
     if entry.kind == "note" and area.main_describe() != "" do
         # the conversation, where it is, is not in sight
         notice = plain.line_cut(plain.hidden_reveal(text.split(entry.data.text, "\n")[1]), look.band_room(view_columns) // 2)
@@ -2169,7 +2406,7 @@ fun work_show() []any do
         var name: str = held.kind + "s"
         if views.view_find(name) != nil do
             part.act = fun(_: int) do
-                area.view_focus(name)
+                workspace_open(name)
             end
         end
         parts.push("   ")
@@ -2334,7 +2571,10 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     or scroll.scroll_is_back() do
         right = [look.dim("Scrolled up")]
     end
-    var left: []any = look.row_join(state_describe(), work_show())
+    var left: []any = []
+    if header_height() == 0 or quit_is_asked do
+        left = look.row_join(state_describe(), work_show())
+    end
     if modes_available and not quit_is_asked do
         var described: any = mode_describe()
         var mode: any = look.chip(described.label, described.shade)
@@ -2583,14 +2823,43 @@ end
 # x:    the cursor's column, or -1 to hide it
 # y:    the cursor's row
 fun screen_show(rows: []any, x: int = -1, y: int = -1) do
-    if layer.layers.len > 0 do
+    if header_height() > 0 do
+        header.lay(screen_width, area.current(), view_has_side(), pins_over, state_describe(), work_show())
+        var all: []any = header.rows[..]
+        for row in rows do
+            all.push(row)
+        end
+        rows = all
+        if y >= 0 do
+            y = y + header_height()
+        end
+    end
+    if picker.is_open do
+        rows = look.rows_fade(rows)
+        var cursor: any = picker.draw(rows, screen_width)
+        x = cursor.x as int
+        y = cursor.y as int
+    end
+    or layer.layers.len > 0 do
         rows = look.rows_fade(rows)
         var place: any = modal.modal_draw(rows, screen_width)
         x = place.x as int
         y = place.y as int
     end
-    if view_height() < screen_height do
-        bar_row = key.bar_lay(place_describe(), screen_width, able_find(), key_take)
+    var in_pins: bool = area.inspecting and layer.layers.len == 0 and not pages.is_open and not picker.is_open
+    if in_pins do
+        x = -1
+        y = -1
+    end
+    if bar_top() < screen_height and not picker.is_open do
+        if in_pins do
+            bar_row = key.bar_lay("pins", screen_width, { resize: not pins_over }, key_take)
+        end
+        or do
+            var able: any = able_find() or {}
+            able.pins = view_has_side()
+            bar_row = key.bar_lay(place_describe(), screen_width, able, key_take)
+        end
         rows.push(bar_row)
     end
     terminal.draw(rows, x, y, { fg: look.color.text, bg: look.color.page })
@@ -2614,7 +2883,7 @@ fun main_lay(columns: int) any do
 
     # a question takes the place of an empty draft
     var under: []any = []
-    var is_writing: bool = question.asked == nil or not question.is_focused or not editor.draft_is_empty()
+    var is_writing: bool = area.main_describe() == "" and (question.asked == nil or not question.is_focused or not editor.draft_is_empty())
     # reserve the status and a line of the conversation, and room for a draft if there is one
     var notices: []any = []
     var taken: int = 2
@@ -2702,7 +2971,8 @@ fun screen_draw() do
     end
 
     # which views are in sight depends on whether the sidebar has room
-    area.has_room = screen_width >= side_from
+    pins_over = area.inspecting and screen_width < side_from
+    area.has_room = pins_over or screen_width >= side_from
     sight_update()
 
     # the status stays below a page
@@ -2724,6 +2994,10 @@ fun screen_draw() do
     view_from = 0
     view_columns = screen_width
     board.is_counting = false
+    if pins_over and view_has_side() do
+        screen_show(area.side_lay(screen_width, view_height()))
+        ret
+    end
     if not view_has_side() do
         var alone: any = main_lay(screen_width)
         screen_show(alone.rows as []any, alone.x as int, alone.y as int)
@@ -2737,15 +3011,19 @@ fun screen_draw() do
     if is_left do
         view_from = wide
     end
+    var beside: []any = area.side_lay(wide - 1, view_height())
+    var divider: any = look.quiet("│", look.color.muted)
     var main: any = main_lay(view_columns)
-    var beside: []any = area.side_lay(wide, view_height())
     var rows: []any = []
     for i, row in main.rows as []any do
         var own: []any = look.row_shade(row, view_columns, look.color.page)
         if is_left do
-            rows.push(look.row_join(look.row_join([], beside[i]), own))
+            var left: []any = look.row_join([], beside[i])
+            left.push(divider)
+            rows.push(look.row_join(left, own))
         end
         or do
+            own.push(divider)
             rows.push(look.row_join(own, beside[i]))
         end
     end
@@ -2757,7 +3035,7 @@ fun screen_draw() do
 end
 
 role.provide("ask", screen_ask)
-for name in ["sidebar_order", "sidebar_hidden"] do
+for name in ["tabs", "pins"] do
     role.provide("choice.terminal." + name, fun(_: any) any do
         part_offer(name)
         ret nil
@@ -2765,30 +3043,15 @@ for name in ["sidebar_order", "sidebar_hidden"] do
 end
 journal.on("", screen_on_entry)
 pages.command_run = page_run_command
+picker.choose = workspace_open
+picker.toggle = view_toggle
+picker.inspect = inspect_pins
+pins.toggle = view_toggle
+header.open = workspace_open
+header.choose = views_choose
+header.pins = side_take_key
 area.page_open = page_open
 area.mention = mention_give
-hud.on_context = fun() do
-    if role.list("page.context").len > 0 do
-        page_open("context")
-    end
-    or do
-        area.view_focus("context")
-    end
-end
-hud.on_provider = fun() do
-    if role.list("page.provider").len > 0 do
-        page_open("provider")
-    end
-    or do
-        model_change("")
-    end
-end
-hud.on_usage = fun() do
-    if views.view_find("usage") != nil do
-        details.details_open("usage", "session", "Usage of this session")
-        area.focus_set("details")
-    end
-end
 details.mention = mention_give
 views.copy = text_copy
 question.redraw = screen_refresh
@@ -2809,6 +3072,7 @@ for entry in journal.read(1, [
     session_take(entry)
     queue.entry_take(entry)
     work.entry_take(entry)
+    status.take(entry)
     if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
         editor.history_add(entry.data.text)
     end

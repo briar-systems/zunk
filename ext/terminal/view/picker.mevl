@@ -1,0 +1,374 @@
+# the Views box. the list stands still while its tabs and pins change underneath it
+
+use draw.look
+use draw.plain
+use input.box
+use input.key
+use std.list
+use std.math
+use std.text
+use view.views
+use zunk.session
+
+# main opens the chosen view and owns changes to the two settings
+var is_open: bool = false
+var choose: fun(str) = nil
+var toggle: fun(str, str) = nil
+var inspect: fun(str) = nil
+
+# the cursor belongs to a view, even when a search briefly leaves nothing to mark
+var items: []any = []
+var found: []any = []
+var selected: str = ""
+var marked: int = 0
+var top: int = 1
+var field: box.textbox = nil
+
+# where the box was last drawn, for clicks
+var box_x: int = 0
+var box_y: int = 0
+var box_rows: []any = []
+
+# mark a row in the filtered list
+# ---
+# at: its place, from 1
+fun mark(at: int) do
+    if found.len > 0 do
+        marked = math.clamp(at, 1, found.len) as int
+        selected = found[marked].name
+    end
+end
+
+# keep the cursor on the same view if it still matches
+fun filter() do
+    var sought: str = ""
+    if field != nil do
+        sought = text.lower(field.said)
+    end
+    found = []
+    marked = 0
+    for one in items do
+        if sought == "" or text.find(text.lower(one.title), sought) != 0 or text.find(text.lower(one.name), sought) != 0 do
+            found.push(one)
+            if one.name == selected do
+                marked = found.len
+            end
+        end
+    end
+    if marked == 0 do
+        mark(1)
+    end
+end
+
+# open with the active view marked
+# ---
+# current: its name, "" for Chat
+fun show(current: str) do
+    items = views.view_list()
+    list.sort(items, fun(a: any, b: any) bool do
+        ret text.lower(a.title) < text.lower(b.title)
+    end)
+    list.insert(items, 1, { name: "", title: "Chat" })
+    field = nil
+    top = 1
+    selected = current
+    filter()
+    is_open = true
+end
+
+# take a turn of the wheel or a step with the keyboard
+# ---
+# rows: by how much, negative for up
+fun scroll(rows: int) do
+    mark(marked + rows)
+end
+
+# change membership without leaving the list. Chat is always a tab, never a pin
+# ---
+# setting_name: tabs or pins
+fun change(setting_name: str) do
+    if marked != 0 and selected != "" do
+        toggle(setting_name, selected)
+    end
+end
+
+# take text only after search was started explicitly
+# ---
+# said: what was pasted
+fun paste_take(said: str) do
+    if field != nil do
+        field.insert(said)
+        filter()
+    end
+end
+
+# open what is marked, unless there were no matches
+fun enter() do
+    if marked != 0 do
+        is_open = false
+        choose(selected)
+    end
+end
+
+# take a key. while searching, even space, p and / belong to the field
+# ---
+# event: the key event
+fun key_take(event: any) do
+    var name: str = key.key_name(event)
+    if name == "escape" do
+        if field == nil do
+            is_open = false
+            ret
+        end
+        field = nil
+        filter()
+    end
+    or name == "enter" do
+        enter()
+    end
+    or name == "up" or (field == nil and name == "k") do
+        scroll(-1)
+    end
+    or name == "down" or (field == nil and name == "j") do
+        scroll(1)
+    end
+    or field != nil do
+        if field.key_take(event) do
+            filter()
+        end
+    end
+    or name == "tab" and marked != 0 and list.find(session.setting("pins"), selected) != 0 do
+        is_open = false
+        inspect(selected)
+    end
+    or name == "/" do
+        field = box.textbox{ is_line: true }
+    end
+    or name == "space" do
+        change("tabs")
+    end
+    or name == "p" or name == "P" do
+        change("pins")
+    end
+end
+
+# take a click, dismissing the box when it was outside
+# ---
+# x: the column, from 0
+# y: the row, from 0
+fun press(x: int, y: int) do
+    var row: int = y - box_y + 1
+    if row < 1 or row > box_rows.len or x < box_x or x >= box_x + look.row_width(box_rows[row]) do
+        is_open = false
+        ret
+    end
+    look.row_click(box_rows[row], x - box_x)
+end
+
+# a membership indicator is also a button
+# ---
+# at:           the view in the list
+# setting_name: tabs or pins
+# names:        the members
+# ret:          the part
+fun indicator(at: int, setting_name: str, names: []any) any do
+    var part: any = look.dim(" · ")
+    if list.find(names, found[at].name) != 0 do
+        part = look.part(" ✓ ", look.color.accent, true)
+    end
+    part.act = fun(_: int) do
+        mark(at)
+        change(setting_name)
+    end
+    ret part
+end
+
+# one view. the gap beside its title opens it too
+# ---
+# at:   its place in the list
+# room: columns inside the margins
+# tabs: names of the tabs
+# pins: names of the pinned views
+# ret:  the row
+fun item_lay(at: int, room: int, tabs: []any, pins: []any) []any do
+    var one: any = found[at]
+    var right: []any = []
+    if room >= 14 do
+        if one.name == "" do
+            right = [look.dim(" ✓      ")]
+        end
+        or do
+            right = [indicator(at, "tabs", tabs), "  ", indicator(at, "pins", pins)]
+        end
+    end
+    var left: int = room - look.row_width(right) - 2
+    if left < 4 do
+        right = []
+        left = room
+    end
+    var label: str = plain.line_cut(plain.line_reveal(one.title), left)
+    var row: []any = look.row_split([look.part(label, "", marked == at)], right, room)
+    ret look.row_act(row, fun(_: int) do
+        mark(at)
+        enter()
+    end)
+end
+
+# lay out the shortcuts, wrapping between them on a narrow screen
+# ---
+# room: columns inside the margins
+# ret:  the rows
+fun hints_lay(room: int) []any do
+    var hints: []any = [["space", "tab"], ["p", "pin"], ["/", "search"], ["enter", "open"], ["↑↓ j/k", "move"], ["escape", "close"]]
+    var gap: str = "  "
+    if room < 34 do
+        hints = [["space", "tab"], ["p", "pin"], ["/", "find"], ["enter", "open"], ["↑↓ j/k", ""], ["escape", ""]]
+        gap = " "
+    end
+    if marked != 0 and list.find(session.setting("pins"), selected) != 0 do
+        list.insert(hints, 3, ["tab", "focus pin"])
+    end
+    if field != nil do
+        hints = [["escape", "end search"], ["enter", "open"], ["↑↓", "move"]]
+    end
+    var rows: []any = []
+    var row: []any = []
+    for hint in hints do
+        var name: str = hint[1]
+        var parts: []any = [look.part(key.key_show(name), "", true)]
+        if hint[2] != "" do
+            parts.push(look.dim(" " + hint[2]))
+        end
+        if (name == "space" or name == "p") and (marked == 0 or selected == "") do
+            parts = [look.dim(key.key_show(name) + " " + hint[2])]
+        end
+        or name != "↑↓" and name != "↑↓ j/k" do
+            parts = look.row_act(parts, fun(_: int) do
+                key_take(key.key_make(name))
+            end)
+        end
+        if look.row_width(parts) > room do
+            cnt
+        end
+        if row.len > 0 do
+            if look.row_width(row) + gap.len + look.row_width(parts) > room do
+                rows.push(row)
+                row = []
+            end
+            or do
+                row.push(gap)
+            end
+        end
+        row = look.row_join(row, parts)
+    end
+    if row.len > 0 do
+        rows.push(row)
+    end
+    ret rows
+end
+
+# draw the list over the body. keep its height while filtering
+# ---
+# rows:    receives the box
+# columns: how wide the screen is
+# ret:     the cursor { x, y } from 0, or both -1 outside search
+fun draw(rows: []any, columns: int) any do
+    var cursor: any = { x: -1, y: -1 }
+    box_rows = []
+    if rows.len == 0 or columns < 5 do
+        ret cursor
+    end
+    var wide: int = columns
+    if columns >= 24 do
+        wide = math.min(columns - 2, 72) as int
+    end
+    var pad: str = look.margin[..math.min(look.margin.len, wide // 12) as int]
+    var room: int = wide - 2 * pad.len
+    var shade: str = look.color.inset
+    var blank: []any = look.row_shade("", wide, shade)
+    var padded: bool = rows.len >= 16
+    if padded do
+        box_rows.push(blank)
+    end
+
+    # on a short screen the search takes the place of the title
+    if rows.len >= 2 and (field == nil or padded) do
+        var close: any = look.dim("  ×")
+        close.act = fun(_: int) do
+            is_open = false
+        end
+        var right: []any = [look.dim("{marked}/{found.len}"), close]
+        var title: []any = look.row_split([look.part("Views", "", true)], right, room)
+        box_rows.push(look.row_shade(look.row_join([pad], title), wide, shade))
+    end
+    if field != nil do
+        var written: any = field.lay(room - 2)
+        var line: []any = field.row_show(written, (written.y as int) + 1)
+        var search: []any = look.row_join([look.part("/ ", look.color.accent)], line)
+        cursor.x = pad.len + 2 + written.x
+        cursor.y = box_rows.len
+        box_rows.push(look.row_shade(look.row_join([pad], look.row_shade(search, room, look.color.page)), wide, shade))
+    end
+    if room >= 14 and rows.len >= 5 do
+        var labels: []any = look.row_split([], [look.dim("Tab  Pin")], room)
+        box_rows.push(look.row_shade(look.row_join([pad], labels), wide, shade))
+    end
+    or padded and field == nil do
+        box_rows.push(blank)
+    end
+
+    var foot: []any = []
+    if padded do
+        foot.push(blank)
+    end
+    for i, hint in hints_lay(room) do
+        if i > rows.len // 3 do
+            brk
+        end
+        foot.push(look.row_shade(look.row_join([pad], hint), wide, shade))
+    end
+    if padded do
+        foot.push(blank)
+    end
+
+    # scroll just enough to bring the cursor into sight
+    var height: int = rows.len
+    if height >= 10 do
+        height = height - 2
+    end
+    var count: int = math.min(items.len, height - box_rows.len - foot.len) as int
+    if count > 0 do
+        top = math.clamp(top, marked - count + 1, marked) as int
+        top = math.clamp(top, 1, math.max(1, found.len - count + 1)) as int
+    end
+
+    var tabs: []any = session.setting("tabs")
+    var pins: []any = session.setting("pins")
+    for i in 1..count do
+        var at: int = top + i - 1
+        var row: []any = [pad]
+        var bg: str = shade
+        if at <= found.len do
+            row = look.row_join(row, item_lay(at, room, tabs, pins))
+            if marked == at do
+                bg = look.color.marked
+            end
+        end
+        or i == 1 do
+            row.push(look.dim(plain.line_cut("No matching views", room)))
+        end
+        box_rows.push(look.row_shade(row, wide, bg))
+    end
+    for row in foot do
+        box_rows.push(row)
+    end
+
+    box_x = (columns - wide) // 2
+    box_y = (rows.len - box_rows.len) // 2
+    look.rows_cover(rows, box_rows, box_x, box_y)
+    if field != nil do
+        cursor.x = cursor.x + box_x
+        cursor.y = cursor.y + box_y
+    end
+    ret cursor
+end

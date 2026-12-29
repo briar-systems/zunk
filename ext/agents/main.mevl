@@ -481,6 +481,7 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
     one.steps = 0
     one.stopped = ""
     one.doing = ""
+    one.last_activity = ""
 
     var created_wt: bool = false
     var failure: err = try do
@@ -791,7 +792,20 @@ end
 fun entry_take(entry: any) do
     var one: helper = helper_find(entry.data.agent)
     var held: any = entry.data.entry
-    if one == nil or one.ended != "" or held.kind != "message" or held.data.role != "assistant" do
+    if one == nil or one.ended != "" or held.kind != "message" do
+        ret
+    end
+
+    # a tool result supersedes the call, even while the next answer is still on its way
+    if held.data.role == "tool" and (held.data.name or "") != "" do
+        one.last_activity = "{held.data.name} finished"
+        if held.data.ok == false do
+            one.last_activity = "{held.data.name} failed"
+        end
+        shown.tell()
+        ret
+    end
+    if held.data.role != "assistant" do
         ret
     end
     one.steps = one.steps + 1
@@ -1019,37 +1033,64 @@ end
 
 # list the agents: what each that works does, and which ended last
 # ---
-# ret: the items
+# ret: the running count and the items
 fun helper_list() any do
     var all_usage: rec = agents_usage_map()
     var items: []any = []
     var ended: []any = []
     for i in 1..helpers.len do
         var one: helper = helpers[helpers.len + 1 - i]
+        if one.ended != "" and ended.len >= ENDED_SHOWN do
+            cnt
+        end
         var u: any = all_usage["{one.id}"]
-        var spend: str = agent_spend_label(one, u)
-        var item: any = { id: "{one.id}", label: one.title, has_details: true, actions: action_list(one) }
+        var item: any = {
+            id: "{one.id}", label: one.title, lead: [{ text: "#{one.id} ", fg: "muted" }],
+            has_details: true, actions: action_list(one)
+        }
+        var lines: []str = []
         if one.ended == "" do
             item.since = one.started
-            item.about = one.last_activity
+            item.fg = "accent"
+            if one.last_activity != "" do
+                lines.push(one.last_activity)
+            end
             items.push(item)
         end
-        or ended.len < ENDED_SHOWN do
-            item.value = one.ended
-            if spend != "" do
-                item.about = spend
+        or do
+            item.value = state_describe(one)
+            if one.took > 0 do
+                item.pin = { value: "{one.ended} {talk.duration_write(one.took)}" }
             end
             if one.ended == "failed" do
                 item.fg = "bad"
-                item.about = text.split(text.trim(one.doing), "\n")[1]
+                lines.push(text.split(text.trim(one.doing), "\n")[1])
             end
             ended.push(item)
         end
+
+        # steps belong to this run and are not replayed. spend includes earlier runs too.
+        var facts: []str = []
+        if one.steps > 0 do
+            facts.push(steps_describe(one))
+        end
+        var spend: str = agent_spend_label(one, u)
+        if spend != "" do
+            facts.push(spend)
+        end
+        if facts.len > 0 do
+            lines.push(text.join(facts, " · "))
+        end
+        item.about = text.join(lines, "\n")
+    end
+    var sum: str = ""
+    if items.len > 0 do
+        sum = "{items.len} running"
     end
     for item in ended do
         items.push(item)
     end
-    ret items
+    ret { items: items, sum: sum }
 end
 
 # tell all about an agent

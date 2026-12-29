@@ -24,27 +24,61 @@ zunk install ~/my-ext     # review and install an extension, or update it
 | `ctrl+p` | Open the command, session, setting and extension launcher |
 | `f1` | Help, with all commands and shortcuts |
 | `f2` | Settings |
-| `f3` | Go to the sidebar. Again to hide it |
+| `tab` / `shift+tab` | Next or previous tab, including Chat |
+| `alt+v` | Find a view, change tabs and pins |
+| `alt+p` | Pin or unpin the current view. In Chat, choose a view |
+| `alt+b` | Show or hide pins. With none pinned, choose a view |
+| `alt+i` | Focus pins or return to your draft |
+| `ctrl+↑` / `ctrl+↓` | Scroll the pinned views |
 | `esc` | Go back, or stop the turn. Twice while idle opens `/rewind` |
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
 
-The sidebar shows what is going on: context, usage, subagents, background jobs, changed files and, if enabled, git. In the sidebar:
+The top row shows live activity. Choose what appears and in what order with **Terminal → Status**. The next row shows tabs. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
+
+**Views** (`alt+v`) lists all installed views. Move with `↑` `↓` or `j` `k`. Press `space` to add or remove a tab, `p` to pin or unpin, and `enter` to open. Press `/` to search, then `esc` to leave search. Chat is always the first tab. Commands such as `/jobs` and `/changes` also open views without adding a tab.
+
+In an open view:
 
 | Key | Action |
 |---|---|
 | `↑` `↓` | Select an item |
 | `enter` | Open its details in the conversation area. Again to scroll them |
 | `→` | Show its actions, such as stopping a job or mentioning a commit in your message |
-| `←` | Collapse the section |
-| `tab` | Go to the next tab |
-| `ctrl+←` `ctrl+→` | Move the edge of the sidebar |
-| Type | Search all sections |
+| `ctrl+←` `ctrl+→` | Resize the sidebar while a view has focus |
+| Type | Search this view |
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
 
-The width of the sidebar follows the window. Drag its edge to change it, or double-click the edge to reset it.
+**Pins** stay beside Chat. Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back.
 
-Every section is also a command, such as `/jobs` or `/changes`. Sections can be reordered or removed from the sidebar in the settings, and their commands keep working. Sending a message returns to the conversation.
+| Key while focused | Action |
+|---|---|
+| `tab` / `shift+tab` | Jump to the next or previous pin |
+| `↑` `↓` or `k` `j` | Move between headings and items |
+| `←` `→` | Page through this pin only |
+| `enter` / `a` | Open the view or item / show item actions |
+| `alt+↑` `alt+↓` | Move this pin up or down |
+| `ctrl+←` `ctrl+→` | Move the sidebar divider left or right |
+| `m` | Open pin options to set the page size or sidebar width |
+| `+` `-` | Show one more or one fewer item per page |
+| `c` `d` `s` | One line per item, details and meters, or just the summary |
+| `r` / `p` | Restore this pin's defaults / unpin it |
+| `esc` | Return to the conversation or view |
+
+Drag the divider to resize the sidebar or double-click it to reset the width. `ctrl+←` and `ctrl+→` also work in an empty input box. If you have a draft, these keys move by word instead. Press `alt+i` first to resize without moving the cursor.
+
+For an exact width, right-click a pin heading or press `m` while focused on a pin. **Sidebar width** applies to all pins. Zunk saves it as a percentage of the window (`sidebar_width`, 10–80%, default 35%). When shown side by side, pins get at least 24 columns and the conversation gets at least 40. Resizing the window leaves your preference intact.
+
+Zunk saves the order, page size and display style. `sidebar_items` defaults to five items per page. Set `items` from 1 to 200 on an individual pin to override it. For example, with GitHub enabled:
+
+```toml
+[setting.terminal]
+sidebar = true
+pins = ["issues", "agents", "usage"]
+pin_layout = { issues = { items = 10 }, agents = { style = "detail" }, usage = { style = "summary" } }
+```
+
+If you configured `sidebar_order` or `sidebar_hidden`, replace those lists with `pins` for the views to keep alongside Chat and `tabs` for the ones to cycle through.
 
 Scroll up to read what came before. The text stays where it is while a reply streams, and the status says how many new lines there are below. Scroll to the end, or send a message, to follow the conversation again.
 
@@ -55,6 +89,53 @@ Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `
 Type `/` for commands or `@` for files of the project. `↑` and `↓` select a suggestion and `enter` takes it. The path of a file is inserted into the message, while images and documents the model can take are attached. `ctrl+z` and `ctrl+y` undo and redo, also after `ctrl+c` cleared the input box.
 
 Empty sessions open with a welcome panel (`terminal.welcome`) showing the active model, working mode, quick actions, and recent sessions until the first message is sent.
+
+### Status
+
+The row above the conversation shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
+
+```toml
+[setting.terminal]
+status = ["state", "work", "tasks", "git"]
+```
+
+That is the default. Earlier parts get room first. Remove a name to leave it out, move it up to give it priority, or use `[]` for no status text. Repeated names count once. Missing extensions and empty parts take no space.
+
+| Name | What it shows |
+| --- | --- |
+| `state` | The current activity. |
+| `work` | Active jobs and agents. Click a count to see them. |
+| `tasks` | The first task ready to start, or one in progress if none is ready. Tasks assigned to agents are left out. Click to open Tasks. |
+| `git` | The branch or short commit ID, with changed files (`*3`), commits ahead (`↑2`) and behind (`↓1`) when nonzero. Click to open Git. |
+
+Git reads local state when asked and after changes in the session. The status does not open a view, poll a forge or fetch from a remote. A change made outside zunk may not appear until the next turn.
+
+Extensions can add [status providers](extensions.md#status-providers).
+
+### Themes
+
+Press `f2` and choose **Theme** under **terminal**. The picker lists the built-in themes first, then themes from enabled extensions. Changes take effect immediately.
+
+| Theme | Colors |
+| --- | --- |
+| `dark` (default) | Neutral grays on near-black with the wordmark's blue, green, yellow and red accents |
+| `light` | Purple on pale gray |
+| `classic` | The original dark theme with purple highlights |
+| `tide` | Turquoise on deep blue |
+| `ember` | Orange on warm charcoal |
+| `paper` | Forest green on ivory |
+
+Try one for a single run with `zunk -s terminal.theme=tide`. To keep it, use the picker or set it in [zunk.toml](#configuration). Each built-in theme also has its own color settings. For example, to change only the accent in `tide`:
+
+```toml
+[setting.terminal]
+theme = "tide"
+tide = { accent = "#ffbacc" }
+```
+
+If a saved theme is unavailable, zunk uses `dark` and says so in Settings. It keeps the saved name, so enabling the extension again restores the theme unless you choose another one.
+
+See [Themes for extensions](extensions.md#themes) to contribute a palette.
 
 ## Attachments
 
@@ -98,7 +179,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 
 ## Web search and diagnostics
 
-`/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
+`/web` opens the Web view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
 
 `/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of zunk, each with the way to solve it. It also names the extensions that take over a part of zunk. It then checks the active model, registered tools and disabled overrides, which tools are not offered because they have nothing to work with and why, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
@@ -139,7 +220,7 @@ github = true  # also enables git
 | `/log` | Show the commit graph |
 | `/github` | Manage the GitHub account. zunk uses the account of the GitHub CLI if it is installed, or an access token |
 
-All of them are in the sidebar, together with the current branch, its pull request and CI status. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
+Open these views with `alt+v` or pin the ones you want alongside Chat. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
 
 The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. After ten turns in a row started by events, further ones wait for you.
 
@@ -196,7 +277,7 @@ max_tokens = 150000
 
 ## Usage and cost
 
-`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The sidebar shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so zunk has a list of them. Where a provider does not report them, zunk shows them as unknown, and you can set prices yourself:
+`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The Usage view shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so zunk has a list of them. Where a provider does not report them, zunk shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]
@@ -208,7 +289,7 @@ A turn has no limit unless you set one. Set one for work nobody watches. `loop.m
 
 To limit what a turn uses, set `loop.max_cost` in dollars or `loop.max_tokens`. zunk checks the limit after each response, before it runs the tools the model asked for. If it cannot tell what a model costs or how many tokens it used, it ends the turn there and says so, since the limit would do nothing. Models that are free or part of a plan never reach a cost limit.
 
-OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
+OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the Usage view shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
 
 "Tool calls" in the details of the session shows how often each tool was called, by extension, and which tools were not. For each it has the failed calls, those whose arguments were not a JSON object, and the approximate size of the arguments and results. What cannot be measured, such as the result of a call that was interrupted, is shown as unknown and not as 0. Calls that were undone count, those that a fork copied from another session do not, and calls by subagents are not included.
 

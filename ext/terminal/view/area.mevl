@@ -1,21 +1,10 @@
-# what is shown besides the conversation, and which of it has the keyboard
-#
-# the views are in the sidebar, or one of them is in place of the conversation. the details of an
-# item are in place of the conversation too, so the list they are from and the message box stay in
-# sight.
+# Chat or one extension view in the conversation area, and optional pinned views beside it
 
-use draw.look
-use draw.plain
 use input.key
-use std.list
-use std.math
-use std.text
 use std.time
 use view.board
 use view.details
-use view.hud
 use view.views
-use zunk.terminal
 
 # how much of the height one key scrolls
 var PAGE_PART: int = 2
@@ -25,6 +14,9 @@ var WAIT_SECONDS: num = 0.2
 
 # whether the sidebar is switched on
 var is_on: bool = false
+
+# the sidebar can borrow the keyboard without replacing the view or draft below it
+var inspecting: bool = false
 
 # what has the keyboard: "input" for the message box, "views" or "details"
 var focus: str = "input"
@@ -42,137 +34,72 @@ var has_room: bool = true
 # until when the sidebar waits for its views, nil while it has no place, and 0 once it was drawn there
 var waits_until: num = nil
 
-# the sidebar's last laid out rows and how many belong to the pinned header (hud + tabs)
-var side_rows: []any = []
-var header_rows: int = 0
+# keep positions, not items or subscriptions, when moving between views
+var positions: any = {}
 
-# remembered mark, fallback index, and scroll position per sidebar tab
-var tab_marks: any = {}
-var tab_mark_ats: any = {}
-var tab_tops: any = {}
+# last laid out rows of the sidebar
+var side_rows: []any = []
 
 # opens a page, and puts a text into the message box, which the screen sets
 var page_open: fun(str, any) = nil
 var mention: fun(str) = nil
 
-# ensure the sidebar has a valid active tab when tabs exist
-fun side_tab_ensure() do
-    var tabs: []str = views.view_tab_groups()
-    if tabs.len == 0 do
-        side.tab = ""
-        ret
+# find the view under any open details, independently of keyboard focus
+# ---
+# ret: the view name, or "" for Chat
+fun current() str do
+    if main == nil do
+        ret ""
     end
-    if side.tab == "" or list.find(tabs, side.tab) == 0 do
-        side.tab = tabs[1]
-    end
+    ret main.only
 end
 
-# switch the active sidebar tab to a named group if available
+# find the board that takes input while a view is focused
 # ---
-# group: "work", "repo", or "services"
-fun side_tab_set(group: str) do
-    var tabs: []str = views.view_tab_groups()
-    if list.find(tabs, group) == 0 do
-        ret
-    end
-    if side.tab != "" and side.tab != group do
-        tab_marks[side.tab] = side.marked
-        tab_mark_ats[side.tab] = side.marked_at
-        tab_tops[side.tab] = side.top
-    end
-    if side.tab != group do
-        side.tab = group
-        side.filter = ""
-        side.marked = tab_marks[group] or ""
-        side.marked_at = tab_mark_ats[group] or 1
-        side.top = tab_tops[group] or 1
-        side.is_following = true
-    end
-end
-
-# cycle the active sidebar tab by a signed step
-# ---
-# step: 1 for next, -1 for previous
-fun side_tab_step(step: int) do
-    var tabs: []str = views.view_tab_groups()
-    if tabs.len <= 1 do
-        ret
-    end
-    side_tab_ensure()
-    var at: int = list.find(tabs, side.tab)
-    if at == 0 do
-        at = 1
-    end
-    var next: int = (at - 1 + step + tabs.len) % tabs.len + 1
-    side_tab_set(tabs[next])
-end
-
-# find the board that has the keyboard, or would get it
-# ---
-# ret: the board
+# ret: the board, or nil in Chat
 fun board_find() board.board do
-    if main != nil do
-        ret main
-    end
-    ret side
+    ret main
 end
 
-# whether the sidebar is in sight
+# whether pins have a place beside the conversation
 # ---
-# ret: whether it is
+# ret: whether they are shown
 fun side_is_shown() bool do
-    ret is_on and has_room and (hud.is_shown() or side.has_any())
+    ret is_on and has_room and side.view_list().len > 0
 end
 
-# whether the hud is in sight, above the sidebar's views beside the conversation or in place of it
+# whether the context view already shows the token figures in the status line
 # ---
-# ret: whether it is
+# ret: whether they need not be repeated
 fun hud_is_in_sight() bool do
-    ret side_is_shown() or main == nil and main_describe() == "views" and hud.is_shown()
+    if side_is_shown() do
+        for one in side.acts do
+            if one != nil and one.kind == "item" and one.view.name == "context" and one.item.part != nil do
+                ret true
+            end
+        end
+    end
+    ret false
 end
 
-# whether something is in place of the conversation. in a window without room for the sidebar that
-# is where its views are, while they have the keyboard
+# say what is in place of the conversation
 # ---
-# ret: "details", "views" or "" for the conversation
+# ret: "details", "views" or "" for Chat
 fun main_describe() str do
     if details.details_find() != nil do
         ret "details"
     end
-    if main != nil or (focus == "views" and not side_is_shown()) do
+    if main != nil do
         ret "views"
     end
     ret ""
 end
 
-# switch the sidebar on or off
+# show or hide pins without changing the active view or taking the keyboard
 # ---
-# wanted: whether it is to be on
+# wanted: whether to show them
 fun side_switch(wanted: bool) do
     is_on = wanted
-end
-
-# whether the sidebar's views have a place: beside the conversation, or in place of it while they have
-# the keyboard or lead to the details that have it
-# ---
-# ret: whether they have one
-fun side_is_open() bool do
-    if is_on and has_room do
-        ret true
-    end
-    ret main == nil and (focus == "views" or focus == "details" and focus_before == "views")
-end
-
-# list the views that are in the sidebar while it has a place: those of all tabs, and of the hud above
-# them
-# ---
-# ret: the views as views.view_list gives them
-fun side_view_list() []any do
-    var listed: []any = views.view_list_beside()
-    for one in views.view_list_hud() do
-        listed.push(one)
-    end
-    ret listed
 end
 
 # find how long the sidebar still waits for its views. what they told the last time is gone, since
@@ -180,7 +107,7 @@ end
 # ---
 # ret: the seconds, 0 when nothing has to wait for it
 fun side_wait() num do
-    if not side_is_open() do
+    if not side_is_shown() do
         waits_until = nil
         ret 0
     end
@@ -188,75 +115,79 @@ fun side_wait() num do
         waits_until = time.clock() + WAIT_SECONDS
     end
     var left: num = waits_until - time.clock()
-    if left <= 0 or views.view_has_told(side_view_list()) do
+    if left <= 0 or views.view_has_told(side.view_list()) do
         waits_until = 0
         ret 0
     end
     ret left
 end
 
-# list the views somebody can see, or gets back to by closing what covers them. the sidebar needs all
-# of its own: a folded one has a summary, one of another tab counts for the number on that tab, and
-# an empty one is there as soon as something is in it
+# list the views somebody can see or returns to by closing what covers them
 # ---
-# ret: their names, some of them more than once
+# ret: names, possibly repeated when a view is also pinned
 fun sight_list() []str do
     var names: []str = []
-    if side_is_open() do
-        for one in side_view_list() do
+    if is_on and has_room do
+        for one in side.view_list() do
             names.push(one.name)
         end
     end
     if main != nil do
         names.push(main.only)
     end
-
-    # open details are of a view whose list can be out of sight
     for on in details.opened do
         names.push(on.view)
     end
     ret names
 end
 
-# give the keyboard to the views of the sidebar
-fun side_focus() do
-    side_switch(true)
-    side_tab_ensure()
-    main = nil
-    focus = "views"
-    side.is_following = true
+# go back to the conversation without disturbing the pins or the draft
+fun area_leave() do
+    details.details_close_all()
+    if main != nil do
+        positions[main.only] = main.keep()
+        main = nil
+    end
+    focus = "input"
 end
 
-# show a view and give it the keyboard, wherever it is
+# show a view in place of Chat, even when it is pinned or not a configured tab
 # ---
-# name: its name
+# name: the view name
 fun view_focus(name: str) do
-    if views.view_is_beside(name) do
-        var one: any = views.view_find(name)
-        if one != nil do
-            side_tab_set(one.group)
-        end
-        side_focus()
-        side.want(name)
-        ret
-    end
-    details.details_close_all()
+    area_leave()
     main = board.board_make(name)
-    views.view_ask_again(name)
-    main.want(name)
+    if positions[name] != nil do
+        main.restore(positions[name])
+    end
     focus = "views"
+end
+
+# step around Chat and the configured views. a view outside the list starts at Chat.
+# ---
+# step: how far to go, negative for backwards
+fun cycle(step: int) do
+    var tabs: []any = views.configured("tabs")
+    var at: int = 0
+    for i, one in tabs do
+        if one.name == current() do
+            at = i
+            brk
+        end
+    end
+    var count: int = tabs.len + 1
+    var next: int = ((at + step) % count + count) % count
+    if next == 0 do
+        area_leave()
+    end
+    or do
+        view_focus(tabs[next].name)
+    end
 end
 
 # go back to the message box
 fun input_focus() do
-    focus = "input"
-end
-
-# go back to the conversation, and leave the sidebar as it is
-fun area_leave() do
-    details.details_close_all()
-    main = nil
-    focus = "input"
+    area_leave()
 end
 
 # close what is in place of the conversation, the newest first
@@ -271,8 +202,7 @@ fun main_close() bool do
         ret true
     end
     if main != nil do
-        main = nil
-        focus = "input"
+        area_leave()
         ret true
     end
     ret false
@@ -296,38 +226,13 @@ fun focus_set(to: str) do
     end
 end
 
-# do what a key does to the sidebar: show it and go there, or hide it when the keyboard is there
-fun side_key() do
-    if focus == "views" and main == nil do
-        is_on = false
-        focus = "input"
-        if details.details_find() != nil do
-            details.details_close_all()
-        end
-        ret
-    end
-    side_focus()
-end
-
 # open what is marked: its details, its page, or else what can be done with it
 # ---
 # entry: the entry
 fun entry_open(entry: any) do
-    var on: board.board = board_find()
-    if entry.kind == "heading" do
-        on.fold(entry.view.name, not on.is_folded(entry.view.name))
-        ret
-    end
-    if entry.kind == "more" do
-        on.lengthen(entry.view.name)
-        ret
-    end
     if entry.item.has_details do
         details.details_open(entry.view.name, entry.item.id, entry.item.label or "")
-        if not has_room do
-            # they cover the list, so there is nothing else to use the keys for
-            focus_set("details")
-        end
+        focus_set("details")
     end
     or entry.item.page != nil do
         page_open(entry.item.page, entry.item.id)
@@ -346,67 +251,26 @@ fun entry_act(entry: any) do
     end
 end
 
-# have open details follow the mark, so a list can be read through
-fun details_follow_mark() do
-    var entry: any = board_find().find()
-    if details.details_find() != nil and entry != nil and entry.kind == "item" and entry.item.has_details do
-        details.details_open(entry.view.name, entry.item.id, entry.item.label or "")
-    end
-end
-
 # take a key while the views have the keyboard
 # ---
 # event: the key event
 # ret:   whether it was used
 fun views_key_take(event: any) bool do
-    var on: board.board = board_find()
-    if main == nil and key.key_does(event, "focus") do
-        side_tab_step(1)
+    if main.key_take(event) do
         ret true
     end
-    if main == nil and key.key_does_back(event, "focus") do
-        side_tab_step(-1)
-        ret true
-    end
-    var entry: any = on.find()
     var name: str = key.key_name(event)
-    var filter: str = on.filter
-    if on.key_take(event) do
-        # a search marks something with each letter, and nobody chose that
-        if on.filter == filter do
-            details_follow_mark()
-        end
-        ret true
+    if name != "enter" and name != "right" do
+        ret false
     end
-
-    if name == "enter" and entry != nil do
-        # a second time it is about what was opened
-        var shown: details.details = details.details_find()
-        if shown != nil and entry.kind == "item" and shown.view == entry.view.name and shown.id == entry.item.id do
-            focus_set("details")
+    var entry: any = main.find()
+    if entry != nil do
+        if name == "right" do
+            entry_act(entry)
         end
         or do
             entry_open(entry)
         end
-    end
-    or name == "right" and entry != nil do
-        if entry.kind == "heading" do
-            on.fold(entry.view.name, false)
-        end
-        or do
-            entry_act(entry)
-        end
-    end
-    or name == "left" and entry != nil do
-        on.fold(entry.view.name, true)
-    end
-    or name == "escape" do
-        if not main_close() do
-            focus = "input"
-        end
-    end
-    or name != "enter" and name != "right" and name != "left" do
-        ret false
     end
     ret true
 end
@@ -435,7 +299,7 @@ fun details_key_take(event: any) bool do
     or name == "right" or name == "enter" do
         views.action_open(details.details_find().title, details.action_list())
     end
-    or name == "left" or name == "escape" do
+    or name == "left" do
         main_close()
     end
     or do
@@ -444,18 +308,21 @@ fun details_key_take(event: any) bool do
     ret true
 end
 
-# take a key while the keyboard is not at the message box
+# take a key for the main area. escape dismisses the visible layer even if the draft has focus.
 # ---
 # event: the key event
 # ret:   whether it was used
 fun area_key_take(event: any) bool do
-    if focus == "input" do
-        ret false
+    if key.key_name(event) == "escape" do
+        if focus == "views" and main.filter != "" do
+            ret main.key_take(event)
+        end
+        ret main_close()
     end
-    if focus == "details" and details.details_find() != nil do
+    if focus == "details" do
         ret details_key_take(event)
     end
-    ret views_key_take(event)
+    ret focus == "views" and views_key_take(event)
 end
 
 # scroll what is in place of the conversation
@@ -468,39 +335,12 @@ fun main_scroll(rows: int) bool do
         details.details_scroll(rows)
     end
     or shown == "views" do
-        board_find().scroll(rows)
+        main.scroll(rows)
     end
     or do
         ret false
     end
     ret true
-end
-
-# take a click on the views, wherever they are
-# ---
-# y:         the row on their board, from 0
-# is_beside: whether it was in the sidebar
-# is_right:  whether it was the right button, which opens what can be done
-fun views_click(y: int, is_beside: bool, is_right: bool) do
-    if is_beside do
-        main = nil
-    end
-    var on: board.board = board_find()
-    var entry: any = on.entry_at(y)
-    focus = "views"
-    if entry == nil or not entry.is_stop and (entry.kind != "heading" or on.only != "") do
-        ret
-    end
-
-    # what is clicked is in sight, so nothing has to move
-    on.mark(entry.key)
-    on.is_following = false
-    if is_right do
-        entry_act(entry)
-    end
-    or do
-        entry_open(entry)
-    end
 end
 
 # find the key of the item whose details are open
@@ -513,19 +353,55 @@ fun open_key() str do
     ret "{details.opened[1].view}/{details.opened[1].id}"
 end
 
-# take a click in the sidebar, dispatching between the pinned header and scrolling board
+# open a row in the main area, whether reached by mouse or keyboard
 # ---
-# x:        column relative to the sidebar's left edge, from 0
-# y:        row from top of sidebar, from 0
-# is_right: whether it was the right mouse button
-fun side_click(x: int, y: int, is_right: bool = false) do
-    if y < header_rows do
-        if not is_right and y >= 0 and y < side_rows.len do
-            look.row_click(side_rows[y + 1], x)
-        end
+# on:       the board it came from
+# entry:    the row's owner, or nil
+# is_right: whether actions were requested instead
+fun entry_choose(on: board.board, entry: any, is_right: bool) do
+    if entry == nil do
         ret
     end
-    views_click(y - header_rows, true, is_right)
+    if on.only == "" do
+        inspecting = false
+        side.is_following = false
+        view_focus(entry.view.name)
+        if entry.kind != "item" or not views.item_is_active(entry.item) do
+            ret
+        end
+        main.search("")
+    end
+    if not entry.is_stop do
+        ret
+    end
+    focus = "views"
+    main.mark(entry.key)
+    # a row clicked in the main area is already in sight
+    main.is_following = on.only == ""
+    if is_right do
+        entry_act(entry)
+    end
+    or do
+        entry_open(entry)
+    end
+end
+
+# take a click on a pin, turning its page in place
+# ---
+# x:        column in the sidebar, from 0
+# y:        row in the sidebar, from 0
+# is_right: whether the right button was used
+fun side_click(x: int, y: int, is_right: bool = false) do
+    var entry: any = side.entry_at(y)
+    if entry != nil and entry.kind == "pager" do
+        var step: int = 1
+        if x < entry.split do
+            step = -1
+        end
+        side.turn(entry, step)
+        ret
+    end
+    entry_choose(side, entry, is_right)
 end
 
 # take a click on the views that are in place of the conversation
@@ -534,124 +410,7 @@ end
 # y:        the row, from 0
 # is_right: whether it was the right mouse button
 fun main_click(x: int, y: int, is_right: bool) do
-    if main == nil do
-        side_click(x, y, is_right)
-        ret
-    end
-    views_click(y, false, is_right)
-end
-
-# count what is active in a tab group: what runs, and what needs attention
-# ---
-# group: "work", "repo", or "services"
-# ret:   { count, fg }
-fun tab_activity(group: str) any do
-    var active: int = 0
-    var has_bad: bool = false
-    var has_warn: bool = false
-    for one in views.view_list_beside(group) do
-        for item in views.view_items(one.name) do
-            if item.kind == "title" do
-                cnt
-            end
-            if item.fg == "bad" do
-                has_bad = true
-                active = active + 1
-            end
-            or item.since != nil or item.is_running == true do
-                active = active + 1
-            end
-            or one.name == "tasks" and item.lead != nil and (item.lead as []any).len > 0 do
-                var mark: str = item.lead[1].text or ""
-                if text.starts(mark, "[~]") do
-                    active = active + 1
-                end
-                or text.starts(mark, "[!]") do
-                    has_warn = true
-                    active = active + 1
-                end
-            end
-            or item.fg == "warn" do
-                has_warn = true
-                active = active + 1
-            end
-        end
-    end
-    var fg: str = ""
-    if has_bad do
-        fg = look.color.bad
-    end
-    or has_warn do
-        fg = look.color.warn
-    end
-    or active > 0 do
-        fg = look.color.accent
-    end
-    ret { count: active, fg: fg }
-end
-
-# lay out the compact clickable tab strip row
-# ---
-# columns: sidebar width
-# ret:     the shaded tab row
-fun tabs_lay(columns: int) []any do
-    var tabs: []str = views.view_tab_groups()
-    var room: int = math.max(columns - 4, 4) as int
-    var blocks: []any = []
-    for g in tabs do
-        var title: str = views.view_tab_title(g)
-        var badge: any = tab_activity(g)
-        var is_active: bool = g == side.tab
-        var parts: []any = []
-        if is_active do
-            parts.push(look.part(title, look.color.accent, true))
-        end
-        or do
-            parts.push(look.dim(title))
-        end
-        if badge.count > 0 do
-            parts.push(look.part(" {badge.count}", badge.fg, true))
-        end
-        var target: str = g
-        parts = look.row_act(parts, fun(_: int) do
-            side_tab_set(target)
-            side_focus()
-        end)
-        blocks.push(parts)
-    end
-
-    var gap: str = "   "
-    var total: int = 0
-    for b in blocks do
-        total = total + look.row_width(b)
-    end
-    if total + math.max(blocks.len - 1, 0) * 3 > room do
-        gap = "  "
-    end
-    if total + math.max(blocks.len - 1, 0) * 2 > room do
-        gap = " "
-    end
-
-    var row: []any = [look.quiet("  ")]
-    var used: int = 0
-    for i, b in blocks do
-        var w: int = look.row_width(b)
-        if i > 1 do
-            if used + gap.len + w > room do
-                brk
-            end
-            row.push(look.quiet(gap))
-            used = used + gap.len
-        end
-        or w > room do
-            # cut first tab cleanly if extremely narrow
-            row.push(look.row_act([look.part(plain.line_cut(views.view_tab_title(tabs[i]), room), look.color.accent, true)], b[1].act))
-            brk
-        end
-        row = look.row_join(row, b)
-        used = used + w
-    end
-    ret look.row_shade(row, columns, look.color.panel)
+    entry_choose(main, main.entry_at(y), is_right)
 end
 
 # lay out the sidebar
@@ -660,27 +419,8 @@ end
 # height:  how many rows it has
 # ret:     exactly that many rows
 fun side_lay(columns: int, height: int) []any do
-    side_tab_ensure()
-    var header: []any = hud.lay(columns)
-    var tabs: []str = views.view_tab_groups()
-    if tabs.len > 0 do
-        if header.len == 0 do
-            header.push(look.row_shade([], columns, look.color.panel))
-        end
-        header.push(tabs_lay(columns))
-    end
-    if header.len > height do
-        header = header[..height]
-    end
-    header_rows = header.len
-    var rows: []any = header[..]
-    if height - header_rows > 0 do
-        for row in side.lay(columns, height - header_rows, focus == "views" and main == nil, open_key()) do
-            rows.push(row)
-        end
-    end
-    side_rows = rows
-    ret rows
+    side_rows = side.lay(columns, height, inspecting, open_key())
+    ret side_rows
 end
 
 # lay out the views in place of the conversation
@@ -689,46 +429,25 @@ end
 # height:  how many rows there are
 # ret:     exactly that many rows
 fun main_lay(columns: int, height: int) []any do
-    if main == nil do
-        ret side_lay(columns, height)
-    end
     ret main.lay(columns, height, focus == "views")
 end
 
-# say what the keys do with what is marked, for the bar
+# say what the keys do with the current item, for the bar
 # ---
-# ret: { enter, act, fold, tabs, resize }: what enter is called, "" when it does nothing, and whether
-#      there are actions, something to fold, multiple sidebar tabs, and a sidebar beside the conversation
+# ret: { enter, act }: what enter opens and whether there are separate actions
 fun able_find() any do
-    if focus == "details" and details.details_find() != nil do
+    if focus == "details" do
         ret { act: details.action_list().len > 0 }
     end
-    var has_tabs: bool = main == nil and views.view_tab_groups().len > 1
-    var entry: any = board_find().find()
+    var entry: any = main.find()
     if entry == nil do
-        ret { enter: "", act: false, fold: false, tabs: has_tabs, resize: side_is_shown() }
+        ret { enter: "", act: false }
     end
-    if entry.kind == "heading" do
-        var said: str = "collapse"
-        if board_find().is_folded(entry.view.name) do
-            said = "expand"
-        end
-        ret { enter: said, act: false, fold: false, tabs: has_tabs, resize: side_is_shown() }
-    end
-    if entry.kind == "more" do
-        ret { enter: "show", act: false, fold: true, tabs: has_tabs, resize: side_is_shown() }
-    end
-    var shown: str = "open"
     var can_act: bool = (entry.item.actions or []).len > 0 or entry.item.mention != nil
     if not entry.item.has_details and entry.item.page == nil do
-        # there is only one thing enter can do then
-        shown = "actions"
-        can_act = false
+        ret { enter: "actions", act: false }
     end
-    or open_key() == entry.key do
-        shown = "focus details"
-    end
-    ret { enter: shown, act: can_act, fold: main == nil, tabs: has_tabs, resize: side_is_shown() }
+    ret { enter: "open", act: can_act }
 end
 
 # copy a flat record map so keep/restore does not alias live board state
@@ -745,49 +464,48 @@ fun copy_map(src: any) any do
     ret out
 end
 
-# say what is shown, to show it again after zunk opened the session anew
+# save navigation without holding any subscription or rendered items
 # ---
 # ret: what area_restore takes
 fun area_keep() any do
-    var held: any = {
-        is_on: is_on,
-        tab: side.tab,
-        user_folded: copy_map(side.user_folded),
-        folded: copy_map(side.folded),
-        whole: copy_map(side.whole),
-        marked: side.marked,
-        focus: focus
-    }
+    var saved: any = copy_map(positions)
     if main != nil do
-        held.main = { name: main.only, marked: main.marked }
+        saved[main.only] = main.keep()
     end
-    if details.opened.len > 0 do
-        var on: details.details = details.opened[1]
-        held.details = { view: on.view, id: on.id, title: on.title }
+    var opened: []any = []
+    for on in details.opened do
+        opened.push({ view: on.view, id: on.id, title: on.title })
     end
-    ret held
+    ret {
+        is_on: is_on, top: side.top, pages: copy_map(side.pages),
+        name: current(), positions: saved, opened: opened
+    }
 end
 
-# show again what was shown
+# restore navigation, dropping a view if its extension is no longer installed
 # ---
-# held: what area_keep gave
+# held: what area_keep gave, or just the pin state when changing sessions
 fun area_restore(held: any) do
+    area_leave()
     side_switch(held.is_on)
-    if held.tab != nil do
-        side_tab_set(held.tab)
+    side.top = (held.top or 1) as int
+    side.pages = copy_map(held.pages)
+    positions = copy_map(held.positions)
+    if held.name != nil and held.name != "" and views.view_find(held.name) != nil do
+        view_focus(held.name)
     end
-    side.user_folded = copy_map(held.user_folded)
-    side.folded = copy_map(held.folded)
-    side.whole = copy_map(held.whole)
-    side.marked = held.marked or ""
-    if held.main != nil and views.view_find(held.main.name) != nil do
-        view_focus(held.main.name)
-        if main != nil do
-            main.mark(held.main.marked)
+    for i, on in held.opened or [] do
+        if views.view_find(on.view) == nil do
+            brk
+        end
+        if i == 1 do
+            details.details_open(on.view, on.id, on.title)
+        end
+        or do
+            details.details_follow(on.id, on.title)
         end
     end
-    if held.details != nil and views.view_find(held.details.view) != nil do
-        details.details_open(held.details.view, held.details.id, held.details.title)
+    if details.details_find() != nil do
+        focus_set("details")
     end
-    focus = held.focus
 end

@@ -1,10 +1,10 @@
-# zunk
+# <img src="doc/image/zunk.svg" width="192" alt="zunk">
 
 A coding agent for the terminal that you can take apart.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="doc/image/zunk-light.png">
-  <img src="doc/image/zunk-dark.png" alt="zunk in a terminal: a finished turn with an edit and a test run, and the sidebar with context, usage and changed files">
+  <img src="doc/image/zunk-dark.png" alt="zunk in a terminal: a finished turn with an edit and a test run, Git status above the tabs, and Changes and Check pinned beside Chat">
 </picture>
 
 Everything in zunk is an extension: the agent loop, the context builder, model providers, tools, approval, undo, and the terminal interface itself. Any of them can be disabled or replaced. The core is deliberately small and does five things: it keeps the session journal, enforces permissions, routes calls between extensions, loads extensions, and manages their settings.
