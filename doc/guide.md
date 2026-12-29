@@ -244,6 +244,10 @@ Credentials are stored in files only you can read, in `~/.zunk/secret`, and neve
 
 `/model` lists the models of all connected providers. zunk never switches providers on its own when one is unavailable or has reached a limit.
 
+You can also ask zunk to use a particular model for a subagent. For example, “Have a Pack 7 agent review this change” can find `lab/pack-7` if your provider lists it. The `model_search` tool matches parts of the provider or model ID, ignoring case and separators. It does not change the model in your chat.
+
+You can give requirements instead, such as “Find an inexpensive model that accepts images and has room for 100k tokens.” The agent can list models and compare the limits, attachments, reasoning options and prices your providers report. Missing prices are unknown, not zero.
+
 When Claude declines a request, the API retries it on the model Anthropic recommends for that, and zunk tells you which one answered. Each attempt is billed. Turn it off with `claude.fallback`.
 
 ## Context
