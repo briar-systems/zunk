@@ -1,0 +1,216 @@
+# matching model ids and describing a page of candidates for the agent
+
+use contract
+use std.list
+use std.text
+use zunk.json
+use zunk.role
+use zunk.session
+use zunk.setting
+use zunk.utf8
+
+# find which attachments a model takes, including the person's override
+# ---
+# name:   the model name without the provider
+# inputs: the provider's answer, or nil when unknown
+# ret:    the kinds it takes, or nil
+fun inputs_find(name: str, inputs: any) any do
+    var overrides: rec = session.setting("accepted_attachments")
+    var pattern: str = setting.pattern_find(overrides, name)
+    if pattern != nil do
+        ret overrides[pattern]
+    end
+    ret inputs
+end
+
+# ignore spacing and separators in ids
+# ---
+# name: a query or id
+# ret:  its searchable form
+fun fold(name: str) str do
+    name = text.lower(name)
+    for separator in [" ", "-", "_", ".", "/", ":", "\t"] do
+        name = text.replace(name, separator, "")
+    end
+    ret name
+end
+
+# prefer an exact id, then a contiguous match, then letters in order with fewer skips
+# ---
+# id:     provider/name
+# name:   unqualified model name
+# query:  what the agent asked for
+# needle: folded query
+# ret:    rank, lower first, or -1 for no match
+fun rank(id: str, name: str, query: str, needle: str) int do
+    if query == "" or query == id do
+        ret 0
+    end
+    if query == name do
+        ret 1
+    end
+    var full: str = fold(id)
+    var short: str = fold(name)
+    if needle == "" do
+        ret -1
+    end
+    if needle == full or needle == short do
+        ret 2
+    end
+    if text.find(short, needle) != 0 do
+        ret 3
+    end
+    if text.find(full, needle) != 0 do
+        ret 4
+    end
+
+    var pos: int = 1
+    var start: int = 1
+    for pos <= needle.len do
+        if start > full.len do
+            ret -1
+        end
+        var size: int = utf8.code_size(needle, pos)
+        var at: int = text.find(full[start..], needle[pos..(pos + size - 1)])
+        if at == 0 do
+            ret -1
+        end
+        start = start + at - 1 + size
+        pos = pos + size
+    end
+    ret 5 + start - pos
+end
+
+# keep only published rates, not provider-specific data
+# ---
+# price: the rates in dollars per million tokens
+# ret:   known rates, or nil
+fun rates(price: any) any do
+    if not (price is rec) do
+        ret nil
+    end
+    var known: rec = {}
+    for key in ["input", "output", "cached"] do
+        if contract.number_is_fine(price[key]) do
+            known[key] = price[key]
+        end
+    end
+    if known.input == nil and known.output == nil and known.cached == nil do
+        ret nil
+    end
+    ret known
+end
+
+# expose only known specs, keeping zero and empty lists distinct from absent fields
+# ---
+# item:   a ranked match
+# prices: configured rates by model name
+# ret:    a result for the agent
+fun describe(item: any, prices: rec) any do
+    var spec: any = item.model.spec
+    var result: any = { id: item.id }
+    var inputs: any = inputs_find(spec.name, spec.inputs)
+    if inputs != nil do
+        result.inputs = inputs
+    end
+    if spec.window != nil do
+        result.window = spec.window
+    end
+    if contract.number_is_fine(spec.max_tokens) do
+        result.max_tokens = spec.max_tokens
+    end
+    if spec.efforts is []any do
+        var efforts: []str = []
+        for level in spec.efforts as []any do
+            if level is str do
+                efforts.push(level)
+            end
+        end
+        if efforts.len == spec.efforts.len do
+            result.efforts = efforts
+        end
+    end
+    if spec.can_think is bool do
+        result.can_think = spec.can_think
+    end
+    if list.find(["use", "plan", "free"], item.model.billing) != 0 do
+        result.billing = item.model.billing
+    end
+    var price: any = rates(spec.price)
+    if price != nil do
+        var above: any = rates(spec.price.above)
+        if contract.number_is_fine(spec.price.from) and above != nil do
+            price.from = spec.price.from
+            price.above = above
+        end
+    end
+    or result.billing != "plan" and result.billing != "free" do
+        price = rates(prices[spec.name])
+    end
+    if price != nil do
+        result.usd_per_million = price
+    end
+    ret result
+end
+
+# the model_search tool
+# ---
+# input:   { query, limit, offset }
+# catalog: list models and failed providers
+# ret:     a page of models as json, with next_offset when there are more
+fun page(input: any, catalog: fun(bool) any) str do
+    if input.query != nil and not (input.query is str) do
+        fail "query must be a string"
+    end
+    if input.limit != nil and (not (input.limit is int) or input.limit < 1 or input.limit > 50) do
+        fail "limit must be an integer from 1 to 50"
+    end
+    if input.offset != nil and (not (input.offset is int) or input.offset < 0) do
+        fail "offset must be a nonnegative integer"
+    end
+    var query: str = text.trim(input.query or "")
+    var needle: str = fold(query)
+    var limit: int = input.limit or 20
+    var offset: int = input.offset or 0
+    var found: any = catalog(false)
+    var matches: []any = []
+    for model in found.models as []any do
+        var id: str = "{model.provider}/{model.name}"
+        var score: int = rank(id, model.name, query, needle)
+        if score >= 0 do
+            matches.push({ id: id, score: score, model: model })
+        end
+    end
+    list.sort(matches, fun(a: any, b: any) bool do
+        ret a.score < b.score or a.score == b.score and a.id < b.id
+    end)
+
+    # ask usage once, only for names on this page without provider rates
+    var items: []any = []
+    var missing: []str = []
+    for offset < matches.len and items.len < limit do
+        offset = offset + 1
+        var item: any = matches[offset]
+        items.push(item)
+        if item.model.spec.price == nil do
+            missing.push(item.model.name)
+        end
+    end
+    var prices: rec = {}
+    if missing.len > 0 and role.list("usage.prices").len > 0 do
+        prices = role.call("usage.prices", missing)
+    end
+
+    var models: []any = []
+    for item in items do
+        models.push(describe(item, prices))
+    end
+    var result: any = { total: matches.len, models: models }
+    if found.errors.len > 0 do
+        result.errors = found.errors
+    end
+    if offset < matches.len do
+        result.next_offset = offset
+    end
+    ret json.write(result)
+end
