@@ -1,0 +1,102 @@
+# activity and navigation stay on separate rows. only the workspace owns the current view
+
+use draw.look
+use draw.plain
+use std.list
+use std.math
+use view.status
+use view.views
+
+# the small wordmark uses the same tile colors as the full-size one
+var tiles: []any = [
+    look.part("z", "#000000", true, "#F43F3C"), look.part("u", "#000000", true, "#36D35B"),
+    look.part("n", "#000000", true, "#4284FA"), look.part("k", "#000000", true, "#FFDC24")
+]
+
+# the last rows on screen, for clicks
+var rows: []any = []
+
+# how to open a view, choose among them and show or hide the pinned ones
+var open: fun(str) = nil
+var choose: fun() = nil
+var pins: fun() = nil
+
+# lay out a contiguous run of tabs that includes the current one, even for a one-off view
+# ---
+# columns: available cells
+# current: view name or the empty string for Chat
+# ret:     the clickable parts
+fun tabs_lay(columns: int, current: str) []any do
+    var tabs: []any = views.configured("tabs")
+    list.insert(tabs, 1, { name: "", title: "Chat" })
+    var at: int = 0
+    for i, one in tabs do
+        if one.name == current do
+            at = i
+        end
+    end
+    if at == 0 do
+        var active: any = views.view_find(current)
+        if active != nil do
+            tabs.push(active)
+        end
+        at = tabs.len
+    end
+
+    var row: []any = []
+    var sizes: []int = []
+    var used: int = 0
+    var first: int = 1
+    for i, one in tabs do
+        var title: str = plain.line_cut(one.title, math.min(22, columns - 2) as int)
+        var part: any = look.dim(" {title} ")
+        if i == at do
+            part = look.part(" {title} ", look.color.text, true, look.color.marked)
+        end
+        var wide: int = look.row_width([part])
+        if i > at and used + wide > columns do
+            brk
+        end
+        for used + wide > columns and first < i do
+            used = used - sizes[first]
+            first = first + 1
+        end
+        sizes.push(wide)
+        used = used + wide
+        part.act = fun(_: int) do
+            open(one.name)
+        end
+        row.push(part)
+    end
+    ret row[first..]
+end
+
+# lay out the header across the whole screen, including any pinned views
+# ---
+# columns: screen width
+# current: main view, empty for Chat
+# shown:   whether the pins are visible
+# state:   what is happening now
+# work:    background activity
+fun lay(columns: int, current: str, shown: bool, state: []any, work: []any) do
+    var room: int = look.band_room(columns)
+    var info: []any = status.parts(room - 6, state, work, open)
+    var tools: []any = []
+    if room >= 40 do
+        var label: str = "Show pins"
+        if shown do
+            label = "Hide pins"
+        end
+        tools = look.row_act([look.part("Views", look.color.accent)], fun(_: int) do
+            choose()
+        end)
+        tools.push("   ")
+        tools = look.row_join(tools, look.row_act([look.dim(label)], fun(_: int) do
+            pins()
+        end))
+    end
+    var tabs: []any = tabs_lay(room - look.row_width(tools) - 2, current)
+    rows = []
+    look.band_lay(rows, [look.row_split(tiles, info, room)], columns, look.color.panel)
+    look.band_lay(rows, [look.row_split(tabs, tools, room)], columns, look.color.inset)
+end
