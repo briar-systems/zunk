@@ -548,8 +548,9 @@ The metadata passed to `provide` can have:
 | `about` | Description of its command. The view `clock` is opened with `/clock` |
 | `page` | The page that configures it, offered in its action menu |
 | `empty` | Text shown when it is opened with nothing in it |
+| `pin` | Preferred style when pinned. Use `detail` for meters and secondary text. The default is `compact` |
 
-`list` returns the items, or `{ sum, items }` with a short text shown next to the title. A view without items is hidden. Items support:
+`list` returns the items, or `{ sum, items }` with a short text shown next to the title. An empty pin keeps its heading. Items support:
 
 | Key | Description |
 |---|---|
@@ -561,7 +562,8 @@ The metadata passed to `provide` can have:
 | `part` | Progress from 0 to 1, shown as a bar that changes color when nearly full |
 | `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |
-| `tags` | List of `{ text, fg }` shown before the label, for example branch names. A narrow row, as in the sidebar, cuts or leaves out those it has no room for, and has them on the line below while the item is selected |
+| `tags` | List of `{ text, fg }` shown before the label, for example branch names. A compact pin shows only those that fit |
+| `pin` | Fields to use only when pinned: `label`, `value`, `about`, `tags`, `lead`, `part`, `since`, `fg`. The ID, actions and details stay the same |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
 | `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, `kind: "prose"` for one with several lines, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
@@ -580,7 +582,7 @@ The metadata passed to `provide` can have:
 
 Details are only loaded when they are opened, so `details` can read files or call other roles. While it waits, the extension takes no other messages. For something slow, return what is known and call `details_tell(id)` when the rest arrives.
 
-Users choose tabs and pins with `alt+v` and order them in settings. All views still open with their command. The terminal ignores the former `place` and `group` hints. For a short, always-visible summary, provide [status](status.md) separately. Extensions can also contribute [themes](themes.md).
+Users choose tabs and pins with `alt+v`. With `alt+i` they can reorder pins and override each pin’s page size and style. A `summary` pin shows only the heading and `sum` or item count. Group headings do not count toward the page size. All views still open with their command. The terminal ignores the former `place` and `group` hints. For a short, always-visible summary, provide [status](status.md) separately. Extensions can also contribute [themes](themes.md).
 
 ### Pages
 

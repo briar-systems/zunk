@@ -28,6 +28,7 @@ zunk install ~/my-ext     # review and install an extension, or update it
 | `alt+v` | Find a view, change tabs and pins |
 | `alt+p` | Pin or unpin the current view. In Chat, choose a view |
 | `alt+b` | Show or hide pins. With none pinned, choose a view |
+| `alt+i` | Focus pins or return to your draft |
 | `ctrl+↑` / `ctrl+↓` | Scroll the pinned views |
 | `esc` | Go back, or stop the turn. Twice while idle opens `/rewind` |
 | `ctrl+b` | Move the running command to the background |
@@ -48,7 +49,33 @@ In an open view:
 | Type | Search this view |
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
 
-The sidebar shows only pins. Drag its edge to resize it or double-click the edge to reset it. In a narrow window, `alt+b` shows pins in place of the conversation until you go back. Reorder tabs and pins in settings. If you configured `sidebar_order` or `sidebar_hidden`, replace those lists with `pins` for the views to keep alongside Chat and `tabs` for the ones to cycle through.
+**Pins** stay beside Chat. Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back.
+
+| Key while focused | Action |
+|---|---|
+| `tab` / `shift+tab` | Jump to the next or previous pin |
+| `↑` `↓` or `k` `j` | Move between headings and items |
+| `←` `→` | Page through this pin only |
+| `enter` / `a` | Open the view or item / show item actions |
+| `alt+↑` `alt+↓` | Move this pin up or down |
+| `m` | Open pin options, including direct entry of a page size |
+| `+` `-` | Show one more or one fewer item per page |
+| `c` `d` `s` | One line per item, details and meters, or just the summary |
+| `r` / `p` | Restore this pin's defaults / unpin it |
+| `esc` | Return to the conversation or view |
+
+Right-click a heading for the same options. Drag the sidebar edge to resize it or double-click to reset it. Use `ctrl+←` and `ctrl+→` from the keyboard.
+
+Zunk saves the order, page size and display style. `sidebar_items` defaults to five items per page. Set `items` from 1 to 200 on an individual pin to override it. For example, with GitHub enabled:
+
+```toml
+[setting.terminal]
+sidebar = true
+pins = ["issues", "agents", "usage"]
+pin_layout = { issues = { items = 10 }, agents = { style = "detail" }, usage = { style = "summary" } }
+```
+
+If you configured `sidebar_order` or `sidebar_hidden`, replace those lists with `pins` for the views to keep alongside Chat and `tabs` for the ones to cycle through.
 
 See [status providers](status.md) and [themes](themes.md) for more ways to customize the terminal.
 
