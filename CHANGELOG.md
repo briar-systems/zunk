@@ -4,11 +4,13 @@
 
 ### Fixed
 
+- A provider whose host has more than eight addresses could not be reached and said `host not found`, as Gemini did (briar-systems/mach-fetch#62).
 - Signing in through the browser on macOS could fail at once, because zunk sometimes closed the browser's connection before reading what it sent (#330).
 
 ### Dependencies
 
 - mach-std `^11.15.1`, which gives an accepted connection the blocking mode it was asked for on macOS (briar-systems/mach-std#1433).
+- mach-fetch `^0.9.5`, which reaches a host with any number of addresses.
 
 ## [0.2.2] - 2026-12-28
 
