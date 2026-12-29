@@ -7152,6 +7152,38 @@ test journal__reads_matching_kinds_once_in_order {
     if (!scenario_add(?s, manifest, str_len(manifest), main, str_len(main), nil, nil)) { ret 2; }
 }
 
+test journal__restored_payloads_belong_to_each_reader {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    val data: str = "{\"args\":[{\"line\\n\":\"a\\u0000b\"},42,true,null]}";
+    if (journal_append(?s.core.journal, "test", "tool.call", data) == 0) { ret 2; }
+    if (!scenario_reopen(?s))                                            { ret 3; }
+
+    val first:  str = "name = \"first\"\nversion = \"1\"\nabout = \"\"\n";
+    val change: str =
+        \\use zunk.journal
+        \\var got: []any = journal.read(1)
+        \\got[1].data.args[1] = nil
+    ;
+    if (!scenario_add(?s, first, str_len(first), change, str_len(change), nil, nil)) { ret 4; }
+
+    val second: str = "name = \"second\"\nversion = \"1\"\nabout = \"\"\n";
+    val keep:   str =
+        \\use zunk.journal
+        \\use zunk.role
+        \\var kept: []any = journal.read(1)
+        \\var again: []any = journal.read(1)
+        \\again[1].data.args[2] = 0
+        \\role.provide("test.kept", fun(_: any) any do ret kept[1].data end)
+    ;
+    if (!scenario_add(?s, second, str_len(second), keep, str_len(keep), nil, nil)) { ret 5; }
+    if (!core_start(?s.core))                                                      { ret 6; }
+    if (!scenario_call(?s, "test.kept", "{}"))                                     { ret 7; }
+    if (!str_equals(bytes_str(?s.why), data))                                      { ret 8; }
+}
+
 # extension exercising zunk.journal.store and zunk.journal.blob
 #[testing]
 val JOURNAL_STORE_TEST_MANIFEST: [_]u8 =
