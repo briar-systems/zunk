@@ -18,6 +18,7 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_contains;
+use std.types.string.str_equals;
 use std.types.string.str_last_index_char;
 use std.types.string.str_len;
 use std.types.string.str_starts_with;
@@ -25,6 +26,7 @@ use std.types.view.View;
 use zunk.core.core.CORE_NAME;
 use zunk.core.core.Core;
 use zunk.core.core.core_tell;
+use zunk.core.ext.approval.approval_exists;
 use zunk.core.ext.bundle.BUNDLE_MANIFEST;
 use zunk.core.ext.bundle.Bundle;
 use zunk.core.ext.bundle.bundle_drop;
@@ -32,6 +34,14 @@ use zunk.core.ext.bundle.bundle_hash;
 use zunk.core.ext.bundle.bundle_open;
 use zunk.core.ext.manifest.Manifest;
 use zunk.core.ext.manifest.manifest_drop;
+use zunk.project.config.config.Config;
+use zunk.project.config.config.ConfigSources;
+use zunk.project.config.config.ExtensionConfig;
+use zunk.project.config.config.config_drop;
+use zunk.project.config.config.config_find_extension;
+use zunk.project.config.config.config_read_sources;
+use zunk.project.ext.builtin.builtin_exists;
+use zunk.project.ext.describe.extension_open_files;
 use zunk.project.ext.describe.extension_read_manifest;
 use zunk.project.ext.describe.extension_write_files;
 use zunk.project.ext.describe.extension_write_problem;
@@ -71,6 +81,7 @@ val FETCH_COPY_LIFE_MS: i64 = 86400000;
 # an extension that is looked at
 # ---
 # core:    the core to tell what was found, or nil when nobody is told
+# sources: the store's config files, borrowed while the thread looks
 # worker:  the thread that looks
 # started: the thread was started and not joined yet
 # busy:    nonzero while it looks
@@ -84,6 +95,7 @@ val FETCH_COPY_LIFE_MS: i64 = 86400000;
 # copy:    the folder its repository was copied into, or nil when it was in a folder already
 pub rec Fetch {
     core:    *Core;
+    sources: *ConfigSources;
     worker:  thread.Thread;
     started: bool;
     busy:    i64;
@@ -151,14 +163,13 @@ pub fun fetch_aim(fetch: *Fetch, from: str, base: str) {
 
 # look at the extension fetch_aim named, and wait for it
 # ---
-# fetch: the fetch, which has its name, hash and dir afterwards, or none of them
+# fetch: the fetch, which has its name, hash and dir afterwards, or none of them. the caller holds
+#        the lock or is the only one
 # root:  the workspace's folder, which a relative folder and the paths it asks for start at
 # files: receives the files that were read, released with bundle_drop
 # why:   receives why there is no extension, appended
 # ret:   whether there is one
 pub fun fetch_look(fetch: *Fetch, root: str, files: *Bundle, why: *Bytes) bool {
-    mutex.lock(?fetch.lock);
-    fin { mutex.unlock(?fetch.lock); }
     if (fetch_find_folder(fetch, root, why) && fetch_read(fetch, root, files, why)) { ret true; }
     fetch_forget(fetch);
     ret false;
@@ -166,14 +177,15 @@ pub fun fetch_look(fetch: *Fetch, root: str, files: *Bundle, why: *Bytes) bool {
 
 # start to look at an extension. what is found is told as an extension entry
 # ---
-# fetch: the fetch
-# core:  the core to tell
-# from:  a folder or the address of a git repository, with #folder at its end for a folder in it. ""
-#        only forgets what was found last
-# base:  the folder extensions are kept in
-# why:   receives why it could not start
-# ret:   whether it looks now
-pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Bytes) bool {
+# fetch:   the fetch
+# core:    the core to tell
+# sources: where to find what is installed, valid until the thread ends
+# from:    a folder or the address of a git repository, with #folder at its end for a folder in it. ""
+#          only forgets what was found last
+# base:    the folder extensions are kept in
+# why:     receives why it could not start
+# ret:     whether it looks now
+pub fun fetch_start(fetch: *Fetch, core: *Core, sources: *ConfigSources, from: str, base: str, why: *Bytes) bool {
     if (atomic.load(?fetch.busy) != 0) {
         bytes_append_str(why, "still loading ");
         bytes_append_str(why, fetch.from);
@@ -183,7 +195,8 @@ pub fun fetch_start(fetch: *Fetch, core: *Core, from: str, base: str, why: *Byte
     fetch.started = false;
 
     fetch_aim(fetch, from, base);
-    fetch.core = core;
+    fetch.core    = core;
+    fetch.sources = sources;
     if (from[0] == 0) { ret true; }
 
     atomic.store(?fetch.busy, 1);
@@ -251,6 +264,77 @@ pub fun fetch_is_repository(from: str) bool {
     ret str_contains(from, "://") || str_starts_with(from, "git@");
 }
 
+# what a fetched extension is beside the one of its name there is now
+# ---
+# fresh:   there is none of its name
+# current: it is enabled from there and has the same approved files
+# update:  it is installed from there
+# replace: it comes from somewhere else, or is built-in
+pub tag ExtensionStanding: u8 {
+    fresh;
+    current;
+    update;
+    replace;
+}
+
+# compare what was fetched with what is installed, before asking for approval
+# ---
+# fetch:     the extension that was looked at
+# extension: what the config says of its name
+# root:      the workspace's folder
+# version:   receives the installed version when known, released with text_drop, or nil to skip it
+# ret:       how the two compare
+pub fun fetch_standing(fetch: *Fetch, extension: *ExtensionConfig, root: str, version: *str) ExtensionStanding {
+    if (extension.dir == nil && !builtin_exists(extension.name)) { ret ExtensionStanding.fresh{}; }
+
+    # a repository is copied, so only its address tells it from another one
+    var is_same: bool = extension.dir != nil && extension.from == nil && fetch.copy == nil && str_equals(extension.dir, fetch.dir);
+    if (extension.from != nil && fetch.copy != nil) { is_same = str_equals(extension.from, fetch.from); }
+
+    var files: Bundle;
+    var why:   Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?why); }
+    if (extension_open_files(extension, ?files, ?why)) {
+        fin { bundle_drop(?files); }
+        if (version != nil) {
+            var was: Manifest;
+            if (extension_read_manifest(?files, extension, root, ?was, ?why)) { @version = text_copy(was.version); }
+            manifest_drop(?was);
+        }
+        if (is_same && !extension.off) {
+            var hash: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?hash); }
+            bundle_hash(?files, ?hash);
+            if (str_equals(bytes_str(?hash), fetch.hash) && approval_exists(fetch.hash)) { ret ExtensionStanding.current{}; }
+        }
+    }
+    if (is_same) { ret ExtensionStanding.update{}; }
+    ret ExtensionStanding.replace{};
+}
+
+# write how the extension compares with the installed one while the fetch is locked
+# ---
+# fetch: the extension that was looked at
+# out:   receives standing as a member of the extension entry
+# why:   receives why the config could not be read
+# ret:   whether it could be read
+fun fetch_write_standing(fetch: *Fetch, out: *Bytes, why: *Bytes) bool {
+    # only the files decide what is installed. the command line settings can change as we look
+    var run:     Vector[str];
+    var sources: ConfigSources = ConfigSources{person: fetch.sources.person, project: fetch.sources.project, run: ?run};
+    var config:  Config;
+    fin { config_drop(?config); }
+    if (!config_read_sources(?config, ?sources, true, why)) { ret false; }
+
+    val standing: ExtensionStanding = fetch_standing(fetch, config_find_extension(?config, fetch.name), fetch.core.workspace, nil);
+    json_write_key(out, "standing");
+    if (sel standing.fresh)   { json_write_string(out, "fresh"); }
+    or (sel standing.current) { json_write_string(out, "current"); }
+    or (sel standing.update)  { json_write_string(out, "update"); }
+    or (sel standing.replace) { json_write_string(out, "replace"); }
+    ret true;
+}
+
 # look at an extension, on the fetch's thread
 # ---
 # arg: the fetch
@@ -269,9 +353,15 @@ fun fetch_run(arg: *u8) {
 
     val root:  str  = fetch.core.workspace;
     var files: Bundle;
-    val found: bool = fetch_look(fetch, root, ?files, ?why);
+    mutex.lock(?fetch.lock);
+    var found: bool = fetch_look(fetch, root, ?files, ?why);
+    if (found && !fetch_write_standing(fetch, ?out, ?why)) {
+        fetch_forget(fetch);
+        bundle_drop(?files);
+        found = false;
+    }
+    mutex.unlock(?fetch.lock);
     if (found) {
-        # its manifest was read already, so there is nothing more to refuse
         extension_write_files(?files, nil, root, ?out, ?why);
         extension_write_problem(fetch.core, ?files, ?out);
         bundle_drop(?files);

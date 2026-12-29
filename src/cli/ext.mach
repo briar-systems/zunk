@@ -57,12 +57,14 @@ use zunk.project.ext.describe.extension_is_missing;
 use zunk.project.ext.describe.extension_open_files;
 use zunk.project.ext.describe.extension_read_config;
 use zunk.project.ext.describe.extension_read_manifest;
+use zunk.project.ext.fetch.ExtensionStanding;
 use zunk.project.ext.fetch.Fetch;
 use zunk.project.ext.fetch.fetch_aim;
 use zunk.project.ext.fetch.fetch_drop;
 use zunk.project.ext.fetch.fetch_is_repository;
 use zunk.project.ext.fetch.fetch_look;
 use zunk.project.ext.fetch.fetch_make;
+use zunk.project.ext.fetch.fetch_standing;
 use zunk.project.ext.manage.manage_change;
 use zunk.project.ext.manage.manage_copy_files;
 use zunk.project.ext.manage.manage_folder;
@@ -474,20 +476,7 @@ pub fun ext_approve_main(options: *CliOptions) i64 {
     ret 0;
 }
 
-# what an extension that is to be installed is beside the one of its name there is now
-# ---
-# fresh:   there is none of its name
-# current: it is installed from there, runs, and has the same files
-# update:  it is installed from there
-# replace: the one there is comes from somewhere else, or is built-in
-tag ExtensionStanding: u8 {
-    fresh;
-    current;
-    update;
-    replace;
-}
-
-# find out what an extension that was looked at is beside the one there is now
+# describe what installing the extension would change
 # ---
 # extension: what the config says of its name
 # fetch:     the extension that was looked at
@@ -495,44 +484,23 @@ tag ExtensionStanding: u8 {
 # out:       receives a line about it, appended
 # ret:       what it is
 fun ext_find_standing(extension: *ExtensionConfig, fetch: *Fetch, root: str, out: *Bytes) ExtensionStanding {
-    if (extension.dir == nil && !builtin_exists(extension.name)) { ret ExtensionStanding.fresh{}; }
+    var version:  str               = nil;
+    val standing: ExtensionStanding = fetch_standing(fetch, extension, root, ?version);
+    fin { text_drop(version); }
+    if (sel standing.fresh || sel standing.current) { ret standing; }
 
-    # a repository is copied, so only its address tells it from another one
-    var is_same: bool = extension.dir != nil && extension.from == nil && fetch.copy == nil && str_equals(extension.dir, fetch.dir);
-    if (extension.from != nil && fetch.copy != nil) { is_same = str_equals(extension.from, fetch.from); }
-
-    # files that cannot be read have no version to name, and are replaced all the same
-    var files:   Bundle;
-    var version: str   = nil;
-    var why:     Bytes = vector_make[u8]();
-    var hash:    Bytes = vector_make[u8]();
-    fin {
-        text_drop(version);
-        vector_drop[u8](?why);
-        vector_drop[u8](?hash);
-    }
-    if (extension_open_files(extension, ?files, ?why)) {
-        var was: Manifest;
-        if (extension_read_manifest(?files, extension, root, ?was, ?why)) { version = text_copy(was.version); }
-        manifest_drop(?was);
-        bundle_hash(?files, ?hash);
-        bundle_drop(?files);
-    }
-    if (is_same && !extension.off && str_equals(bytes_str(?hash), fetch.hash) && approval_exists(fetch.hash)) { ret ExtensionStanding.current{}; }
-
-    if (is_same)        { bytes_append_str(out, "    Updates "); }
-    or                  { bytes_append_str(out, "    Replaces "); }
-    if (version != nil) { hidden_reveal_str(out, version); }
-    or                  { bytes_append_str(out, "the one there is"); }
-    if (!is_same) {
+    if (sel standing.update) { bytes_append_str(out, "    Updates "); }
+    or                       { bytes_append_str(out, "    Replaces "); }
+    if (version != nil)      { hidden_reveal_str(out, version); }
+    or                       { bytes_append_str(out, "the one there is"); }
+    if (sel standing.replace) {
         bytes_append_str(out, " from ");
         if (extension.from != nil) { hidden_reveal_str(out, extension.from); }
         or (extension.dir != nil)  { hidden_reveal_str(out, extension.dir); }
         or                         { bytes_append_str(out, "zunk, which is built-in"); }
     }
     bytes_append_byte(out, '\n');
-    if (is_same) { ret ExtensionStanding.update{}; }
-    ret ExtensionStanding.replace{};
+    ret standing;
 }
 
 # zunk install: show an extension from a folder or a git repository, and ask whether to install it
