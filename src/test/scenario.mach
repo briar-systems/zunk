@@ -3294,6 +3294,55 @@ test models__asks_the_one_that_was_chosen {
     if (scenario_call(?s, "model.about", "null") || !scenario_said(?s, "unknown model none"))      { ret 11; }
 }
 
+test models__searches_across_providers {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    val main: str =
+        \\use zunk.role
+        \\use zunk.session
+        \\fun unused(_: any) any do fail "not callable" end
+        \\role.provide("provider.one", unused)
+        \\role.provide("provider.one.models", fun(_: any) any do
+        \\    if session.setting("trouble") != "" do fail session.setting("trouble") end
+        \\    var model: any = { name: "Pack-7", window: 8192, max_tokens: 512, inputs: ["pdf"], efforts: ["low"], price: { input: 2, output: 5, cached: 0 } }
+        \\    ret { models: [model, { name: "shared" }] }
+        \\end)
+        \\role.provide("provider.two", unused)
+        \\role.provide("provider.two.models", fun(_: any) any do ret { models: [{ name: "shared" }] } end)
+    ;
+    if (!scenario_add_builtin(?s, "models", "model", "\"one/Pack-7\""))                                         { ret 2; }
+    if (!scenario_add(?s, ?PROVIDER_MANIFEST[0], $length_of(PROVIDER_MANIFEST), main, str_len(main), nil, nil)) { ret 3; }
+    if (!scenario_add_builtin(?s, "usage", nil, nil))                                                           { ret 4; }
+    if (!core_start(?s.core))                                                                                   { ret 5; }
+
+    if (!scenario_call(?s, "tool.model_search", "{\"query\":\"pack 7\"}") || !scenario_said(?s, "total\\\":1") || !scenario_said(?s, "id\\\":\\\"one/Pack-7\\\""))    { ret 6; }
+    if (!scenario_said(?s, "window\\\":8192") || !scenario_said(?s, "max_tokens\\\":512"))                                                                            { ret 7; }
+    if (!scenario_said(?s, "inputs\\\":[\\\"pdf\\\"]") || !scenario_said(?s, "efforts\\\":[\\\"low\\\"]"))                                                            { ret 8; }
+    if (!scenario_said(?s, "usd_per_million\\\":{") || !scenario_said(?s, "input\\\":2") || !scenario_said(?s, "output\\\":5") || !scenario_said(?s, "cached\\\":0")) { ret 9; }
+
+    # both providers must appear, in either order
+    if (!scenario_call(?s, "tool.model_search", "{\"query\":\"shared\",\"limit\":1}") || !scenario_said(?s, "total\\\":2") || !scenario_said(?s, "next_offset\\\":1")) { ret 10; }
+    val one_first: bool = scenario_said(?s, "one/shared");
+    if (one_first == scenario_said(?s, "two/shared"))                                                                                   { ret 11; }
+    if (!scenario_call(?s, "tool.model_search", "{\"query\":\"shared\",\"limit\":1,\"offset\":1}") || scenario_said(?s, "next_offset")) { ret 12; }
+    if (one_first == scenario_said(?s, "one/shared") || one_first != scenario_said(?s, "two/shared"))                                   { ret 13; }
+
+    if (!scenario_call(?s, "tool.model_search", "{\"query\":\"absent\"}") || !scenario_said(?s, "total\\\":0") || !scenario_said(?s, "models\\\":[]")) { ret 14; }
+
+    if (!core_change_setting(?s.core, "provider-test", "trouble", "\"offline\"", ?s.why))                { ret 15; }
+    if (!scenario_call(?s, "tool.model_search", "{}") || !scenario_said(?s, "errors\\\":[\\\"one\\\"]")) { ret 16; }
+    if (!scenario_said(?s, "models\\\":[{\\\"id\\\":\\\"two/shared\\\"}]"))                              { ret 17; }
+
+    # an abbreviation can find a model without selecting it. explicit settings still apply
+    if (!core_change_setting(?s.core, "models", "accepted_attachments", "{\"sh*\":[]}", ?s.why))                       { ret 18; }
+    if (!core_change_setting(?s.core, "usage", "prices", "{\"sh*\":{\"input\":3,\"output\":6,\"cached\":0}}", ?s.why)) { ret 19; }
+    if (!scenario_call(?s, "tool.model_search", "{\"query\":\"SHRD\"}") || !scenario_said(?s, "two/shared"))           { ret 20; }
+    if (!scenario_said(?s, "inputs\\\":[]") || !scenario_said(?s, "cached\\\":3"))                                     { ret 21; }
+    if (!scenario_call(?s, "model.about", "null") || !scenario_said(?s, "Pack-7"))                                     { ret 22; }
+}
+
 test models__refuses_what_breaks_the_contract {
     var s: Scenario;
     if (!scenario_open_providers(?s)) { ret 1; }

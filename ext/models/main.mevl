@@ -22,6 +22,7 @@
 
 use attached
 use contract
+use search
 use std.text
 use zunk.journal
 use zunk.role
@@ -33,14 +34,14 @@ var NOTHING: str = "sign in or add an API key with /provider"
 
 # list the providers
 # ---
-# ret: each { name, title, note }
+# ret: each { name, title, note, billing }
 fun provider_list() []any do
     var providers: []any = []
     for provided in role.list("provider.") do
         var name: str = (provided.name as str)[10..]
         if text.find(name, ".") == 0 do
             var about: any = provided.about or {}
-            providers.push({ name: name, title: about.title or name, note: about.note or "" })
+            providers.push({ name: name, title: about.title or name, note: about.note or "", billing: about.billing })
         end
     end
     ret providers
@@ -73,24 +74,26 @@ end
 # list the models of every provider
 # ---
 # fresh: ask every api again
-# ret:   { models, why }, each model { provider, name, note }, and why what kept a provider from
-#        telling, or what to do when none is ready
+# ret:   { models, why, errors }, each model { provider, name, note, billing, spec }. errors names
+#        the providers that failed. why explains the failures or what to do when none is ready
 fun model_list(fresh: bool) any do
     var models: []any = []
     var reasons: []str = []
+    var errors: []str = []
     for provider in provider_list() do
         var found: any = provider_models(provider.name, fresh)
         for model in found.models as []any do
-            models.push({ provider: provider.name, name: model.name, note: provider.note })
+            models.push({ provider: provider.name, name: model.name, note: provider.note, billing: provider.billing, spec: model })
         end
         if found.has_failed do
+            errors.push(provider.name)
             reasons.push("{provider.title}: {found.why}")
         end
     end
     if reasons.len == 0 and models.len == 0 do
         reasons.push(NOTHING)
     end
-    ret { models: models, why: text.join(reasons, ". ") }
+    ret { models: models, why: text.join(reasons, ". "), errors: errors }
 end
 
 # find the first model there is
@@ -131,7 +134,7 @@ fun model_find(wanted: str) any do
     var found: any = model_list(false)
     for model in found.models as []any do
         if model.name == wanted do
-            ret model
+            ret { provider: model.provider, name: model.name, note: model.note }
         end
     end
     fail "unknown model {wanted}. {found.why}"
@@ -176,9 +179,9 @@ end
 # model: { provider, name }
 # ret:   their kinds, or nil when nobody knows
 fun model_inputs(model: any) any do
-    var pattern: str = setting.pattern_find(session.setting("accepted_attachments"), model.name)
-    if pattern != nil do
-        ret session.setting("accepted_attachments")[pattern]
+    var inputs: any = search.inputs_find(model.name, nil)
+    if inputs != nil do
+        ret inputs
     end
     for one in provider_models(model.provider, false).models as []any do
         if one.name == model.name do
@@ -317,3 +320,18 @@ role.provide("model.about", about_answer)
 role.provide("model.inputs", inputs_tell)
 role.provide("model.list", list_answer)
 role.provide("choice.models.model", model_offer)
+
+role.provide("tool.model_search", fun(input: any) any do
+    ret search.page(input, model_list)
+end, {
+    is_read_only: true,
+    about: "List available models or fuzzy search their IDs before delegating by name or capability. Compare known specs and USD per million tokens. Pass a returned id to agent.model. Missing fields are unknown. errors lists providers that failed.",
+    input: {
+        type: "object",
+        properties: {
+            query: { type: "string", description: "Provider or model ID, or part of one. Omit to list all." },
+            limit: { type: "integer", description: "Results per page, 1 to 50. Default 20." },
+            offset: { type: "integer", description: "Use next_offset for the next page. Default 0." }
+        }
+    }
+})
