@@ -33,6 +33,8 @@ File changes are journaled before they are applied, with the hash of the content
 
 A compaction summary is an ordinary entry that says which entries it replaces, and `context` applies it. Removing it takes one more entry, and undoing a turn it covers restores the original messages.
 
+While extensions load, the core keeps up to 16 MiB of decoded payloads from the restored entries they read. Each read still builds fresh values in the caller's VM. The core releases the cache before starting any extension thread.
+
 Only one zunk process can have a session open at a time, enforced with a lock in `.zunk/lock`.
 
 A command that needs no session, such as `zunk doctor`, runs in one that is not saved: its journal is only in memory, and it has neither a lock nor a folder for file contents. File changes are refused there, since they could not be undone.

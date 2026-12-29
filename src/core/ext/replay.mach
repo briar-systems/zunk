@@ -1,0 +1,194 @@
+# extensions load one at a time and often read the same entries. keep the decoded payloads
+# until the threads start, never a vm's values or a parser's scratch space.
+
+use mevl.vm;
+use A: std.allocator;
+use std.allocator.fixed;
+use std.collections.slice.Slice;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use zunk.core.ext.value.value_from_json;
+use zunk.core.ext.value.value_from_text;
+use zunk.core.ext.value.value_read;
+use zunk.core.journal.journal.JournalEntry;
+use zunk.util.json.JsonDoc;
+use zunk.util.json.JsonValue;
+use zunk.util.json.json_doc_drop;
+use zunk.util.json.json_doc_parse;
+use zunk.util.json.json_doc_root;
+use zunk.util.json.json_value_append_key;
+use zunk.util.json.json_value_append_text;
+use zunk.util.json.json_value_at;
+use zunk.util.json.json_value_count;
+use zunk.util.json.json_value_is_array;
+use zunk.util.json.json_value_is_object;
+use zunk.util.json.json_value_is_string;
+use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append_byte;
+
+# one mapping for the index, trees and text together, returned to the system in one go
+val REPLAY_BYTES: usize = 16 << 20;
+
+# one decoded value, with no references into the document
+# ---
+# absent: not read yet
+# scalar: null, a boolean or a number, held by value
+# text:   a string, including any zero bytes
+# array:  elements in order
+# object: members in order
+tag ReplayValue: u8 {
+    absent;
+    scalar: JsonValue;
+    text:   View;
+    array:  Slice[ReplayItem];
+    object: Slice[ReplayItem];
+}
+
+# an array element or object member
+# ---
+# name: the terminated key for a member
+# data: the value
+rec ReplayItem {
+    name: str;
+    data: ReplayValue;
+}
+
+# one core's journal reads while its extensions load
+# ---
+# space:   the mapping, nil when not replaying
+# alloc:   draws only from space
+# entries: payloads by id minus one, only for entries present at open
+pub rec Replay {
+    space:   fixed.FixedState;
+    alloc:   A.Allocator;
+    entries: Slice[ReplayValue];
+}
+
+# set aside space for replay, optional even for a saved session
+# ---
+# replay: receives the cache, which must not move until replay_drop
+# count:  how many entries were restored
+pub fun replay_open(replay: *Replay, count: usize) {
+    @replay = Replay{};
+    if (count == 0) { ret; }
+    val buf: *u8 = os.allocate(REPLAY_BYTES);
+    if (buf == nil) { ret; }
+    fixed.make(?replay.alloc, ?replay.space, buf, REPLAY_BYTES);
+
+    # leave most of the space for the payloads even on a very long journal
+    if (count > 65536) { count = 65536; }
+    val entries: res[*ReplayValue, A.Error] = A.zallocate[ReplayValue](?replay.alloc, count);
+    if (sel entries.ok) { replay.entries = Slice[ReplayValue]{data: entries.ok, size: count}; }
+}
+
+# end replay, including when the core closes without starting
+# ---
+# replay: the cache
+pub fun replay_drop(replay: *Replay) {
+    if (replay.space.buffer != nil) { os.deallocate(replay.space.buffer, REPLAY_BYTES); }
+    @replay = Replay{};
+}
+
+# read the payload into the caller's vm, as usual outside replay or past the budget
+# ---
+# replay:  the core's cache
+# program: the receiving vm
+# entry:   the journal entry
+# ret:     a fresh value, nil for invalid json
+pub fun replay_read(replay: *Replay, program: *vm.Vm, entry: *JournalEntry) vm.Value {
+    if (entry.id > replay.entries.size) { ret value_read(program, entry.data, str_len(entry.data)); }
+    val slot: *ReplayValue = ?replay.entries.data[entry.id - 1];
+    if (!sel slot.absent) { ret replay_copy(program, slot); }
+
+    val n:   usize = str_len(entry.data);
+    var doc: JsonDoc;
+    if (n == 0 || !json_doc_parse(entry.data, n, ?doc)) { ret vm.NIL; }
+    fin { json_doc_drop(?doc); }
+    val root: *JsonValue = json_doc_root(?doc);
+
+    # the source has room for all decoded strings and a terminator per key in place of a quote
+    val buf: res[*u8, A.Error] = A.allocate[u8](?replay.alloc, n);
+    if (sel buf.ok) {
+        var text: Bytes = Bytes{a: ?replay.alloc, data: buf.ok, cap: n};
+        var data: ReplayValue;
+        if (replay_decode(root, ?text, ?data)) {
+            @slot = data;
+            ret replay_copy(program, slot);
+        }
+    }
+    ret value_from_json(program, root);
+}
+
+# copy a parsed value while resolving escapes once
+# ---
+# v:    the parsed value
+# text: space for the strings and keys of this entry
+# out:  receives the decoded value
+# ret:  whether it fit
+fun replay_decode(v: *JsonValue, text: *Bytes, out: *ReplayValue) bool {
+    if (json_value_is_string(v)) {
+        val from: usize = text.len;
+        json_value_append_text(v, text);
+        @out = ReplayValue.text{View{data: ?text.data[from], len: text.len - from}};
+        ret true;
+    }
+    val object: bool = json_value_is_object(v);
+    if (!object && !json_value_is_array(v)) {
+        @out = ReplayValue.scalar{@v};
+        ret true;
+    }
+
+    val n:     usize                     = json_value_count(v);
+    val items: res[*ReplayItem, A.Error] = A.allocate[ReplayItem](text.a, n);
+    if (sel items.err) { ret false; }
+    var i: usize = 0;
+    for (i < n) {
+        if (object) {
+            items.ok[i].name = ?text.data[text.len];
+            json_value_append_key(v, i, text);
+            bytes_append_byte(text, 0);
+        }
+        if (!replay_decode(json_value_at(v, i), text, ?items.ok[i].data)) { ret false; }
+        i = i + 1;
+    }
+    val children: Slice[ReplayItem] = Slice[ReplayItem]{data: items.ok, size: n};
+    if (object) { @out = ReplayValue.object{children}; }
+    or          { @out = ReplayValue.array{children}; }
+    ret true;
+}
+
+# make every container and string anew, even for another read by the same extension
+# ---
+# m:   the receiving vm
+# v:   the decoded payload or part of it
+# ret: the fresh value
+fun replay_copy(m: *vm.Vm, v: *ReplayValue) vm.Value {
+    if (sel v.scalar) { ret value_from_json(m, ?v.scalar); }
+    if (sel v.text)   { ret value_from_text(m, v.text.data, v.text.len); }
+    var i: usize = 0;
+    if (sel v.array) {
+        val list: vm.Value = vm.array(m);
+        for (i < v.array.size) {
+            vm.push(m, list, replay_copy(m, ?v.array.data[i].data));
+            i = i + 1;
+        }
+        ret list;
+    }
+    if (sel v.object) {
+        val record: vm.Value = vm.record(m);
+        for (i < v.object.size) {
+            val item: *ReplayItem = ?v.object.data[i];
+            vm.put(m, record, item.name, replay_copy(m, ?item.data));
+            i = i + 1;
+        }
+        ret record;
+    }
+    ret vm.NIL;
+}
