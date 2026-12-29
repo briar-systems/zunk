@@ -65,7 +65,7 @@ var CHIP_STEP: int = 6
 # width:  the width they were laid out for
 # laid:   the same rows, still there when rows is dropped to have it laid out again
 # space:  how many free rows are above it, 0 or 1
-# first:  which row of the conversation its first one was then, 0 until it is laid out
+# first:  its first row in the last layout, counted from the first block laid out
 # override_mode: per-block feed mode override ("compact" or "verbose"), or "" to follow feed_mode
 # turn:   the id of the turn it came in, 0 between turns
 # from:   the session a message is from, { id, name, folder }
@@ -111,7 +111,8 @@ var NAME_COLUMNS: int = 40
 # is_compacting:   whether it is being compacted, which is not a part of it
 # compact_started: when that began
 # laid_columns:    the width its blocks were last laid out for, 0 until row_count has run
-# laid_rows:       how many rows it had then
+# laid_from:       the first block of that layout, 1 for the whole conversation
+# laid_rows:       how many rows there are from that block to the end
 def conversation as {
     blocks:          []block
     pending:         []block
@@ -122,6 +123,7 @@ def conversation as {
     is_compacting:   bool
     compact_started: num
     laid_columns:    int
+    laid_from:       int = 1
     laid_rows:       int
 }
 
@@ -1902,42 +1904,59 @@ fun block_lay(b: block, columns: int) []any do
     ret rows
 end
 
-# lay out every block that needs it, and how far each is from the one above. calls that take
-# a line each stand together, and everything else has a free row above it
+# lay out blocks from the end. while following it, only the rows in sight need positions.
+# counting starts at the first block reached, never at an estimate of how much is above it
 # ---
 # columns: how wide a row may be
-# ret:     how many rows there are in all, with a free one at the end
-fun conversation.row_count(columns: int) int do
-    this.laid_columns = columns
-    var count: int = 0
-    var above: block = nil
-    for b in this.blocks do
+# room:    how many rows to cover, -1 for the whole conversation
+# ret:     how many rows were laid out, including the free one at the end
+fun conversation.row_count(columns: int, room: int = -1) int do
+    var count: int = 1
+    var below: block = nil
+    var start: int = this.blocks.len + 1
+
+    # even when only the free row fits, a place there belongs to the last visible block
+    for start > 1 and (room < 0 or count < room or below == nil) do
+        start = start - 1
+        var b: block = this.blocks[start]
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns
             b.laid = b.rows
         end
+        b.space = 0
         if b.rows.len == 0 do
-            b.space = 0
-            b.first = count + 1
             cnt
         end
-        b.space = 1
-        if above == nil or (block_is_line(above) and block_is_line(b)) do
-            b.space = 0
+
+        # only adjacent one-line items stand together. hidden blocks do not separate them
+        if below != nil and not (block_is_line(b) and block_is_line(below)) do
+            below.space = 1
+            count = count + 1
         end
-        b.first = count + b.space + 1
-        count = count + b.space + b.rows.len
-        above = b
+        count = count + b.rows.len
+        below = b
     end
-    this.laid_rows = count + 1
-    ret this.laid_rows
+
+    var first: int = 1
+    for i in start..this.blocks.len do
+        var b: block = this.blocks[i]
+        b.first = first + b.space
+        first = b.first + b.rows.len
+    end
+    this.laid_from = start
+    this.laid_columns = columns
+    this.laid_rows = count
+    ret count
 end
 
-# whether any block lacks laid-out rows
+# whether the whole conversation needs layout before using absolute row numbers
 # ---
-# ret: true when at least one block has not been laid out
+# ret: whether only the end was laid out or any block has changed
 fun conversation.rows_need_layout() bool do
+    if this.laid_from > 1 do
+        ret true
+    end
     for b in this.blocks do
         if b.rows == nil do
             ret true
@@ -1946,42 +1965,51 @@ fun conversation.rows_need_layout() bool do
     ret false
 end
 
-# take a range of rows, after row_count laid them out
+# take a range of rows counted from the start of the conversation
 # ---
 # from: the first row, from 1
 # to:   the last row
 # ret:  the rows, none when from is after to
 fun conversation.row_slice(from: int, to: int) []any do
+    if from > to do
+        ret []
+    end
+    if this.rows_need_layout() do
+        if this.laid_columns == 0 do
+            ret []
+        end
+        this.row_count(this.laid_columns)
+    end
+    ret this.laid_slice(from, to)
+end
+
+# take rows of the current layout without visiting blocks above it
+# ---
+# from: the first row, from 1 in this layout
+# to:   the last row
+# ret:  the rows, none when from is after to
+fun conversation.laid_slice(from: int, to: int) []any do
     var rows: []any = []
     if from > to do
         ret rows
     end
-    if this.rows_need_layout() do
-        if this.laid_columns == 0 do
-            ret rows
-        end
-        this.row_count(this.laid_columns)
-    end
-    var at: int = 0
-    for b in this.blocks do
-        if at >= to do
+    for index in this.laid_from..this.blocks.len do
+        var b: block = this.blocks[index]
+        if b.first - b.space > to do
             brk
         end
-        if b.rows.len == 0 do
+        if b.first + b.rows.len <= from do
             cnt
         end
-        if b.space == 1 and at + 1 >= from and at < to do
+        if b.space == 1 and b.first > from do
             rows.push("")
         end
-        at = at + b.space
-        if at + b.rows.len >= from and at < to do
-            for i in (math.max(from - at, 1) as int)..(math.min(to - at, b.rows.len) as int) do
-                rows.push(b.rows[i])
-            end
+        var at: int = b.first - 1
+        for i in (math.max(from - at, 1) as int)..(math.min(to - at, b.rows.len) as int) do
+            rows.push(b.rows[i])
         end
-        at = at + b.rows.len
     end
-    if at < to do
+    if this.laid_rows <= to do
         rows.push("")
     end
     ret rows
@@ -2009,11 +2037,12 @@ end
 
 # hold on to a row, by the rows as they were last laid out
 # ---
-# row: the row, from 1
+# row: the row, from 1 in that layout
 # ret: its place. every row below the last block is the same one, the end of what there is now
 fun conversation.place_at(row: int) place do
     var last: block = nil
-    for b in this.blocks do
+    for i in this.laid_from..this.blocks.len do
+        var b: block = this.blocks[i]
         if b.laid.len > 0 do
             if row < b.first + b.laid.len do
                 ret place{ block: b, row: row - b.first + 1, rows: b.laid, width: b.width }
