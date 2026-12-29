@@ -32,6 +32,7 @@ use view.board
 use view.details
 use view.header
 use view.picker
+use view.pins
 use view.status
 use view.views
 use view.width
@@ -900,7 +901,7 @@ end
 
 # leave a temporary panel without changing which views are pinned
 fun workspace_clear() do
-    pins_over = false
+    pins.leave()
     talk_span_clear()
     drag_clear()
     rewind_is_asked = false
@@ -959,8 +960,27 @@ fun side_take_key() do
     end
     var show: bool = not area.side_is_shown()
     workspace_clear()
-    pins_over = show and screen_width < side_from
     area.side_switch(show)
+    if show and screen_width < side_from do
+        inspect_pins("")
+    end
+end
+
+# borrow the keyboard without changing the draft or the active view
+# ---
+# name: pin to select, or empty to keep the last position
+fun inspect_pins(name: str) do
+    if views.configured("pins").len == 0 do
+        views_choose()
+        ret
+    end
+    workspace_clear()
+    area.side_switch(true)
+    area.inspecting = true
+    area.side.is_following = true
+    if name != "" do
+        area.side.mark(name)
+    end
 end
 
 # route navigation before a view can interpret a key as search text
@@ -974,17 +994,8 @@ fun workspace_key(event: any) bool do
     or key.key_does(event, "sidebar") do
         side_take_key()
     end
-    or pins_over and not key.key_does(event, "focus") and not key.key_does_back(event, "focus") do
-        if key.key_name(event) == "up" or key.key_does(event, "pins_up") do
-            area.side.scroll(-1)
-        end
-        or key.key_name(event) == "down" or key.key_does(event, "pins_down") do
-            area.side.scroll(1)
-        end
-        or do
-            pins_over = false
-            ret key.key_name(event) == "escape"
-        end
+    or key.key_does(event, "inspect") do
+        inspect_pins("")
     end
     or key.key_does(event, "pin") do
         if area.current() == "" do
@@ -1211,6 +1222,15 @@ fun key_take(event: any) do
         modal.modal_key_take(event)
         ret
     end
+    if area.inspecting and layer.layers.len == 0 and not pages.is_open and not key.key_does(event, "quit") do
+        if key.key_does(event, "sidebar") or key.key_does(event, "views") or key.key_does(event, "pins_up") or key.key_does(event, "pins_down") do
+            workspace_key(event)
+        end
+        or not side_edge_take_key(event) do
+            pins.key_take(event)
+        end
+        ret
+    end
     if key_take_clipboard(event) do
         ret
     end
@@ -1237,7 +1257,7 @@ fun key_take(event: any) do
         end
         ret
     end
-    if not pins_over and suggest_take_key(event) do
+    if suggest_take_key(event) do
         quit_is_asked = false
         rewind_is_asked = false
         ret
@@ -1287,9 +1307,11 @@ fun paste_take(said: str) do
         picker.paste_take(pasted)
         ret
     end
-    pins_over = false
     if layer.layers.len > 0 do
         modal.modal_paste_take(pasted)
+        ret
+    end
+    if area.inspecting do
         ret
     end
     if pages.is_open do
@@ -1583,7 +1605,7 @@ fun side_edge_take_key(event: any) bool do
     or key.key_does(event, "sidebar_right") do
         step = width.KEY_COLUMNS
     end
-    if step == 0 or area.focus == "input" or not view_has_side() do
+    if step == 0 or (area.focus == "input" and not area.inspecting) or pins_over or not view_has_side() do
         ret false
     end
 
@@ -1644,7 +1666,6 @@ fun mouse_press(x: int, y: int, clicks: int) do
     y = y - header_height()
     if pins_over do
         area.side_click(x, y, false)
-        pins_over = false
         ret
     end
     if side_edge_is_at(x) do
@@ -1660,6 +1681,7 @@ fun mouse_press(x: int, y: int, clicks: int) do
         ret
     end
 
+    pins.leave()
     # the conversation counts from its own first column
     drag_from = view_from
     x = x - view_from
@@ -1680,13 +1702,15 @@ fun press_right(x: int, y: int) do
         ret
     end
     y = y - header_height()
-    if pins_over do
-        pins_over = false
-        area.side_click(x, y, true)
-    end
-    or x < view_from or x >= view_from + view_columns do
+    if pins_over or x < view_from or x >= view_from + view_columns do
+        var entry: any = area.side.entry_at(y)
+        if entry != nil and entry.kind == "heading" do
+            inspect_pins(entry.view.name)
+            pins.options(entry)
+            ret
+        end
         var side_x: int = x
-        if view_from == 0 do
+        if not pins_over and view_from == 0 do
             side_x = x - view_columns
         end
         area.side_click(side_x, y, true)
@@ -1897,7 +1921,7 @@ fun screen_keep(is_other: bool) do
 
     # what is open is about this one
     or do
-        held.area = { is_on: area.is_on, folded: area.side.folded, whole: area.side.whole }
+        held.area = { is_on: area.is_on }
         if transcript.main.blocks.len > 1 do
             held.from = session.id()
         end
@@ -1934,7 +1958,6 @@ fun event_take(event: any) do
         talk_span_clear()
         drag_clear()
         scroll.scroll_change()
-        pins_over = false
         screen_width = event.width as int
         screen_height = event.height as int
         # nothing can be called before the first event
@@ -1995,11 +2018,11 @@ fun setting_take(data: any) do
     if data.extension == "terminal" do
         if data.name == "sidebar" do
             area.side_switch(data.value)
-            pins_over = false
+            pins.leave()
         end
         if data.name == "pins" and views.configured("pins").len == 0 do
             area.side_switch(false)
-            pins_over = false
+            pins.leave()
         end
         if data.name == "tool_feed" do
             transcript.feed_set(data.value)
@@ -2799,10 +2822,19 @@ fun screen_show(rows: []any, x: int = -1, y: int = -1) do
         x = place.x as int
         y = place.y as int
     end
+    var in_pins: bool = area.inspecting and layer.layers.len == 0 and not pages.is_open and not picker.is_open
+    if in_pins do
+        x = -1
+        y = -1
+    end
     if bar_top() < screen_height and not picker.is_open do
-        bar_row = key.bar_lay(place_describe(), screen_width, able_find(), key_take)
-        if pins_over do
-            bar_row = key.bar_lay("view", screen_width, nil, key_take)
+        if in_pins do
+            bar_row = key.bar_lay("pins", screen_width, nil, key_take)
+        end
+        or do
+            var able: any = able_find() or {}
+            able.pins = view_has_side()
+            bar_row = key.bar_lay(place_describe(), screen_width, able, key_take)
         end
         rows.push(bar_row)
     end
@@ -2915,6 +2947,7 @@ fun screen_draw() do
     end
 
     # which views are in sight depends on whether the sidebar has room
+    pins_over = area.inspecting and screen_width < side_from
     area.has_room = pins_over or screen_width >= side_from
     sight_update()
 
@@ -2954,8 +2987,8 @@ fun screen_draw() do
     if is_left do
         view_from = wide
     end
-    var main: any = main_lay(view_columns)
     var beside: []any = area.side_lay(wide, view_height())
+    var main: any = main_lay(view_columns)
     var rows: []any = []
     for i, row in main.rows as []any do
         var own: []any = look.row_shade(row, view_columns, look.color.page)
@@ -2984,6 +3017,8 @@ journal.on("", screen_on_entry)
 pages.command_run = page_run_command
 picker.choose = workspace_open
 picker.toggle = view_toggle
+picker.inspect = inspect_pins
+pins.toggle = view_toggle
 header.open = workspace_open
 header.choose = views_choose
 header.pins = side_take_key

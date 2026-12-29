@@ -15,6 +15,9 @@ var WAIT_SECONDS: num = 0.2
 # whether the sidebar is switched on
 var is_on: bool = false
 
+# the sidebar can borrow the keyboard without replacing the view or draft below it
+var inspecting: bool = false
+
 # what has the keyboard: "input" for the message box, "views" or "details"
 var focus: str = "input"
 
@@ -69,10 +72,10 @@ end
 # ---
 # ret: whether they need not be repeated
 fun hud_is_in_sight() bool do
-    if side_is_shown() and not side.folded.context do
-        for one in side.view_list() do
-            if one.name == "context" do
-                ret views.view_items(one.name).len > 0
+    if side_is_shown() do
+        for one in side.acts do
+            if one != nil and one.kind == "item" and one.view.name == "context" and one.item.part != nil do
+                ret true
             end
         end
     end
@@ -350,30 +353,23 @@ fun open_key() str do
     ret "{details.opened[1].view}/{details.opened[1].id}"
 end
 
-# take a click on a board row. pins lead to the corresponding view in the main area.
+# open a row in the main area, whether reached by mouse or keyboard
 # ---
-# on:       the board that was clicked
-# y:        row on the board, from 0
-# is_right: whether the right button was used
-fun views_click(on: board.board, y: int, is_right: bool) do
-    var entry: any = on.entry_at(y)
+# on:       the board it came from
+# entry:    the row's owner, or nil
+# is_right: whether actions were requested instead
+fun entry_choose(on: board.board, entry: any, is_right: bool) do
     if entry == nil do
         ret
     end
     if on.only == "" do
-        var name: str = entry.view.name
-        if entry.kind == "heading" do
-            side.folded[name] = not side.folded[name]
+        inspecting = false
+        side.is_following = false
+        view_focus(entry.view.name)
+        if entry.kind != "item" or not views.item_is_active(entry.item) do
             ret
         end
-        if entry.kind == "more" do
-            side.whole[name] = not side.whole[name]
-            ret
-        end
-        view_focus(name)
-        if entry.is_stop do
-            main.search("")
-        end
+        main.search("")
     end
     if not entry.is_stop do
         ret
@@ -390,13 +386,22 @@ fun views_click(on: board.board, y: int, is_right: bool) do
     end
 end
 
-# take a click on a pin
+# take a click on a pin, turning its page in place
 # ---
 # x:        column in the sidebar, from 0
 # y:        row in the sidebar, from 0
 # is_right: whether the right button was used
 fun side_click(x: int, y: int, is_right: bool = false) do
-    views_click(side, y, is_right)
+    var entry: any = side.entry_at(y)
+    if entry != nil and entry.kind == "pager" do
+        var step: int = 1
+        if x < entry.split do
+            step = -1
+        end
+        side.turn(entry, step)
+        ret
+    end
+    entry_choose(side, entry, is_right)
 end
 
 # take a click on the views that are in place of the conversation
@@ -405,7 +410,7 @@ end
 # y:        the row, from 0
 # is_right: whether it was the right mouse button
 fun main_click(x: int, y: int, is_right: bool) do
-    views_click(main, y, is_right)
+    entry_choose(main, main.entry_at(y), is_right)
 end
 
 # lay out the sidebar
@@ -414,7 +419,7 @@ end
 # height:  how many rows it has
 # ret:     exactly that many rows
 fun side_lay(columns: int, height: int) []any do
-    side_rows = side.lay(columns, height, false, open_key())
+    side_rows = side.lay(columns, height, inspecting, open_key())
     ret side_rows
 end
 
@@ -472,7 +477,7 @@ fun area_keep() any do
         opened.push({ view: on.view, id: on.id, title: on.title })
     end
     ret {
-        is_on: is_on, top: side.top, folded: copy_map(side.folded), whole: copy_map(side.whole),
+        is_on: is_on, top: side.top, pages: copy_map(side.pages),
         name: current(), positions: saved, opened: opened
     }
 end
@@ -484,8 +489,7 @@ fun area_restore(held: any) do
     area_leave()
     side_switch(held.is_on)
     side.top = (held.top or 1) as int
-    side.folded = copy_map(held.folded)
-    side.whole = copy_map(held.whole)
+    side.pages = copy_map(held.pages)
     positions = copy_map(held.positions)
     if held.name != nil and held.name != "" and views.view_find(held.name) != nil do
         view_focus(held.name)
