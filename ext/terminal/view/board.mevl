@@ -420,26 +420,26 @@ end
 # ---
 # tags: the tags, each { text, fg }, or nil
 # most: how wide they may be together
-# ret:  the parts that fit
-fun tags_lay(tags: any, most: int) []any do
+# ret:  { row, is_whole }: the parts, and whether these are all of the tags in full
+fun tags_lay(tags: any, most: int) any do
     var row: []any = []
     for one in tags or [] do
         var said: str = text.trim(one.text)
         var left: int = most - look.row_width(row) - 1
         var is_cut: bool = terminal.width(said) > left
         if is_cut and left < TAG_LEAST do
-            brk
+            ret { row: row, is_whole: false }
         end
         row.push(look.part(plain.line_cut(said, left), look.color[one.fg or ""] or ""))
         row.push(look.quiet(" "))
         if is_cut do
-            brk
+            ret { row: row, is_whole: false }
         end
     end
-    ret row
+    ret { row: row, is_whole: true }
 end
 
-# lay out a compact pin without changing its height as the selection moves
+# show clipped tags and the start of the description below the focused item
 # ---
 # on:        what receives the rows
 # entry:     its entry
@@ -467,7 +467,8 @@ fun item_lay_dense(on: sheet, entry: any, one: any, is_marked: bool, shade: str)
     if value != "" do
         spare = spare - terminal.width(value) - 2
     end
-    row = look.row_join(row, tags_lay(one.tags, spare))
+    var tags: any = tags_lay(one.tags, spare)
+    row = look.row_join(row, tags.row)
     var avail: int = math.max(on.room - look.row_width(row), 1) as int
 
     if label == "" and value != "" do
@@ -493,6 +494,21 @@ fun item_lay_dense(on: sheet, entry: any, one: any, is_marked: bool, shade: str)
         on.add(look.row_split(row, right, on.room), entry, shade)
     end
 
+    if not is_marked or on.room <= ABOUT_INDENT.len + 4 do
+        ret
+    end
+    var below: []any = [look.quiet(ABOUT_INDENT)]
+    if not tags.is_whole do
+        below = look.row_join(below, tags_lay(one.tags, on.room - ABOUT_INDENT.len).row)
+    end
+    var concise: str = text.replace(text.trim(plain.hidden_reveal(one.about or "")), "\n", " ")
+    var left: int = on.room - look.row_width(below)
+    if concise != "" and left > 4 do
+        below.push(look.dim(plain.line_cut(concise, left)))
+    end
+    if below.len > 1 do
+        on.add(below, entry, shade)
+    end
 end
 
 # lay out an item
@@ -501,7 +517,7 @@ end
 # entry:     its entry
 # is_marked: whether it is marked
 # shade:     its shade, "" for that of the board
-# is_dense:  whether to use strict single-line sidebar rows
+# is_dense:  whether to use compact sidebar rows
 fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str, is_dense: bool = false) do
     var one: any = entry.item
     if entry.pin != nil and one.pin is rec do
@@ -542,7 +558,7 @@ fun item_lay(on: sheet, entry: any, is_marked: bool, shade: str, is_dense: bool 
         right.push(look.dim(plain.line_cut(value, on.room)))
     end
     var row: []any = lead_lay(one.lead, on.room // 4)
-    var tags: []any = tags_lay(one.tags, on.room - ABOUT_INDENT.len)
+    var tags: []any = tags_lay(one.tags, on.room - ABOUT_INDENT.len).row
     if is_wide and look.row_width(tags) > on.room // 2 do
         # the label is what it is about, so many tags go below it
         is_wide = false
@@ -592,10 +608,11 @@ end
 
 # lay out the name of a view and the summary it provided
 # ---
-# on:    what receives the rows
-# entry: the heading
-# shade: the keyboard selection or the board background
-fun board.heading_lay(on: sheet, entry: any, shade: str) do
+# on:     what receives the rows
+# entry:  the heading
+# shade:  the keyboard selection or the board background
+# active: the pin that has the keyboard, or ""
+fun board.heading_lay(on: sheet, entry: any, shade: str, active: str) do
     if on.rows.len > 0 do
         on.add([])
     end
@@ -609,7 +626,11 @@ fun board.heading_lay(on: sheet, entry: any, shade: str) do
     end
     var room: int = on.room - look.row_width(right)
     var title: str = plain.line_cut(entry.view.title, room)
-    on.add(look.row_split([look.part(title, "", true)], right, on.room), entry, shade)
+    var fg: str = ""
+    if entry.view.name == active do
+        fg = look.color.accent
+    end
+    on.add(look.row_split([look.part(title, fg, true)], right, on.room), entry, shade)
     if this.only != "" do
         on.add([])
     end
@@ -635,6 +656,10 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
     if this.only != "" or is_focused or this.is_following do
         marked = this.mark_find(entries)
     end
+    var active: str = ""
+    if is_focused and this.only == "" and marked > 0 do
+        active = entries[marked].view.name
+    end
     var from: int = 1
     var to: int = 1
     for i, one in entries do
@@ -648,13 +673,17 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
         end
         var before: int = on.rows.len
         if one.kind == "heading" do
-            this.heading_lay(on, one, shade)
+            this.heading_lay(on, one, shade, active)
         end
         or one.kind == "item" do
             item_lay(on, one, is_marked, shade, one.pin != nil and one.pin.style != "detail")
         end
         or one.kind == "pager" do
-            var range: str = "‹  {one.first}–{one.end_at} of {one.pin.count}  ›"
+            var span: str = "{one.first}"
+            if one.first != one.end_at do
+                span = "{span}–{one.end_at}"
+            end
+            var range: str = "‹  {span} of {one.pin.count}  ›"
             if terminal.width(range) > on.room do
                 range = "‹ {one.pin.page}/{one.pin.last} ›"
             end
