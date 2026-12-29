@@ -80,8 +80,6 @@ pin_layout = { issues = { items = 10 }, agents = { style = "detail" }, usage = {
 
 If you configured `sidebar_order` or `sidebar_hidden`, replace those lists with `pins` for the views to keep alongside Chat and `tabs` for the ones to cycle through.
 
-See [status providers](status.md) and [themes](themes.md) for more ways to customize the terminal.
-
 Scroll up to read what came before. The text stays where it is while a reply streams, and the status says how many new lines there are below. Scroll to the end, or send a message, to follow the conversation again.
 
 The bar at the bottom shows the shortcuts available at any time, and all of them can be changed in the settings. The interface supports the mouse: click, right-click for actions, scroll, and select text to copy it. Hold shift to use the terminal's own selection.
@@ -91,6 +89,53 @@ Copying uses the terminal clipboard, which also works over SSH, and `wl-copy`, `
 Type `/` for commands or `@` for files of the project. `↑` and `↓` select a suggestion and `enter` takes it. The path of a file is inserted into the message, while images and documents the model can take are attached. `ctrl+z` and `ctrl+y` undo and redo, also after `ctrl+c` cleared the input box.
 
 Empty sessions open with a welcome panel (`terminal.welcome`) showing the active model, working mode, quick actions, and recent sessions until the first message is sent.
+
+### Status
+
+The row above the conversation shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
+
+```toml
+[setting.terminal]
+status = ["state", "work", "tasks", "git"]
+```
+
+That is the default. Earlier parts get room first. Remove a name to leave it out, move it up to give it priority, or use `[]` for no status text. Repeated names count once. Missing extensions and empty parts take no space.
+
+| Name | What it shows |
+| --- | --- |
+| `state` | The current activity. |
+| `work` | Active jobs and agents. Click a count to see them. |
+| `tasks` | The first task ready to start, or one in progress if none is ready. Tasks assigned to agents are left out. Click to open Tasks. |
+| `git` | The branch or short commit ID, with changed files (`*3`), commits ahead (`↑2`) and behind (`↓1`) when nonzero. Click to open Git. |
+
+Git reads local state when asked and after changes in the session. The status does not open a view, poll a forge or fetch from a remote. A change made outside zunk may not appear until the next turn.
+
+Extensions can add [status providers](extensions.md#status-providers).
+
+### Themes
+
+Press `f2` and choose **Theme** under **terminal**. The picker lists the built-in themes first, then themes from enabled extensions. Changes take effect immediately.
+
+| Theme | Colors |
+| --- | --- |
+| `dark` (default) | Neutral grays on near-black with the wordmark's blue, green, yellow and red accents |
+| `light` | Purple on pale gray |
+| `classic` | The original dark theme with purple highlights |
+| `tide` | Turquoise on deep blue |
+| `ember` | Orange on warm charcoal |
+| `paper` | Forest green on ivory |
+
+Try one for a single run with `zunk -s terminal.theme=tide`. To keep it, use the picker or set it in [zunk.toml](#configuration). Each built-in theme also has its own color settings. For example, to change only the accent in `tide`:
+
+```toml
+[setting.terminal]
+theme = "tide"
+tide = { accent = "#ffbacc" }
+```
+
+If a saved theme is unavailable, zunk uses `dark` and says so in Settings. It keeps the saved name, so enabling the extension again restores the theme unless you choose another one.
+
+See [Themes for extensions](extensions.md#themes) to contribute a palette.
 
 ## Attachments
 

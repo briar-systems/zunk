@@ -582,7 +582,7 @@ The metadata passed to `provide` can have:
 
 Details are only loaded when they are opened, so `details` can read files or call other roles. While it waits, the extension takes no other messages. For something slow, return what is known and call `details_tell(id)` when the rest arrives.
 
-Users choose tabs and pins with `alt+v`. With `alt+i` they can reorder pins and override each pin’s page size and style. A `summary` pin shows only the heading and `sum` or item count. Group headings do not count toward the page size. All views still open with their command. The terminal ignores the former `place` and `group` hints. For a short, always-visible summary, provide [status](status.md) separately. Extensions can also contribute [themes](themes.md).
+Users choose tabs and pins with `alt+v`. With `alt+i` they can reorder pins and override each pin’s page size and style. A `summary` pin shows only the heading and `sum` or item count. Group headings do not count toward the page size. All views still open with their command. The terminal ignores the former `place` and `group` hints. For a short, always-visible summary, provide [status](#status-providers) separately. Extensions can also contribute [themes](#themes).
 
 ### Pages
 
@@ -627,6 +627,76 @@ Each item has a unique `id`, a `label`, an `about` text and one of these kinds:
 | any setting kind | An editable `value`, with the same keys as a setting |
 
 `note` adds details about the value, `sum` replaces the value shown in the row, and `is_fixed` makes it read-only. `lead` is a list of `{ text, fg }` shown before the label, for example as a marker.
+
+### Status providers
+
+Provide `status.NAME` to add a part to the [status row](guide.md#status). The name appears in the choices for `terminal.status`. Add `NAME` to the list to show it. `state` and `work` belong to the terminal.
+
+```mevl
+use zunk.journal
+use zunk.role
+
+var shown: bool = false
+var latest: str = ""
+
+# call this when a result changes, with "" when there is nothing to show
+fun result_set(said: str) do
+    latest = said
+    if shown do
+        journal.tell("status", { name: "tests", text: latest })
+    end
+end
+
+role.provide("status.tests", fun(sent: any) any do
+    shown = sent.shown != false
+    if shown do
+        result_set(latest)
+    end
+    ret nil
+end)
+```
+
+The terminal sends `{}` when there is room and `{ shown: false }` when space runs out or the part is removed. Send the current text on each request, then changes only while shown. Use `journal.tell`, not `append`. Keep it event-driven. Reuse what the extension already knows rather than opening views or starting a polling loop.
+
+Only the extension answering the role can supply its text. No terminal permission is needed. Use a short plain line. The terminal makes control characters visible and limits each contribution to 36 columns. It handles clicks itself, opening `view.NAME` only if the same extension provides it.
+
+### Themes
+
+Provide one or more `theme.<name>` roles to add [themes](guide.md#themes) to the picker. The terminal reads the role metadata, not the function's return value. No terminal or settings grant is needed.
+
+```toml
+# sky/extension.toml
+name    = "sky"
+version = "0.1.0"
+about   = "Blue highlights on a light background"
+```
+
+```
+# sky/main.mevl
+use zunk.role
+
+role.provide("theme.sky", fun(_: any) any do
+    ret nil
+end, {
+    base: "light",
+    colors: { accent: "#004488", select: "#bfdbf5" }
+})
+```
+
+Install and approve the extension, then choose `sky` in Settings or use `theme = "sky"` under `[setting.terminal]`.
+
+- **Name:** Use 1 to 64 lowercase ASCII letters, digits, dots, underscores or hyphens after `theme.`. Pick a stable, unique name. Built-in names are reserved.
+- **`base`:** Name a built-in theme. Omitted colors follow that theme, including the user's customizations.
+- **`colors`:** Override at least one of the fields below with a `#rrggbb` string. The picker skips invalid contributions.
+
+| Fields | Used for |
+| --- | --- |
+| `text`, `muted`, `accent` | Main text, secondary text and highlights |
+| `page`, `panel`, `inset` | Background, menus and code, input and dialogs |
+| `person`, `ask` | Your messages and prompts |
+| `select`, `marked` | Selected text and the highlighted menu row |
+| `good`, `warn`, `bad` | Success, warnings and errors |
+| `added`, `removed` | Diff backgrounds behind `good` and `bad` text |
 
 ## Forges
 
