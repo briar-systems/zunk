@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-29
+
+### Changed
+
+- The dark theme uses neutral grays on a near-black page, with color kept for highlights and status (#327).
+
 ### Fixed
 
 - A provider whose host has more than eight addresses could not be reached and said `host not found`, as Gemini did (briar-systems/mach-fetch#62).
