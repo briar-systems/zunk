@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-28
+
+### Changed
+
+- The dark theme has new colors, and the original stays as `classic` (#324).
+
+### Dependencies
+
+- mach-tls `^0.21.5` (briar-systems/mach-tls#216). The check of a server's Finished message now keeps the expected value secret until it is compared. No leak was observed.
+
 ## [0.2.1] - 2026-12-28
 
 ### Fixed
