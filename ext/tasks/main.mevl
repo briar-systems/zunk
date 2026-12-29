@@ -1001,15 +1001,49 @@ end
 # the sidebar view
 var shown: view.view = view.view{ name: "tasks", list: task_list, details: task_details, act: task_act }
 
-# apply external task entries arriving on the journal
+# the first task the main agent can start, or the one already under way
+# ---
+# ret: what to show beside the conversation, empty when there is neither
+fun status_text() str do
+    var doing: str = ""
+    for t in tasks do
+        if t.agent != nil do
+            cnt
+        end
+        if task_is_ready(t) do
+            ret "next: " + t.title
+        end
+        if t.state == "doing" and doing == "" do
+            doing = "doing: " + t.title
+        end
+    end
+    ret doing
+end
+
+# the status is independent of the checklist view
+var status_is_shown: bool = false
+var status_last: any = nil
+
+# tell only changes, including when the last task was finished
+fun status_tell() do
+    if status_is_shown do
+        var said: str = status_text()
+        if said != status_last do
+            status_last = said
+            journal.tell("status", { name: "tasks", text: said })
+        end
+    end
+end
+
+# every task change arrives here, including our own, which are already applied
 # ---
 # entry: the journal entry
 fun entry_hear(entry: any) do
-    if entry.by == "tasks" do
-        ret
+    if entry.by != "tasks" do
+        entry_apply(entry.kind, entry.data)
+        shown.tell()
     end
-    entry_apply(entry.kind, entry.data)
-    shown.tell()
+    status_tell()
 end
 
 # rebuild state from the journal when turns are undone
@@ -1018,6 +1052,7 @@ end
 fun undo_hear(_: any) do
     state_rebuild()
     shown.tell()
+    status_tell()
 end
 
 role.provide("tool.tasks", tasks_take, {
@@ -1056,6 +1091,12 @@ role.provide("tasks.assign", tasks_assign)
 
 if agent.depth() == 0 do
     shown.provide({ title: "Tasks", about: "Show the task checklist", empty: "No tasks" })
+    role.provide("status.tasks", fun(sent: any) any do
+        status_is_shown = sent.shown != false
+        status_last = nil
+        status_tell()
+        ret nil
+    end)
     journal.on("agent.entry", agent_entry_hear)
 end
 journal.on("task", entry_hear)

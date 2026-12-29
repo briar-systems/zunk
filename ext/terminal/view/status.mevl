@@ -1,0 +1,196 @@
+# one row of activity. extensions tell short texts, not terminal parts, independently of their views
+
+use draw.look
+use draw.plain
+use std.list
+use std.text
+use zunk.journal
+use zunk.role
+use zunk.session
+use zunk.terminal
+use zunk.utf8
+
+# the parts in order of priority, without repeats
+var order: []str = []
+
+# each provider and what it last told while in sight
+var sources: rec = {}
+
+# room for one contribution, and the least worth asking for one
+var MOST:  int = 36
+var LEAST: int = 12
+
+# ask only on coming into sight. on leaving it, forget the answer too
+# ---
+# name:  the contribution
+# shown: whether there is room for it
+fun sight(name: str, shown: bool) do
+    var one: any = sources[name]
+    if one.shown == shown do
+        ret
+    end
+    one.shown = shown
+    if shown do
+        role.send("status." + name, {})
+    end
+    or do
+        one.text = ""
+        role.send("status." + name, { shown: false })
+    end
+end
+
+# take in a change to the settings
+fun load() do
+    order = []
+    for name in session.setting("status") as []any do
+        if name is str and name != "" and list.find(order, name) == 0 do
+            order.push(name)
+        end
+    end
+    for name, _ in sources do
+        if list.find(order, name) == 0 do
+            sight(name, false)
+        end
+    end
+end
+
+# discover providers after replay. a click may open only the same provider's view of that name
+fun start() do
+    for one in role.list("status.") do
+        var name: str = one.name[8..]
+        if name != "state" and name != "work" do
+            sources[name] = { by: one.by, shown: false, text: "", opens: false }
+        end
+    end
+    for one in role.list("view.") do
+        var source: any = sources[one.name[6..]]
+        if source != nil and source.by == one.by do
+            source.opens = true
+        end
+    end
+end
+
+# accept only a live, plain text from the provider of this part
+# ---
+# entry: the journal entry
+fun take(entry: any) do
+    if entry.kind != "status" or entry.id != 0 do
+        ret
+    end
+    var data: any = entry.data
+    if not (data is rec and data.name is str and data.text is str) do
+        ret
+    end
+    var one: any = sources[data.name]
+    if one == nil or not one.shown or one.by != entry.by do
+        ret
+    end
+    var said: str = data.text
+    var safe: str = plain.line_reveal(said[..utf8.cut_find(said, 512)])
+    one.text = plain.line_cut(text.trim(safe), MOST)
+end
+
+# keep whole parts and their actions, without leading or trailing separators
+# ---
+# row:     the parts of one activity or of background work
+# columns: how much room is left
+# cut:     whether the first part may be shortened if even that does not fit
+# ret:     what fits
+fun fit(row: []any, columns: int, cut: bool) []any do
+    var first: int = 0
+    var last:  int = 0
+    for i, part in row do
+        var said: str = ""
+        if part is str do
+            said = part
+        end
+        or do
+            said = part.text
+        end
+        var blank: bool = text.trim(said) == ""
+        if first == 0 and blank do
+            cnt
+        end
+        var wide: int = terminal.width(said)
+        if wide > columns do
+            if first == 0 and cut and columns >= 4 do
+                var short: str = plain.line_cut(said, columns)
+                if part is str do
+                    ret [short]
+                end
+                ret [look.part_with(part, "text", short)]
+            end
+            brk
+        end
+        if first == 0 do
+            first = i
+        end
+        if not blank do
+            last = i
+        end
+        columns = columns - wide
+    end
+    if first == 0 do
+        ret []
+    end
+    ret row[first..last]
+end
+
+# lay the status next to the name of the program
+# ---
+# columns: room for it, in columns
+# state:   what goes on now
+# work:    what goes on in the background
+# open:    show a view by name
+# ret:     a single row without margins
+fun parts(columns: int, state: []any, work: []any, open: fun(str)) []any do
+    var row: []any = []
+    for name in order do
+        var room: int = columns
+        if row.len > 0 do
+            room = room - 2
+        end
+        var next: []any = []
+        if name == "state" do
+            next = fit(state, room, true)
+        end
+        or name == "work" do
+            next = fit(work, room, false)
+        end
+        or sources[name] != nil do
+            sight(name, room >= LEAST)
+            var one: any = sources[name]
+            if one.text == "" do
+                cnt
+            end
+            var part: any = look.dim(plain.line_cut(one.text, room))
+            if one.opens do
+                part.act = fun(_: int) do
+                    open(name)
+                end
+            end
+            next.push(part)
+        end
+        if next.len > 0 do
+            if row.len > 0 do
+                row.push("  ")
+            end
+            look.row_join(row, next)
+            columns = room - look.row_width(next)
+        end
+    end
+    ret row
+end
+
+# offer installed contributions in the editor of the setting
+role.provide("choice.terminal.status", fun(_: any) any do
+    var names: []str = ["state", "work"]
+    for one in role.list("status.") do
+        var name: str = one.name[8..]
+        if list.find(names, name) == 0 do
+            names.push(name)
+        end
+    end
+    journal.tell("choice", { setting: "terminal.status", choices: names })
+    ret nil
+end)
