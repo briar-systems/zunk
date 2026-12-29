@@ -1,4 +1,4 @@
-# zunk
+# <img src="doc/image/zunk.svg" width="192" alt="zunk">
 
 A coding agent for the terminal that you can take apart.
 
