@@ -234,9 +234,11 @@ key = "BOX_KEY"                 # environment variable with the API key, optiona
 command = "make test"           # must pass after a turn that changed files
 
 [setting.terminal]
-theme = "dark"                  # or "light"
+theme = "dark"                  # or "light" or "classic"
 dark  = { accent = "#d98a4e" }
 ```
+
+Press `f2` to change the theme. The default is `dark`. Choose `classic` for the original purple highlights. You can change individual colors in each theme. The example above changes only the accent in `dark`.
 
 A project's `zunk.toml` may come from someone else's repository, so zunk does not start with it until you have reviewed it with `zunk approve`. Any later change has to be approved again, except those made on the settings page.
 
