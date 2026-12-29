@@ -4,11 +4,15 @@
 # server, needs them written out. a use of zunk.NAME is looked for as zunk/NAME.mevl in the folders
 # mevl is given with --use
 
-use fs: std.filesystem;
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.memory;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use zunk.core.ext.instance.Module;
@@ -17,12 +21,16 @@ use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
+use zunk.util.memory.memory_test_init;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.path.path_resolve;
 
-# write modules where a use of them is looked for, in place of what is there under their names
+# permissions for an exported module before the process mask
+val LIBRARY_MODE: i32 = 0o644;
+
+# write modules where a use of them is looked for, leaving unchanged files in place
 # ---
 # dir:     the folder to give mevl, absolute. it is made when it is not there
 # modules: the modules
@@ -43,7 +51,7 @@ pub fun library_write(dir: str, modules: *Module, count: usize, why: *Bytes) boo
 # dir:    the folder to give mevl
 # module: the module
 # why:    receives why it cannot be written, appended
-# ret:    whether it was written
+# ret:    whether the module is in place
 fun library_write_module(dir: str, module: *Module, why: *Bytes) bool {
     var name: Bytes = vector_make[u8]();
     bytes_append_str(?name, "zunk/");
@@ -53,9 +61,78 @@ fun library_write_module(dir: str, module: *Module, why: *Bytes) bool {
     vector_drop[u8](?name);
     fin { text_drop(file); }
 
-    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, module.text, module.len, 0o644, 0o755);
+    if (library_matches(file, module)) { ret true; }
+
+    val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, file, module.text, module.len, LIBRARY_MODE, 0o755);
     if (sel wrote.ok) { ret true; }
     bytes_append_str(why, "could not write ");
     hidden_reveal_str(why, file);
     ret false;
+}
+
+# check whether a module can stay in place instead of being replaced
+# ---
+# file:   the export path
+# module: the embedded module
+# ret:    whether the file is safe to keep and all its bytes match
+fun library_matches(file: str, module: *Module) bool {
+    # pass over special files before opening them
+    var st: os.stat_t;
+    if (os.stat_path(os.working_dir(), file, ?st, os.AT_SYMLINK_NOFOLLOW) < 0) { ret false; }
+    if ((os.stat_mode(?st) & os.S_IFMT) != os.S_IFREG)                         { ret false; }
+
+    # a link or pipe swapped in after the probe must not be followed or waited on
+    var fd: usize;
+    if (os.open(os.working_dir(), file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0, ?fd) < 0) { ret false; }
+    fin { os.close(fd); }
+
+    # check the handle itself. keep stricter permissions, but not extra rights or aliases
+    if (os.stat(fd, ?st) < 0 || st.st_size != module.len || st.st_nlink != 1) { ret false; }
+    val mode: u32 = os.stat_mode(?st);
+    if ((mode & os.S_IFMT) != os.S_IFREG || (mode & 0o7777 & ~LIBRARY_MODE::u32) != 0) { ret false; }
+
+    var buf: [8192]u8;
+    var at:  usize = 0;
+    for {
+        val n: i64 = os.read(fd, ?buf[0], $length_of(buf));
+        if (n == 0)                                                 { ret at == module.len; }
+        if (n < 0 || n > module.len - at)                           { ret false; }
+        if (!memory.equal[u8](?buf[0], ?module.text[at], n::usize)) { ret false; }
+        at = at + n::usize;
+    }
+}
+
+test library_write__keeps_only_identical_modules {
+    if (!memory_test_init()) { ret 1; }
+    var temp: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-modules");
+    if (sel temp.err) { ret 2; }
+    fs.temp_close_and_remove(?temp.ok);
+    val dir: str = temp.ok.path;
+    fin { text_drop(dir); }
+    val made: err[io_error.Error] = fs.create_dir(dir, 0o700);
+    if (sel made.err) { ret 3; }
+    fin { fs.remove_all(memory_allocator, dir); }
+
+    val file:   str    = path_resolve(dir, "zunk/example.mevl");
+    var module: Module = Module{name: "example", text: "a\0b", len: 3};
+    var why:    Bytes  = vector_make[u8]();
+    fin {
+        vector_drop[u8](?why);
+        text_drop(file);
+    }
+
+    if (!library_write(dir, ?module, 1, ?why)) { ret 4; }
+    val first: res[fs.Identity, io_error.Error] = fs.identity_link(file);
+    if (sel first.err)                         { ret 5; }
+    if (!library_write(dir, ?module, 1, ?why)) { ret 6; }
+    val again: res[fs.Identity, io_error.Error] = fs.identity_link(file);
+    if (sel again.err)                          { ret 7; }
+    if (!fs.identity_equal(first.ok, again.ok)) { ret 8; }
+
+    module.text = "a\0c";
+    if (!library_write(dir, ?module, 1, ?why)) { ret 9; }
+    var got: res[Bytes, fs.FsError] = fs.read_bytes(memory_allocator, file);
+    if (sel got.err) { ret 10; }
+    fin { vector_drop[u8](?got.ok); }
+    if (got.ok.len != module.len || !memory.equal[u8](got.ok.data, module.text, module.len)) { ret 11; }
 }
