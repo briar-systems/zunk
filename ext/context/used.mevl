@@ -7,7 +7,7 @@ use zunk.view
 # the model that is asked, as context.model tells it
 var model: any = { name: "" }
 
-# what the last answer took, { input, output, window }, or nil
+# the last reported size since undo or compaction, { input, output, window }, or nil
 var usage: any = nil
 
 # whether a reply or a change of history has left the size unknown
@@ -43,7 +43,7 @@ fun model_list() any do
     end
 
     # the answer is part of what is sent next
-    if usage != nil and usage.input != nil do
+    if usage != nil do
         var used: num = usage.input + (usage.output or 0)
         var item: any = { id: "size", label: "{count_write(used)} tokens", page: "context" }
         if usage.window != nil and usage.window > 0 do
@@ -51,6 +51,9 @@ fun model_list() any do
             item.value = "{math.round(used * 100 / usage.window) as int}%"
             item.part = math.clamp(used / usage.window, 0, 1)
             item.pin = { label: "{count_write(used)} / {count_write(usage.window)}" }
+        end
+        if is_size_lost do
+            item.about = "Last reported size"
         end
         items.push(item)
     end
@@ -72,8 +75,12 @@ fun entry_take(entry: any) do
         is_size_lost = true
     end
     or entry.kind == "message" and entry.data.role == "assistant" do
-        usage = entry.data.usage
-        is_size_lost = usage == nil or usage.input == nil
+        # a follow-up answer may omit counts without invalidating the last measurement
+        var latest: any = entry.data.usage
+        is_size_lost = latest == nil or latest.input == nil
+        if not is_size_lost do
+            usage = latest
+        end
     end
     or do
         ret
