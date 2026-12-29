@@ -58,13 +58,16 @@ In an open view:
 | `←` `→` | Page through this pin only |
 | `enter` / `a` | Open the view or item / show item actions |
 | `alt+↑` `alt+↓` | Move this pin up or down |
-| `m` | Open pin options, including direct entry of a page size |
+| `ctrl+←` `ctrl+→` | Move the sidebar divider left or right |
+| `m` | Open pin options to set the page size or sidebar width |
 | `+` `-` | Show one more or one fewer item per page |
 | `c` `d` `s` | One line per item, details and meters, or just the summary |
 | `r` / `p` | Restore this pin's defaults / unpin it |
 | `esc` | Return to the conversation or view |
 
-Right-click a heading for the same options. Drag the sidebar edge to resize it or double-click to reset it. Use `ctrl+←` and `ctrl+→` from the keyboard.
+Drag the divider to resize the sidebar or double-click it to reset the width. `ctrl+←` and `ctrl+→` also work in an empty input box. If you have a draft, these keys move by word instead. Press `alt+i` first to resize without moving the cursor.
+
+For an exact width, right-click a pin heading or press `m` while focused on a pin. **Sidebar width** applies to all pins. Zunk saves it as a percentage of the window (`sidebar_width`, 10–80%, default 35%). When shown side by side, pins get at least 24 columns and the conversation gets at least 40. Resizing the window leaves your preference intact.
 
 Zunk saves the order, page size and display style. `sidebar_items` defaults to five items per page. Set `items` from 1 to 200 on an individual pin to override it. For example, with GitHub enabled:
 

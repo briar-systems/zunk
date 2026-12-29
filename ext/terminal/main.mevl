@@ -145,6 +145,9 @@ var drag_from: int = 0
 
 # stop any active mouse drag
 fun drag_clear() do
+    if drag_kind == "side" do
+        width.width_save()
+    end
     drag = nil
     drag_kind = ""
     drag_is_moved = false
@@ -173,6 +176,7 @@ var is_exhausted: bool = false
 
 # leave, with the last answer, the way back and what was not sent left on the terminal
 fun screen_quit() do
+    width.width_save()
     var farewell: str = ""
     if transcript.main.blocks.len > 1 do
         farewell = "Resume this session with: zunk -c"
@@ -685,6 +689,7 @@ end
 fun page_open(name: str, mark: any = nil) do
     talk_span_clear()
     drag_clear()
+    width.width_save()
     pages.page_open(name, mark)
 end
 
@@ -1561,6 +1566,9 @@ var is_menu_pressed: bool = false
 # x:   the column, from 0
 # ret: whether it is
 fun side_edge_is_at(x: int) bool do
+    if screen_width < side_from or not view_has_side() do
+        ret false
+    end
     if view_from > 0 do
         ret x == view_from or x == view_from - 1
     end
@@ -1569,31 +1577,28 @@ end
 
 # take a press on the edge of the sidebar, which moves with the mouse from then on
 # ---
+# x:      the column that was grabbed, from 0
 # clicks: how often it was clicked, 2 for the width it has when nobody changed it
-fun side_edge_press(clicks: int) do
+fun side_edge_press(x: int, clicks: int) do
     if clicks == 2 do
         width.width_reset()
         ret
     end
+
+    # keep the grabbed column under the mouse on either side of the divider
+    var start: int = screen_width - view_columns
+    var is_left: bool = view_from > 0
     drag_kind = "side"
     drag = fun(to_x: int, _: int) do
-        side_edge_set(to_x)
+        var change: int = to_x - x
+        if not is_left do
+            change = -change
+        end
+        width.width_set(start + change, screen_width, true)
     end
 end
 
-# move the edge of the sidebar
-# ---
-# x: the column it goes to, from 0
-fun side_edge_set(x: int) do
-    if view_from > 0 do
-        width.width_set(x, screen_width)
-    end
-    or do
-        width.width_set(screen_width - x, screen_width)
-    end
-end
-
-# take a key that moves the edge of the sidebar while the sidebar or details are in use
+# move the divider without taking word navigation from the draft or a question
 # ---
 # event: the key event
 # ret:   whether it was one
@@ -1605,15 +1610,20 @@ fun side_edge_take_key(event: any) bool do
     or key.key_does(event, "sidebar_right") do
         step = width.KEY_COLUMNS
     end
-    if step == 0 or (area.focus == "input" and not area.inspecting) or pins_over or not view_has_side() do
+    if step == 0 or screen_width < side_from or not view_has_side() do
         ret false
     end
-
-    var edge: int = view_from
-    if edge == 0 do
-        edge = view_columns
+    if area.focus == "input" and not area.inspecting do
+        if editor.draft.said != "" or (question.asked != nil and question.is_focused) do
+            ret false
+        end
     end
-    side_edge_set(edge + step)
+
+    # several keys can arrive before the next draw
+    if session.setting("sidebar_position") == "right" do
+        step = -step
+    end
+    width.width_set(width.width_find(screen_width) + step, screen_width)
     ret true
 end
 
@@ -1669,13 +1679,13 @@ fun mouse_press(x: int, y: int, clicks: int) do
         ret
     end
     if side_edge_is_at(x) do
-        side_edge_press(clicks)
+        side_edge_press(x, clicks)
         ret
     end
     if x < view_from or x >= view_from + view_columns do
         var side_x: int = x
         if view_from == 0 do
-            side_x = x - view_columns
+            side_x = x - view_columns - 1
         end
         area.side_click(side_x, y, false)
         ret
@@ -1711,7 +1721,7 @@ fun press_right(x: int, y: int) do
         end
         var side_x: int = x
         if not pins_over and view_from == 0 do
-            side_x = x - view_columns
+            side_x = x - view_columns - 1
         end
         area.side_click(side_x, y, true)
     end
@@ -1746,6 +1756,10 @@ fun mouse_take(event: any) do
             y = y - header_height()
         end
         drag(x - drag_from, y)
+    end
+    or event.act == "release" and drag_kind == "side" do
+        drag(x, y)
+        drag_clear()
     end
     or event.act == "release" do
         mouse_release()
@@ -1993,7 +2007,7 @@ end
 # take the screen's own settings again
 fun screen_load() do
     draft_lines = session.setting("input_max_lines")
-    side_from = session.setting("sidebar_min_window")
+    side_from = width.window_least()
     bar_is_shown = session.setting("show_shortcuts")
     look.look_load()
     key.key_load()
@@ -2028,7 +2042,11 @@ fun setting_take(data: any) do
             transcript.feed_set(data.value)
         end
         talk_span_clear()
-        drag_clear()
+
+        # a width saved just before a new drag must not release the divider
+        if data.name != "sidebar_width" or drag_kind != "side" do
+            drag_clear()
+        end
         screen_load()
         transcript.main.block_refresh()
         scroll.scroll_change()
@@ -2829,7 +2847,7 @@ fun screen_show(rows: []any, x: int = -1, y: int = -1) do
     end
     if bar_top() < screen_height and not picker.is_open do
         if in_pins do
-            bar_row = key.bar_lay("pins", screen_width, nil, key_take)
+            bar_row = key.bar_lay("pins", screen_width, { resize: not pins_over }, key_take)
         end
         or do
             var able: any = able_find() or {}
@@ -2987,15 +3005,19 @@ fun screen_draw() do
     if is_left do
         view_from = wide
     end
-    var beside: []any = area.side_lay(wide, view_height())
+    var beside: []any = area.side_lay(wide - 1, view_height())
+    var divider: any = look.quiet("│", look.color.muted)
     var main: any = main_lay(view_columns)
     var rows: []any = []
     for i, row in main.rows as []any do
         var own: []any = look.row_shade(row, view_columns, look.color.page)
         if is_left do
-            rows.push(look.row_join(look.row_join([], beside[i]), own))
+            var left: []any = look.row_join([], beside[i])
+            left.push(divider)
+            rows.push(look.row_join(left, own))
         end
         or do
+            own.push(divider)
             rows.push(look.row_join(own, beside[i]))
         end
     end
