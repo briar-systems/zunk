@@ -411,10 +411,9 @@ val TERMINAL_CALL_TEST: [_]u8 =
 # shows the conversation of an agent as details, as it is and with what was clicked, appended to it
 #[testing]
 val TERMINAL_TALK_TEST: [_]u8 =
-    \\fun test_shown() str do
+    \\fun test_rows(rows: []any) str do
     \\    var said: str = ""
-    \\    details.details_lay(100, 40, true, screen_draw)
-    \\    for row in details.row_slice(1, 40) do
+    \\    for row in rows do
     \\        for one in look.row_join([], row) do
     \\            if one is str do
     \\                said = said + one
@@ -427,7 +426,16 @@ val TERMINAL_TALK_TEST: [_]u8 =
     \\    end
     \\    ret said
     \\end
+    \\fun test_shown() str do
+    \\    details.details_lay(100, 40, true, screen_draw)
+    \\    ret test_rows(details.row_slice(1, 40))
+    \\end
     \\role.provide("test.talk", fun(asked: any) any do
+    \\    var count: int = transcript.main.row_count(100)
+    \\    var parent: str = test_rows(transcript.main.row_slice(1, count))
+    \\    if text.find(parent, "Permission denied for agent {asked.id}: files may not read") == 0 do
+    \\        fail "missing agent in the parent's denial: {parent}"
+    \\    end
     \\    details.details_open("agents", "1", "one")
     \\    details.details_take({ view: "agents", id: "1", title: "one", items: [{ kind: "fact", label: "Type", value: "general" }, { kind: "talk", agent: asked.id, is_over: true }], actions: [] })
     \\    var cut: str = test_shown()
@@ -4730,7 +4738,7 @@ test terminal__shows_an_agent_like_the_conversation {
     if (!scenario_add_builtin(?s, "agents", nil, nil))                                      { ret 2; }
     if (!scenario_add_terminal(?s, ?TERMINAL_TALK_TEST[0], $length_of(TERMINAL_TALK_TEST))) { ret 3; }
     s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
-    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"first\\nsecond\"}}]},{\"text\":\"It is **done**.\"}]", SETTING_FROM_RUN);
+    setting_list_set(?core_find_instance(?s.core, "script").about.settings, "agent_steps", "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"first\\nsecond\"}},{\"id\":\"2\",\"name\":\"read\",\"input\":{\"path\":\"../zunk-test-out\"}}]},{\"text\":\"It is **done**.\"}]", SETTING_FROM_RUN);
     if (!core_start(?s.core)) { ret 4; }
 
     if (!scenario_call(?s, "loop", "{\"text\":\"go\",\"hold\":true}"))                                     { ret 5; }
@@ -4740,6 +4748,10 @@ test terminal__shows_an_agent_like_the_conversation {
     if (!scenario_said(?s, "It is done.") || !scenario_said(?s, "new +2")) { ret 7; }
     if (scenario_said(?s, "**done**") || scenario_said(?s, "{\\\"path"))   { ret 8; }
     if (!scenario_said(?s, "+second"))                                     { ret 9; }
+
+    # the agent's own journal has the ordinary denial, without a subagent
+    if (!scenario_said(?s, "Permission denied: files may not read")) { ret 10; }
+    if (!scenario_has_entry(?s, "refused", "zunk-test-out"))         { ret 11; }
 }
 
 test terminal__guards_a_question_and_draws_again_when_it_counts {
