@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- A live status row shows activity, running jobs and agents, the next task and local Git changes. Set `terminal.status` to choose what appears and in what order. Extensions can supply their own status (#335).
+- Press `alt+v` to find a view, `space` to add it to the tab row or `p` to pin it beside Chat. `tab` and `shift+tab` switch views without losing your draft (#331, #333).
+- `alt+b` shows or hides pins. `alt+i` focuses them. Reorder pins with `alt+↑` and `alt+↓`, page through one list at a time with `←` and `→`, or press `m` to change its page size and display style. Resize with `ctrl+←` and `ctrl+→` or drag the divider (#334).
+- Three more built-in themes, `tide`, `ember` and `paper`, plus themes from extensions. Choose a theme in Settings with `f2` (#329).
+
+### Changed
+
+- The sidebar is off by default. If you set `sidebar_order` or `sidebar_hidden`, replace them with `tabs` and `pins` under `[setting.terminal]`. Set `sidebar = true` to start with pins visible (#334).
+- The default dark theme uses the blue, green, yellow and red of the new wordmark and Quad icon for highlights, success, warnings and errors (#332).
+- Startup skips unchanged extension module files. Resuming a long session reads only the journal entries each extension needs and lays out the visible end of the conversation first (#339, #340, #341).
+
+### Fixed
+
+- Permission denials now identify the agent that made the request (#342).
+
 ## [0.2.3] - 2026-12-29
 
 ### Changed
