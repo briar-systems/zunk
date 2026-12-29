@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Signing in through the browser on macOS could fail at once, because zunk sometimes closed the browser's connection before reading what it sent (#330).
+
+### Dependencies
+
+- mach-std `^11.15.1`, which gives an accepted connection the blocking mode it was asked for on macOS (briar-systems/mach-std#1433).
+
 ## [0.2.2] - 2026-12-28
 
 ### Changed
