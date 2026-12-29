@@ -7078,6 +7078,35 @@ test openai__tells_a_server_that_fails_from_one_that_does_not_run {
     if (!scenario_call(?s, "test.list", "\"off\"") || !scenario_said(?s, "Not running at http://127.0.0.1:1/v1"))           { ret 11; }
 }
 
+test journal__reads_matching_kinds_once_in_order {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    val manifest: str = "name = \"reader\"\nversion = \"1\"\nabout = \"\"\n";
+    val main: str =
+        \\use zunk.journal
+        \\journal.append("tool")
+        \\var first: int = journal.append("tool.call", { args: [42] })
+        \\journal.append("toolbox")
+        \\var last: int = journal.append("undo")
+        \\var kinds: []str = ["undo", "tool", "tool.call"]
+        \\var got: []any = journal.read(first, kinds)
+        \\if got.len != 2 or got[1].id != first or got[2].id != last do fail "selection or order" end
+        \\if got[1].by != "reader" or got[1].kind != "tool.call" or got[1].at <= 0 or got[2].data != nil do fail "entry fields" end
+        \\got[1].data.args[1] = 0
+        \\var one: []any = journal.read(first, first)
+        \\if one.len != 1 or one[1].data.args[1] != 42 do fail "range or shared payload" end
+        \\if journal.read(first).len != 3 or journal.read(0, 1).len != 1 do fail "defaults or bounds" end
+        \\if journal.read(first, [""]).len != 3 or journal.read(first, []).len != 0 do fail "empty filters" end
+        \\var bad: err = try do journal.read(first, ["tool", 1]) end
+        \\if bad == nil do fail "non-string kind accepted" end
+        \\bad = try do journal.read(first, 1.5) end
+        \\if bad == nil do fail "fractional id accepted" end
+    ;
+    if (!scenario_add(?s, manifest, str_len(manifest), main, str_len(main), nil, nil)) { ret 2; }
+}
+
 # extension exercising zunk.journal.store and zunk.journal.blob
 #[testing]
 val JOURNAL_STORE_TEST_MANIFEST: [_]u8 =
