@@ -161,7 +161,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.secret` | Store credentials in files only the user can read |
 | `zunk.store` | Persistent storage across sessions and projects. Private to each extension, no permission required |
 | `zunk.crypto` | Random values, hashes and signed tokens |
-| `zunk.view` | A list in the sidebar with details and actions |
+| `zunk.view` | A view with details and actions, available as a tab or pin |
 | `zunk.page` | A page with settings, accounts or actions |
 | `zunk.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
 | `zunk.diff` | Compare two texts line by line, and tell what changes in a file or in several |
@@ -496,7 +496,7 @@ When an effect comes from a subfolder, `folder` names the workspace it came from
 
 Extensions can add two kinds of screens:
 
-- A **view** is a list of things to look at and act on: jobs, pull requests, commits, changed files. It is shown in the sidebar, next to the conversation, and is used with the keyboard or the mouse. Its items can have details, which open in the conversation area, and actions.
+- A **view** is a list of things to look at and act on: jobs, pull requests, commits, changed files. The terminal can show it in place of the conversation or pinned beside it. Its items can have details, which open in the conversation area, and actions.
 - A **page** is for configuration. It covers the screen and contains settings, accounts and similar items.
 
 If a user looks at it while working, make it a view.
@@ -538,7 +538,7 @@ clock.provide({ title: "Clock", about: "Show how long the session has been open"
 
 Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
 
-What can be seen is up to the interface. In the terminal, a sidebar view is in sight as long as the sidebar is, also while it is folded or on another tab, since its summary and the number on the tab are made from its items. The sidebar is shown once all of its views have answered `{}`, or after 0.2 seconds. Answer with what is known and send the rest with `tell()`. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
+What can be seen is up to the interface. In the terminal, the current view and visible pins are in sight. Merely adding a tab does not subscribe to its updates. The sidebar is shown once all of its views have answered `{}`, or after 0.2 seconds. Answer with what is known and send the rest with `tell()`. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
 The metadata passed to `provide` can have:
 
@@ -546,10 +546,8 @@ The metadata passed to `provide` can have:
 |---|---|
 | `title` | Name of the view |
 | `about` | Description of its command. The view `clock` is opened with `/clock` |
-| `place` | `sidebar`, the default, or `main` for a view that opens in the conversation area |
 | `page` | The page that configures it, offered in its action menu |
 | `empty` | Text shown when it is opened with nothing in it |
-| `group` | The tab of the sidebar that has the view: `work`, `repo` or `services`, the default. The part above the tabs only shows the built-in `context` and `usage` |
 
 `list` returns the items, or `{ sum, items }` with a short text shown next to the title. A view without items is hidden. Items support:
 
@@ -582,7 +580,7 @@ The metadata passed to `provide` can have:
 
 Details are only loaded when they are opened, so `details` can read files or call other roles. While it waits, the extension takes no other messages. For something slow, return what is known and call `details_tell(id)` when the rest arrives.
 
-Users can hide the sidebar, reorder views, and move views out of it. Hidden views still open with their command.
+Users choose tabs and pins with `alt+v` and order them in settings. All views still open with their command. The terminal ignores the former `place` and `group` hints. For a short, always-visible summary, provide [status](status.md) separately. Extensions can also contribute [themes](themes.md).
 
 ### Pages
 
@@ -802,7 +800,7 @@ weather.limits = fun() []any do
 end
 ```
 
-Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service's usage page. If its plan has a limit for a number of hours, set `hours` to that number. The sidebar then shows what all sessions used in the last `hours` hours, or in the last five if it is not set. This is a sum of what responses reported, so it also works for an API that says nothing of a limit until it is reached. This is all that `/usage` needs to support a new provider.
+Set `billing` to `use`, `plan` or `free`, and `usage` to the URL of the service's usage page. If its plan has a limit for a number of hours, set `hours` to that number. The Usage view then shows what all sessions used in the last `hours` hours, or in the last five if it is not set. This is a sum of what responses reported, so it also works for an API that says nothing of a limit until it is reached. This is all that `/usage` needs to support a new provider.
 
 ### Testing a provider
 

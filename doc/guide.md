@@ -24,27 +24,33 @@ zunk install ~/my-ext     # review and install an extension, or update it
 | `ctrl+p` | Open the command, session, setting and extension launcher |
 | `f1` | Help, with all commands and shortcuts |
 | `f2` | Settings |
-| `f3` | Go to the sidebar. Again to hide it |
+| `tab` / `shift+tab` | Next or previous tab, including Chat |
+| `alt+v` | Find a view, change tabs and pins |
+| `alt+p` | Pin or unpin the current view. In Chat, choose a view |
+| `alt+b` | Show or hide pins. With none pinned, choose a view |
+| `ctrl+↑` / `ctrl+↓` | Scroll the pinned views |
 | `esc` | Go back, or stop the turn. Twice while idle opens `/rewind` |
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
 
-The sidebar shows what is going on: context, usage, subagents, background jobs, changed files and, if enabled, git. In the sidebar:
+The top row shows live activity. Choose what appears and in what order with **Terminal → Status**. The next row shows tabs. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
+
+**Views** (`alt+v`) lists all installed views. Move with `↑` `↓` or `j` `k`. Press `space` to add or remove a tab, `p` to pin or unpin, and `enter` to open. Press `/` to search, then `esc` to leave search. Chat is always the first tab. Commands such as `/jobs` and `/changes` also open views without adding a tab.
+
+In an open view:
 
 | Key | Action |
 |---|---|
 | `↑` `↓` | Select an item |
 | `enter` | Open its details in the conversation area. Again to scroll them |
 | `→` | Show its actions, such as stopping a job or mentioning a commit in your message |
-| `←` | Collapse the section |
-| `tab` | Go to the next tab |
-| `ctrl+←` `ctrl+→` | Move the edge of the sidebar |
-| Type | Search all sections |
+| `ctrl+←` `ctrl+→` | Resize the sidebar while a view has focus |
+| Type | Search this view |
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
 
-The width of the sidebar follows the window. Drag its edge to change it, or double-click the edge to reset it.
+The sidebar shows only pins. Drag its edge to resize it or double-click the edge to reset it. In a narrow window, `alt+b` shows pins in place of the conversation until you go back. Reorder tabs and pins in settings. If you configured `sidebar_order` or `sidebar_hidden`, replace those lists with `pins` for the views to keep alongside Chat and `tabs` for the ones to cycle through.
 
-Every section is also a command, such as `/jobs` or `/changes`. Sections can be reordered or removed from the sidebar in the settings, and their commands keep working. Sending a message returns to the conversation.
+See [status providers](status.md) and [themes](themes.md) for more ways to customize the terminal.
 
 Scroll up to read what came before. The text stays where it is while a reply streams, and the status says how many new lines there are below. Scroll to the end, or send a message, to follow the conversation again.
 
@@ -98,7 +104,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 
 ## Web search and diagnostics
 
-`/web` opens the Web sidebar view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
+`/web` opens the Web view to save Brave or Tavily API keys privately, set a SearXNG base URL, select an engine, toggle failover, clear the session cache, or reset local cooldowns. Keys are kept out of settings and command history. Run `/web use auto|brave|tavily|searxng|duckduckgo`, `/web test [provider]` (sends one live search for `example`, which may use API credit), `/web failover on|off`, or `/web clear`.
 
 `/doctor` starts with the problems that keep tools blocked, such as an extension that failed to load or two that take over the same part of zunk, each with the way to solve it. It also names the extensions that take over a part of zunk. It then checks the active model, registered tools and disabled overrides, which tools are not offered because they have nothing to work with and why, approval mode, turn limits, MCP and LSP servers (including extension-provided `lsp.server.*` servers), and web search status offline. Run `/doctor model [provider]` to send one unauthenticated `/models` probe to a configured loopback OpenAI-compatible provider.
 
@@ -139,7 +145,7 @@ github = true  # also enables git
 | `/log` | Show the commit graph |
 | `/github` | Manage the GitHub account. zunk uses the account of the GitHub CLI if it is installed, or an access token |
 
-All of them are in the sidebar, together with the current branch, its pull request and CI status. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
+Open these views with `alt+v` or pin the ones you want alongside Chat. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
 
 The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. After ten turns in a row started by events, further ones wait for you.
 
@@ -196,7 +202,7 @@ max_tokens = 150000
 
 ## Usage and cost
 
-`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The sidebar shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so zunk has a list of them. Where a provider does not report them, zunk shows them as unknown, and you can set prices yourself:
+`/usage` shows tokens and cost for the last turn, the session and all sessions, along with the current rate and provider limits. The Usage view shows what all your sessions and their subagents used in the last five hours, and during a turn how much of it is from subagents. Limits you are close to also appear there. Cached tokens cost far less, so they are listed next to the others and not added to them. Prices and limits come from the providers, except for Claude, whose API reports no prices, so zunk has a list of them. Where a provider does not report them, zunk shows them as unknown, and you can set prices yourself:
 
 ```toml
 [setting.usage]
@@ -208,7 +214,7 @@ A turn has no limit unless you set one. Set one for work nobody watches. `loop.m
 
 To limit what a turn uses, set `loop.max_cost` in dollars or `loop.max_tokens`. zunk checks the limit after each response, before it runs the tools the model asked for. If it cannot tell what a model costs or how many tokens it used, it ends the turn there and says so, since the limit would do nothing. Models that are free or part of a plan never reach a cost limit.
 
-OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the sidebar shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
+OpenAI does not report how much of a ChatGPT plan is left, only when the limit is reached. What the Usage view shows is the sum of what zunk used, not what is left. See its [usage page](https://chatgpt.com/settings/usage).
 
 "Tool calls" in the details of the session shows how often each tool was called, by extension, and which tools were not. For each it has the failed calls, those whose arguments were not a JSON object, and the approximate size of the arguments and results. What cannot be measured, such as the result of a call that was interrupted, is shown as unknown and not as 0. Calls that were undone count, those that a fork copied from another session do not, and calls by subagents are not included.
 
