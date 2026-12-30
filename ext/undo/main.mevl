@@ -7,7 +7,6 @@ use history
 use rewind
 use std.list
 use std.text
-use zunk.file
 use zunk.journal
 use zunk.role
 use zunk.view
@@ -19,7 +18,7 @@ var is_running: bool = false
 var agents: []int = []
 
 # the view with the messages
-var rewinds: view.view = view.view{ name: "rewind", list: rewind.turn_list, act: turn_choose }
+var rewinds: view.view = view.view{ name: "rewind", shown: rewind.recent_tell, list: rewind.turn_list, actions: rewind.action_list, act: turn_choose }
 
 # the files that were changed, without taking back the conversation
 var changes_view: view.view = view.view{ name: "changes", list: changed.change_list, details: changed.change_details, act: change_choose }
@@ -47,47 +46,41 @@ end
 
 # go back to before a turn
 # ---
-# turns: the turns including and after the one to take back
-# to:    the turn, which goes too
-# how:   "files" to put files back, "over" to do so even when something else changed them, and
-#        "talk" to leave them
-fun turn_rewind(turns: []history.turn, to: history.turn, how: str) do
+# turns:     starting with the turn to take back
+# how:       "files" to put files back, "over" to discard confirmed changes too, "talk" to leave them
+# conflicts: the outside changes the menu warned about, nil for an unconditional override
+fun turn_rewind(turns: []history.turn, how: str, conflicts: any = nil) do
     undo_check()
+    var to: history.turn = turns[1]
 
-    var changes: rec = {}
-    var dirs: rec = {}
     var count: int = 0
     var is_run: bool = false
-    for i in 1..turns.len do
-        var t: history.turn = turns[turns.len + 1 - i]
-        if t.id >= to.id do
-            if how != "talk" do
-                history.change_add(changes, t)
-                history.dir_add(dirs, t)
-            end
-            if not t.is_gone do
-                count = count + 1
-                is_run = is_run or t.is_run
-            end
+    for t in turns do
+        if not t.is_gone do
+            count = count + 1
+            is_run = is_run or t.is_run
         end
     end
 
-    # every file is checked before the first one is touched
-    var lost: []str = []
+    # every file is checked before the first one is touched, even after a confirmation
     var files: int = 0
-    for path, c in changes do
-        files = files + 1
-        if history.change_is_lost(c as history.change, file.hash(path)) do
-            lost.push(path)
+    if how != "talk" do
+        var back: rewind.plan = rewind.plan_read(turns)
+        var lost: []str = []
+        for path in back.lost do
+            if how != "over" or (conflicts != nil and (conflicts[path] == nil or conflicts[path].hash != back.conflicts[path].hash)) do
+                lost.push(path)
+            end
         end
+        if lost.len > 0 do
+            fail "nothing was undone, these files were modified outside of zunk: {text.join(lost, ", ")}\nuse /rewind to undo anyway"
+        end
+        files = back.paths.len
+        for _, c in back.changes do
+            history.change_revert(c as history.change)
+        end
+        history.dir_revert(back.dirs)
     end
-    if how == "files" and lost.len > 0 do
-        fail "nothing was undone, these files were modified outside of zunk: {text.join(lost, ", ")}\nuse /rewind to undo anyway"
-    end
-    for _, c in changes do
-        history.change_revert(c as history.change)
-    end
-    history.dir_revert(dirs)
     journal.append("undo", { turn: to.id, files: files, kept: how == "talk" })
 
     # what is gone from the screen is worth a word on why
@@ -118,22 +111,20 @@ fun turn_undo(_: any) any do
     if turns.len == 0 do
         fail "nothing to undo"
     end
-    turn_rewind(turns, turns[1], "files")
+    turn_rewind(turns, "files")
     rewinds.tell()
     ret nil
 end
 
 # go back to before a turn that a person chose
 # ---
-# id:  the turn's id
-# how: what turn_rewind takes
-# _:   not used
-fun turn_choose(id: str, how: str, _: any) do
-    var turns: []history.turn = history.turn_read()
-    for t in turns do
-        if "{t.id}" == id and not t.is_gone do
-            turn_rewind(turns, t, how)
-        end
+# id:        the turn's id
+# how:       what turn_rewind takes
+# conflicts: what was confirmed for "over"
+fun turn_choose(id: str, how: str, conflicts: any) do
+    var turns: []history.turn = rewind.turn_find(id)
+    if turns.len > 0 do
+        turn_rewind(turns, how, conflicts)
     end
 end
 

@@ -5,15 +5,13 @@
 # what a command did is not in the journal, so all there is to say is that one ran.
 
 use std.list
-use zunk.attachment
 use zunk.file
 use zunk.journal
 
 # a turn
 # ---
 # id:       the id of its turn.start entry
-# said:     the first line of the message it began with, which can be the end of something in the background
-# attached: how many attachments that message has
+# through:  the last entry that can name it, or 0 while open
 # why:      why it failed, or ""
 # writes:   its changes to files, each { path, before, after }, the hashes nil for no file
 # dirs:     its changes to folders, each { path, before, after }, booleans for whether it existed
@@ -22,8 +20,7 @@ use zunk.journal
 # is_back:  whether its files were put back
 def turn as {
     id:       int
-    said:     str
-    attached: int
+    through:  int
     why:      str
     writes:   []any
     dirs:     []any
@@ -60,11 +57,12 @@ def change as {
     is_broken: bool
 }
 
-# read just what undo needs, at the same journal boundary for both reads
+# find the start of a suffix without reading the intervening messages or effects
 # ---
-# ret: the last live turn and those after it, or none if they were all undone
-fun turn_latest() []turn do
-    var through: int = journal.last()
+# through: the last entry at the start of the read
+# count:   how many live turns to look back
+# ret:     the start id of that turn, or 0 if there are fewer
+fun turn_from(through: int, count: int) int do
     var before: int = through + 1
     var first: int = 0
     journal.walk(["turn.start", "undo"], ["turn"], fun(entry: any) bool do
@@ -73,45 +71,58 @@ fun turn_latest() []turn do
             before = entry.data.turn as int
         end
         or entry.kind == "turn.start" and entry.id < before do
-            first = entry.id as int
-            ret true
+            count = count - 1
+            if count == 0 do
+                first = entry.id as int
+                ret true
+            end
         end
         ret false
     end, true)
+    ret first
+end
+
+# read just what undo needs, at the same journal boundary for both reads
+# ---
+# ret: the last live turn and those after it, or none if they were all undone
+fun turn_latest() []turn do
+    var through: int = journal.last()
+    var first: int = turn_from(through, 1)
     if first == 0 do
         ret []
     end
-    ret turn_read(false, first, through)
+    ret turn_read(first, through)
 end
 
 # read the turns from the journal, including those taken back with their files left in place
 # ---
-# titles:  whether to read the messages for the Rewind list
 # first:   where to start, at the beginning or a turn.start id
 # through: the last entry, 0 for the newest
 # ret:     the turns in order
-fun turn_read(titles: bool = false, first: int = 1, through: int = 0) []turn do
+fun turn_read(first: int = 1, through: int = 0) []turn do
     var turns: []turn = []
     var kinds: []str = ["turn.start", "turn.end", "undo", "revert", "effect.write", "effect.dir", "effect.run"]
-    if titles do
-        kinds.push("message")
-    end
 
     # a turn that zunk died in has no end, and goes on to the next one. what an agent does once the
     # turn is over counts to the last one there was
     var open: turn = nil
     var last: turn = nil
     for entry in journal.read(first, { to: through, kinds: kinds, fields: [
-        "turn", "ended", "why", "kept", "path", "before", "after", "agent", "folder", "worktree", "failed",
-        "role", "by", "work"
+        "turn", "ended", "why", "kept", "path", "before", "after", "agent", "folder", "worktree", "failed"
     ] }) do
         if entry.kind == "turn.start" do
+            if open != nil do
+                open.through = (entry.id as int) - 1
+            end
             open = turn{ id: entry.id as int }
             turns.push(open)
             last = open
         end
         or entry.kind == "undo" do
             turn_mark(turns, entry.data)
+            if open != nil do
+                open.through = (entry.id as int) - 1
+            end
             open = nil
             last = nil
         end
@@ -141,12 +152,6 @@ fun turn_read(titles: bool = false, first: int = 1, through: int = 0) []turn do
         or open == nil do
             cnt
         end
-        or entry.kind == "message" and entry.data.role == "user" and (entry.data.by == nil or entry.data.work != nil) and open.said == "" do
-            # only fetch the body of the message that names the turn, never tool output
-            var message: any = journal.read(entry.id as int, entry.id)[1].data
-            open.said = attachment.title(message)
-            open.attached = ((message.attachments or []) as []any).len
-        end
         or entry.kind == "effect.write" do
             open.writes.push(entry.data)
         end
@@ -157,6 +162,7 @@ fun turn_read(titles: bool = false, first: int = 1, through: int = 0) []turn do
             open.is_run = true
         end
         or entry.kind == "turn.end" and entry.data.turn == open.id do
+            open.through = (entry.id as int) - 1
             if entry.data.ended == "failed" do
                 open.why = entry.data.why
             end

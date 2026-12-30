@@ -210,7 +210,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `ask` | `{ id, tool, agent, value, preview, choices }`. `preview` is what the tool tells of the call, `{ text, diff, fails }`, or `{ why }` if it could not. It is missing if the tool has none | none. Show the input in `value` unless `preview.diff` has a `text`, or `files` that all have one, which has the same in it. Each of `files` is the change of the file in its `path`. Each choice is `{ id, text }`. With `kind: "text"` the user can add a text, which `hint` asks for. The response is an `answer` entry `{ ask, choice, text }`. An `ask.end` entry withdraws the question |
 | `terminal.draft` | `{ text }` | none. Put text before the current draft without sending or queuing it. Keeps attachments. Available in the terminal only |
 | `command.*` | `{ text }` | none. Its metadata has `about`, the description, `is_draft` if it only prepares input and can run during a turn, `is_leaving` if it leaves the session, which prompts the user when something is still running, `is_sessionless` if it needs no session, and `is_diagnostic` if it runs while tools are blocked. See [Commands](#commands) |
-| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view` and `details` entries. `zunk.view` handles this |
+| `view.*` | `{}` when it comes into sight and when opened by its command, `{ id, open }` when details are opened or closed, `{ id, actions }` to request a menu, `{ id, act, value }` for an action, or `{ shown: false }` once nobody can see the view or any of its details. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with `view`, `view.actions` and `details` entries. `zunk.view` handles this |
 | `page.*` | `{}` when it opens, `{ id, value }` for a user action, or `{ shown: false }` once it was closed. It should tell nothing from then on until it is sent one of the others. An interface may never send the last one | none. Responds with a `page` entry. `zunk.page` handles this |
 | `choice.*` | none | none. Responds with a `choice` entry |
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
@@ -490,7 +490,8 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `note` | `{ text }`. A message for the user |
 | `warning` | `{ text }`. A problem zunk continues in spite of, such as an unknown setting. Sent by zunk. Transient |
 | `page` | `{ name, items, mark }`. Contents of a page, and the id of the item to select. Transient |
-| `view` | `{ name, sum, items }`. Contents of a view. Transient |
+| `view` | `{ name, sum, items }`. Contents of a view. Set `is_partial: true` for an initial subset while preparing the full list. Transient |
+| `view.actions` | `{ view, id, request, actions, why }`. Menu for an item, echoing the request number from `actions`, with `why` on failure. Transient |
 | `view.show` | `{ name }`. Asks the interface to open a view. Transient |
 | `details` | `{ view, id, title, items, actions, mention, is_tail }`. Details of an item. Transient |
 | `terminal.mode` | `{ name }`. Working mode selected in the terminal (`"plan"`, `"build"`, or `"autonomous"`). Only entries from `terminal` count. Transient |
@@ -548,7 +549,7 @@ var clock: view.view = view.view{ name: "clock", list: clock_list, details: cloc
 clock.provide({ title: "Clock", about: "Show how long the session has been open" })
 ```
 
-Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `act` and `shown`, which is called each time the view comes into sight, are optional.
+Call `clock.tell()` whenever something changes. It updates the list and any open details, and does nothing while nobody can see them. `details`, `actions`, `act` and `shown`, which is called each time the view comes into sight, are optional.
 
 What can be seen is up to the interface. In the terminal, the current view and visible pins are in sight. Merely adding a tab does not subscribe to its updates. The sidebar is shown once all of its views have answered `{}`, or after 0.2 seconds. Answer with what is known and send the rest with `tell()`. A view in the conversation area is in sight until it is closed, and any view while its details are open. What only covers a view, such as a page, does not take it out of sight.
 
@@ -562,11 +563,11 @@ The metadata passed to `provide` can have:
 | `empty` | Text shown when it is opened with nothing in it |
 | `pin` | Preferred style when pinned. Use `detail` for meters and secondary text. The default is `compact` |
 
-`list` returns the items, or `{ sum, items }` with a short text shown next to the title. Add `pin_sum` if the pin needs a different summary. An idle list without a summary stays hidden until the user focuses the sidebar. A pin configured as `summary` always keeps its heading. Items support:
+`list` returns the items, or `{ sum, items }` with a short text shown next to the title. Set `is_partial: true` while only some items are available, then call `tell()` with the full list ready. Add `pin_sum` if the pin needs a different summary. An idle list without a summary stays hidden until the user focuses the sidebar. A pin configured as `summary` always keeps its heading. Items support:
 
 | Key | Description |
 |---|---|
-| `id` | Unique ID, passed to `details` and `act` |
+| `id` | Unique ID, passed to `details`, `actions` and `act` |
 | `label`, `value` | Text on the left and on the right |
 | `about` | Details below, at most two lines |
 | `since` | Start time as a Unix timestamp, shown as a running timer |
@@ -576,6 +577,7 @@ The metadata passed to `provide` can have:
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |
 | `tags` | List of `{ text, fg }` shown before the label, for example branch names. A compact pin shows only those that fit |
 | `pin` | Set to `false` to omit this item from the pin and its count, or supply fields to use only when pinned: `label`, `value`, `about`, `tags`, `lead`, `part`, `since`, `fg`. The ID, actions and details stay the same |
+| `has_actions` | Set to `true` instead of sending inline `actions` to load the menu on demand. Supply an `actions(id)` function on the view that returns the same list of actions, or an empty list if the item is gone. The terminal requests it each time the menu opens |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
 | `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, `kind: "prose"` for one with several lines, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
