@@ -2,10 +2,14 @@
 
 use crypto.hash.sha256;
 #[testing]
+use mevl.compile;
+#[testing]
 use mevl.vm;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+#[testing]
+use std.memory;
 use std.net.ip;
 use socket_api: std.net.socket;
 use std.net.tcp;
@@ -88,6 +92,8 @@ use zunk.core.ext.bundle.bundle_hash;
 use zunk.core.ext.bundle.bundle_make;
 use zunk.core.ext.bundle.bundle_open;
 use zunk.core.ext.instance.Instance;
+#[testing]
+use zunk.core.ext.instance.instance_compile;
 use zunk.core.ext.manifest.Manifest;
 use zunk.core.ext.manifest.manifest_drop;
 use zunk.core.ext.manifest.manifest_read;
@@ -124,6 +130,8 @@ use zunk.project.config.change.change_find;
 use zunk.project.config.config.Config;
 use zunk.project.config.config.ConfigSources;
 #[testing]
+use zunk.project.config.config.ExtensionConfig;
+#[testing]
 use zunk.project.config.config.config_drop;
 #[testing]
 use zunk.project.ext.approved.approved_find;
@@ -133,6 +141,10 @@ use zunk.project.ext.builtin.BUILTIN_COUNT;
 use zunk.project.ext.builtin.BUILTIN_NAMES;
 use zunk.project.ext.builtin.builtin_is_optional;
 use zunk.project.ext.builtin.builtin_open;
+#[testing]
+use zunk.project.ext.builtin.builtin_source;
+#[testing]
+use zunk.project.ext.describe.extension_open_files;
 #[testing]
 use zunk.project.ext.describe.extension_read_config;
 use zunk.project.ext.manage.manage_copy_files;
@@ -908,7 +920,7 @@ fun scenario_add(scenario: *Scenario, manifest: *u8, n: usize, main: *u8, k: usi
 # ret:      whether it was added and the test passed
 #[testing]
 fun scenario_add_tested(scenario: *Scenario, name: str, uses: str, test_: *u8, n: usize) bool {
-    var files: Bundle = builtin_open(name);
+    var files: Bundle = builtin_source(name);
     fin { bundle_drop(?files); }
     val main: *BundleFile = bundle_find(?files, BUNDLE_MAIN);
 
@@ -2711,6 +2723,43 @@ test context__instruction_files_follow_the_override_of_the_model {
     if (!scenario_mkdir(?s, "AGENTS.md"))                                                                                                                            { ret 7; }
     if (!core_change_setting(?s.core, "context", "model_overrides", "{\"script\":{\"system_prompt\":\"any\",\"append_system_prompt\":\"{instructions}\"}}", ?s.why)) { ret 8; }
     if (!context_notes_are(?s, "AGENTS.md: AGENTS.md could not be read, nil; CLAUDE.md: 7 B, Included in the system prompt"))                                        { ret 9; }
+}
+
+test builtin__each_image_matches_its_source {
+    if (!memory_test_init()) { ret 1; }
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        var files: Bundle = builtin_open(BUILTIN_NAMES[i]);
+        var why:   Bytes  = vector_make[u8]();
+        var made:  compile.Result;
+        fin {
+            compile.dnit(?made);
+            vector_drop[u8](?why);
+            bundle_drop(?files);
+        }
+        if (files.image.data == nil || files.image.len == 0)                                                           { ret 2; }
+        if (!instance_compile(?files, ?API_MODULES[0], API_MODULE_COUNT, ?made, ?why))                                 { ret 3; }
+        if (files.image.len != made.image.len || !memory.equal[u8](files.image.data, made.image.data, made.image.len)) { ret 4; }
+        i = i + 1;
+    }
+}
+
+test builtin__a_copy_with_the_same_name_runs_from_source {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val folder: str = path_resolve(s.root, "mine");
+    fin { text_drop(folder); }
+    if (!manage_copy_files("undo", folder, ?s.why))                    { ret 2; }
+    if (!scenario_write(?s, "mine/main.mevl", "use missing_module\n")) { ret 3; }
+
+    var extension: ExtensionConfig = ExtensionConfig{name: "undo", dir: folder};
+    var files:     Bundle;
+    if (!extension_open_files(?extension, ?files, ?s.why)) { ret 4; }
+    fin { bundle_drop(?files); }
+    if (files.image.data != nil || files.image.len != 0)    { ret 5; }
+    if (core_add_extension(?s.core, ?files, nil, ?s.why))   { ret 6; }
+    if (!str_contains(bytes_str(?s.why), "missing_module")) { ret 7; }
 }
 
 test builtin__every_extension_loads {

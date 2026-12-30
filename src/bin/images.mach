@@ -1,0 +1,139 @@
+# compile the built-in programs on the build host. only the table that points into
+# their bytes needs compiling for the target, which need not run here.
+
+use mevl.compile;
+use A: std.allocator;
+use std.allocator.page;
+use fs: std.filesystem;
+use std.print;
+use std.process.exec;
+use std.runtime;
+use std.system.os;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use zunk.api.module.API_MODULES;
+use zunk.api.module.API_MODULE_COUNT;
+use zunk.core.ext.bundle.BUNDLE_MAIN;
+use zunk.core.ext.bundle.Bundle;
+use zunk.core.ext.bundle.bundle_drop;
+use zunk.core.ext.bundle.bundle_find;
+use zunk.core.ext.instance.instance_compile;
+use zunk.project.ext.builtin.BUILTIN_COUNT;
+use zunk.project.ext.builtin.BUILTIN_NAMES;
+use zunk.project.ext.builtin.builtin_source;
+use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append;
+use zunk.util.memory.bytes_append_int;
+use zunk.util.memory.bytes_append_str;
+use zunk.util.memory.bytes_str;
+use zunk.util.memory.memory_allocator;
+use zunk.util.memory.text_drop;
+use zunk.util.memory.vector_drop;
+use zunk.util.memory.vector_make;
+
+# append each program and its entry in the table builtin_open reads
+# ---
+# table: receives the Mach module that embeds and indexes the bytes
+# data:  receives the programs in BUILTIN_NAMES order
+# ret:   whether they all compiled
+fun images_compile(table: *Bytes, data: *Bytes) bool {
+    bytes_append_str(table, "use mevl.image.Image;\n\n# the compiled programs, one after another\n");
+    bytes_append_str(table, "#[embed(\"images.bin\")]\nval programs: [_]u8;\n\n");
+    bytes_append_str(table, "# the programs in BUILTIN_NAMES order\n#[symbol(\"zunk_images\")]\npub val images: [");
+    bytes_append_int(table, BUILTIN_COUNT::i64);
+    bytes_append_str(table, "]Image = [");
+    bytes_append_int(table, BUILTIN_COUNT::i64);
+    bytes_append_str(table, "]Image{\n");
+
+    var i: usize = 0;
+    for (i < BUILTIN_COUNT) {
+        val name:  str    = BUILTIN_NAMES[i];
+        var files: Bundle = builtin_source(name);
+        var why:   Bytes  = vector_make[u8]();
+        var made:  compile.Result;
+        fin {
+            compile.dnit(?made);
+            vector_drop[u8](?why);
+            bundle_drop(?files);
+        }
+        if (bundle_find(?files, BUNDLE_MAIN) == nil) {
+            print.eprintlnf("{}: main.mevl is missing", name);
+            ret false;
+        }
+        if (!instance_compile(?files, ?API_MODULES[0], API_MODULE_COUNT, ?made, ?why)) {
+            print.eprintlnf("{}: {}", name, bytes_str(?why));
+            ret false;
+        }
+
+        bytes_append_str(table, "    Image{data: ?programs[");
+        bytes_append_int(table, data.len::i64);
+        bytes_append_str(table, "], len: ");
+        bytes_append_int(table, made.image.len::i64);
+        bytes_append_str(table, "},\n");
+        bytes_append(data, made.image.data, made.image.len);
+        i = i + 1;
+    }
+    bytes_append_str(table, "};\n");
+    ret true;
+}
+
+# write one input of the target build
+# ---
+# file: the path in the step's staging folder
+# data: its contents
+# ret:  whether the file was written
+fun images_write(file: str, data: *Bytes) bool {
+    val wrote: err[fs.FsError] = fs.write_bytes(file, data.data, data.len, 0o644);
+    if (sel wrote.ok) { ret true; }
+    print.eprintlnf("cannot write {}: {}", file, fs.message(wrote.err));
+    ret false;
+}
+
+# make the static library the target links, from the step's own staged files
+# ---
+# argc: how many arguments there are
+# argv: the program's name, target, module, bytes, archive and work folder
+# ret:  the exit status
+#[symbol("main")]
+fun main(argc: i64, argv: **u8) i64 {
+    if (argc != 6) { ret 2; }
+    var allocator: A.Allocator;
+    val ready:     err[A.Error] = page.make(?allocator);
+    if (sel ready.err) { ret 3; }
+    memory_allocator = ?allocator;
+
+    var table: Bytes = vector_make[u8]();
+    var data:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?table);
+        vector_drop[u8](?data);
+    }
+    if (!images_compile(?table, ?data))                                  { ret 1; }
+    if (!images_write(argv[2], ?table) || !images_write(argv[3], ?data)) { ret 1; }
+
+    val mach: res[str, exec.Error] = exec.resolve(memory_allocator, "mach");
+    if (sel mach.err) {
+        print.eprintlnf("cannot find mach: {}", exec.message(mach.err));
+        ret 3;
+    }
+    fin { text_drop(mach.ok); }
+
+    # use the same Image declaration on both sides of the link
+    var args: [18]str = [18]str{
+        mach.ok, "build", argv[2], "-q", "--no-debug", "-k", "static", "-t", argv[1],
+        "--source", "mevl=dep/mevl/src", "--source", "std=dep/std/src",
+        "-o", argv[4], "-w", argv[5], nil,
+    };
+    val ran: res[exec.ExitStatus, exec.Error] = exec.run(mach.ok, ?args[0], os.Environment.inherit{});
+    if (sel ran.err) {
+        print.eprintlnf("cannot run mach: {}", exec.message(ran.err));
+        ret 3;
+    }
+    if (ran.ok.kind != os.PROCESS_EXITED || ran.ok.code != 0) { ret 1; }
+    ret 0;
+}
