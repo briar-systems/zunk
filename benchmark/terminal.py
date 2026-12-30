@@ -158,7 +158,9 @@ def seed(folder: Path, turns: int, lines: int) -> None:
     entries = []
 
     def message(**data):
-        entries.append(json.dumps(dict(id=len(entries) + 1, at=1, by='loop', kind='message', data=data)))
+        # Resume scans for the compact kind field written by the journal.
+        entry = dict(id=len(entries) + 1, at=1, by='loop', kind='message', data=data)
+        entries.append(json.dumps(entry, separators=(',', ':')))
 
     for i in range(turns):
         message(
@@ -170,7 +172,8 @@ def seed(folder: Path, turns: int, lines: int) -> None:
 
     edit = dict(path='large.diff', old='old value\n' * lines, new='new value\n' * lines)
     message(role='assistant', text='', calls=[dict(id='big', name='edit', input=edit)])
-    message(role='tool', call='big', ok=True, text='edited')
+    diff = dict(added=lines, removed=lines, text='@@ line 1 @@\n' + '-old value\n' * lines + '+new value\n' * lines)
+    message(role='tool', call='big', ok=True, text='edited', diff=diff)
 
     sessions = folder / '.zunk/session'
     sessions.mkdir(parents=True)
@@ -253,7 +256,7 @@ def session(args, model, samples, resume: bool):
                 os.close(slave)
 
             reader = PtyReader(master)
-            expected = b'large.diff' if resume else b'zunk'
+            expected = b'large.diff' if resume else b'Chat'
             first = reader.read_until(lambda frame: expected in frame)
             samples['resume' if resume else 'startup'].append(perf_counter() - start)
             yield reader, first
