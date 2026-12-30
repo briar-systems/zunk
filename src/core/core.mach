@@ -26,6 +26,7 @@ use std.types.string.str;
 use std.types.string.str_equals;
 use std.types.string.str_len;
 use std.types.view.View;
+use std.types.view.view_eq_str;
 use zunk.core.ext.bundle.BUNDLE_MANIFEST;
 use zunk.core.ext.bundle.Bundle;
 use zunk.core.ext.bundle.BundleFile;
@@ -69,6 +70,7 @@ use zunk.core.journal.journal.journal_open;
 use zunk.core.role.mailbox.mailbox_close;
 use zunk.core.role.mailbox.mailbox_post;
 use zunk.core.role.role.ROLE_SPARE_COUNT;
+use zunk.core.role.role.ROLE_STOPPED;
 use zunk.core.role.role.RoleChoice;
 use zunk.core.role.role.RoleTable;
 use zunk.core.role.role.role_needs_spares;
@@ -1332,7 +1334,16 @@ fun core_tell_owner(core: *Core, line: str) {
 fun core_on_fault(instance: *Instance) {
     val host: *ExtensionHost = instance.host;
     val why:  View           = instance_failure_reason(instance);
-    var data: Bytes          = vector_make[u8]();
+
+    # cancelling a wait on exit is not a fault to show on resume
+    if (view_eq_str(why, ROLE_STOPPED)) {
+        mutex.lock(?instance.mailbox.lock);
+        val shutting_down: bool = instance.mailbox.closed && atomic.load(?instance.mailbox.stop) != 0;
+        mutex.unlock(?instance.mailbox.lock);
+        if (shutting_down) { ret; }
+    }
+
+    var data: Bytes = vector_make[u8]();
 
     json_write_open(?data, '{');
     json_write_key(?data, "extension");
