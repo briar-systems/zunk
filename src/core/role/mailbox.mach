@@ -219,15 +219,14 @@ pub fun mailbox_take(mailbox: *Mailbox, out: *Message) bool {
     ret true;
 }
 
-# mark the message taken last as handled. this clears a stop, which was meant for that message
-# only
+# a stop normally ends with the message. during shutdown it covers the whole remaining queue
 # ---
 # mailbox: the mailbox
 pub fun mailbox_finish(mailbox: *Mailbox) {
     mutex.lock(?mailbox.lock);
     mailbox.asked = nil;
     atomic.store(?mailbox.busy, 0);
-    atomic.store(?mailbox.stop, 0);
+    if (!mailbox.closed) { atomic.store(?mailbox.stop, 0); }
     mutex.unlock(?mailbox.lock);
 }
 
@@ -361,6 +360,31 @@ test mailbox_target__passes_over_what_was_given_up {
     mailbox.queue.data[0].dropped = true;
     if (mailbox_target(?mailbox, 1))                                     { ret 3; }
     if (mailbox.queue.data[0].stopped || !mailbox.queue.data[1].stopped) { ret 4; }
+}
+
+test mailbox_finish__only_shutdown_stops_the_rest_of_the_queue {
+    if (!memory_test_init()) { ret 1; }
+    var mailbox: Mailbox = mailbox_make();
+    fin { vector_drop[Message](?mailbox.queue); }
+    var message: Message;
+    if (!mailbox_post(?mailbox, 1, nil, nil) || !mailbox_post(?mailbox, 2, nil, nil) || !mailbox_post(?mailbox, 3, nil, nil)) { ret 2; }
+    if (!mailbox_take(?mailbox, ?message))                                                                                    { ret 3; }
+    mutex.lock(?mailbox.lock);
+    mailbox_stop(?mailbox);
+    mutex.unlock(?mailbox.lock);
+    mailbox_finish(?mailbox);
+    text_drop(message.data);
+    if (!mailbox_take(?mailbox, ?message) || atomic.load(?mailbox.stop) != 0) { ret 4; }
+
+    mailbox_close(?mailbox);
+    mutex.lock(?mailbox.lock);
+    mailbox_stop(?mailbox);
+    mutex.unlock(?mailbox.lock);
+    mailbox_finish(?mailbox);
+    text_drop(message.data);
+    if (!mailbox_take(?mailbox, ?message) || atomic.load(?mailbox.stop) == 0) { ret 5; }
+    mailbox_finish(?mailbox);
+    text_drop(message.data);
 }
 
 test mailbox_take__gives_messages_in_order_then_ends {
