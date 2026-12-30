@@ -1496,7 +1496,7 @@ fun talk_slice(from: int, to: int) []any do
     if area.main_describe() == "details" do
         ret details.row_slice(from, to)
     end
-    ret transcript.main.row_slice(from, to)
+    ret transcript.main.laid_slice(from, to)
 end
 
 # take a click on a row there: a call is shown in full, or cut again, and a link opened
@@ -1508,7 +1508,7 @@ fun talk_click(row: int, column: int) do
         details.details_click(row, column)
         ret
     end
-    for one in transcript.main.row_slice(row, row) do
+    for one in transcript.main.laid_slice(row, row) do
         if look.row_click(one, column) do
             ret
         end
@@ -2809,19 +2809,32 @@ end
 # above that, or is written below it
 # ---
 # columns: how wide a row may be
-# room:    how many rows are in sight, -1 when absolute positions are needed
+# room:    how many rows are in sight, -1 to refresh the last layout before input
 # ret:     how many rows were laid out
 fun talk_lay(columns: int, room: int = -1) int do
     var talk: transcript.conversation = transcript.main
-    if talk_span == nil do
-        if scroll.scroll_follows() do
-            ret talk.row_count(columns, room)
+    var from: transcript.place = nil
+    var to: transcript.place = nil
+    var selected: transcript.block = nil
+    if talk_span != nil do
+        from = talk.place_at(talk_span.row)
+        to = talk.place_at(talk_span.to_row)
+        selected = from.block
+        if talk_span.to_row < talk_span.row do
+            selected = to.block
         end
-        ret talk.row_count(columns)
     end
-    var from: transcript.place = talk.place_at(talk_span.row)
-    var to: transcript.place = talk.place_at(talk_span.to_row)
-    var count: int = talk.row_count(columns)
+
+    var count: int = 0
+    if room < 0 do
+        count = talk.row_count(columns, 0, talk.blocks[talk.laid_from])
+    end
+    or do
+        count = scroll.scroll_lay(columns, room, selected)
+    end
+    if talk_span == nil do
+        ret count
+    end
     talk_span.row = talk.place_find(from)
     talk_span.to_row = talk.place_find(to)
 
@@ -2835,8 +2848,7 @@ fun talk_lay(columns: int, room: int = -1) int do
     ret count
 end
 
-# before handling input, find the first row in sight in the whole conversation. the last draw
-# may have laid out only the end, and what is above that row may have changed since
+# before handling input, find the first row in sight again if the drawn blocks changed
 fun talk_update() do
     var talk: transcript.conversation = transcript.main
     if area.main_describe() != "" or talk.laid_columns == 0 or not talk.rows_need_layout() do
