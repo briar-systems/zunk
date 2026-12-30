@@ -9,7 +9,6 @@ use watch
 use words
 use zunk.session
 use zunk.timer
-use zunk.utf8
 use zunk.view
 
 # what was read of single things, by the ids of their details, each { version, value, why }: what
@@ -120,7 +119,7 @@ fun thing_read(id: str, version: any) do
     var got: any = { version: version }
     var failure: err = try do
         if parts[1] == "log" do
-            got.value = utf8.end_keep(forge.ask(on, "log", { job: parts[2] }), (session.setting("output_limit") * 10) as int)
+            got.value = forge.job_read(on, parts[2], (session.setting("output_limit") * 10) as int)
         end
         or parts[1] == "run" do
             got.value = forge.ask(on, "run", { run: parts[2] })
@@ -409,12 +408,15 @@ end
 # id:  run/ with its id
 # ret: its details
 fun run_details(on: forge.place, id: str) any do
-    # one that still runs is read again with every change to the list
+    # jobs can finish between polls without the state of the run changing
     var ref: str = text.split(id, "/")[2]
     var version: any = ""
     for one in (on.known or {}).runs or [] do
         if "{one.id as int}" == ref do
             version = one.state
+            if one.state == "queued" or one.state == "running" do
+                version = on.at
+            end
             brk
         end
     end
@@ -452,15 +454,39 @@ end
 # id:  log/ with the job's id
 # ret: its details
 fun log_details(on: forge.place, id: str) any do
-    var got: any = thing_get(id, "")
+    # a downloaded log never changes. read progress again on the next poll of this repository
+    var got: any = held[id]
+    if got == nil or got.value == nil or got.value.log == nil do
+        got = thing_get(id, on.at)
+    end
     if got.why != nil do
         fail got.why
     end
     var name: str = mention(on, "CI job {text.split(id, "/")[2]}")
-    var details: any = { items: [{ kind: "text", value: got.value or "Loading..." }], actions: forge.url_actions(on, log_urls[id]), mention: name }
+    var job: any = got.value
+    var details: any = { items: [], actions: forge.url_actions(on, log_urls[id]), mention: name }
     if forge.is_named(on) do
         details.title = name
     end
+    if job == nil do
+        details.items.push({ kind: "text", value: "Loading..." })
+        ret details
+    end
+    if job.state != nil do
+        details.title = mention(on, words.line(job.name))
+        details.items.push({ kind: "fact", label: "State", value: words.CI[job.state].said, fg: words.CI[job.state].fg })
+    end
+    if job.log != nil do
+        details.items.push({ kind: "text", value: job.log })
+        ret details
+    end
+    if job.steps.len > 0 do
+        details.items.push({ kind: "title", label: "Steps" })
+        for step in job.steps do
+            details.items.push({ kind: "fact", label: words.CI[step.state].said, value: words.line(step.name), fg: words.CI[step.state].fg })
+        end
+    end
+    details.items.push({ kind: "text", value: "The log will appear here when the job finishes." })
     ret details
 end
 

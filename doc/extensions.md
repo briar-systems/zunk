@@ -721,7 +721,7 @@ To support another forge, provide these roles, with its name in place of `exampl
 | `forge.example.look` | `{ repo, wants, fresh }`. `wants` lists what is needed: `items`, `runs`, `releases` and `tags` | `{ url, branch, issues, pulls, runs, releases, tags }`, or `{ is_same: true }` if nothing changed since the last call and `fresh` is not set. `branch` is the default branch |
 | `forge.example.item` | `{ repo, number }` | An issue or pull request with all details |
 | `forge.example.run` | `{ repo, run }` | A run with `jobs` |
-| `forge.example.log` | `{ repo, job }` | Log of a job as text |
+| `forge.example.log` | `{ repo, job, details }` | Log as text. When `details` is true, a forge can return a Job instead. Omit `log` while queued or running and set it to the log text once finished. Git refreshes open jobs on each repository poll until it gets the log. |
 | `forge.example.open` | `{ repo, url }` | Optional. Opens a page of the forge in the browser, for which it needs the `browser` permission. Returns nil, or the reason it failed |
 
 `look` is called repeatedly while something is shown or watched, so it should use as few requests as possible. If it fails, `git` shows the error and waits longer each time. Times are Unix timestamps, and lists are sorted by the most recent change.
