@@ -58,6 +58,9 @@ fun message_convert(message: any) any do
     if message.role == "tool" do
         ret { role: "tool", tool_call_id: message.call, content: message.text }
     end
+    if message.kept != nil do
+        ret message.kept
+    end
     if message.role != "assistant" or (message.calls as []any).len == 0 do
         ret { role: message.role, content: content_convert(message.text, message.attachments) }
     end
@@ -120,8 +123,7 @@ fun request_build(asked: any, extra: rec) str do
     ret json.write(body)
 end
 
-# add a piece of a call to the calls so far. the first piece of a call has its id and name,
-# and the others continue its input
+# assemble calls in wire form. arguments and metadata can arrive in separate pieces
 # ---
 # calls: the calls so far
 # piece: the piece, as the api sent it
@@ -132,27 +134,33 @@ fun call_append_piece(calls: []any, piece: any) do
         at = (piece.index as int) + 1
     end
     for calls.len < at do
-        calls.push({ id: "", name: "", raw: "" })
+        calls.push({ id: "", type: "function", function: { name: "", arguments: "" } })
     end
 
-    var call: rec = calls[at]
+    var call: any = calls[at]
     call.id = piece.id or call.id
-    call.name = piece.function.name or call.name
-    call.raw = call.raw + (piece.function.arguments or "")
+    if piece.function != nil do
+        call.function.name = piece.function.name or call.function.name
+        call.function.arguments = call.function.arguments + (piece.function.arguments or "")
+    end
+    if piece.extra_content != nil do
+        call.extra_content = piece.extra_content
+    end
 end
 
-# parse the input of finished calls. raw stays only where the input is not valid json
+# make a call for the loop, without the provider's metadata
 # ---
-# calls: the calls
-fun call_parse_inputs(calls: []any) do
-    for call in calls do
-        var failure: err = try do
-            call.input = json.parse(call.raw) as rec
-        end
-        if failure == nil do
-            call.raw = nil
-        end
+# given: a finished call as the api sent it
+# ret:   the call with its input, or raw where that was not valid json
+fun call_parse(given: any) any do
+    var call: any = { id: given.id, name: given.function.name }
+    var failure: err = try do
+        call.input = json.parse(given.function.arguments) as rec
     end
+    if failure != nil do
+        call.raw = given.function.arguments
+    end
+    ret call
 end
 
 # read what an answer took. the names most apis have differ only for the cache
@@ -217,7 +225,7 @@ end
 # finalize an answer after all chunks are read
 # ---
 # got: the accumulated answer state
-# ret: { text, thought, calls, usage }, or { failed, is_told }
+# ret: { text, thought, calls, usage, kept }, or { failed, is_told }
 fun answer_end(got: any) any do
     var is_told: bool = (got.parts as []any).len > 0
     if got.failed != nil do
@@ -228,14 +236,23 @@ fun answer_end(got: any) any do
     if not got.is_finished do
         ret { failed: { message: "the response was cut off", code: "" }, is_told: is_told }
     end
-    call_parse_inputs(got.calls)
-    ret { text: text.join(got.parts), thought: text.join(got.thoughts), calls: got.calls, usage: got.usage }
+    var calls: []any = []
+    var answer: any = { text: text.join(got.parts), thought: text.join(got.thoughts), calls: calls, usage: got.usage }
+    for given in got.calls as []any do
+        calls.push(call_parse(given))
+
+        # keep the original message for the same model when any call carries metadata such as a Gemini signature
+        if given.extra_content != nil and answer.kept == nil do
+            answer.kept = { role: "assistant", content: answer.text, tool_calls: got.calls }
+        end
+    end
+    ret answer
 end
 
 # read an answer from its events, telling its text as it arrives
 # ---
 # stream: the stream
-# ret:    { text, thought, calls, usage }, or { failed, is_told } when the api gave up, is_told being whether
+# ret:    { text, thought, calls, usage, kept }, or { failed, is_told } when the api gave up, is_told being whether
 #         some of its text was told
 fun answer_read(stream: rec) any do
     var got: any = answer_begin()
