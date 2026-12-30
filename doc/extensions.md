@@ -711,7 +711,9 @@ Install and approve the extension, then choose `sky` in Settings or use `theme =
 
 ## Forges
 
-The built-in `git` extension provides the views, the tools and watching. It reads issues, pull requests and CI from a forge extension, such as `github`. To support another forge, provide these roles, with its name in place of `example`:
+The built-in `git` extension provides the views, the tools and watching. It reads issues, pull requests and CI from a forge extension, such as `github`. A session can select several repositories with `/repos`, even without a local remote. Keep any cached results separate by `repo`, including the state used to return `is_same`.
+
+To support another forge, provide these roles, with its name in place of `example`:
 
 | Role | Input | Result |
 |---|---|---|

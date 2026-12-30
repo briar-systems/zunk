@@ -4454,6 +4454,36 @@ test extension__that_is_optional_runs_when_another_requires_it {
     if (!scenario_state_is(?s, "git", "off") || !scenario_state_is(?s, "github", "broken")) { ret 8; }
 }
 
+test git__repositories_outside_a_checkout {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?FORGE_MANIFEST[0], $length_of(FORGE_MANIFEST), ?FORGE_MAIN[0], $length_of(FORGE_MAIN), nil, nil))         { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!scenario_add_builtin(?s, "git", nil, nil) || !core_start(?s.core))                                                          { ret 4; }
+
+    # two pull requests with the same number, only the second is watched
+    if (!scenario_call(?s, "tool.repositories", "{\"repos\":[\"a/b\",\"c/d\",\"A/B\"]}") || !scenario_said(?s, "Repositories: a/b, c/d."))                   { ret 5; }
+    if (scenario_call(?s, "tool.repositories", "{\"repos\":[\"e/f\",\"../invalid\"]}"))                                                                      { ret 6; }
+    if (!scenario_call(?s, "tool.pull_request", "{}") || !scenario_said(?s, "in a/b:") || !scenario_said(?s, "in c/d:"))                                     { ret 7; }
+    if (!scenario_call(?s, "view.pulls", "{}") || !scenario_gets_entry(?s, "seen", "pull/1/test/c/d") || !scenario_has_entry(?s, "seen", "pull/1/test/a/b")) { ret 8; }
+    if (!scenario_call(?s, "view.pulls", "{\"id\":\"pull/1/test/c/d\",\"act\":\"watch\"}") || !scenario_gets_entry(?s, "watch.start", "c/d"))                { ret 9; }
+    if (!scenario_call(?s, "tool.ci", "{\"repo\":\"e/f\"}") || !scenario_said(?s, "in e/f:") || scenario_said(?s, "in a/b:"))                                { ret 10; }
+    if (!scenario_call(?s, "command.repos", "{\"text\":\"c/d a/b\"}"))                                                                                       { ret 11; }
+
+    if (!scenario_call(?s, "view.git", "{}") || !scenario_call(?s, "view.git", "{\"id\":\"repo/test/c/d\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "run/5/test/c/d")) { ret 17; }
+
+    # the session choice takes precedence over settings until reset
+    if (!scenario_reopen(?s) || !scenario_add(?s, ?FORGE_MANIFEST[0], $length_of(FORGE_MANIFEST), ?FORGE_MAIN[0], $length_of(FORGE_MAIN), nil, nil)) { ret 12; }
+    if (!scenario_add_builtin(?s, "git", "repositories", "[\"e/f\"]") || !core_start(?s.core))                                                       { ret 13; }
+    if (!scenario_call(?s, "tool.repositories", "{}") || !scenario_said(?s, "Working repository: c/d"))                                              { ret 14; }
+    if (!scenario_call(?s, "command.repos", "{\"text\":\"auto\"}") || !scenario_call(?s, "tool.issue", "{}") || !scenario_said(?s, "in e/f:"))       { ret 15; }
+    if (!scenario_call(?s, "tool.watch", "{}") || !scenario_said(?s, "in c/d"))                                                                      { ret 16; }
+
+    # no view or selection includes the watched repository, but it still delivers events
+    if (!scenario_call(?s, "forge.step", "null") || !scenario_gets_entry(?s, "say", "c/d: ann commented on pull request #1")) { ret 18; }
+}
+
 test git__tells_the_model_what_it_watches {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
@@ -7994,6 +8024,35 @@ test agent__folder_isolates_edits_and_rejects_escape {
     if (!scenario_file_is(?s, "a.txt", "parent") || !scenario_dir_exists(?s, "made") || !scenario_dir_exists(?s, "sub/made"))                        { ret 25; }
 }
 
+test agent__folder_scopes_edits_worktrees_and_resume {
+    var s:     Scenario;
+    val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a\",\"text\":\"child\"}},{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"../outside\",\"text\":\"no\"}}]},{\"text\":\"done\"}]";
+    if (!scenario_open_agents(?s, "\"allow\"", "[]", steps)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_write(?s, "repo/a", "base"))                                                                                                                                   { ret 2; }
+    if (!scenario_call(?s, "tool.shell", "{\"command\":\"git init repo && git -C repo add a && git -C repo -c user.name=test -c user.email=test@example.com commit -m init\"}")) { ret 3; }
+    if (scenario_call(?s, "tool.agent", "{\"task\":\"edit\",\"folder\":\"../repo\"}"))                                                                                           { ret 4; }
+    if (scenario_call(?s, "tool.agent", "{\"task\":\"edit\",\"folder\":\"repo/.git\"}"))                                                                                         { ret 5; }
+    val isolated: str = "{\"task\":\"edit\",\"folder\":\"repo\",\"worktree\":true}";
+    $if ($mach.build.sys != $mach.sys.windows) {
+        if (!scenario_call(?s, "tool.shell", "{\"command\":\"ln -s .. repo/.wt\"}"))          { ret 6; }
+        if (scenario_call(?s, "tool.agent", isolated) || !scenario_said(?s, "symbolic link")) { ret 7; }
+        if (!scenario_call(?s, "tool.shell", "{\"command\":\"rm repo/.wt\"}"))                { ret 8; }
+    }
+    if (!scenario_call(?s, "tool.agent", isolated) || !scenario_said(?s, "repo/.wt/agent-")) { ret 9; }
+    val id: i64 = scenario_find_last(?s, "work.start");
+    if (!scenario_gets_end(?s, id) || !scenario_file_is(?s, "repo/a", "base"))                                     { ret 10; }
+    if (!scenario_has_entry(?s, "effect.write", "\"folder\":\"repo/.wt/agent-") || scenario_dir_exists(?s, ".wt")) { ret 11; }
+
+    # after reopening, remove it from the right checkout and resume in the original folder
+    if (!scenario_reopen(?s) || !scenario_add_builtin(?s, "agents", nil, nil))                                                               { ret 12; }
+    if (!scenario_add(?s, ?SCRIPT_MANIFEST[0], $length_of(SCRIPT_MANIFEST), ?SCRIPT_MAIN[0], $length_of(SCRIPT_MAIN), "agent_steps", steps)) { ret 13; }
+    s.core.store = Store{agent_open: scenario_open_agent, agent_file: scenario_find_agent_file};
+    if (!core_start(?s.core) || !scenario_call_about(?s, "tool.agents", id, "\"cleanup\":true"))                                           { ret 14; }
+    if (!scenario_call_about(?s, "tool.agents", id, "\"text\":\"again\"") || !scenario_gets_end(?s, scenario_find_last(?s, "work.start"))) { ret 15; }
+    if (!scenario_file_is(?s, "repo/a", "child") || !scenario_file_is(?s, "outside", nil) || !scenario_file_is(?s, "a", nil))              { ret 16; }
+}
+
 test agent__worktree_creates_isolates_and_cleans_up {
     var s:           Scenario;
     val steps:       str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"agent\",\"input\":{\"task\":\"edit in wt\",\"title\":\"wt-one\",\"worktree\":true}}]},{\"text\":\"waiting\"},{\"text\":\"all done\"}]";
@@ -8346,7 +8405,8 @@ test view__pins_only_open_and_unfinished_items {
     val git: str =
         \\for kind in ["issue", "pull"] do
         \\    var name: str = kind + "s"
-        \\    forge.home = forge.place{ known: {} }
+        \\    forge.home = forge.place{ forge: "test", repo: "a/b", known: {} }
+        \\    forge.select_places()
         \\    forge.home.known[name] = [
         \\        { kind: kind, number: 1, title: "old", updated: 0, state: "closed" },
         \\        { kind: kind, number: 2, title: "new", updated: 0, state: "open", ci: "" }

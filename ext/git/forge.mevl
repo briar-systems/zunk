@@ -4,6 +4,7 @@
 # when nothing changed.
 
 use repo
+use std.list
 use std.text
 use std.time
 use zunk.role
@@ -19,6 +20,8 @@ use zunk.session
 # known: what is in it, as forge.NAME.look gave it last, or nil
 # at:    when it was asked last, in unix seconds
 # why:   why that failed, or ""
+# failures: consecutive failed polls
+# retry: earliest retry after a failed poll, in unix seconds
 def place as {
     forge: str
     title: str
@@ -28,6 +31,8 @@ def place as {
     known: any
     at:    num
     why:   str
+    failures: num
+    retry: num
 }
 
 # every place that was asked for, by its forge and its repository
@@ -35,6 +40,15 @@ var places: rec = {}
 
 # the one the project is in, or nil
 var home: place = nil
+
+# repositories of the views in order, independent of the checkout
+var selected: []place = []
+
+# the session's choice, or none to follow settings and then the checkout
+var names: []str = []
+
+# why a choice could not be resolved
+var problem: str = ""
 
 # the commit that is checked out, whose push is no news
 var local_head: str = ""
@@ -61,7 +75,16 @@ fun place_get(provided: any, name: str) place do
     var forge: str = (provided.name as str)[7..]
     var key: str = "{forge} {text.lower(name)}"
     if places[key] == nil do
+        # a restored watch has only the forge name
         var about: any = provided.about or {}
+        if provided.about == nil do
+            for one in forge_list() do
+                if one.name == provided.name do
+                    about = one.about or {}
+                    brk
+                end
+            end
+        end
         places[key] = place{ forge: forge, title: about.title or forge, page: about.page or "", about: about, repo: name }
     end
     ret places[key]
@@ -93,34 +116,114 @@ fun home_find(now: repo.state) do
     end
 end
 
+# read a choice in full before replacing the old one
+# ---
+# said: repository names in order
+# ret:  distinct owner/name identifiers
+fun names_read(said: any) []str do
+    if not (said is []any) do
+        fail "repos must be a list of owner/name identifiers"
+    end
+    var found: []str = []
+    for value in said as []any do
+        if not (value is str) do
+            fail "each repository must be written as owner/name"
+        end
+        var name: str = text.lower(text.trim(value))
+        var parts: []str = text.split(name, "/")
+        if parts.len != 2 do
+            fail "each repository must be written as owner/name"
+        end
+        for part in parts do
+            if part == "" or part == "." or part == ".." do
+                fail "each repository must be written as owner/name"
+            end
+            for i in 1..part.len do
+                if text.find("abcdefghijklmnopqrstuvwxyz0123456789._-", part[i]) == 0 do
+                    fail "each repository must be written as owner/name"
+                end
+            end
+        end
+        if list.find(found, name) == 0 do
+            found.push(name)
+        end
+    end
+    ret found
+end
+
+# resolve an explicit name on the project's forge, even without a checkout
+# ---
+# name: owner/name
+# ret:  the place
+fun named_find(name: str) place do
+    for provided in forge_list() do
+        if home == nil or provided.name == "forge." + home.forge do
+            ret place_get(provided, name)
+        end
+    end
+    fail "no extension for a forge is enabled, such as github"
+end
+
+# resolve the active choice again after a change to the session, settings or remotes
+fun select_places() do
+    selected = []
+    problem = ""
+    var failure: err = try do
+        var wanted: []str = names
+        if wanted.len == 0 do
+            wanted = names_read(session.setting("repositories"))
+        end
+        if wanted.len == 0 and home != nil do
+            selected.push(home)
+        end
+        for name in wanted do
+            selected.push(named_find(name))
+        end
+    end
+    if failure != nil do
+        selected = []
+        problem = failure.message
+    end
+end
+
+# the default for operations on one repository
+# ---
+# ret: the first selected place or nil
+fun working() place do
+    if selected.len > 0 do
+        ret selected[1]
+    end
+    ret nil
+end
+
+# whether the repository needs to be named
+# ---
+# on:  the place, or nil for a branch without a remote
+# ret: whether it is elsewhere or the project is not the only selection
+fun is_named(on: place) bool do
+    ret on != nil and (on != home or selected.len > 1 or on != working())
+end
+
 # find the place somebody means
 # ---
-# said: owner/name, or nil for the project's own
+# said: owner/name, or nil for the working repository
 # ret:  the place. fails when there is none
 fun place_find(said: any) place do
     # small models fill in the folder of the project, which means the same as nothing
     var named: str = text.trim(said or "")
-    if text.starts(named, "/") or text.starts(named, ".") do
-        named = ""
+    if named != "" and not text.starts(named, "/") and not text.starts(named, ".") do
+        ret named_find(names_read([named])[1])
     end
-    if named == "" or home != nil and text.lower(named) == text.lower(home.repo) do
-        if home != nil do
-            ret home
-        end
-        if forge_list().len == 0 do
-            fail "no extension for a forge is enabled, such as github"
-        end
-        fail "the project has no remote on a supported forge"
+    if working() != nil do
+        ret working()
     end
-    if home != nil and text.split(named, "/").len != 2 do
-        fail "unknown repository \"{named}\". omit repo to use this project's, {home.repo}"
+    if problem != "" do
+        fail problem
     end
-    for provided in forge_list() do
-        if home == nil or provided.name == "forge." + home.forge do
-            ret place_get(provided, named)
-        end
+    if forge_list().len == 0 do
+        fail "no extension for a forge is enabled, such as github"
     end
-    fail "no extension for a forge is enabled, such as github"
+    fail "no working repository. specify repo as owner/name or set repositories"
 end
 
 # ask a forge for something
@@ -168,11 +271,12 @@ fun url_actions(on: place, url: any) []any do
     ret actions
 end
 
-# open an address of the project's forge in the browser
+# open an address on the forge it came from
 # ---
 # url: the address. fails when it cannot be opened
-fun url_open(url: str) do
-    var why: any = ask(home, "open", { url: url })
+# on:  the place the address belongs to, or the checkout for a local commit
+fun url_open(url: str, on: place = nil) do
+    var why: any = ask(on or home, "open", { url: url })
     if why != nil do
         fail "{why}. the URL is {url}"
     end
@@ -195,6 +299,7 @@ fun place_look(on: place, wants: []str, fresh: bool = false) bool do
         fail failure
     end
     on.why = ""
+    on.retry = 0
     if got.is_same do
         ret false
     end

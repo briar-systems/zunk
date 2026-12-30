@@ -1,6 +1,6 @@
 # agents that work on a task for the model of this session
 #
-# each turn of one is a work.start entry { kind: "agent", title, agent, as, started, ends }, agent
+# each turn of one is a work.start entry { kind: "agent", title, agent, as, folder, started, ends }, agent
 # being the number of the agent, which is the id of its first such entry, and nil in that one. its
 # last message is told to the model here as a say entry, and then its end to everybody as a
 # work.end entry.
@@ -11,6 +11,8 @@ use std.text
 use std.time
 use talk
 use zunk.agent
+use zunk.crypto
+use zunk.file
 use zunk.journal
 use zunk.process
 use zunk.role
@@ -30,6 +32,7 @@ use zunk.view
 # steps:         how often its model was asked in that turn
 # doing:         what it does now, or its last message
 # stopped:       who had it end, "model", "person" or ""
+# folder:        project-relative folder selected for the agent, or "" for the workspace
 # worktree:      relative worktree path when isolated, or ""
 # branch:        git branch name for the worktree, or ""
 # overrides:     per-call overrides persisted from tool.agent, or nil
@@ -50,6 +53,7 @@ def helper as {
     steps:         int
     doing:         str
     stopped:       str
+    folder:        str = ""
     worktree:      str = ""
     branch:        str = ""
     overrides:     any = nil
@@ -362,14 +366,66 @@ fun git_run(args: []str) do
     end
 end
 
-# verify that the workspace is inside a git repository with a valid HEAD
-fun worktree_check_repo() do
+# check every component before git can follow it, including on resume and cleanup
+# ---
+# said: a project-relative folder
+# ret:  its path with / between names
+fun folder_read(said: any) str do
+    if not (said is str) or text.starts(said, "/") or text.starts(said, "\\") or text.find(said, ":") != 0 or text.find(said, text.char(0)) != 0 do
+        fail "folder must be a project-relative subdirectory"
+    end
+    var names: []str = []
+    for part in text.split(text.replace(said, "\\", "/"), "/") do
+        if part == "" or part == "." do
+            cnt
+        end
+        if list.find(["..", "~", ".git", ".zunk", "zunk.toml"], text.lower(part)) != 0 do
+            fail "folder cannot include {part}"
+        end
+        names.push(part)
+
+        # file.look reports links even without a read grant. agent.run checks existence and containment.
+        if file.look(text.join(names, "/")).is_link do
+            fail "folder cannot go through a symbolic link: {said}"
+        end
+    end
+    if names.len == 0 do
+        fail "folder must be a project-relative subdirectory"
+    end
+    ret text.join(names, "/")
+end
+
+# never let git discover a parent repository instead of the selected checkout
+# ---
+# folder: selected folder, or "" to keep using the workspace's repository
+# ret:    where to run git
+fun git_folder(folder: str) str do
+    var path: str = "."
+    if folder != "" do
+        path = folder_read(folder)
+    end
+    if file.look("{path}/.git").is_link do
+        fail "{path}/.git is a symbolic link"
+    end
+    if folder != "" and git_read(["-C", path, "rev-parse", "--show-prefix"]) != "" do
+        fail "folder must be the root of a git checkout: {path}"
+    end
+    ret path
+end
+
+# verify that the selected repository has a valid HEAD
+# ---
+# folder: the agent's folder, or "" for the workspace
+# ret:    where to create the worktree
+fun worktree_check_repo(folder: str) str do
+    var repo: str = git_folder(folder)
     var failure: err = try do
-        git_read(["rev-parse", "--verify", "HEAD"])
+        git_read(["-C", repo, "rev-parse", "--verify", "HEAD"])
     end
     if failure != nil do
         fail "worktree isolation requires a git repository with a valid HEAD: {failure.message}"
     end
+    ret repo
 end
 
 # format the worktree path, branch, and git status --short summary for an agent
@@ -382,7 +438,7 @@ fun worktree_status(one: helper) str do
     end
     var status: str = ""
     var failure: err = try do
-        status = git_read(["-C", one.worktree, "status", "--short"])
+        status = git_read(["-C", git_folder(one.worktree), "status", "--short"])
     end
     if failure != nil do
         status = "(status unavailable: {failure.message})"
@@ -395,15 +451,16 @@ end
 
 # remove a git worktree and its temporary branch
 # ---
-# worktree: worktree path relative to the workspace
-# branch:   branch name
-fun worktree_remove_git(worktree: str, branch: str) do
-    git_run(["worktree", "remove", "--force", worktree])
+# one: the agent
+fun worktree_remove_git(one: helper) do
+    var repo: str = git_folder(one.folder)
+    var branch: str = one.branch
+    git_run(["-C", repo, "worktree", "remove", "--force", session.path(folder_read(one.worktree))])
     var check: err = try do
-        git_read(["show-ref", "--verify", "--quiet", "refs/heads/{branch}"])
+        git_read(["-C", repo, "show-ref", "--verify", "--quiet", "refs/heads/{branch}"])
     end
     if check == nil do
-        git_run(["branch", "-D", branch])
+        git_run(["-C", repo, "branch", "-D", branch])
     end
 end
 
@@ -420,7 +477,7 @@ fun worktree_cleanup(one: helper) str do
     end
     var wt: str = one.worktree
     var br: str = one.branch
-    worktree_remove_git(wt, br)
+    worktree_remove_git(one)
     one.worktree = ""
     one.branch = ""
     journal.append("agent.worktree", { agent: one.id, worktree: "", branch: "" })
@@ -431,12 +488,15 @@ end
 # return the folder path to pass to zunk.agent.run for an agent
 # ---
 # one: the agent
-# ret: absolute worktree path, or "" for the workspace
+# ret: its worktree, selected folder, or "" for the workspace
 fun helper_folder(one: helper) str do
-    if one.worktree == "" do
-        ret ""
+    if one.worktree != "" do
+        ret folder_read(one.worktree)
     end
-    ret "{session.folder()}/{one.worktree}"
+    if one.folder != "" do
+        ret folder_read(one.folder)
+    end
+    ret ""
 end
 
 # have an agent take a turn
@@ -450,15 +510,15 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
         fail "the limit of {helper_count_working()} running agents is reached. wait until one of them finishes"
     end
     var settings: any = kind_settings(one.as_kind, one.overrides)
-    var use_wt: bool = false
+    var repo: str = ""
     if one.id == 0 do
         var kind: any = session.setting("types")[one.as_kind]
-        use_wt = kind != nil and kind.worktree == true
+        var use_wt: bool = kind != nil and kind.worktree == true
         if worktree != nil do
             use_wt = worktree == true
         end
         if use_wt do
-            worktree_check_repo()
+            repo = worktree_check_repo(one.folder)
         end
     end
 
@@ -469,6 +529,9 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
     end
     or one.overrides != nil do
         begun.overrides = one.overrides
+    end
+    if one.folder != "" do
+        begun.folder = one.folder
     end
     one.work = journal.append("work.start", begun)
     if one.id == 0 do
@@ -485,10 +548,15 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
 
     var created_wt: bool = false
     var failure: err = try do
-        if use_wt do
+        if repo != "" do
             var rel: str = ".wt/agent-{one.id}"
-            var branch: str = "agent/{one.id}"
-            git_run(["worktree", "add", "-b", branch, rel, "HEAD"])
+            if one.folder != "" do
+                rel = "{one.folder}/{rel}"
+            end
+
+            # checkouts of the same repository share branches, but not agent numbers
+            var branch: str = "agent/{one.id}-{crypto.random(6)}"
+            git_run(["-C", repo, "worktree", "add", "-b", branch, session.path(folder_read(rel)), "HEAD"])
             one.worktree = rel
             one.branch = branch
             created_wt = true
@@ -507,7 +575,7 @@ fun helper_run(one: helper, said: str, task_id: any = nil, worktree: any = nil) 
     if failure != nil do
         if created_wt do
             try do
-                worktree_remove_git(one.worktree, one.branch)
+                worktree_remove_git(one)
             end
             one.worktree = ""
             one.branch = ""
@@ -865,6 +933,9 @@ fun helper_describe_all() str do
         if spend != "" do
             parts.push(spend)
         end
+        if one.folder != "" do
+            parts.push(one.folder)
+        end
         if one.worktree != "" do
             parts.push("[{one.branch}]")
         end
@@ -882,7 +953,7 @@ end
 
 # tool.agent
 # ---
-# input: { task, title, type, task_id, worktree, model, effort, tools, inject_status, max_steps, max_tokens, max_cost, max_seconds }
+# input: { task, title, type, task_id, folder, worktree, model, effort, tools, inject_status, max_steps, max_tokens, max_cost, max_seconds }
 # ret:   what the model is told
 fun task_give(input: any) any do
     if text.trim(input.task or "") == "" do
@@ -895,10 +966,16 @@ fun task_give(input: any) any do
     end
     title = utf8.text_cut(title, TITLE_COLUMNS)
     var one: helper = helper{ title: title, as_kind: input.type or "general", overrides: overrides }
+    if input.folder != nil do
+        one.folder = folder_read(input.folder)
+    end
     quota_check(one)
     helper_run(one, input.task, input.task_id, input.worktree)
     if one.worktree != "" do
         ret "agent {one.id} started in worktree {one.worktree} (branch {one.branch})"
+    end
+    if one.folder != "" do
+        ret "agent {one.id} started in {one.folder}"
     end
     ret "agent {one.id} started"
 end
@@ -918,6 +995,9 @@ fun inspect_header(one: helper, u: any) str do
     var effort: str = (effective_field(one, "effort") or "") as str
     if effort != "" do
         line2.push("Effort: {effort}")
+    end
+    if one.folder != "" do
+        line2.push("Folder: {one.folder}")
     end
     head.push(text.join(line2, " | "))
 
@@ -1132,6 +1212,9 @@ fun helper_details(id: str) any do
     if budget != "" do
         items.push({ kind: "fact", label: "Budget", value: budget })
     end
+    if one.folder != "" do
+        items.push({ kind: "fact", label: "Folder", value: one.folder })
+    end
     if one.worktree != "" do
         items.push({ kind: "fact", label: "Worktree", value: "{one.worktree} ({one.branch})" })
     end
@@ -1171,7 +1254,7 @@ fun helper_take(entry: any) do
     if entry.kind == "work.start" and entry.data.kind == "agent" do
         var one: helper = helper_find(entry.data.agent)
         if one == nil do
-            one = helper{ id: entry.id as int, title: entry.data.title, as_kind: entry.data.as, overrides: entry.data.overrides }
+            one = helper{ id: entry.id as int, title: entry.data.title, as_kind: entry.data.as, folder: entry.data.folder or "", overrides: entry.data.overrides }
             helpers.push(one)
         end
         or entry.data.overrides != nil do
@@ -1219,6 +1302,7 @@ if agent.depth() < session.setting("max_depth") do
                 title: { type: "string", description: "A short title for the task, shown to the user" },
                 type: { type: "string", description: kind_describe_all() },
                 task_id: { type: "integer", description: "Optional task ID from the tasks tool to assign to this agent" },
+                folder: { type: "string", description: "Project-relative subdirectory to work in, for example a repository under the project folder. With worktree, name the checkout root to create it from." },
                 worktree: { type: "boolean", description: "Run the agent in an isolated git worktree on its own branch (defaults to the agent type's worktree setting)" },
                 model: { type: "string", description: "Optional model or provider/model override for this subagent" },
                 effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max"], description: "Optional reasoning effort override" },

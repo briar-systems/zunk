@@ -215,6 +215,8 @@ Job output stays in temporary files until zunk exits. The Jobs view shows the ta
 
 The model can delegate tasks to subagents. Each has its own context window and returns only its final message. Two types are built in: `general` can do everything the main agent can, and `explore` is read-only. More can be defined in the `agents.types` setting, each with its own instructions, model and tools. Subagents ask for approval like the main agent, and undo covers their changes. By default they cannot start subagents of their own, see `agents.max_depth`.
 
+If you started zunk in a parent folder, the model can give a subagent a `folder` such as `api` to work in. For an isolated branch, pass the checkout root as `folder` and set `worktree` to `true`. Paths are relative to the session folder.
+
 ## Git
 
 The `git` and `github` extensions are included but disabled by default. Enable them on the extensions page, or in `zunk.toml`:
@@ -226,11 +228,24 @@ github = true  # also enables git
 
 | Command | Action |
 |---|---|
+| `/repos` | Show the working repository and the other selected repositories |
+| `/git` | Show the local branch, CI and watches |
 | `/issues`, `/pulls` | Show issues, and pull requests with their CI checks and logs |
 | `/log` | Show the commit graph |
 | `/github` | Manage the GitHub account. zunk uses the account of the GitHub CLI if it is installed, or an access token |
 
 Open these views with `alt+v` or pin the ones you want alongside Chat. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
+
+You can follow several repositories even if you started zunk outside a checkout. For example, `/repos acme/api acme/web` shows both in the views and pins. The first is the working repository. The choice stays with the session. `/repos auto` goes back to your settings or, by default, the checkout's remote. Neither command changes the local branch, the commit log or existing watches.
+
+To start with those repositories in every session, put this in `zunk.toml`:
+
+```toml
+[setting.git]
+repositories = ["acme/api", "acme/web"]
+```
+
+The model can make the same choice with the `repositories` tool. It passes `repos` to replace the list, `[]` to reset it or no arguments to inspect it. Issue, pull request and CI lists cover all selected repositories. A single item or a new watch defaults to the first. The model can pass `repo` for one call without changing the selection.
 
 The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. Watch events can start any number of turns without waiting for a reply from you. Informational updates wait for the next model request.
 
