@@ -3983,6 +3983,38 @@ test compact__stands_for_what_came_before {
     if (scenario_said(?s, "the gist"))                                                   { ret 11; }
 }
 
+test compact__keeps_only_the_persons_words_across_an_undo {
+    var s: Scenario;
+    if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"gist\"},{\"text\":\"again\"},{\"text\":\"short\"}]")) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "summary", "keep_recent", "0")) { ret 2; }
+
+    # on resume the newest message stays outside the first summary
+    if (journal_append(?s.core.journal, "loop", "turn.start", "{}") == 0)                                                                                                            { ret 3; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"first\",\"attachments\":[{\"type\":\"text/plain\",\"name\":\"a.txt\",\"size\":1}]}") == 0) { ret 4; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"by\":\"check\",\"text\":\"injected\"}") == 0)                                                       { ret 5; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"from\":{\"id\":\"other\",\"folder\":\"a\",\"name\":\"b\"},\"text\":\"forwarded\"}") == 0)           { ret 6; }
+    if (journal_append(?s.core.journal, "loop", "turn.start", "{}") != 5)                                                                                                            { ret 7; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"removed\"}") == 0)                                                                         { ret 8; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"recent\"}") == 0)                                                                          { ret 9; }
+    if (!core_start(?s.core) || !scenario_call(?s, "compact", "{\"room\":1000}"))                                                                                                    { ret 10; }
+    if (!scenario_has_entry(?s, "compact", "> first\\n> [text a.txt]\\n\\n> removed"))                                                                                               { ret 11; }
+    if (scenario_has_entry(?s, "compact", "recent") || scenario_has_entry(?s, "compact", "injected") || scenario_has_entry(?s, "compact", "forwarded"))                              { ret 12; }
+
+    # one undo removes both the quoted message and the one beyond the boundary
+    if (journal_append(?s.core.journal, "undo", "undo", "{\"turn\":5}") == 0)                                                { ret 13; }
+    if (journal_append(?s.core.journal, "loop", "turn.start", "{}") == 0)                                                    { ret 14; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"new\"}") == 0)                     { ret 15; }
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"calls\":[],\"text\":\"reply\"}") == 0) { ret 16; }
+    if (!scenario_call(?s, "compact", "{\"room\":1000}"))                                                                    { ret 17; }
+    if (!scenario_has_entry(?s, "compact", "> first\\n> [text a.txt]\\n\\n> new\\n\\nSummary:"))                             { ret 18; }
+
+    # with room for only the newest, the older message is not quoted
+    if (journal_append(?s.core.journal, "loop", "message", "{\"role\":\"assistant\",\"calls\":[],\"text\":\"more\"}") == 0) { ret 19; }
+    if (!scenario_call(?s, "compact", "{\"room\":10}"))                                                                     { ret 20; }
+    if (!scenario_has_entry(?s, "compact", "(earlier messages omitted)\\n\\n> new\\n\\nSummary:"))                          { ret 21; }
+}
+
 test compact__can_be_changed_and_taken_back {
     var s: Scenario;
     if (!scenario_open_turns(?s, "\"allow\"", "[{\"text\":\"alpha\"},{\"text\":\"the gist\"}]")) { ret 1; }
