@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+### Fixed
+
+- Opening a queued or running GitHub Actions job now shows its state and steps instead of an access error. The Git view switches to the log once that job finishes, even if other jobs are still running. The `ci` tool also reports progress until the log is ready (#379).
+
 ## [0.6.1] - 2026-12-30
 
 ### Fixed
