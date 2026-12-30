@@ -254,6 +254,8 @@ The model can make the same choice with the `repositories` tool. It passes `repo
 
 The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. Watch events can start any number of turns without waiting for a reply from you. Informational updates wait for the next model request.
 
+Ongoing GitHub pull request and repository watches tell you when a pull request leaves the merge queue without merging and give the reason, even if its own checks still pass. A watch with `only_ci` still waits only for the next CI result.
+
 Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others names its writer and is marked on every line when it reads an issue. See `git.comments_from`.
 
 ## Messages between sessions

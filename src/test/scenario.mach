@@ -4558,6 +4558,43 @@ test git__tells_the_model_what_it_watches {
     if (!scenario_call(?s, "tool.watch", "{}") || !scenario_said(?s, "nothing is watched"))        { ret 14; }
 }
 
+test git__reports_each_merge_queue_removal_once_across_watches_and_reopen {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?FORGE_MANIFEST[0], $length_of(FORGE_MANIFEST), ?FORGE_MAIN[0], $length_of(FORGE_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add_builtin(?s, "git", nil, nil) || !core_start(?s.core))                                                  { ret 3; }
+
+    # the head stays green and updated never changes
+    val ci: str = "{\"type\":\"pull_request\",\"id\":\"1\",\"repo\":\"queue/test\",\"only_ci\":true}";
+    if (!scenario_call(?s, "tool.watch", ci) || !scenario_said(?s, "CI already passed") || scenario_has_entry(?s, "watch.start", ""))       { ret 4; }
+    if (!scenario_call(?s, "tool.watch", "{\"type\":\"repository\",\"repo\":\"queue/test\"}") || !scenario_said(?s, "watching repository")) { ret 5; }
+    if (!scenario_call(?s, "tool.watch", "{\"type\":\"pull_request\",\"id\":\"1\",\"repo\":\"queue/test\"}"))                               { ret 6; }
+    if (!scenario_call(?s, "forge.step", "null") || !scenario_gets_entry(?s, "say", "failed_checks"))                                       { ret 7; }
+
+    # the first poll after reopening sees both attempts with the same timestamp
+    if (!scenario_reopen(?s) || !scenario_add(?s, ?FORGE_MANIFEST[0], $length_of(FORGE_MANIFEST), ?FORGE_MAIN[0], $length_of(FORGE_MAIN), nil, nil)) { ret 8; }
+    if (!scenario_add_builtin(?s, "git", nil, nil) || !core_start(?s.core))                                                                          { ret 9; }
+    if (!scenario_gets_last(?s, "say", "timed_out", "failed_checks") || scenario_has_entry(?s, "say", "old_attempt"))                                { ret 10; }
+
+    # both watches advance, but the model gets one notice for each attempt
+    val notice: str = "pull request #1 was removed from the merge queue";
+    var seen:   i64 = 0;
+    var count:  i64 = 0;
+    var id:     i64 = 1;
+    for (id <= journal_last_id(?s.core.journal)) {
+        val entry: *JournalEntry = journal_get(?s.core.journal, id);
+        id = id + 1;
+        if (str_equals(entry.kind, "watch.seen") && str_contains(entry.data, "\"second\"")) { seen = seen + 1; }
+        if (!str_equals(entry.kind, "say"))                                                 { cnt; }
+        val first: opt[str] = str_find(entry.data, notice);
+        if (sel first.none)                       { ret 11; }
+        if (str_contains(?first.some[1], notice)) { ret 12; }
+        count = count + 1;
+    }
+    if (count != 2 || seen != 2) { ret 13; }
+}
+
 test approve__plan_limits_calls_and_context_even_when_everything_is_allowed {
     var s: Scenario;
     if (!scenario_open_turns(?s, "\"allow\"", "[]")) { ret 1; }

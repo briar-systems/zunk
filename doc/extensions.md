@@ -721,6 +721,7 @@ To support another forge, provide these roles, with its name in place of `exampl
 | `forge.example` | `{ remote }` | ID of the repository, or nil. Its metadata is `{ title, page, commit_url, branch_url }`, where `page` is the page with its account. The URLs are optional and have `$REPO` and `$NAME` in place of the repository and the commit or branch |
 | `forge.example.look` | `{ repo, wants, fresh }`. `wants` lists what is needed: `items`, `runs`, `releases` and `tags` | `{ url, branch, issues, pulls, runs, releases, tags }`, or `{ is_same: true }` if nothing changed since the last call and `fresh` is not set. `branch` is the default branch |
 | `forge.example.item` | `{ repo, number }` | An issue or pull request with all details |
+| `forge.example.removals` | `{ repo, numbers }` | Optional. Recent merge queue removals for these pull requests, excluding successful merges. Each is `{ number, id, at, reason }` with a stable event ID unique in the repository and `at` in Unix seconds. Called even when `look` returns `is_same` |
 | `forge.example.run` | `{ repo, run }` | A run with `jobs` |
 | `forge.example.log` | `{ repo, job, details }` | Log as text. When `details` is true, a forge can return a Job instead. Omit `log` while queued or running and set it to the log text once finished. Git refreshes open jobs on each repository poll until it gets the log. |
 | `forge.example.open` | `{ repo, url }` | Optional. Opens a page of the forge in the browser, for which it needs the `browser` permission. Returns nil, or the reason it failed |

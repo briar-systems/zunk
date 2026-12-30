@@ -9,7 +9,9 @@ use std.math
 use std.parse
 use std.text
 use words
+use zunk.journal
 use zunk.outside
+use zunk.role
 use zunk.session
 use zunk.utf8
 
@@ -347,6 +349,83 @@ fun name_look(one: watch, on: forge.place, to: report) do
     one.seen = { names: names }
 end
 
+# ask once for the queue history of every open pull request covered by these watches
+# ---
+# on:      the repository
+# watches: its watches, including any outside the forge's list of recent pulls
+# ret:     recent removals. a forge may not have a merge queue
+fun removals_read(on: forge.place, watches: []watch) []any do
+    var numbers: []int = []
+    for one in watches do
+        if one.until == "ci" do
+            cnt
+        end
+        if one.kind == "repository" do
+            for item in on.known.pulls or [] do
+                var number: int = item.number as int
+                if item.state == "open" and list.find(numbers, number) == 0 do
+                    numbers.push(number)
+                end
+            end
+        end
+        or one.kind == "pull_request" do
+            var number: int = parse.int(one.ref) as int
+            if list.find(numbers, number) == 0 do
+                numbers.push(number)
+            end
+        end
+    end
+    if numbers.len == 0 or role.list("forge.{on.forge}.removals").len == 0 do
+        ret []
+    end
+
+    # a failed queue lookup must not hold up other news or advance the cursor
+    var removed: []any = []
+    try do
+        removed = forge.ask(on, "removals", { numbers: numbers })
+    end
+    ret removed
+end
+
+# advance a watch independently of the pull request's head, checks and update time
+# ---
+# one:     the watch
+# removed: recent removals across the repository
+# told:    event ids already reported by another watch this poll
+# news:    receives new removals, or nil to take the initial snapshot
+fun removals_take(one: watch, removed: []any, told: rec, news: []str) do
+    if one.until == "ci" or one.kind != "repository" and one.kind != "pull_request" do
+        ret
+    end
+    var had: any = one.seen.queue
+    if had == nil do
+        # watches started before queue events were available
+        had = { at: journal.read(one.id, one.id)[1].at / 1000, ids: [] }
+    end
+
+    # several removals can share a second. compare them all with the previous poll
+    var now: any = { at: had.at, ids: had.ids[..] }
+    for event in removed do
+        if one.kind == "pull_request" and "{event.number as int}" != one.ref do
+            cnt
+        end
+        if event.at < had.at or event.at == had.at and list.find(had.ids, event.id) != 0 do
+            cnt
+        end
+        if event.at > now.at do
+            now = { at: event.at, ids: [] }
+        end
+        if event.at == now.at do
+            now.ids.push(event.id)
+        end
+        if news != nil and not told[event.id] do
+            told[event.id] = true
+            news.push("{words.item_name("pull", event.number)} was removed from the merge queue: {outside.line_mark("the forge", event.reason)}")
+        end
+    end
+    one.seen.queue = now
+end
+
 # look at everything in a repository
 # ---
 # one:    the watch
@@ -405,6 +484,7 @@ end
 # ret:    the report
 fun look(one: watch, on: forge.place, is_own: fun(str) bool) report do
     var to: report = report{}
+    var queue: any = one.seen.queue
     if one.kind == "issue" or one.kind == "pull_request" do
         item_look(one, on, to, is_own)
     end
@@ -419,6 +499,9 @@ fun look(one: watch, on: forge.place, is_own: fun(str) bool) report do
     end
     or do
         name_look(one, on, to)
+    end
+    if queue != nil do
+        one.seen.queue = queue
     end
     ret to
 end

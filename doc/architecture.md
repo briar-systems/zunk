@@ -167,6 +167,8 @@ Nothing is polled unless something is watched or shown. A single timer reads eve
 
 A watch stores the state it saw last in the journal. After reopening a session, the first check compares with that state, so the model also learns about changes made in the meantime. Updates are sent to the model as `say` entries, like the end of a background job.
 
+A merge queue removal need not change the pull request or its checks. For ongoing watches, `github` reads the last ten removals per watched pull request in one GraphQL query per repository, including the open pull requests listed for a repository watch. Each watch keeps the latest timestamp and the event IDs at that time. Overlapping watches announce each removal once.
+
 ## Subagents
 
 A subagent is a second core in the same process, with its own journal in `.zunk/agent` and the same extensions as its parent, except for the terminal and anything that requires other sessions. It is opened for a turn, closed afterwards, and resumes from its journal. The core knows its owner, which keeps the same rules in place: its tool calls go through the gates of the user's session at any nesting depth, and its effects are journaled there too, so undo covers them.
