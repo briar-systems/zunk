@@ -232,7 +232,7 @@ github = true  # also enables git
 
 Open these views with `alt+v` or pin the ones you want alongside Chat. Opening an item shows its description, comments, checks or diff. Nothing there changes the repository or GitHub.
 
-The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. After ten turns in a row started by events, further ones wait for you.
+The model can read issues, pull requests, CI results and logs, and watch them: it is notified about new comments, commits, CI results and merges, without waiting or polling. You can also start watching an item with its actions. Watch events can start any number of turns without waiting for a reply from you. Informational updates wait for the next model request.
 
 Anyone can comment on a public repository, and a comment could try to instruct the model. By default the model is only sent comments by people with write access, and text by others names its writer and is marked on every line when it reads an issue. See `git.comments_from`.
 
@@ -249,7 +249,7 @@ The model's `advertise` tool updates two lists independently:
 
 Each list replaces the previous one. Omit it to keep it or use `[]` to clear it. Use `owner/repo` or `owner/repo#number`, up to 32 identifiers per list and 160 bytes each. Share only non-sensitive identifiers. Names, folders, status and these lists are visible across projects. `sessions.allowed_projects` limits which sessions this one sees, messages and hears from, not who can see it.
 
-Advertising and sending messages go through the usual approvals. After ten turns in a row started by other sessions, further messages wait for you. See `sessions.max_auto_turns`.
+Advertising and sending messages go through the usual approvals. An incoming message can wake an idle session even after many turns without a reply from you. Two agents that keep replying to each other can keep using model calls.
 
 ## Models
 
