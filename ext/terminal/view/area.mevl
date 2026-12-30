@@ -5,15 +5,14 @@ use std.time
 use view.board
 use view.details
 use view.views
+use zunk.session
+use zunk.setting
 
 # how much of the height one key scrolls
 var PAGE_PART: int = 2
 
 # how long the sidebar waits for its views, so that one that is busy does not keep it from being shown
 var WAIT_SECONDS: num = 0.2
-
-# whether the sidebar is switched on
-var is_on: bool = false
 
 # the sidebar can borrow the keyboard without replacing the view or draft below it
 var inspecting: bool = false
@@ -61,11 +60,18 @@ fun board_find() board.board do
     ret main
 end
 
-# whether pins have a place beside the conversation
+# inspecting pins can temporarily take the whole window without changing the saved preference
+# ---
+# ret: whether to ask for pinned views
+fun side_is_wanted() bool do
+    ret inspecting or (has_room and session.setting("sidebar"))
+end
+
+# whether pins have a place on screen
 # ---
 # ret: whether they are shown
 fun side_is_shown() bool do
-    ret is_on and has_room and side.view_list().len > 0
+    ret side_is_wanted() and side.view_list().len > 0
 end
 
 # whether the context view already shows the token figures in the status line
@@ -99,7 +105,9 @@ end
 # ---
 # wanted: whether to show them
 fun side_switch(wanted: bool) do
-    is_on = wanted
+    if wanted != session.setting("sidebar") do
+        setting.change("terminal", "sidebar", wanted)
+    end
 end
 
 # find how long the sidebar still waits for its views. what they told the last time is gone, since
@@ -127,7 +135,7 @@ end
 # ret: names, possibly repeated when a view is also pinned
 fun sight_list() []str do
     var names: []str = []
-    if is_on and has_room do
+    if side_is_wanted() do
         for one in side.view_list() do
             names.push(one.name)
         end
@@ -477,17 +485,16 @@ fun area_keep() any do
         opened.push({ view: on.view, id: on.id, title: on.title })
     end
     ret {
-        is_on: is_on, top: side.top, pages: copy_map(side.pages),
+        top: side.top, pages: copy_map(side.pages),
         name: current(), positions: saved, opened: opened
     }
 end
 
 # restore navigation, dropping a view if its extension is no longer installed
 # ---
-# held: what area_keep gave, or just the pin state when changing sessions
+# held: what area_keep gave
 fun area_restore(held: any) do
     area_leave()
-    side_switch(held.is_on)
     side.top = (held.top or 1) as int
     side.pages = copy_map(held.pages)
     positions = copy_map(held.positions)
