@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-30
+
+### Fixed
+
+- Typing during a burst of streamed output no longer waits for a separate redraw of every fragment. A deferred update now appears even if no more input arrives (#381).
+
 ## [0.6.2] - 2026-12-30
 
 ### Fixed
