@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
+### Added
+
+- Follow one or more repositories in Git, Issues, Pull requests and pins, even outside a checkout. Use `/repos acme/api acme/web` or ask the model to select them. Lists cover both, individual requests default to the first and `/repos auto` returns to settings or the checkout (#375).
+- Give a subagent a project-relative `folder` to work in. With `worktree` it can create an isolated branch in a specific checkout under the session folder (#375).
+
+### Changed
+
+- Git watches and messages from other sessions can keep starting turns without waiting for a human reply. A merge or handoff no longer goes quiet after ten turns. Informational watch updates still wait for the next model request (#373).
+
+### Removed
+
+- Remove `git.max_auto_turns` and `sessions.max_auto_turns` from your settings. Neither setting applies anymore, even if you set it to zero. Agents that keep replying to each other can continue using model calls.
+
 ## [0.5.0] - 2026-12-30
 
 ### Added
