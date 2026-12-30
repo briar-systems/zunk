@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-30
+
+### Fixed
+
+- Zunk remembers whether you left the pins sidebar open or closed. Resizing the window or opening pins over Chat in a narrow terminal leaves that preference intact (#356).
+
 ## [0.4.0] - 2026-12-30
 
 ### Added
