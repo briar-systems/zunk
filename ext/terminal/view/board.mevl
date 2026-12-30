@@ -36,7 +36,6 @@ var is_counting: bool = false
 # filter:       what the items are searched for
 # pages:        each pin's current page
 # top:          the first row that is shown
-# top_last:     how far that can go
 # is_following: whether the marked entry is kept in sight
 # acts:         what a click on each row that was laid out last does, an entry or nil
 def board as {
@@ -46,7 +45,6 @@ def board as {
     filter:       str
     pages:        any
     top:          int
-    top_last:     int
     is_following: bool
     acts:         []any
 }
@@ -56,7 +54,7 @@ def board as {
 # only: the name of the one view on it, or "" for those of the sidebar
 # ret:  the board
 fun board_make(only: str = "") board do
-    ret board{ only: only, marked: only, marked_at: 1, pages: {}, top: 1, top_last: 1, is_following: only != "" }
+    ret board{ only: only, marked: only, marked_at: 1, pages: {}, top: 1, is_following: only != "" }
 end
 
 # list the views on it
@@ -212,6 +210,10 @@ fun board.mark_find(entries: []any) int do
             ret i
         end
     end
+    # a saved selection may still be on its way with the rest of the list
+    if this.only != "" and (views.told[this.only] or {}).is_partial do
+        ret 0
+    end
     var found: int = 0
     for i, one in entries do
         if one.is_stop and (found == 0 or i <= this.marked_at) do
@@ -301,7 +303,8 @@ end
 # rows: by how much, negative for up
 fun board.scroll(rows: int) do
     this.is_following = false
-    this.top = math.clamp(this.top + rows, 1, this.top_last) as int
+    # only the next layout knows if this reaches the end
+    this.top = math.max(this.top + rows, 1) as int
 end
 
 # take a key that has to do with the board alone
@@ -675,6 +678,10 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
     var from: int = 1
     var to: int = 1
     for i, one in entries do
+        # keep a screen after both the viewport start and the selection, including a row to detect more
+        if this.only != "" and i > marked and on.rows.len >= math.max(this.top, to) + height do
+            brk
+        end
         var is_marked: bool = is_focused and i == marked
         var shade: str = ""
         if is_marked do
@@ -704,7 +711,7 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
         end
         or do
             var said: str = one.view.empty
-            if views.told[one.view.name] == nil do
+            if views.told[one.view.name] == nil or views.told[one.view.name].is_partial do
                 said = "Loading..."
             end
             or this.filter != "" do
@@ -728,7 +735,7 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
     # a temporary loading row must not overwrite a saved scroll position
     var top: int = this.top
     var rows: []any = this.view_cut(on, height, from, to)
-    if this.only != "" and views.told[this.only] == nil do
+    if this.only != "" and (views.told[this.only] == nil or (marked == 0 and views.told[this.only].is_partial)) do
         this.top = top
     end
     ret rows
@@ -757,7 +764,7 @@ fun board.view_cut(on: sheet, height: int, from: int, to: int) []any do
     if height > 1 do
         shown = shown - 1
     end
-    this.top_last = math.max(on.rows.len - shown + 1, 1) as int
+    var top_last: int = math.max(on.rows.len - shown + 1, 1) as int
     if this.is_following do
         this.top = math.max(this.top, to - shown + 1) as int
         this.top = math.min(this.top, from) as int
@@ -766,7 +773,7 @@ fun board.view_cut(on: sheet, height: int, from: int, to: int) []any do
             this.top = 1
         end
     end
-    this.top = math.clamp(this.top, 1, this.top_last) as int
+    this.top = math.clamp(this.top, 1, top_last) as int
 
     for i in this.top..(math.min(this.top + shown - 1, on.rows.len) as int) do
         seen.rows.push(on.rows[i])
@@ -776,7 +783,7 @@ fun board.view_cut(on: sheet, height: int, from: int, to: int) []any do
         seen.add([])
     end
     var more: str = ""
-    if this.top < this.top_last do
+    if this.top < top_last do
         more = "↓ more"
     end
     or this.top > 1 do

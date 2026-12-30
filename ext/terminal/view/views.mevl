@@ -4,7 +4,7 @@
 # it tells its list as a view entry { name, sum, pin_sum, items } whenever that changes, until it is sent
 # { shown: false } since nobody can see it any more. it never knows where it is shown. what a person
 # does with an item is sent to the role too: { id, open } when its details are opened or closed, and
-# { id, act, value } for one of its actions.
+# { id, actions } to load its menu, { id, act, value } for one of its actions.
 
 use menu.layer
 use zunk.role
@@ -153,12 +153,20 @@ fun view_items(name: str) []any do
     ret told[name].items
 end
 
+# whether an item offers a menu, either inline or on request
+# ---
+# item: the item
+# ret:  whether it has actions or a mention
+fun item_can_act(item: any) bool do
+    ret item.has_actions == true or item.mention != nil or (item.actions or []).len > 0
+end
+
 # whether an item has something a person can do with it
 # ---
 # item: the item
 # ret:  whether it has details, a page, actions or a mention
 fun item_is_active(item: any) bool do
-    ret item.has_details == true or item.page != nil or item.mention != nil or (item.actions or []).len > 0
+    ret item.has_details == true or item.page != nil or item_can_act(item)
 end
 
 # list what can be done with an item, as the items of a menu
@@ -201,6 +209,49 @@ fun action_list(name: str, item: any, mention: fun(str)) []any do
         end })
     end
     ret items
+end
+
+# distinguish requests even if a menu is dismissed and reopened for the same item
+var action_request: int = 0
+
+# open an item's actions, asking for them if they are not in the list
+# ---
+# name:    the view
+# item:    the item
+# mention: puts a text into the message box
+fun item_act(name: str, item: any, mention: fun(str)) do
+    if item.has_actions != true do
+        action_open(item.label or "", action_list(name, item, mention))
+        ret
+    end
+    action_request = action_request + 1
+    layer.layer_open({
+        kind: "menu", label: item.label or "", is_loose: true, items: [{ kind: "fact", label: "", value: "Loading..." }],
+        request: action_request, view: name, target: item.id, mention: item.mention
+    })
+    view_send(name, { id: item.id, actions: action_request })
+end
+
+# fill only the menu that requested these actions
+# ---
+# said:    the view.actions payload
+# mention: puts a text into the message box
+fun actions_take(said: any, mention: fun(str)) do
+    var on: layer.layer = layer.layer_find()
+    if on == nil or on.item.request == nil or on.item.request != said.request or on.item.view != said.view or on.item.target != said.id do
+        ret
+    end
+    var items: []any = action_list(said.view, { id: said.id, actions: said.actions, mention: on.item.mention }, mention)
+    if items.len == 0 do
+        var why: str = "No longer available"
+        if (said.why or "") != "" do
+            why = said.why
+        end
+        items.push({ kind: "fact", label: "", value: why })
+    end
+    on.item.request = nil
+    on.item.items = items
+    on.item.changes = 1
 end
 
 # do an action right away, unless it has to be confirmed or needs a text

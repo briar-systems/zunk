@@ -53,6 +53,7 @@ end
 # list:     lists what is in it: the items, or { sum, items } with an optional pin_sum
 # details:  tells all about an item by its id, { title, items, actions, mention, is_tail }, or nil
 #           when there is no such item any more. nil for a view without details
+# actions:  lists the actions by id for an item with has_actions instead of inline actions
 # act:      does an action, with the item's id, the action's id, and the action's value, which is what
 #           was written for one of the kind text. nil for a view without actions. one that takes long
 #           can return a function for its next step, as a role can
@@ -63,6 +64,7 @@ def view as {
     name:     str
     list:     fun() any
     details:  any
+    actions:  any
     act:      any
     shown:    any
     is_shown: bool
@@ -82,7 +84,7 @@ end
 # take what a person did
 # ---
 # sent: {} when the view comes into sight or is opened by its command, { id, open } when details are opened or closed,
-#       { id, act, value } for an action, or { shown: false } when nobody can see any of it any more
+#       { id, actions } for a menu, { id, act, value } for an action, or { shown: false } when nobody can see any of it any more
 # ret:  the next step of an action, for the role to return, or nil
 fun view.take(sent: any) any do
     # details that were open are out of sight too, and are opened again when they are wanted
@@ -96,6 +98,18 @@ fun view.take(sent: any) any do
         if this.shown != nil do
             this.shown()
         end
+    end
+    if sent.actions != nil do
+        var items: any = nil
+        var failure: err = try do
+            items = this.actions(sent.id)
+        end
+        var why: str = ""
+        if failure != nil do
+            why = failure.message
+        end
+        journal.tell("view.actions", { view: this.name, id: sent.id, request: sent.actions, actions: items or [], why: why })
+        ret nil
     end
     if sent.act != nil do
         ret this.act_take(fun() any do
@@ -157,6 +171,9 @@ fun view.list_tell() do
         told = { items: told }
     end
     var entry: any = { name: this.name, sum: told.sum or "", items: told.items }
+    if told.is_partial == true do
+        entry.is_partial = true
+    end
     if told.pin_sum != nil do
         entry.pin_sum = told.pin_sum
     end

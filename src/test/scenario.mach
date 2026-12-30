@@ -1501,6 +1501,32 @@ test changes__reverts_overlapping_multiturn_hunks_without_resurrecting {
     if (!scenario_call(?s, "command.undo", "{}") || !scenario_file_is(?s, "a", start))                                 { ret 8; }
 }
 
+test undo__rewind_lists_messages_before_checking_for_conflicts {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add_builtin(?s, "undo", nil, nil))                                                                                 { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+
+    # look past a tool and a check for the message, and count a repeated path only once
+    if (journal_append(?s.core.journal, "loop", "turn.start", "{}") != 1) { ret 4; }
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"tool\",\"text\":\"result\"}");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"by\":\"check\",\"text\":\"try again\"}");
+    journal_append(?s.core.journal, "loop", "message", "{\"role\":\"user\",\"text\":\"\",\"attachments\":[{\"name\":\"map.png\"}]}");
+    journal_append(?s.core.journal, "files", "effect.write", "{\"path\":\"a\",\"before\":null,\"after\":\"one\"}");
+    journal_append(?s.core.journal, "files", "effect.write", "{\"path\":\"a\",\"before\":\"one\",\"after\":\"two\"}");
+    journal_append(?s.core.journal, "loop", "turn.end", "{\"turn\":1}");
+    if (!core_start(?s.core) || !scenario_call(?s, "view.rewind", "{}"))                              { ret 5; }
+    if (!scenario_gets_last(?s, "seen", "1 attachment, 1 file changed", "Rewind and restore"))        { ret 6; }
+    if (!scenario_has_entry(?s, "seen", "map.png") || !scenario_has_entry(?s, "seen", "has_actions")) { ret 7; }
+
+    # the menu notices a new conflict, and its confirmation cannot discard a later edit
+    if (!scenario_write(?s, "a", "mine") || !scenario_call(?s, "view.rewind", "{\"id\":\"1\",\"actions\":7}"))                 { ret 8; }
+    if (!scenario_gets_entry(?s, "seen", "those changes will be lost: a") || !scenario_has_entry(?s, "seen", "\"request\":7")) { ret 9; }
+    if (!scenario_call(?s, "view.rewind", "{\"id\":\"1\",\"act\":\"over\",\"value\":{\"a\":{\"hash\":\"older\"}}}"))           { ret 10; }
+    if (!scenario_has_entry(?s, "note", "modified outside") || !scenario_file_is(?s, "a", "mine"))                             { ret 11; }
+}
+
 test undo__goes_back_more_than_one_turn {
     var s:     Scenario;
     val steps: str = "[{\"calls\":[{\"id\":\"1\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"one\"}}]},{},{\"calls\":[{\"id\":\"2\",\"name\":\"write\",\"input\":{\"path\":\"a.txt\",\"text\":\"two\"}}]},{},{\"calls\":[{\"id\":\"3\",\"name\":\"write\",\"input\":{\"path\":\"b.txt\",\"text\":\"three\"}}]},{}]";

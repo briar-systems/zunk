@@ -1,13 +1,18 @@
 # the view with the messages of the session, to go back to before one
 
 use history
+use std.parse
 use std.text
+use zunk.attachment
 use zunk.file
+use zunk.journal
 use zunk.utf8
-use zunk.view
 
 # how much of a message is shown in the list
 var SAID_COLUMNS: int = 60
+
+# how many live messages to show while reading a long session
+var RECENT: int = 48
 
 # say how many files there are
 # ---
@@ -20,18 +25,179 @@ fun files_describe(count: int) str do
     ret "{count} files"
 end
 
+# find the message that names a turn, which may have come from background work
+# ---
+# t:       the turn
+# through: the last entry at the start of the read
+# ret:     { label, attached }, its first line or attachment names, and how many attachments
+fun title_read(t: history.turn, through: int) any do
+    var title: any = { label: "", attached: 0 }
+    if t.through != 0 do
+        through = t.through
+    end
+
+    # usually the very next entry. otherwise look ahead in small batches without loading tool output
+    var first: int = t.id + 1
+    var last: int = first
+    for first <= through do
+        if last > through do
+            last = through
+        end
+        for entry in journal.read(first, { to: last, kinds: ["message"], fields: ["role", "by", "work"] }) do
+            if entry.kind != "message" or entry.by == "undo" or entry.data.role != "user" or (entry.data.by != nil and entry.data.work == nil) do
+                cnt
+            end
+            var message: any = journal.read(entry.id as int, { to: entry.id, fields: ["text", "attachments"] })[1].data
+            title.label = attachment.title(message)
+            title.attached = ((message.attachments or []) as []any).len
+            if title.label != "" do
+                if (title.label as str).len > SAID_COLUMNS do
+                    title.label = utf8.text_cut(title.label, SAID_COLUMNS)
+                end
+                ret title
+            end
+        end
+        first = last + 1
+        last = last + 16
+    end
+    ret title
+end
+
+# list the live messages, newest first. only the count needs to be cumulative, not the menus
+# ---
+# first:   where to start reading turns
+# through: the last entry at the start of the read
+# ret:     the items
+fun turn_items(first: int, through: int) []any do
+    var items: []any = []
+    var turns: []history.turn = history.turn_read(first, through)
+    var seen: rec = {}
+    var files: int = 0
+    var is_run: bool = false
+    for i in 1..turns.len do
+        var t: history.turn = turns[turns.len + 1 - i]
+        if not t.is_back do
+            for write in t.writes do
+                if not seen[write.path] do
+                    seen[write.path] = true
+                    files = files + 1
+                end
+            end
+        end
+        if t.is_gone do
+            cnt
+        end
+
+        var title: any = title_read(t, through)
+        var values: []str = []
+        if title.attached == 1 do
+            values.push("1 attachment")
+        end
+        or title.attached > 1 do
+            values.push("{title.attached} attachments")
+        end
+        if files > 0 do
+            values.push("{files_describe(files)} changed")
+        end
+        var item: any = { id: "{t.id}", label: title.label, value: text.join(values, ", "), has_actions: true }
+        is_run = is_run or t.is_run
+        if is_run do
+            item.about = "Changes made by shell commands are not reverted"
+        end
+        items.push(item)
+    end
+    ret items
+end
+
+# on opening the view, show a first screen before the full searchable list arrives
+fun recent_tell() do
+    var through: int = journal.last()
+    var first: int = history.turn_from(through, RECENT)
+    if first > 1 do
+        journal.tell("view", { name: "rewind", sum: "Loading older messages...", items: turn_items(first, through), is_partial: true })
+    end
+end
+
+# list the messages, the newest first
+# ---
+# ret: the view's summary and items
+fun turn_list() any do
+    ret { sum: "The message goes back to the input box", items: turn_items(1, journal.last()) }
+end
+
+# read the chosen turn and those after it afresh for both the menu and execution
+# ---
+# id:  the chosen turn's id
+# ret: the turns in order, or none if the choice is stale
+fun turn_find(id: str) []history.turn do
+    var first: int = parse.int(id) or 0
+    if first < 1 do
+        ret []
+    end
+    var turns: []history.turn = history.turn_read(first)
+    if turns.len == 0 or turns[1].id != first or turns[1].is_gone do
+        ret []
+    end
+    ret turns
+end
+
+# what a restore would do right now
+# ---
+# changes:   the files to put back, by path
+# dirs:      the folders to put back, by path
+# paths:     the changed file paths
+# lost:      those with outside changes
+# conflicts: their current hashes, wrapped because a missing file has no hash
+def plan as {
+    changes:   rec
+    dirs:      rec
+    paths:     []str
+    lost:      []str
+    conflicts: rec
+}
+
+# check the same files for the menu and again before making any changes
+# ---
+# turns: the chosen turn and those after it
+# ret:   the changes and conflicts
+fun plan_read(turns: []history.turn) plan do
+    var put: plan = plan{ changes: {}, dirs: {}, conflicts: {} }
+    for i in 1..turns.len do
+        var t: history.turn = turns[turns.len + 1 - i]
+        history.change_add(put.changes, t)
+        history.dir_add(put.dirs, t)
+    end
+    for path, c in put.changes do
+        put.paths.push(path)
+        var now: str = file.hash(path)
+        if history.change_is_lost(c as history.change, now) do
+            put.lost.push(path)
+            put.conflicts[path] = { hash: now }
+        end
+    end
+    ret put
+end
+
 # list what can be done to go back to before a turn
 # ---
-# paths:     the files that it and those after it changed
-# lost:      those of them that something else changed too
-# dir_paths: the folders that were created or removed when no files changed
-# ret:       the actions, "files" to put files back, "over" to do so even when something else changed
-#            them, and "talk" to leave them
-fun action_list(paths: []str, lost: []str, dir_paths: []str) []any do
-    if paths.len == 0 and dir_paths.len == 0 do
-        ret [{ id: "talk", label: "Rewind", about: "No files were changed since" }]
+# id:  the chosen turn's id
+# ret: the actions, "files" to put files back, "over" to discard outside changes too, "talk" to leave them
+fun action_list(id: str) []any do
+    var turns: []history.turn = turn_find(id)
+    if turns.len == 0 do
+        ret []
     end
-    if paths.len == 0 do
+    var back: plan = plan_read(turns)
+    if back.paths.len == 0 do
+        var dir_paths: []str = []
+        for path, d in back.dirs do
+            if d.before != d.after do
+                dir_paths.push(path)
+            end
+        end
+        if dir_paths.len == 0 do
+            ret [{ id: "talk", label: "Rewind", about: "No files were changed since" }]
+        end
         var folders: str = "{dir_paths.len} folders"
         if dir_paths.len == 1 do
             folders = "1 folder"
@@ -41,71 +207,15 @@ fun action_list(paths: []str, lost: []str, dir_paths: []str) []any do
             { id: "talk", label: "Rewind conversation only", about: "Folders stay as they are" }
         ]
     end
-    var put: any = { id: "files", label: "Rewind and restore {files_describe(paths.len)}", about: text.join(paths, ", ") }
-    if lost.len > 0 do
+    var put: any = { id: "files", label: "Rewind and restore {files_describe(back.paths.len)}" }
+    if back.lost.len > 0 do
         put.id = "over"
-        put.about = "Also modified outside of zunk, those changes will be lost: " + text.join(lost, ", ")
+        put.about = "Also modified outside of zunk, those changes will be lost: " + text.join(back.lost, ", ")
         put.confirm = "Those changes will be lost."
+        put.value = back.conflicts
+    end
+    or do
+        put.about = text.join(back.paths, ", ")
     end
     ret [put, { id: "talk", label: "Rewind conversation only", about: "Files stay as they are" }]
-end
-
-# list the messages, the newest first
-# ---
-# ret: the items
-fun turn_list() any do
-    var items: []any = []
-
-    # from the last one back, each turn adds to what has to be put back
-    var turns: []history.turn = history.turn_read(true)
-    var changes: rec = {}
-    var dirs: rec = {}
-    var held: rec = {}
-    var is_run: bool = false
-    for i in 1..turns.len do
-        var t: history.turn = turns[turns.len + 1 - i]
-        history.change_add(changes, t)
-        history.dir_add(dirs, t)
-        if t.is_gone do
-            cnt
-        end
-
-        var paths: []str = []
-        var lost: []str = []
-        for path, c in changes do
-            if held[path] == nil do
-                held[path] = { hash: file.hash(path) }
-            end
-            paths.push(path)
-            if history.change_is_lost(c as history.change, held[path].hash) do
-                lost.push(path)
-            end
-        end
-        var dir_paths: []str = []
-        for path, d in dirs do
-            var dc: history.dir_change = d as history.dir_change
-            if dc.before != dc.after do
-                dir_paths.push(path)
-            end
-        end
-
-        var item: any = { id: "{t.id}", label: utf8.text_cut(t.said, SAID_COLUMNS), value: "", actions: action_list(paths, lost, dir_paths) }
-        var values: []str = []
-        if t.attached == 1 do
-            values.push("1 attachment")
-        end
-        or t.attached > 1 do
-            values.push("{t.attached} attachments")
-        end
-        if paths.len > 0 do
-            values.push("{files_describe(paths.len)} changed")
-        end
-        item.value = text.join(values, ", ")
-        is_run = is_run or t.is_run
-        if is_run do
-            item.about = "Changes made by shell commands are not reverted"
-        end
-        items.push(item)
-    end
-    ret { sum: "The message goes back to the input box", items: items }
 end
