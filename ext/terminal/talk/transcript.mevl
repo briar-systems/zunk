@@ -1,7 +1,7 @@
 # conversations as rows: that of the session, and those of its agents in their details
 #
 # each journal entry worth showing becomes a block, which knows its text but not its width.
-# a block is laid out again only when its text or the width changes.
+# a block is laid out again only when its text, width or presentation changes.
 
 use draw.diff
 use draw.look
@@ -64,6 +64,7 @@ var CHIP_STEP: int = 6
 #         payload
 # rows:   its rows as last laid out, or nil
 # width:  the width they were laid out for
+# revision: which settings they were laid out with
 # laid:   the same rows, still there when rows is dropped to have it laid out again
 # space:  how many free rows are above it, 0 or 1
 # first:  its first row in the last layout, counted from the first block laid out
@@ -86,6 +87,7 @@ def block as {
     result: any
     rows:   []any = nil
     width:  int
+    revision: int
     laid:   []any = []
     space:  int
     first:  int
@@ -108,6 +110,8 @@ var NAME_COLUMNS: int = 40
 # blocks:          what is in it
 # pending:         calls without results, in the order they were made
 # attached:        blocks with attachments that a model may have omitted
+# overrides:       blocks shown differently from the feed
+# revision:        advanced when settings invalidate cached rows, even those out of sight
 # turn_now:        the turn that runs, 0 for none
 # streaming:       the block the model is writing into, or nil
 # thinking:        the thought block it is writing into, or nil
@@ -120,6 +124,8 @@ def conversation as {
     blocks:          []block
     pending:         []block
     attached:        []block
+    overrides:       []block
+    revision:        int
     turn_now:        int
     streaming:       block = nil
     thinking:        block = nil
@@ -242,9 +248,10 @@ end
 
 # show every block the way the feed does again, after its mode has changed
 fun conversation.feed_follow() do
-    for b in this.blocks do
+    for b in this.overrides do
         b.override_mode = ""
     end
+    this.overrides = []
     this.block_refresh()
 end
 
@@ -253,40 +260,30 @@ fun conversation.block_refresh() do
     lines_shown = session.setting("output_lines")
     lines_live = session.setting("live_output_lines")
     show_thinking = session.setting("show_thinking")
-    for b in this.blocks do
-        b.rows = nil
-        b.stream = nil
-    end
+    this.revision = this.revision + 1
 end
 
 # toggle the block a row belongs to between verbose and compact, or back to the global mode
 # ---
-# row: the row, from 1
+# row: the row, from 1 in the current layout
 fun conversation.block_toggle_at(row: int) do
-    var at: int = 0
-    for b in this.blocks do
-        if b.rows == nil do
-            ret
-        end
-        if b.rows.len == 0 do
-            cnt
-        end
-        at = at + b.space
-        if row > at and row <= at + b.rows.len do
-            if b.override_mode != "" do
-                b.override_mode = ""
-            end
-            or feed_mode == "verbose" do
-                b.override_mode = "compact"
-            end
-            or do
-                b.override_mode = "verbose"
-            end
-            b.rows = nil
-            ret
-        end
-        at = at + b.rows.len
+    var at: place = this.place_at(row)
+    if at.is_below or at.row < 1 do
+        ret
     end
+    var b: block = at.block
+    if b.override_mode != "" do
+        b.override_mode = ""
+        list.remove(this.overrides, list.find(this.overrides, b))
+    end
+    or do
+        this.overrides.push(b)
+        b.override_mode = "verbose"
+        if feed_mode == "verbose" do
+            b.override_mode = "compact"
+        end
+    end
+    b.rows = nil
 end
 
 # find the call that is running
@@ -346,6 +343,7 @@ fun conversation.turn_remove(turn: int) do
     var kept: []block = []
     this.pending = []
     this.attached = []
+    this.overrides = []
     for b in this.blocks do
         if b.turn >= turn do
             brk
@@ -355,6 +353,9 @@ fun conversation.turn_remove(turn: int) do
         end
         if block_attachments(b) != nil do
             this.attached.push(b)
+        end
+        if b.override_mode != "" do
+            this.overrides.push(b)
         end
         kept.push(b)
     end
@@ -1962,19 +1963,21 @@ fun conversation.history_open(from: int) do
     this.blocks = opened.blocks
 end
 
-# lay out blocks from the end. while following it, only the rows in sight need positions.
-# counting starts at the first block reached, never at an estimate of how much is above it
+# lay out blocks from the end. counting starts at the first block reached, never at an
+# estimate of how much is above it. opening history can change indices but not a held block
 # ---
 # columns: how wide a row may be
 # room:    how many rows to cover, -1 for the whole conversation
+# through: a block that must be in the layout too, or nil
+# before:  how many rows to cover above that block
 # ret:     how many rows were laid out, including the free one at the end
-fun conversation.row_count(columns: int, room: int = -1) int do
+fun conversation.row_count(columns: int, room: int = -1, through: block = nil, before: int = 0) int do
     var count: int = 1
     var below: block = nil
     var start: int = this.blocks.len + 1
 
     # even when only the free row fits, a place there belongs to the last visible block
-    for start > 1 and (room < 0 or count < room or below == nil) do
+    for start > 1 and (room < 0 or count < room or below == nil or through != nil) do
         start = start - 1
         var b: block = this.blocks[start]
         if b.saved != nil do
@@ -1988,23 +1991,31 @@ fun conversation.row_count(columns: int, room: int = -1) int do
             start = this.blocks.len - below_count + 1
             cnt
         end
+        if b.revision != this.revision do
+            b.stream = nil
+            b.rows = nil
+            b.revision = this.revision
+        end
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns
             b.laid = b.rows
         end
         b.space = 0
-        if b.rows.len == 0 do
-            cnt
+        if b.rows.len > 0 do
+            # only adjacent one-line items stand together. hidden blocks do not separate them
+            if below != nil and not (block_is_line(b) and block_is_line(below)) do
+                below.space = 1
+                count = count + 1
+            end
+            count = count + b.rows.len
+            below = b
         end
 
-        # only adjacent one-line items stand together. hidden blocks do not separate them
-        if below != nil and not (block_is_line(b) and block_is_line(below)) do
-            below.space = 1
-            count = count + 1
+        if room >= 0 and b == through do
+            through = nil
+            room = math.max(room, count + before) as int
         end
-        count = count + b.rows.len
-        below = b
     end
 
     var first: int = 1
@@ -2019,15 +2030,13 @@ fun conversation.row_count(columns: int, room: int = -1) int do
     ret count
 end
 
-# whether the whole conversation needs layout before using absolute row numbers
+# whether the last layout has changed before input referring to its rows
 # ---
-# ret: whether only the end was laid out or any block has changed
+# ret: whether a block in it has changed or one was added
 fun conversation.rows_need_layout() bool do
-    if this.laid_from > 1 do
-        ret true
-    end
-    for b in this.blocks do
-        if b.rows == nil do
+    for i in this.laid_from..this.blocks.len do
+        var b: block = this.blocks[i]
+        if b.rows == nil or b.revision != this.revision do
             ret true
         end
     end
@@ -2043,7 +2052,7 @@ fun conversation.row_slice(from: int, to: int) []any do
     if from > to do
         ret []
     end
-    if this.rows_need_layout() do
+    if this.laid_from > 1 or this.rows_need_layout() do
         if this.laid_columns == 0 do
             ret []
         end
