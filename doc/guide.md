@@ -154,6 +154,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 | `/model` | Switch models |
 | `/effort` | Change the reasoning effort |
 | `/mode` | Choose Plan, Build or Autonomous working mode for this session |
+| `/prompt <name>` | Load a [saved prompt](#saved-prompts) into the input box without sending it |
 | `/retry` | Restore a failed turn's prompt to the input box for review |
 | `/attach` | Attach a file to your message |
 | `/provider` | Manage providers, sign-in and API keys |
@@ -196,6 +197,10 @@ While zunk is working, the send key (`enter` by default) controls when it reads 
 3. **Send now**. Press `enter` again to interrupt. If the current shell command can move to Jobs, it keeps running there while the model responds. Otherwise the current turn stops.
 
 Press `↑` or click a queued message to edit it. Set `terminal.queue_mode` to `"steer"` to start at **Next step** instead of **Queued**.
+
+## Saved prompts
+
+In **Settings → Prompts → Saved**, add a name such as `review` and write the prompt. It can span several lines. Press `ctrl+s` to save. Type `/prompt review` and press `enter` to put it in the input box. Edit it or press `enter` again to send. `/prompt` lists the saved names.
 
 ## Undo, retry and rewind
 
