@@ -92,6 +92,7 @@ class Model(BaseHTTPRequestHandler):
                 data = json.dumps({'choices': [{'delta': {'content': piece}}]})
                 self.wfile.write(f'data: {data}\n\n'.encode())
                 self.wfile.flush()
+            self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n')
             self.wfile.write(b'data: [DONE]\n\n')
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, queue.Empty):
