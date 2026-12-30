@@ -198,6 +198,32 @@ fun repo_look(asked: any) any do
     ret one
 end
 
+# forge.github.removals. queue changes do not advance a pull request's updatedAt
+# ---
+# asked: { repo, numbers } for the watched pull requests
+# ret:   recent removals, with their timeline ids even after the pull request rejoins
+fun removals_read(asked: any) any do
+    var fields: []str = []
+    for value in asked.numbers do
+        var number: int = value as int
+        fields.push("p{number}:pullRequest(number:{number})\{number timelineItems(last:10,itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT])\{nodes\{... on RemovedFromMergeQueueEvent\{id createdAt reason}}}}")
+    end
+    var query: str = "query($owner:String!,$name:String!)\{repository(owner:$owner,name:$name)\{" + text.join(fields, " ") + "}}"
+    var got: any = api.query(query, repo_split(asked.repo)).repository
+    var removed: []any = []
+    for _, pull in got do
+        if pull == nil do
+            cnt
+        end
+        for event in pull.timelineItems.nodes do
+            if event.reason != "merged" do
+                removed.push({ number: pull.number, id: event.id, at: date.read(event.createdAt), reason: event.reason or "unknown" })
+            end
+        end
+    end
+    ret removed
+end
+
 # whether somebody can write to a repository
 # ---
 # repo:   its id
@@ -401,6 +427,7 @@ role.provide("forge.github", remote_read, {
 })
 role.provide("forge.github.look", repo_look)
 role.provide("forge.github.item", item_look)
+role.provide("forge.github.removals", removals_read)
 role.provide("forge.github.run", run_look)
 role.provide("forge.github.log", log_look)
 role.provide("forge.github.open", url_open)
