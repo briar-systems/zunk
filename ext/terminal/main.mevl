@@ -1877,7 +1877,7 @@ fun header_height() int do
     if pages.is_open or screen_height < 12 or look.band_room(screen_width) < 12 do
         ret 0
     end
-    ret 2
+    ret 1
 end
 
 # locate the shortcuts, the first thing to go in a small window
@@ -2377,7 +2377,7 @@ fun state_describe() []any do
         ret [look.chip(turn_describe(), look.color.accent), look.dim("  {clock.duration_write(time.now() - transcript.main.compact_started)}")]
     end
 
-    var chip: any = look.chip("ready")
+    var chip: any = look.dim("ready")
     if extension.problems().len > 0 do
         chip = look.chip("tools blocked", look.color.warn)
     end
@@ -2386,7 +2386,7 @@ fun state_describe() []any do
     if draft_above == "" and name_show(1) != "" and session_name != "" do
         ret [chip, look.dim("  " + session_name)]
     end
-    ret [chip, look.dim("  " + folder_name())]
+    ret [chip]
 end
 
 # say what goes on in the background. a click on it goes to its view
@@ -2472,6 +2472,9 @@ fun able_find() any do
     end
     or editor.draft_is_empty() and queue.queue_is_said() and not turn_is_pressed do
         able.send = "interrupt and send"
+        if work.is_held do
+            able.send = "send now"
+        end
     end
     or editor.draft_is_empty() do
         able.send = false
@@ -2545,7 +2548,7 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     if model_tokens != nil and not area.hud_is_in_sight() do
         var used: str = "  {model_tokens / 1000:.1}k tokens"
         if model_window != nil and model_window > 0 do
-            used = "{used}, {math.round(model_tokens * 100 / model_window) as int}% of context window"
+            used = "  {math.round(model_tokens * 100 / model_window) as int}% context"
         end
         right.push(look.dim(used))
     end
@@ -2568,42 +2571,45 @@ fun status_lay(rows: []any, columns: int, draft_cut: str) do
     or scroll.scroll_is_back() do
         right = [look.dim("Scrolled up")]
     end
-    var left: []any = []
-    if header_height() == 0 or quit_is_asked do
-        left = look.row_join(state_describe(), work_show())
-    end
-    if modes_available and not quit_is_asked do
-        var described: any = mode_describe()
-        var mode: any = look.chip(described.label, described.shade)
-        mode.act = fun(_: int) do
-            mode_choose()
-        end
-        left = look.row_join([mode, " "], left)
-    end
     var room: int = look.band_room(columns)
-    if notice != "" do
-        var space: int = room - look.row_width(left) - 2
-        if space < terminal.width(notice) do
-            left = [look.part(plain.line_cut(notice, room), look.color.accent)]
-            right = []
-        end
+    var left: []any = []
+    if quit_is_asked do
+        left = transcript.parts_cut(state_describe(), room)
+        right = []
     end
+    or do
+        if modes_available do
+            var described: any = mode_describe()
+            var mode: any = look.chip(described.label, described.shade)
+            mode.act = fun(_: int) do
+                mode_choose()
+            end
+            left = [mode, "  "]
+        end
 
-    # that there is something new below counts for more than the name of the folder
-    if is_unseen and look.row_width(left) + look.row_width(right) + 2 > room do
-        right = [look.part("↓ {scroll.unseen} new", look.color.accent)]
-        left = transcript.parts_cut(left, room - look.row_width(right) - 2)
+        # reserve space for notices and scroll position before asking extensions for text
+        var free: int = room - look.row_width(left)
+        if is_unseen and look.row_width(right) + 2 > free do
+            right = [look.part("↓ {scroll.unseen} new", look.color.accent)]
+        end
+        var keep: int = look.row_width(right) + 2
+        if notice != "" or is_unseen or draft_cut != "" or scroll.scroll_is_back() or area.main_describe() == "details" do
+            if keep > free do
+                left = transcript.parts_cut(right, room)
+                right = []
+                free = 0
+            end
+            or do
+                free = free - keep
+            end
+        end
+        or free - keep >= 24 do
+            free = free - keep
+        end
+        look.row_join(left, status.parts(free, state_describe(), work_show(), workspace_open))
     end
     look.band_lay(rows, [look.row_split(left, right, room)], columns, look.color.panel)
     status_row = rows[rows.len]
-end
-
-# name the project
-# ---
-# ret: the last part of its folder's path
-fun folder_name() str do
-    var parts: []str = text.split(text.replace(session.folder(), "\\", "/"), "/")
-    ret parts[parts.len]
 end
 
 # find how many rows the files of the draft may have
@@ -2678,6 +2684,38 @@ fun draft_lay(rows: []any, columns: int, most: int, is_padded: bool) any do
     ret place
 end
 
+# show what another press of the send key will do, even when shortcuts are hidden
+# ---
+# room: columns inside the margins
+# ret:  the line just below the queue, blank when the key does something else
+fun queue_hint(room: int) any do
+    if not turn_is_running or turn_is_pressed or not editor.draft_is_empty() or place_describe() != "turn" do
+        ret ""
+    end
+    var send: str = key.key_show(key.keys.send)
+    var label: str = ""
+    var brief: str = ""
+    if queue.queue_can_say() do
+        label = "Send at next step · {send} again to send now"
+        brief = "Send at next step"
+    end
+    or queue.queue_is_said() do
+        label = "Interrupt and send now"
+        if work.is_held do
+            label = "Send now · command continues in Jobs"
+        end
+        brief = "Send now"
+    end
+    or do
+        ret ""
+    end
+    var free: int = room - terminal.width(send) - 2
+    if terminal.width(label) > free do
+        label = brief
+    end
+    ret [look.part(look.margin + send, look.color.text, true), look.dim("  " + plain.line_cut(label, free))]
+end
+
 # lay out what waits above the draft: queued messages, and commands to choose from
 # ---
 # rows:    receives the rows
@@ -2708,7 +2746,7 @@ fun notice_lay(rows: []any, columns: int) do
         rows.push([look.dim(look.margin + "and {waiting.len - QUEUED_SHOWN} more")])
     end
     if waiting.len > 0 do
-        rows.push("")
+        rows.push(queue_hint(look.band_room(columns)))
     end
 
     view_offered = -1
@@ -2821,7 +2859,7 @@ end
 # y:    the cursor's row
 fun screen_show(rows: []any, x: int = -1, y: int = -1) do
     if header_height() > 0 do
-        header.lay(screen_width, area.current(), view_has_side(), pins_over, state_describe(), work_show())
+        header.lay(screen_width, area.current(), view_has_side(), pins_over)
         var all: []any = header.rows[..]
         for row in rows do
             all.push(row)

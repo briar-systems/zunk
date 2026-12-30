@@ -34,7 +34,7 @@ zunk install ~/my-ext     # review and install an extension, or update it
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
 
-The top row shows live activity. Choose what appears and in what order with **Terminal → Status**. The next row shows tabs. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
+The top row is for navigation. Look below the input for live activity. Choose what appears there and in what order with **Terminal → Status**. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
 
 **Views** (`alt+v`) lists all installed views. Move with `↑` `↓` or `j` `k`. Press `space` to add or remove a tab, `p` to pin or unpin, and `enter` to open. Press `/` to search, then `esc` to leave search. Chat is always the first tab. Commands such as `/jobs` and `/changes` also open views without adding a tab.
 
@@ -94,7 +94,7 @@ Empty sessions open with a welcome panel (`terminal.welcome`) showing the active
 
 ### Status
 
-The row above the conversation shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
+The row below the input shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
 
 ```toml
 [setting.terminal]
