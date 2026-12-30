@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-30
+
+### Fixed
+
+- Gemini no longer rejects the next request after a tool runs. Zunk now returns each thought signature with the original call, including when only one call in a parallel batch is signed (#358).
+
 ## [0.4.1] - 2026-12-30
 
 ### Fixed
