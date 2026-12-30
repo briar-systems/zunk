@@ -45,6 +45,59 @@ fun item_act(id: str, does: str, said: any) do
     act(id, does, said)
 end
 
+# keep the place in the id, even for the project's own items. the selection can change while
+# details are open or a read is waiting
+# ---
+# on:   the place
+# what: kind/number, or just the kind for the repository itself
+# ret:  the id of the row, its details and what is kept of them
+fun row_id(on: forge.place, what: str) str do
+    ret "{what}/{on.forge}/{text.lower(on.repo)}"
+end
+
+# find where a row belongs
+# ---
+# id:  the row's id
+# ret: its place, or nil when it is no longer known
+fun target(id: str) forge.place do
+    if id == "branch" or id == "ci" do
+        ret forge.home
+    end
+    var parts: []str = text.split(id, "/")
+    var at: int = 3
+    if parts[1] == "repo" or parts[1] == "why" do
+        at = 2
+    end
+    if parts.len <= at do
+        ret nil
+    end
+    ret forge.places["{parts[at]} {text.join(parts[(at + 1)..], "/")}"]
+end
+
+# qualify a name when needed
+# ---
+# on:   the place, or nil
+# name: what to mention
+# ret:  the name, with its repository when needed
+fun mention(on: forge.place, name: str) str do
+    if forge.is_named(on) do
+        ret "{name} in {on.repo}"
+    end
+    ret name
+end
+
+# write the number of an issue or pull request
+# ---
+# on:     the place
+# number: its number
+# ret:    #12 or owner/name#12
+fun item_name(on: forge.place, number: int) str do
+    if forge.is_named(on) do
+        ret "{on.repo}#{number}"
+    end
+    ret "#{number}"
+end
+
 # reads what is wanted once whoever wants it has been answered, since a forge takes a moment
 var reader: int = timer.make(fun() do
     var now: []any = wanted
@@ -63,16 +116,17 @@ end)
 # version: which version of it is wanted
 fun thing_read(id: str, version: any) do
     var parts: []str = text.split(id, "/")
+    var on: forge.place = target(id)
     var got: any = { version: version }
     var failure: err = try do
         if parts[1] == "log" do
-            got.value = utf8.end_keep(forge.ask(forge.home, "log", { job: parts[2] }), (session.setting("output_limit") * 10) as int)
+            got.value = utf8.end_keep(forge.ask(on, "log", { job: parts[2] }), (session.setting("output_limit") * 10) as int)
         end
         or parts[1] == "run" do
-            got.value = forge.ask(forge.home, "run", { run: parts[2] })
+            got.value = forge.ask(on, "run", { run: parts[2] })
         end
         or do
-            got.value = forge.ask(forge.home, "item", { number: which_number(parts[2]) })
+            got.value = forge.ask(on, "item", { number: which_number(parts[2]) })
         end
     end
     if failure != nil do
@@ -104,32 +158,37 @@ fun which_number(said: str) int do
     ret parse.int(said) as int
 end
 
-# find the watch for an issue or a pull request
+# find the watch for an issue, pull request or run
 # ---
-# item: the item
+# on:   the place
+# kind: the kind of watch
+# ref:  the number
 # ret:  the watch, or nil
-fun watch_find(item: any) any do
+fun watch_find(on: forge.place, kind: str, ref: str) watch.watch do
     for one in watch_list() do
-        if (one.kind == "issue" or one.kind == "pull_request") and one.ref == "{item.number as int}" and one.repo == forge.home.repo do
+        if one.kind == kind and one.ref == ref and one.forge == on.forge and text.lower(one.repo) == text.lower(on.repo) do
             ret one
         end
     end
     ret nil
 end
 
-# list what can be done with an issue or a pull request
+# list what can be done with an issue, pull request or run
 # ---
-# item: the item
-# ret:  the actions
-fun action_list(item: any) []any do
+# on:         the place
+# url:        its address, or "" when there is none
+# is_watched: whether it is watched
+# can_watch:  whether to offer to watch it
+# ret:        the actions
+fun action_list(on: forge.place, url: any, is_watched: bool, can_watch: bool = false) []any do
     var actions: []any = []
-    if watch_find(item) != nil do
+    if is_watched do
         actions.push({ id: "stop", label: "Stop watching", about: "The agent is told of changes" })
     end
-    or item.state == "open" do
+    or can_watch do
         actions.push({ id: "watch", label: "Watch", about: "Tell the agent about comments, new commits, CI and when it is closed" })
     end
-    for one in forge.url_actions(forge.home, item.url) do
+    for one in forge.url_actions(on, url) do
         actions.push(one)
     end
     ret actions
@@ -137,13 +196,20 @@ end
 
 # make the item of an issue or a pull request
 # ---
+# on:   the place
 # item: what is known of it
 # ret:  the item
-fun item_row(item: any) any do
+fun item_row(on: forge.place, item: any) any do
     var number: int = item.number as int
+    var name: str = item_name(on, number)
+    var kind: str = "issue"
+    if item.kind == "pull" do
+        kind = "pull_request"
+    end
+    var is_watched: bool = watch_find(on, kind, "{number}") != nil
     var row: any = {
-        id: "{item.kind}/{number}", label: "#{number} {words.line(item.title)}", value: view.age(item.updated),
-        has_details: true, actions: action_list(item), mention: "#{number}"
+        id: row_id(on, "{item.kind}/{number}"), label: "{name} {words.line(item.title)}", value: view.age(item.updated),
+        has_details: true, actions: action_list(on, item.url, is_watched, item.state == "open"), mention: name
     }
     if item.state != "open" do
         row.pin = false
@@ -154,10 +220,18 @@ fun item_row(item: any) any do
             row.fg = words.CI[item.ci].fg
         end
     end
-    if watch_find(item) != nil do
+    if is_watched do
         row.about = "watching"
     end
     ret row
+end
+
+# show why a place could not be read
+# ---
+# on:  the place
+# ret: the row
+fun why_row(on: forge.place) any do
+    ret { id: row_id(on, "why"), label: mention(on, on.title), about: on.why, fg: "warn", page: on.page }
 end
 
 # list issues or pull requests, those that are open first
@@ -165,36 +239,48 @@ end
 # name: issues or pulls
 # ret:  { sum, items }
 fun item_list(name: str) any do
-    var on: any = forge.home
-    if on == nil do
-        ret []
-    end
-    if on.why != "" do
-        ret [{ id: "why", label: on.title, about: on.why, fg: "warn", page: on.page }]
-    end
-    if on.known == nil do
-        ret [{ kind: "title", label: "Loading..." }]
+    if forge.selected.len == 0 do
+        if forge.problem != "" do
+            ret [{ id: "problem", label: "Check /repos", about: forge.problem, fg: "warn" }]
+        end
+        ret [{ id: "repos", label: "Choose a repository with /repos owner/name", pin: false }]
     end
     var items: []any = []
     var closed: []any = []
-    for item in on.known[name] or [] do
-        if item.state == "open" do
-            items.push(item_row(item))
+    var open: int = 0
+    var has_list: bool = false
+    for on in forge.selected do
+        if on.why != "" do
+            items.push(why_row(on))
+            cnt
         end
-        or do
-            var row: any = item_row(item)
-            row.fg = "muted"
-            closed.push(row)
+        if on.known == nil do
+            items.push({ kind: "title", label: mention(on, "Loading...") })
+            cnt
+        end
+        has_list = true
+        for item in on.known[name] or [] do
+            var row: any = item_row(on, item)
+            if item.state == "open" do
+                items.push(row)
+                open = open + 1
+            end
+            or do
+                row.fg = "muted"
+                closed.push(row)
+            end
         end
     end
-    var sum: str = "{items.len} open"
+    if not has_list do
+        ret items
+    end
     if closed.len > 0 do
         items.push({ kind: "title", label: "Recently closed" })
     end
     for row in closed do
         items.push(row)
     end
-    ret { sum: sum, items: items }
+    ret { sum: "{open} open", items: items }
 end
 
 # list the issues
@@ -213,9 +299,10 @@ end
 
 # tell what is known of checks: those that did not pass one by one, and how many did
 # ---
+# on:     the place
 # items:  receives the items
 # checks: the checks
-fun check_add(items: []any, checks: []any) do
+fun check_add(on: forge.place, items: []any, checks: []any) do
     if checks.len == 0 do
         ret
     end
@@ -231,7 +318,7 @@ fun check_add(items: []any, checks: []any) do
             var row: any = { kind: "fact", label: words.line(one.name), value: state, fg: words.CI[state].fg }
             if one.job != nil do
                 row.kind = "link"
-                row.id = "log/{one.job as int}"
+                row.id = row_id(on, "log/{one.job as int}")
                 log_urls[row.id] = one.url
             end
             if state != "passed" and state != "skipped" or checks.len <= CHECKS_SHOWN do
@@ -254,19 +341,20 @@ end
 
 # tell all about an issue or a pull request
 # ---
+# on:  the place
 # id:  issue/ or pull/ with its number
 # ret: its details
-fun item_details(id: str) any do
+fun item_details(on: forge.place, id: str) any do
     var number: int = which_number(text.split(id, "/")[2])
     var known: any = nil
-    if forge.home != nil and forge.home.known != nil do
-        known = forge.item_find(forge.home, number)
+    if on.known != nil do
+        known = forge.item_find(on, number)
     end
     var got: any = thing_get(id, (known or {}).updated)
     var item: any = known or got.value
     var whole: any = got.value
     if item == nil and got.why == nil do
-        ret { title: "#{number}", items: [{ kind: "fact", label: "", value: "Loading..." }] }
+        ret { title: item_name(on, number), items: [{ kind: "fact", label: "", value: "Loading..." }] }
     end
     if item == nil do
         fail got.why
@@ -299,7 +387,7 @@ fun item_details(id: str) any do
         items.push({ kind: "text", value: got.why or "Loading..." })
     end
     or do
-        check_add(items, whole.checks or [])
+        check_add(on, items, whole.checks or [])
         items.push({ kind: "text", format: "markdown", value: text.trim(whole.text or "") or "" })
         if text.trim(whole.text or "") == "" do
             items[items.len].value = "*No description*"
@@ -311,24 +399,29 @@ fun item_details(id: str) any do
             end
         end
     end
-    ret { title: "#{number} {words.line(item.title)}", items: items, actions: action_list(item), mention: "#{number}" }
+    var row: any = item_row(on, item)
+    ret { title: row.label, items: items, actions: row.actions, mention: row.mention }
 end
 
 # tell all about a CI run
 # ---
+# on:  the place
 # id:  run/ with its id
 # ret: its details
-fun run_details(id: str) any do
+fun run_details(on: forge.place, id: str) any do
     # one that still runs is read again with every change to the list
+    var ref: str = text.split(id, "/")[2]
     var version: any = ""
-    for one in ((forge.home or {}).known or {}).runs or [] do
-        if "run/{one.id as int}" == id do
+    for one in (on.known or {}).runs or [] do
+        if "{one.id as int}" == ref do
             version = one.state
+            brk
         end
     end
     var got: any = thing_get(id, version)
+    var name: str = mention(on, "CI run {ref}")
     if got.value == nil and got.why == nil do
-        ret { items: [{ kind: "fact", label: "", value: "Loading..." }] }
+        ret { title: name, items: [{ kind: "fact", label: "", value: "Loading..." }] }
     end
     if got.value == nil do
         fail got.why
@@ -342,22 +435,33 @@ fun run_details(id: str) any do
         { kind: "title", label: "Jobs" }
     ]
     for job in one.jobs do
-        log_urls["log/{job.id as int}"] = job.url
-        items.push({ kind: "link", id: "log/{job.id as int}", label: words.line(job.name), value: words.CI[job.state].said, fg: words.CI[job.state].fg })
+        var log: str = row_id(on, "log/{job.id as int}")
+        log_urls[log] = job.url
+        items.push({ kind: "link", id: log, label: words.line(job.name), value: words.CI[job.state].said, fg: words.CI[job.state].fg })
     end
-    ret { title: words.line(one.name), items: items, actions: forge.url_actions(forge.home, one.url), mention: "CI run {one.id as int}" }
+    var is_watched: bool = watch_find(on, "run", ref) != nil
+    ret {
+        title: mention(on, words.line(one.name)), items: items, actions: action_list(on, one.url, is_watched),
+        mention: name
+    }
 end
 
 # tell the log of a job
 # ---
+# on:  the place
 # id:  log/ with the job's id
 # ret: its details
-fun log_details(id: str) any do
+fun log_details(on: forge.place, id: str) any do
     var got: any = thing_get(id, "")
     if got.why != nil do
         fail got.why
     end
-    ret { items: [{ kind: "text", value: got.value or "Loading..." }], actions: forge.url_actions(forge.home, log_urls[id]) }
+    var name: str = mention(on, "CI job {text.split(id, "/")[2]}")
+    var details: any = { items: [{ kind: "text", value: got.value or "Loading..." }], actions: forge.url_actions(on, log_urls[id]), mention: name }
+    if forge.is_named(on) do
+        details.title = name
+    end
+    ret details
 end
 
 # tell all about something
@@ -365,11 +469,15 @@ end
 # id:  its id
 # ret: its details
 fun details_find(id: str) any do
+    var on: forge.place = target(id)
+    if on == nil do
+        ret nil
+    end
     if text.starts(id, "log/") do
-        ret log_details(id)
+        ret log_details(on, id)
     end
     if text.starts(id, "run/") do
-        ret run_details(id)
+        ret run_details(on, id)
     end
-    ret item_details(id)
+    ret item_details(on, id)
 end

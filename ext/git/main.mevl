@@ -51,9 +51,6 @@ var watches: []watch.watch = []
 # what the model wrote into calls lately, as letters and digits only
 var inputs: []str = []
 
-# how often the forges failed in a row
-var failures: int = 0
-
 # whether this is an agent, which watches nothing, since it ends with its task
 var is_agent: bool = agent.depth() > 0
 
@@ -194,6 +191,7 @@ fun repo_look() do
     now = read
     forge.local_head = now.head
     forge.home_find(now)
+    forge.select_places()
 end
 
 # tell the model what happened
@@ -246,7 +244,7 @@ end
 # ret: items, runs, releases and tags, as far as somebody wants to know, or none
 fun want_list(on: forge.place) []str do
     var wants: []str = []
-    if on == forge.home and (view_is_used()) do
+    if on == forge.home and branch.shown.is_shown or view_is_used() and list.find(forge.selected, on) != 0 do
         wants = ["items", "runs"]
     end
     for one in watches do
@@ -278,11 +276,15 @@ fun watch_look(on: forge.place, news: []str, asides: []str) do
         end
         var had: str = "{one.seen}"
         var got: watch.report = watch.look(one, on, input_has)
+        var prefix: str = ""
+        if forge.is_named(on) do
+            prefix = "{on.repo}: "
+        end
         for said in got.news do
-            news.push(said)
+            news.push(prefix + said)
         end
         for said in got.asides do
-            asides.push(said)
+            asides.push(prefix + said)
         end
         if got.has_ended do
             watch_end(one)
@@ -329,41 +331,43 @@ fun poll() do
     repo_look()
     var news: []str = []
     var asides: []str = []
-    var is_wanted: bool = false
-    var is_busy: bool = false
-    var has_failed: bool = false
+    var next: num = 0
     for _, on in forge.places do
         var wants: []str = want_list(on)
         if wants.len == 0 do
             cnt
         end
-        is_wanted = true
-        var failure: err = try do
-            if forge.place_look(on, wants) or true do
+
+        # a failed repository backs off without slowing the others down
+        var wait: num = on.retry - time.now()
+        if wait <= 0 do
+            var failure: err = try do
+                forge.place_look(on, wants)
                 watch_look(on, news, asides)
             end
+            wait = session.setting("idle_interval")
+            if place_is_busy(on) do
+                wait = session.setting("active_interval")
+            end
+            if failure != nil do
+                on.why = failure.message
+                on.failures = on.failures + 1
+                wait = math.max(wait, math.min(wait * math.pow(2, on.failures), FAIL_SECONDS))
+                on.retry = time.now() + wait
+            end
+            or do
+                on.failures = 0
+            end
         end
-        if failure != nil do
-            on.why = failure.message
-            has_failed = true
+        if next == 0 or wait < next do
+            next = wait
         end
-        is_busy = is_busy or place_is_busy(on)
     end
     news_tell(news, asides)
     show()
-
-    if not is_wanted do
-        ret
+    if next > 0 do
+        timer.set(clock, next)
     end
-    var wait: num = session.setting("idle_interval")
-    if is_busy do
-        wait = session.setting("active_interval")
-    end
-    failures = failures + 1
-    if not has_failed do
-        failures = 0
-    end
-    timer.set(clock, math.max(wait, math.min(wait * math.pow(2, failures), FAIL_SECONDS * math.min(failures, 1))))
 end
 
 # whether somebody looks at what is on the forge
@@ -435,7 +439,7 @@ end
 fun watch_describe_all() str do
     var lines: []str = []
     for one in watches do
-        var said: str = "{one.id}  {watch.describe(one, forge.home)}"
+        var said: str = "{one.id}  {watch.describe(one)}"
         if one.until != "" do
             said = said + ", only the next CI result"
         end
@@ -463,7 +467,7 @@ fun watch_start(kind: str, ref: str, on: forge.place, until: str, by: str) str d
         ret said
     end
     for other in watches do
-        if other.kind == one.kind and other.ref == one.ref and other.repo == one.repo do
+        if other.kind == one.kind and other.ref == one.ref and watch_place(other) == on do
             watch_end(other)
         end
     end
@@ -475,7 +479,7 @@ fun watch_start(kind: str, ref: str, on: forge.place, until: str, by: str) str d
     if one.until == "ci" do
         what = "CI is done, and about nothing else"
     end
-    ret "watching {watch.describe(one, forge.home)} (watch {one.id}). you get a message when {what}, so do not poll or wait"
+    ret "watching {watch.describe(one)} (watch {one.id}). you get a message when {what}, so do not poll or wait"
 end
 
 # say what a watch needs of its place
@@ -499,7 +503,7 @@ fun watch_take(input: any) any do
             if "{one.id}" == "{input.stop}" do
                 watch_end(one)
                 show()
-                ret "stopped watching {watch.describe(one, forge.home)}"
+                ret "stopped watching {watch.describe(one)}"
             end
         end
         fail "unknown watch {input.stop}. {watch_describe_all()}"
@@ -517,7 +521,10 @@ fun watch_take(input: any) any do
     var on: forge.place = forge.place_find(input.repo)
     var ref: str = ""
     if input.type == "branch" do
-        ref = "{input.id or now.branch}"
+        ref = "{input.id or ""}"
+        if ref == "" and on == forge.home do
+            ref = now.branch
+        end
         if ref == "" do
             fail "id must be the name of a branch"
         end
@@ -574,6 +581,27 @@ fun read_or_list(read: fun() str, others: fun() str) str do
     fail failure.message + listed
 end
 
+# list across the selection unless the caller named one repository
+# ---
+# name: explicit owner/name or nil
+# read: reads one repository
+# ret:  sections in selection order, including any individual failures
+fun across(name: any, read: fun(forge.place) str) str do
+    if (name or "") != "" or forge.selected.len < 2 do
+        ret read(forge.place_find(name))
+    end
+    var sections: []str = []
+    for on in forge.selected do
+        var failure: err = try do
+            sections.push(read(on))
+        end
+        if failure != nil do
+            sections.push("{on.repo}: {failure.message}")
+        end
+    end
+    ret text.join(sections, "\n\n")
+end
+
 # read an issue or a pull request, or list the open ones
 # ---
 # input: { number, repo }
@@ -581,8 +609,7 @@ end
 # ret:   what the model is told
 fun item_take(input: any, kind: str) any do
     repo_look()
-    var on: forge.place = forge.place_find(input.repo)
-    var items_list: fun() str = fun() str do
+    var list_on: fun(forge.place) str = fun(on: forge.place) str do
         place_refresh(on, ["items", "runs"])
         if kind == "pull" do
             ret "Open pull requests in {on.repo}:\n" + describe.item_list(on.known.pulls)
@@ -590,11 +617,14 @@ fun item_take(input: any, kind: str) any do
         ret "Open issues in {on.repo}:\n" + describe.item_list(on.known.issues)
     end
     if not number_is_given(input.number) do
-        ret items_list()
+        ret across(input.repo, list_on)
     end
+    var on: forge.place = forge.place_find(input.repo)
     ret read_or_list(fun() str do
         ret describe.item_describe(forge.ask(on, "item", { number: items.which_number(number_read(input.number)) }))
-    end, items_list)
+    end, fun() str do
+        ret list_on(on)
+    end)
 end
 
 # list the newest runs, and what failed on the current branch
@@ -617,6 +647,9 @@ end
 # ret:   the log of a job, the jobs of a run, or the newest runs
 fun ci_take(input: any) any do
     repo_look()
+    if not number_is_given(input.job) and not number_is_given(input.run) do
+        ret outside.data_mark("CI", across(input.repo, run_list))
+    end
     var on: forge.place = forge.place_find(input.repo)
     var runs_list: fun() str = fun() str do
         ret outside.data_mark("CI", run_list(on))
@@ -627,13 +660,10 @@ fun ci_take(input: any) any do
             ret outside.data_mark("the CI job log", utf8.end_keep(log_text, session.setting("output_limit")))
         end, runs_list)
     end
-    if number_is_given(input.run) do
-        ret read_or_list(fun() str do
-            var found: any = forge.ask(on, "run", { run: number_read(input.run) })
-            ret outside.data_mark("CI", describe.run_describe(found))
-        end, runs_list)
-    end
-    ret runs_list()
+    ret read_or_list(fun() str do
+        var found: any = forge.ask(on, "run", { run: number_read(input.run) })
+        ret outside.data_mark("CI", describe.run_describe(found))
+    end, runs_list)
 end
 
 # do what a person chose
@@ -642,8 +672,12 @@ end
 # does: watch, stop or open
 # said: the address to open
 fun item_act(id: str, does: str, said: any) do
+    var on: forge.place = items.target(id)
+    if on == nil and not text.starts(id, "watch/") do
+        fail "the repository of this item is no longer available"
+    end
     if does == "open" do
-        forge.url_open(said)
+        forge.url_open(said, on)
         ret
     end
     var parts: []str = text.split(id, "/")
@@ -651,7 +685,7 @@ fun item_act(id: str, does: str, said: any) do
         for one in watches[..] do
             var is_it: bool = parts[1] == "watch" and "{one.id}" == parts[2]
             if parts[1] == "run" or parts[1] == "issue" or parts[1] == "pull" do
-                is_it = one.kind == KIND_OF[parts[1]] and one.ref == parts[2] and one.repo == forge.home.repo
+                is_it = one.kind == KIND_OF[parts[1]] and one.ref == parts[2] and watch_place(one) == on
             end
             if is_it do
                 watch_end(one)
@@ -659,7 +693,7 @@ fun item_act(id: str, does: str, said: any) do
         end
         ret
     end
-    var told: str = watch_start(KIND_OF[parts[1]], parts[2], forge.home, "", "user")
+    var told: str = watch_start(KIND_OF[parts[1]], parts[2], on, "", "user")
     journal.append("say", { text: "The user is having you watch {words.item_name(parts[1], items.which_number(parts[2]))}. {told}", by: "git", quiet: true })
 end
 
@@ -693,7 +727,10 @@ fun entry_take(entry: any) do
             list.remove(inputs, 1)
         end
     end
-    if entry.kind == "watch.start" and entry.by == "git" do
+    if entry.kind == "git.repositories" and entry.by == "git" do
+        forge.names = forge.names_read(entry.data)
+    end
+    or entry.kind == "watch.start" and entry.by == "git" do
         var said: any = entry.data
         watches.push(watch.watch{ id: entry.id as int, kind: said.kind, ref: said.ref, forge: said.forge, repo: said.repo, until: said.until, by: said.by, seen: said.seen })
     end
@@ -732,10 +769,11 @@ fun entry_hear(entry: any) do
         end
     end
     if entry.kind == "forge.change" or entry.kind == "setting" and entry.data.extension == "git" do
-        failures = 0
         is_stale = true
         forge.home = nil
         for _, on in forge.places do
+            on.failures = 0
+            on.retry = 0
             on.known = nil
             on.why = ""
         end
@@ -753,8 +791,37 @@ fun entry_hear(entry: any) do
     end
 end
 
+# tool.repositories and /repos. selection never changes the working directory
+# ---
+# input: { repos }, omit to inspect, [] to follow the settings again
+# ret:   the default and what the views follow
+fun repositories(input: any) any do
+    repo_look()
+    if input.repos != nil do
+        var names: []str = forge.names_read(input.repos)
+        journal.append("git.repositories", names)
+        forge.names = names
+        forge.select_places()
+        show()
+        if view_is_used() do
+            timer.set(clock, 0)
+        end
+    end
+    if forge.problem != "" do
+        fail forge.problem
+    end
+    if forge.working() == nil do
+        ret "No working repository. Use /repos owner/name or pass repos to select one."
+    end
+    var names: []str = []
+    for on in forge.selected do
+        names.push(on.repo)
+    end
+    ret "Working repository: {forge.working().repo}. Repositories: {text.join(names, ", ")}."
+end
+
 # what every tool has to name another repository
-var REPO_SCHEMA: rec = { type: "string", description: "Omit for this project. For another repository, its owner/name" }
+var REPO_SCHEMA: rec = { type: "string", description: "owner/name. Omit to list all selected repositories or read or watch in the first one" }
 
 role.provide("tool.issue", fun(input: any) any do
     ret item_take(input, "issue")
@@ -794,6 +861,29 @@ role.provide("tool.ci", ci_take, {
 })
 
 if not is_agent do
+    role.provide("tool.repositories", repositories, {
+        reads: { about: "List working repositories.", input: {} },
+        about: "Show or replace the repositories for Git views, pins and tools in this session, even outside a checkout. The first is the default for individual items and watches. Does not change local files or existing watches.",
+        input: { type: "object", properties: {
+            repos: { type: "array", items: { type: "string" }, description: "Ordered owner/name identifiers. Omit to inspect, [] to reset to settings or the checkout" }
+        } }
+    })
+    role.provide("command.repos", fun(said: any) any do
+        var input: any = {}
+        var args: str = text.trim(said.text or "")
+        if args != "" do
+            input.repos = []
+            if args != "auto" do
+                for name in text.split(args, " ") do
+                    if name != "" do
+                        input.repos.push(name)
+                    end
+                end
+            end
+        end
+        journal.append("note", { text: repositories(input) })
+        ret nil
+    end, { about: "Show repositories, set them with owner/name ... or reset with auto" })
     role.provide("tool.watch", watch_take, {
         is_harmless: true,
         reads: { about: "List current watches.", input: {} },
@@ -817,7 +907,7 @@ if not is_agent do
         end
         ret nil
     end)
-    view_provide(branch.shown, "Git", "Show the current branch, its CI and what is being watched", "Not a git repository")
+    view_provide(branch.shown, "Git", "Show the current branch, its CI and what is being watched", "Choose a repository with /repos owner/name")
     view_provide(items.pulls, "Pull requests", "Show pull requests and their checks", "No pull requests")
     view_provide(items.issues, "Issues", "Show issues", "No issues")
     view_provide(log.shown, "Log", "Show the commit log", "No commits")
@@ -826,8 +916,12 @@ if not is_agent do
     # a session that is opened again goes on to watch what it did
     journal.restore(fun() do
         inputs_restore()
-        for entry in journal.read(1, ["watch.start", "watch.seen", "watch.end"]) do
+        for entry in journal.read(1, ["git.repositories", "watch.start", "watch.seen", "watch.end"]) do
             entry_take(entry)
+        end
+        # a watch can be the only reference to its repository
+        for one in watches do
+            watch_place(one)
         end
         if watches.len > 0 do
             timer.set(clock, 1)
