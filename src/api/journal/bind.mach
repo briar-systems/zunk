@@ -7,6 +7,7 @@ use std.text.utf8;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.option.opt;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
@@ -81,6 +82,30 @@ fun journal_api_tell(call: *vm.Call) vm.Value {
 
     core_tell(host.core, host.instance.about.name, kind, bytes_str(?said));
     ret vm.NIL;
+}
+
+# register a single restoration callback in the same hook order on every instance
+# ---
+# call: the native call
+# ret:  nil
+fun journal_api_restore(call: *vm.Call) vm.Value {
+    val host: *ExtensionHost = vm.host(call);
+    if (host.core.started) { ret vm.fail(call, "restore must be registered while the extension loads"); }
+    val prior: opt[usize] = host.instance.restore;
+    if (sel prior.some) { ret vm.fail(call, "restore is already registered"); }
+    val f: vm.Value = vm.arg_some(call, 0);
+    if (call.failed) { ret vm.NIL; }
+    host.instance.restore = opt[usize].some{instance_add_hook(host.instance, f)};
+    ret vm.NIL;
+}
+
+# the journal boundary visible to this reader
+# ---
+# host: the calling extension's host
+# ret:  the snapshot end during restore, the live end otherwise
+fun journal_last_for(host: *ExtensionHost) i64 {
+    if (host.instance.restoring) { ret host.core.restore_end; }
+    ret journal_last_id(?host.core.journal);
 }
 
 # zunk.journal.on, only while the extension loads
@@ -179,7 +204,7 @@ fun journal_api_read(call: *vm.Call) vm.Value {
     }
 
     # clamp the range to the entries there are, 0 meaning the last
-    val end: i64 = journal_last_id(?host.core.journal);
+    val end: i64 = journal_last_for(host);
     if (from < 1)            { from = 1; }
     if (to == 0 || to > end) { to = end; }
 
@@ -200,7 +225,7 @@ fun journal_api_read(call: *vm.Call) vm.Value {
 # ret:  the last entry's id
 fun journal_api_last(call: *vm.Call) vm.Value {
     val host: *ExtensionHost = vm.host(call);
-    ret vm.int(call.vm, journal_last_id(?host.core.journal));
+    ret vm.int(call.vm, journal_last_for(host));
 }
 
 # zunk.journal.wait
@@ -210,7 +235,8 @@ fun journal_api_last(call: *vm.Call) vm.Value {
 #       stop
 fun journal_api_wait(call: *vm.Call) vm.Value {
     val host: *ExtensionHost = vm.host(call);
-    val kind: str            = call_copy_text(call, 0);
+    if (host.instance.restoring) { ret vm.fail(call, "cannot wait for live entries during restore"); }
+    val kind: str = call_copy_text(call, 0);
     fin { text_drop(kind); }
 
     val after:   i64 = vm.arg_int(call, 1);
@@ -262,6 +288,7 @@ pub fun journal_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.journal.append", journal_api_append);
     vm.native(program, "zunk.journal.tell", journal_api_tell);
     vm.native(program, "zunk.journal.on", journal_api_on);
+    vm.native(program, "zunk.journal.restore", journal_api_restore);
     vm.native(program, "zunk.journal.read", journal_api_read);
     vm.native(program, "zunk.journal.last", journal_api_last);
     vm.native(program, "zunk.journal.wait", journal_api_wait);

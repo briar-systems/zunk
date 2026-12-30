@@ -7280,6 +7280,34 @@ test journal__reads_matching_kinds_once_in_order {
     if (!scenario_add(?s, manifest, str_len(manifest), main, str_len(main), nil, nil)) { ret 2; }
 }
 
+test journal__restore_precedes_pending_messages_and_excludes_live_appends {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    val manifest: str = "name = \"reader\"\nversion = \"1\"\nabout = \"\"\n";
+    val main:     str =
+        \\use zunk.journal
+        \\use zunk.role
+        \\var seen: str = ""
+        \\journal.on("sample", fun(entry: any) do seen = seen + (entry.data as str) end)
+        \\journal.restore(fun() do
+        \\    journal.append("sample", "live")
+        \\    if journal.read(1, 999).len != 1 or journal.last() != 1 do fail "snapshot moved" end
+        \\    seen = seen + (journal.read(1, ["sample"])[1].data as str)
+        \\end)
+        \\role.provide("test.seen", fun(_: any) any do ret [seen, journal.last()] end)
+        \\journal.append("sample", "past")
+    ;
+    if (!scenario_add(?s, manifest, str_len(manifest), main, str_len(main), nil, nil)) { ret 2; }
+    core_tell(?s.core, "test", "sample", "\"pending\"");
+    if (!core_start(?s.core)) { ret 3; }
+
+    # the first call may already be waiting when the restore hook appends
+    if (!scenario_call(?s, "test.seen", "{}"))                     { ret 4; }
+    if (!scenario_call(?s, "test.seen", "{}"))                     { ret 5; }
+    if (!str_equals(bytes_str(?s.why), "[\"pastpendinglive\",2]")) { ret 6; }
+}
+
 test journal__restored_payloads_belong_to_each_reader {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }

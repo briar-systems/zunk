@@ -242,63 +242,65 @@ pub rec ExtensionKept {
 
 # a running zunk
 # ---
-# workspace: the folder it works in, absolute and with its links followed
-# session:   the session's id, "" when it is not saved
-# journal:   the session's journal
-# replay:    decoded payloads while extensions load
-# roles:     the role table
-# running:   the lead of every extension, in the order they were added
-# instances: every instance there is, each extension's lead before its spares
-# problems:  what is wrong with the extensions. no tool runs while there is something
-# warnings:  what a person should put right, though zunk goes on
-# modules:   the modules extensions can import
-# count:     how many modules there are
-# screen:    there is a terminal, so an extension that needs one can be loaded
-# started:   roles can be called
-# working:   how many things go on whatever the extensions do, as a command in the background
-# shared:    the folder every zunk of the person shares, or nil
-# owner:     the core an agent works for, which outlives it, or nil
-# agent:     what the agent is, or nil
-# worktree:  whether the agent runs in a separate worktree from its owner
-# store:     keeps changed settings and extensions, its functions nil when nothing does
-# changing:  held while a setting changes or all are read
-# lock:      guards over, again, next, farewell and kept
-# ended:     broadcast once over
-# over:      zunk was asked to end
-# again:     zunk was asked to open the session again, with the extensions there are then
-# next:      the session to open then, "" for a new one, or nil for this one
-# farewell:  what to print once the terminal is back, or nil
-# kept:      what extensions want back then
-# claim:     keeps other zunks out of the session, nil when nobody has to be
+# workspace:   the folder it works in, absolute and with its links followed
+# session:     the session's id, "" when it is not saved
+# journal:     the session's journal
+# replay:      decoded payloads while extensions load
+# roles:       the role table
+# running:     the lead of every extension, in the order they were added
+# instances:   every instance there is, each extension's lead before its spares
+# problems:    what is wrong with the extensions. no tool runs while there is something
+# warnings:    what a person should put right, though zunk goes on
+# modules:     the modules extensions can import
+# count:       how many modules there are
+# screen:      there is a terminal, so an extension that needs one can be loaded
+# restore_end: last entry before live delivery began
+# started:     roles can be called
+# working:     how many things go on whatever the extensions do, as a command in the background
+# shared:      the folder every zunk of the person shares, or nil
+# owner:       the core an agent works for, which outlives it, or nil
+# agent:       what the agent is, or nil
+# worktree:    whether the agent runs in a separate worktree from its owner
+# store:       keeps changed settings and extensions, its functions nil when nothing does
+# changing:    held while a setting changes or all are read
+# lock:        guards over, again, next, farewell and kept
+# ended:       broadcast once over
+# over:        zunk was asked to end
+# again:       zunk was asked to open the session again, with the extensions there are then
+# next:        the session to open then, "" for a new one, or nil for this one
+# farewell:    what to print once the terminal is back, or nil
+# kept:        what extensions want back then
+# claim:       keeps other zunks out of the session, nil when nobody has to be
 pub rec Core {
-    workspace: str;
-    session:   str;
-    journal:   Journal;
-    replay:    Replay;
-    roles:     RoleTable;
-    running:   Vector[*Instance];
-    instances: Vector[*Instance];
-    problems:  Vector[ExtensionProblem];
-    warnings:  Vector[str];
-    modules:   *Module;
-    count:     usize;
-    screen:    bool;
-    started:   bool;
-    working:   i64;
-    shared:    str;
-    owner:     *Core;
-    agent:     *AgentStart;
-    worktree:  bool;
-    store:     Store;
-    changing:  mutex.Mutex;
-    lock:      mutex.Mutex;
-    ended:     condition.Condition;
-    over:      bool;
-    again:     bool;
-    next:      str;
-    farewell:  str;
-    kept:      Vector[ExtensionKept];
-    claim:     *Lock;
+    workspace:   str;
+    session:     str;
+    journal:     Journal;
+    replay:      Replay;
+    roles:       RoleTable;
+    running:     Vector[*Instance];
+    instances:   Vector[*Instance];
+    problems:    Vector[ExtensionProblem];
+    warnings:    Vector[str];
+    modules:     *Module;
+    count:       usize;
+    screen:      bool;
+    restore_end: i64;
+    started:     bool;
+    working:     i64;
+    shared:      str;
+    owner:       *Core;
+    agent:       *AgentStart;
+    worktree:    bool;
+    store:       Store;
+    changing:    mutex.Mutex;
+    lock:        mutex.Mutex;
+    ended:       condition.Condition;
+    over:        bool;
+    again:       bool;
+    next:        str;
+    farewell:    str;
+    kept:        Vector[ExtensionKept];
+    claim:       *Lock;
 }
 
 # what a native function finds with vm.host: the extension that called it, and its core
@@ -868,7 +870,13 @@ fun core_note_flaw(core: *Core, why: str) {
 pub fun core_start(core: *Core) bool {
     replay_drop(?core.replay);
     role_table_settle(?core.roles, ?core.running);
-    core.started = true;
+
+    # an append either belongs to the snapshot or is delivered by core_on_entry, never both
+    mutex.lock(?core.journal.lock);
+    core.restore_end = core.journal.entries.len::i64;
+    core.started     = true;
+    mutex.unlock(?core.journal.lock);
+
     var i: usize = 0;
     for (i < core.instances.len) {
         if (!instance_start(core.instances.data[i])) { ret false; }
