@@ -16,6 +16,7 @@ use talk.fields
 use talk.markdown
 use zunk.attachment
 use zunk.diff as comparison
+use zunk.journal
 use zunk.json
 use zunk.outside
 use zunk.session
@@ -53,7 +54,7 @@ var CHIP_STEP: int = 6
 
 # a piece of the conversation
 # ---
-# kind:   title, user, peer, answer, call, work, note, warning, warn or bad
+# kind:   title, user, peer, answer, call, work, note, warning, warn, bad or history
 # text:   its text. for a call, the tool's name
 # detail: more text below it, which can be cut
 # call:   the id of a call
@@ -74,6 +75,8 @@ var CHIP_STEP: int = 6
 # model:  which model that was
 # is_growing: whether the model is still writing it
 # stream: incremental markdown cache while it does, or nil
+# saved:  journal ids in a stretch of history not laid out yet, or nil
+# answer: the last answer with text in that stretch, 0 for none
 def block as {
     kind:   str
     text:   str
@@ -95,6 +98,8 @@ def block as {
     model:  str
     is_growing: bool
     stream: markdown.stream_state = nil
+    saved:  []int = nil
+    answer: int
 }
 
 # how much of a session's name is shown over its message
@@ -367,13 +372,16 @@ end
 # ---
 # ret: its text, or "" when there is none
 fun conversation.answer_find_last() str do
-    var last: str = ""
-    for b in this.blocks do
+    for i in 1..this.blocks.len do
+        var b: block = this.blocks[this.blocks.len + 1 - i]
         if b.kind == "answer" do
-            last = b.text
+            ret b.text
+        end
+        if b.answer != 0 do
+            ret journal.read(b.answer, b.answer)[1].data.text
         end
     end
-    ret last
+    ret ""
 end
 
 # take in a piece of what the model is thinking
@@ -1913,6 +1921,68 @@ fun block_lay(b: block, columns: int) []any do
     ret rows
 end
 
+# the number of entries to keep ready at the end, and to open at a time above it
+var HISTORY_SIZE: int = 32
+
+# keep a complete exchange by id. the loop writes results in call order. a partial exchange,
+# interleaved entries and attachments that later answers update go through the usual path
+# ---
+# entries: the journal entries being restored
+# at:      the answer in them
+# ret:     how many entries were kept, 0 if the exchange needs ordinary replay
+fun conversation.history_save(entries: []any, at: int) int do
+    if this.pending.len > 0 or this.streaming != nil or this.thinking != nil do
+        ret 0
+    end
+    var message: any = entries[at].data
+    var calls: []any = message.calls or []
+    if calls.len == 0 and message.text == "" and (message.thought or "") == "" do
+        ret 0
+    end
+    if at + calls.len > entries.len do
+        ret 0
+    end
+    for i, call in calls do
+        var entry: any = entries[at + i]
+        if entry.kind != "message" or entry.data.role != "tool" or entry.data.call != call.id or entry.data.attachments != nil or entry.data.say != nil do
+            ret 0
+        end
+    end
+
+    this.omitted_take(message)
+    var b: block = this.blocks[this.blocks.len]
+    if b.saved == nil or b.turn != this.turn_now or b.saved.len >= HISTORY_SIZE do
+        b = this.block_add("history", "")
+        b.saved = []
+    end
+    if message.text != "" do
+        b.answer = entries[at].id as int
+    end
+    for i in at..(at + calls.len) do
+        b.saved.push(entries[i].id as int)
+    end
+    ret 1 + calls.len
+end
+
+# expand history in place in the sequence, keeping the blocks that have places in the layout
+# ---
+# from: first block to open, 1 when absolute row numbers are needed
+fun conversation.history_open(from: int) do
+    var opened: conversation = conversation{ blocks: this.blocks[..(from - 1)] }
+    for i in from..this.blocks.len do
+        var b: block = this.blocks[i]
+        if b.saved == nil do
+            opened.blocks.push(b)
+            cnt
+        end
+        opened.turn_now = b.turn
+        for id in b.saved do
+            opened.message_take(journal.read(id, id)[1].data)
+        end
+    end
+    this.blocks = opened.blocks
+end
+
 # lay out blocks from the end. while following it, only the rows in sight need positions.
 # counting starts at the first block reached, never at an estimate of how much is above it
 # ---
@@ -1928,6 +1998,17 @@ fun conversation.row_count(columns: int, room: int = -1) int do
     for start > 1 and (room < 0 or count < room or below == nil) do
         start = start - 1
         var b: block = this.blocks[start]
+        if b.saved != nil do
+            var below_count: int = this.blocks.len - start
+            if room < 0 do
+                this.history_open(1)
+            end
+            or do
+                this.history_open(start)
+            end
+            start = this.blocks.len - below_count + 1
+            cnt
+        end
         if b.rows == nil or b.width != columns do
             b.rows = block_lay(b, columns)
             b.width = columns

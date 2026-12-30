@@ -3057,23 +3057,40 @@ screen_load()
 kept = session.kept()
 terminal.open(screen_on_event)
 
-# a session that is continued is shown from its start
-for entry in journal.read(1, [
-    "turn.start", "turn.end", "undo", "message", "thought.part", "compact", "process.part",
-    "note", "print", "refused", "warning", "fault", "check",
-    "name", "provider.change", "model", "say", "work"
-]) do
-    var active_turn: int = transcript.main.turn_now
-    transcript.main.entry_take(entry)
-    retry_take(entry, active_turn)
-    session_take(entry)
-    queue.entry_take(entry)
-    work.entry_take(entry)
-    status.take(entry)
-    if entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil do
-        editor.history_add(entry.data.text)
+# restore session state once, in journal order. only the transcript needs the bodies of old
+# exchanges, and only as the layout reaches them
+fun history_restore() do
+    var entries: []any = journal.read(1, [
+        "turn.start", "turn.end", "undo", "message", "thought.part", "compact", "process.part",
+        "note", "print", "refused", "warning", "fault", "check",
+        "name", "provider.change", "model", "say", "work"
+    ])
+    var at: int = 1
+    for at <= entries.len do
+        var entry: any = entries[at]
+        session_take(entry)
+        queue.entry_take(entry)
+        work.entry_take(entry)
+        if entry.kind == "message" do
+            if entry.data.role == "user" and entry.data.by == nil do
+                editor.history_add(entry.data.text)
+            end
+            if entry.data.role == "assistant" and at <= entries.len - transcript.HISTORY_SIZE do
+                var saved: int = transcript.main.history_save(entries, at)
+                if saved > 0 do
+                    at = at + saved
+                    cnt
+                end
+            end
+        end
+        var active_turn: int = transcript.main.turn_now
+        transcript.main.entry_take(entry)
+        retry_take(entry, active_turn)
+        at = at + 1
     end
+
+    # no turn runs yet, so a call without a result was cut off with the zunk that ran it
+    transcript.main.call_close_all()
 end
 
-# no turn runs yet, so a call without a result was cut off with the zunk that ran it
-transcript.main.call_close_all()
+history_restore()
