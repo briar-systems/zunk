@@ -49,7 +49,7 @@ In an open view:
 | Type | Search this view |
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
 
-**Pins** stay beside Chat. Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back.
+**Pins** stay beside Chat. Zunk remembers whether you left the sidebar open or closed (`sidebar`). Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back, without changing that preference.
 
 | Key while focused | Action |
 |---|---|
