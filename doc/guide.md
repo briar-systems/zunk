@@ -189,7 +189,13 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 
 ## Messages during a turn
 
-Messages sent while a turn is running are queued until it ends. Press enter with an empty input box to send the queued message with the model's next step. Press enter once more to send it immediately. If a shell command can move to Jobs, it keeps running there and the model can respond without waiting. Otherwise this interrupts the turn. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
+While zunk is working, the send key (`enter` by default) controls when it reads your message. The hint below the queue shows what the next press will do.
+
+1. **Queued**. Send a draft to hold it until the turn ends.
+2. **Next step**. Press `enter` with an empty draft to include the message in the next model request, after the current tools finish.
+3. **Send now**. Press `enter` again to interrupt. If the current shell command can move to Jobs, it keeps running there while the model responds. Otherwise the current turn stops.
+
+Press `↑` or click a queued message to edit it. Set `terminal.queue_mode` to `"steer"` to start at **Next step** instead of **Queued**.
 
 ## Undo, retry and rewind
 

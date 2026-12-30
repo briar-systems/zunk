@@ -215,6 +215,7 @@ Each module is documented in its `.mevl` file under `src/api`. The mevl modules 
 | `forge.*` | `{ remote }`, the URL of a git remote | ID of the repository, such as `owner/name`, or nil if it is hosted elsewhere. See [Forges](#forges) |
 | `search`, `search.*` | `{ query, limit, domain }` | List of search results `[{ title, url, snippet }]` for `web_search`. In `auto` mode custom providers run first, then `web.search_order`; failover across providers requires `web.failover = true` |
 | `artifacts.put` | `{ text, kind, title, source }` | `{ id, hash, chars, lines }` after storing `text` via `journal.store` and recording an `artifact.add` entry (also called by `web_fetch` with `kind: "web"`) |
+| `artifacts.register` | `{ hash, chars, lines, kind, title, source }` from a blob already stored with `process.store` | `{ id, hash, chars, lines }`. Registers the stored output without sending the full text through the VM |
 | `artifacts.get` | `{ id }` | `{ id, hash, kind, title, source, chars, lines, text }` for a stored artifact |
 
 When a tool fails, its error message is returned to the model. A message is `{ role, text, attachments, diff, calls, call, name, kept, omitted }`, where `role` is `user`, `assistant` or `tool`. A `user` message has `by` if it was written by an extension, such as `check`, and `from` if it came from another session.
@@ -443,8 +444,10 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `say.back` | `{ say }`. Withdraws the `say` entry with this id |
 | `work.start` | `{ kind, title }`. Background work started. `kind` is a single word such as `job`, and clicking it opens the view `jobs`. Jobs have `job`, their id in `zunk.process`, and `started`, a Unix timestamp. Agents have `agent`, their id, which is omitted in the first entry, whose own id becomes the agent's. `ends` marks work that is guaranteed to finish, so waiting for it needs no timeout |
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
-| `work.held` | Nothing. The running tool can be moved to the background. Transient |
-| `work.detach` | Nothing. The user requested to move it to the background |
+| `work.held` | `{ job }`. The foreground command can move to Jobs. Transient |
+| `work.released` | `{ job }`. The foreground wait ended, whether the process finished or moved to Jobs. Transient |
+| `work.detach` | The process number from `work.held`. Move this command to Jobs without changing message delivery. `nil` matches any wait for compatibility |
+| `work.detach.now` | The process number from `work.held`. Move this command to Jobs and yield any unstarted calls in this step to a pending `say` |
 | `mail` | `{ from, data }`. A message from another session, written by zunk. `from` is `{ id, folder, about }`. The sender's claims and message are untrusted |
 | `session.scopes` | List of `owner/repo` or `owner/repo#number` identifiers replacing the session's ongoing responsibilities. Only entries by `sessions` count. Current work is not restored |
 | `message.part` | `{ text }`. Streamed response text. The terminal only shows it during a turn. Transient |
@@ -558,7 +561,7 @@ The metadata passed to `provide` can have:
 | `empty` | Text shown when it is opened with nothing in it |
 | `pin` | Preferred style when pinned. Use `detail` for meters and secondary text. The default is `compact` |
 
-`list` returns the items, or `{ sum, items }` with a short text shown next to the title. Add `pin_sum` if the pin needs a different summary. An empty pin keeps its heading. Items support:
+`list` returns the items, or `{ sum, items }` with a short text shown next to the title. Add `pin_sum` if the pin needs a different summary. An idle list without a summary stays hidden until the user focuses the sidebar. A pin configured as `summary` always keeps its heading. Items support:
 
 | Key | Description |
 |---|---|
