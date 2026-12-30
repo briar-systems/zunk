@@ -18,6 +18,7 @@ use std.types.error.err;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
 use std.types.string.str_len;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
@@ -110,6 +111,79 @@ pub fun blob_store(dir: str, data: *u8, n: usize, out: *Bytes) bool {
     ret !sel wrote.err;
 }
 
+# hash and count lines in exactly n bytes, optionally copying them into a pending blob
+# ---
+# reader: source at the first byte
+# n:      number of bytes to read
+# fd:     destination, or INVALID_HANDLE to verify without copying
+# lines:  receives the line count without an empty line after a final newline
+# raw:    receives the 32-byte digest
+# ret:    whether all bytes were read and any copy succeeded
+fun blob_scan(reader: stream.File, n: usize, fd: usize, lines: *i64, raw: *u8) bool {
+    var state: sha256.State = sha256.make();
+    var buf:   [32768]u8;
+    var last:  u8           = '\n';
+    @lines = 0;
+    for (n > 0) {
+        var want: usize = n;
+        if (want > $length_of(buf)) { want = $length_of(buf); }
+        val got: res[usize, io_error.Error] = stream.read(reader, ?buf[0], want);
+        if (sel got.err) { ret false; }
+        if (got.ok == 0) { ret false; }
+        sha256.update(?state, ?buf[0], got.ok);
+        var i: usize = 0;
+        for (i < got.ok) {
+            if (buf[i] == '\n') { @lines = @lines + 1; }
+            i = i + 1;
+        }
+        last = buf[got.ok - 1];
+        if (fd != os.INVALID_HANDLE) {
+            i = 0;
+            for (i < got.ok) {
+                val wrote: i64 = os.write(fd, ?buf[i], got.ok - i);
+                if (wrote <= 0) { ret false; }
+                i = i + wrote::usize;
+            }
+        }
+        n = n - got.ok;
+    }
+    if (last != '\n') { @lines = @lines + 1; }
+    sha256.final(?state, raw);
+    ret true;
+}
+
+# verify a stored blob against its claimed digest and counts without loading it into memory
+# ---
+# dir:   the blob folder, or nil without storage
+# h:     the hash
+# size:  expected byte count
+# lines: expected line count
+# ret:   whether the entire stored file matches
+pub fun blob_matches(dir: str, h: str, size: i64, lines: i64) bool {
+    if (dir == nil || !blob_hash_is_valid(h) || size < 0 || lines < 0 || lines > size) { ret false; }
+    val at: str = blob_path(dir, h);
+    fin { text_drop(at); }
+    val meta: res[fs.Metadata, io_error.Error] = fs.metadata_link(at);
+    if (sel meta.err)                                         { ret false; }
+    if (meta.ok.kind != fs.KIND_FILE || meta.ok.size != size) { ret false; }
+
+    var reader: res[stream.File, io_error.Error] = fs.open(at);
+    if (sel reader.err) { ret false; }
+    fin { stream.close(?reader.ok); }
+    var raw:    [32]u8;
+    var actual: i64;
+    if (!blob_scan(reader.ok, size::usize, os.INVALID_HANDLE, ?actual, ?raw[0]) || actual != lines) { ret false; }
+    var extra: u8;
+    val tail:  res[usize, io_error.Error] = stream.read(reader.ok, ?extra, 1);
+    if (sel tail.err) { ret false; }
+    if (tail.ok != 0) { ret false; }
+
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    blob_hash_append(?raw[0], ?hash);
+    ret str_equals(bytes_str(?hash), h);
+}
+
 # stream one immutable snapshot of a growing file into the blob store. write in the blob
 # folder so publication is atomic even when scratch and session storage are on different disks.
 # ---
@@ -147,38 +221,12 @@ pub fun blob_store_range(dir: str, path: str, from: usize, end: usize, lines: *i
         if (!published)              { fs.remove_file(tmp); }
     }
 
-    var state: sha256.State = sha256.make();
-    var buf:   [32768]u8;
-    var last:  u8           = '\n';
-    @lines = 0;
-    for (from < end) {
-        var want: usize = end - from;
-        if (want > $length_of(buf)) { want = $length_of(buf); }
-        val got: res[usize, io_error.Error] = stream.read(reader.ok, ?buf[0], want);
-        if (sel got.err) { ret false; }
-        if (got.ok == 0) { ret false; }
-        sha256.update(?state, ?buf[0], got.ok);
-        var i: usize = 0;
-        for (i < got.ok) {
-            if (buf[i] == '\n') { @lines = @lines + 1; }
-            i = i + 1;
-        }
-        last = buf[got.ok - 1];
-        i    = 0;
-        for (i < got.ok) {
-            val n: i64 = os.write(fd, ?buf[i], got.ok - i);
-            if (n <= 0) { ret false; }
-            i = i + n::usize;
-        }
-        from = from + got.ok;
-    }
-    if (last != '\n') { @lines = @lines + 1; }
+    var raw: [32]u8;
+    if (!blob_scan(reader.ok, end - from, fd, lines, ?raw[0])) { ret false; }
     val closed: i64 = os.close(fd);
     fd = os.INVALID_HANDLE;
     if (closed < 0) { ret false; }
 
-    var raw: [32]u8;
-    sha256.final(?state, ?raw[0]);
     val start: usize = out.len;
     blob_hash_append(?raw[0], out);
     val at: str = blob_path(dir, ?bytes_str(out)[start]);
