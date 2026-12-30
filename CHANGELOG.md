@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+### Added
+
+- Agents can use `model_search` to find a model by part of its name or compare context limits, attachment support, reasoning options and prices. A subagent can use the exact provider and model it finds without switching your chat (#352).
+
+### Changed
+
+- Long sessions resume faster by reusing journal entries while loading extensions (#347).
+
+### Fixed
+
+- `/extensions` and `zunk install` now agree on what counts as an update. Reinstalling from the same folder no longer says it will replace the extension. Disabled extensions can be reviewed and enabled again even when the files have not changed (#353).
+
 ## [0.3.0] - 2026-12-29
 
 ### Added
