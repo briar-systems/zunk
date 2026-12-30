@@ -1,13 +1,18 @@
 # what goes on in the background, by the work entries of whoever looks after it
 
 use std.text
+use talk.queue
 use zunk.journal
 
 # what runs, oldest first, each { id, kind }
 var works: []any = []
 
-# whether the turn waits for something that can go on in the background
+# the shell handles calls in order. only its current wait can be handed off
+var held_job: int = 0
 var is_held: bool = false
+
+# the next user message is already on its way through the current turn
+var is_handing_off: bool = false
 
 # take in a journal entry, stored or told
 # ---
@@ -26,18 +31,33 @@ fun entry_take(entry: any) do
         works = kept
     end
     or entry.kind == "work.held" do
+        held_job = entry.data.job as int
         is_held = true
     end
-
-    # whatever it waited for has an outcome with these
-    if entry.kind == "message" or entry.kind == "turn.end" or entry.kind == "work.detach" do
+    or entry.kind == "work.released" and entry.data.job == held_job or entry.kind == "turn.end" do
+        held_job = 0
         is_held = false
+    end
+    if entry.kind == "turn.end" or is_handing_off and not queue.queue_is_said() do
+        is_handing_off = false
     end
 end
 
-# let the turn go on without what it waits for
-fun work_detach() do
-    journal.append("work.detach")
+# release this wait only. a late request cannot release the next call
+# ---
+# immediate: the user advanced an existing say to immediate delivery
+fun work_detach(immediate: bool = false) do
+    if not is_held do
+        ret
+    end
+    is_held = false
+    if immediate do
+        is_handing_off = true
+        journal.append("work.detach.now", held_job)
+    end
+    or do
+        journal.append("work.detach", held_job)
+    end
 end
 
 # list the kinds there are

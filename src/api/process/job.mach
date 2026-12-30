@@ -14,6 +14,7 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
+use std.types.string.str_equals;
 use std.types.view.View;
 use zunk.api.process.output;
 use zunk.api.process.pipe.PipeSession;
@@ -42,6 +43,7 @@ use zunk.util.json.json_write_key;
 use zunk.util.json.json_write_open;
 use zunk.util.json.json_write_string_n;
 use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append_int;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.object_drop;
@@ -411,20 +413,29 @@ pub fun job_output(job: *Job) *output.Output {
 
 # wait for the end of a job
 # ---
-# job:   the job
-# stop:  a flag another thread sets to nonzero to end the wait
-# until: also end it when an entry of this kind was appended since the job was started, or nil
-# ret:   false when it was stopped
-pub fun job_wait(job: *Job, stop: *i64, until: str) bool {
-    var seen: i64 = job.began;
+# job:      the job
+# stop:     a flag another thread sets to nonzero to end the wait
+# until:    also return on a matching entry appended since the start, or nil
+# wait_ms:  maximum wait in milliseconds, negative for no limit
+# targeted: accept only entries addressed to this job number or a null broadcast
+# ret:      false when the caller stopped the wait
+pub fun job_wait(job: *Job, stop: *i64, until: str, wait_ms: i64, targeted: bool) bool {
+    var target: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?target); }
+    if (targeted) { bytes_append_int(?target, job.id); }
+    val started: i64 = clock_now();
+    var seen:    i64 = job.began;
     for (job_state(job) == JOB_RUNNING) {
-        if (atomic.load(stop) != 0) { ret false; }
-
-        val last: i64 = journal_last_id(?job.host.core.journal);
-        for (until != nil && seen < last) {
-            seen = seen + 1;
-            val entry: *JournalEntry = journal_get(?job.host.core.journal, seen);
-            if (journal_kind_matches(entry.kind, until)) { ret true; }
+        if (atomic.load(stop) != 0)                           { ret false; }
+        if (wait_ms >= 0 && clock_now() - started >= wait_ms) { ret true; }
+        if (until != nil) {
+            val last: i64 = journal_last_id(?job.host.core.journal);
+            for (seen < last) {
+                seen = seen + 1;
+                val entry: *JournalEntry = journal_get(?job.host.core.journal, seen);
+                if (!journal_kind_matches(entry.kind, until))                                                  { cnt; }
+                if (!targeted || str_equals(entry.data, "null") || str_equals(entry.data, bytes_str(?target))) { ret true; }
+            }
         }
         os.sleep(JOB_POLL_NS);
     }

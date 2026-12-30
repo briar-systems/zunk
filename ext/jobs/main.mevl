@@ -215,6 +215,10 @@ fun job_take_end(entry: any) do
                 limit = 0
             end
             var result: rec = process.look(one.job, 0, limit)
+            # a command can finish on its own before the stop reaches it
+            if result.ended != "stopped" do
+                one.stopped = ""
+            end
             one.took = time.now() - one.started
             one.ended = end_describe(one, result)
             var output: str = ""
@@ -277,6 +281,19 @@ fun pty_screen_format(one: work) str do
     ret "{head}\n{scr.text}"
 end
 
+# stop on the model's behalf. suppress the notification only if the stop won
+# ---
+# one: the job
+# ret: the actual final state
+fun job_stop(one: work) str do
+    process.stop(one.job)
+    var result: rec = process.wait(one.job, "", 0)
+    if result.ended == "stopped" do
+        one.stopped = "model"
+    end
+    ret end_describe(one, result)
+end
+
 # inspect an interactive PTY job incrementally, optionally sending input, keys, resize, interrupt, or screen snapshot
 # ---
 # one:   the PTY work entry
@@ -288,11 +305,9 @@ fun job_interact_pty(one: work, input: any) str do
     end
 
     if input.stop == true and one.ended == "" do
-        one.stopped = "model"
-        process.stop(one.job)
-        process.wait(one.job, "", 0)
+        var state: str = job_stop(one)
         var final_res: rec = process.look(one.job, one.cursor, session.setting("output_limit") as int, true)
-        var parts: []str = ["stopped"]
+        var parts: []str = [state]
         if input.screen == true do
             parts.push(pty_screen_format(one))
         end
@@ -376,11 +391,8 @@ fun job_read(input: any) any do
     end
 
     if input.stop == true and one.ended == "" do
-        # its end is taken in after this
-        one.stopped = "model"
-        process.stop(one.job)
-        process.wait(one.job, "", 0)
-        ret "stopped. final output:\n" + output_read(one, session.setting("output_limit"), true)
+        var state: str = job_stop(one)
+        ret "{state}. final output:\n" + output_read(one, session.setting("output_limit"), true)
     end
     ret "{state_describe(one)}\n{output_read(one, session.setting("output_limit"), true)}"
 end

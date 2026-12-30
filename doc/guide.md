@@ -189,7 +189,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 
 ## Messages during a turn
 
-Messages sent while a turn is running are queued until it ends. Press enter again to send the queued message with the model's next step, and once more to stop the turn and send it immediately. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
+Messages sent while a turn is running are queued until it ends. Press enter with an empty input box to send the queued message with the model's next step. Press enter once more to send it immediately. If a shell command can move to Jobs, it keeps running there and the model can respond without waiting. Otherwise this interrupts the turn. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
 
 ## Undo, retry and rewind
 
