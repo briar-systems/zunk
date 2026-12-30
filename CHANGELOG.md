@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-30
+
+### Fixed
+
+- Repeated compaction in long conversations uses less memory. Zunk now reads new history in pages and looks up only the user messages it needs to quote. Mevl 0.12.3 also reclaims temporary data sooner after large reads (#360).
+
 ## [0.4.2] - 2026-12-30
 
 ### Fixed
