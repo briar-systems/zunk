@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-30
+
+### Fixed
+
+- `/undo` no longer decodes the entire session to take back one turn. Rewind and Changes skip unrelated journal data (#385).
+
 ## [0.6.4] - 2026-12-30
 
 ### Fixed
