@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-30
+
+### Fixed
+
+- Queued extension callbacks now respect cancellation on exit, so they no longer hold up the shell with new waits or leave cancellation errors in resumed chat (#377).
+- Interactive exit leaves the last reply in chat instead of printing it again in the shell. The resume hint, unsent messages and `zunk run` output are unchanged (#377).
+
 ## [0.6.0] - 2026-12-30
 
 ### Added
