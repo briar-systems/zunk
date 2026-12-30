@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+### Added
+
+- Save multiline prompts in Settings → Prompts → Saved. Use `/prompt` to list them and `/prompt <name>` to put one in the input without sending or queuing it (#389).
+- Extension commands can fill the draft with `terminal.draft`. Views can show partial results and load action menus on demand (#389, #386).
+
+### Fixed
+
+- Rewind shows the latest messages first while it loads older turns for search. It checks for file conflicts again before restoring changes (#386).
+- Pull request and repository watches report GitHub merge queue removals even when checks stay green or the session restarts (#388).
+
 ## [0.6.5] - 2026-12-30
 
 ### Fixed
