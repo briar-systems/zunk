@@ -51,6 +51,8 @@ In an open view:
 
 **Pins** stay beside Chat. Zunk remembers whether you left the sidebar open or closed (`sidebar`). Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back, without changing that preference.
 
+Pins show open issues and pull requests, running jobs and agents, and unfinished tasks. Open a pin's heading to see the full view, including recent history.
+
 | Key while focused | Action |
 |---|---|
 | `tab` / `shift+tab` | Jump to the next or previous pin |

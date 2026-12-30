@@ -112,8 +112,8 @@ fun board.pin_list(one: any, items: []any, entries: []any) do
     var style: str = layout.style or one.pin
     var size: int = (layout.items or session.setting("sidebar_items")) as int
     var page: int = (this.pages[one.name] or 1) as int
-    var titles: []int = views.titles[one.name] or []
-    var count: int = items.len - titles.len
+    var skips: []int = views.pin_skips[one.name] or []
+    var count: int = items.len - skips.len
     var last: int = math.max(1, (count + size - 1) // size) as int
     if views.told[one.name] != nil do
         page = math.clamp(page, 1, last) as int
@@ -130,24 +130,23 @@ fun board.pin_list(one: any, items: []any, entries: []any) do
     end
     var first: int = (page - 1) * size + 1
     var end_at: int = math.min(count, first + size - 1) as int
+    # keep the original item positions for keys, and repeat only the heading of a visible group
     var at: int = first
+    var next: int = 1
     var heading: any = nil
-    for title in titles do
-        if title > at do
-            brk
-        end
-        heading = items[title]
-        at = at + 1
-    end
     for i in first..end_at do
-        for items[at].kind == "title" do
-            heading = items[at]
+        for next <= skips.len and skips[next] <= at do
+            var skipped: any = items[skips[next]]
+            if skipped.kind == "title" do
+                heading = skipped
+            end
+            next = next + 1
             at = at + 1
         end
-        if heading != nil do
+        if heading != nil and heading.pin != false do
             entries.push({ kind: "item", view: one, item: heading, is_stop: false })
-            heading = nil
         end
+        heading = nil
         var item: any = items[at]
         entries.push({ key: "{one.name}/{item.id or at}", kind: "item", view: one, item: item, pin: pin, is_stop: true })
         at = at + 1
@@ -616,9 +615,13 @@ fun board.heading_lay(on: sheet, entry: any, shade: str, active: str) do
     if on.rows.len > 0 do
         on.add([])
     end
-    var sum: str = (views.told[entry.view.name] or {}).sum or ""
-    if entry.pin != nil and entry.pin.style == "summary" and sum == "" do
-        sum = "{entry.pin.count}"
+    var told: any = views.told[entry.view.name] or {}
+    var sum: str = told.sum or ""
+    if entry.pin != nil do
+        sum = told.pin_sum or sum
+        if entry.pin.style == "summary" and sum == "" do
+            sum = "{entry.pin.count}"
+        end
     end
     var right: []any = []
     if sum != "" do
@@ -697,6 +700,14 @@ fun board.lay(columns: int, height: int, is_focused: bool, open: str = "") []any
             end
             or this.filter != "" do
                 said = "No matches"
+            end
+            or this.only == "" do
+                for item in views.view_items(one.view.name) do
+                    if item.pin == false do
+                        said = "No active items"
+                        brk
+                    end
+                end
             end
             on.add([look.dim(plain.line_cut(said, on.room))], one)
         end

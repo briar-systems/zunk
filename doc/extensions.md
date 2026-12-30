@@ -553,7 +553,7 @@ The metadata passed to `provide` can have:
 | `empty` | Text shown when it is opened with nothing in it |
 | `pin` | Preferred style when pinned. Use `detail` for meters and secondary text. The default is `compact` |
 
-`list` returns the items, or `{ sum, items }` with a short text shown next to the title. An empty pin keeps its heading. Items support:
+`list` returns the items, or `{ sum, items }` with a short text shown next to the title. Add `pin_sum` if the pin needs a different summary. An empty pin keeps its heading. Items support:
 
 | Key | Description |
 |---|---|
@@ -566,7 +566,7 @@ The metadata passed to `provide` can have:
 | `fg` | Color of the label: `muted`, `accent`, `good`, `warn` or `bad` |
 | `lead` | List of `{ text, fg }` shown before the label, for example as a marker |
 | `tags` | List of `{ text, fg }` shown before the label, for example branch names. A compact pin shows only those that fit |
-| `pin` | Fields to use only when pinned: `label`, `value`, `about`, `tags`, `lead`, `part`, `since`, `fg`. The ID, actions and details stay the same |
+| `pin` | Set to `false` to omit this item from the pin and its count, or supply fields to use only when pinned: `label`, `value`, `about`, `tags`, `lead`, `part`, `since`, `fg`. The ID, actions and details stay the same |
 | `has_details` | Whether it can be opened |
 | `page` | Page to open instead of details |
 | `actions` | List of `{ id, label, about, confirm, value }`. `confirm` asks for confirmation with that text. `act` receives `value` as its third argument. `kind: "text"` asks for that text instead, starting with `value`, `kind: "prose"` for one with several lines, and `kind: "copy"` puts `value` on the clipboard without calling `act` |
