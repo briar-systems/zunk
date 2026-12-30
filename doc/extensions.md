@@ -429,6 +429,10 @@ A role that fails only passes on a message for the user, and nothing should depe
 
 ## Journal entries
 
+Register listeners and roles at load time. To restore private state, also register `journal.restore(f)` once. Your extension runs `f` on its own thread before handling its first message. `journal.last()` and `journal.read` see the journal through the end of registration, including entries written by other extensions while loading. New entries wait for your listeners. Do not wait for live events in `f`. Stateless copies do not run it.
+
+For example, `journal.read(1, { kinds: ["message"], fields: ["role", "usage"] })` reads just those payload fields. Pass `to` to limit the last id. `journal.walk(kinds, fields, take, true)` visits matches newest first in small batches until `take(entry)` returns true. Omit the last argument to walk forward. Pass `nil` for all fields.
+
 Entries used by the built-in extensions. Any other name is available for your own. Entries marked as transient are delivered to listeners but not stored.
 
 | Kind | Data |

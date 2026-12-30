@@ -43,6 +43,10 @@ A command that needs no session, such as `zunk doctor`, runs in one that is not 
 
 The build compiles the built-in extensions with the same pinned mevl compiler and modules that zunk uses for an extension from a folder. It links the programs into zunk alongside their source, which remains available to inspect or copy. Only a bundle opened from those embedded files carries a program. A copy or override in a folder runs from its approved source, even when it has the same name.
 
+Up to four installed extensions prepare at once. Workers check approvals and compile the approved files in private VMs while the main thread loads the built-ins. Top-level code still runs in configuration order, so roles, settings and diagnostics do not depend on which worker finishes first.
+
+After registration the core records one journal boundary and starts the mailboxes. Each lead VM can rebuild private state from that snapshot in parallel with the others. Its restore hook runs before queued messages, including entries appended after the boundary. Recovery that writes entries for other extensions to replay, such as closing interrupted jobs, stays in ordered registration.
+
 Each extension has its own VM, thread and mailbox, and processes one message at a time. An extension with tools that keep no state, such as `files`, has three more instances that only answer calls of those tools, so several reads or searches run together. A role can work on an answer in steps, by returning the function for the next one. The message then goes to the end of the mailbox, so others are handled in between, and whoever called keeps waiting. Values are passed between extensions as JSON, so there is no shared memory, and anything that can be passed can also be stored and replayed.
 
 Resources opened while handling a message, such as connections, are closed when it completes.
