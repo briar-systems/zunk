@@ -23,18 +23,15 @@ fun job_can() bool do
     ret role.list("tool.job").len > 0
 end
 
-# truncate oversized output and spill the full text into an artifact when available
+# show both ends and stream the full output to a session artifact when available
 # ---
-# raw:     full command output
-# limit:   maximum characters kept inline
+# job:     process number
+# result:  bounded preview and offset
 # command: command string used for the artifact title
 # ret:     inline output with an artifact pointer appended when spilled
-fun output_spill(raw: str, limit: int, command: str) str do
-    if raw.len <= limit do
-        ret raw
-    end
-    var shown: str = utf8.ends_keep(raw, limit)
-    if role.list("artifacts.put").len == 0 do
+fun output_spill(job: int, result: rec, command: str) str do
+    var shown: str = process.excerpt(result)
+    if result.skipped == 0 or role.list("artifacts.register").len == 0 do
         ret shown
     end
     var title: str = utf8.text_cut(text.trim(text.replace(command, "\n", " ")), 120)
@@ -43,7 +40,8 @@ fun output_spill(raw: str, limit: int, command: str) str do
     end
     var stored: any = nil
     var failure: err = try do
-        stored = role.call("artifacts.put", { text: raw, kind: "output", title: title, source: "shell" })
+        var blob: rec = process.store(job, 0, result.offset as int)
+        stored = role.call("artifacts.register", { hash: blob.hash, chars: blob.chars, lines: blob.lines, kind: "output", title: title, source: "shell" })
     end
     if failure != nil or stored == nil do
         ret shown
@@ -56,108 +54,98 @@ end
 # job:     its number
 # command: the command
 # started: when it was started, in unix seconds
+# pty:     whether the command is interactive
+# cursor:  first byte not included in the initial PTY preview
 # ret:     what the model calls it
-fun job_keep(job: int, command: str, started: num) int do
+fun job_keep(job: int, command: str, started: num, pty: bool = false, cursor: int = 0) int do
     # it can have ended already, and whoever hears of that has to know it by then
-    var work: int = journal.append("work.start", { kind: "job", title: command, job: job, started: started, pty: false, cursor: 0 })
+    var work: int = journal.append("work.start", { kind: "job", title: command, job: job, started: started, pty: pty, cursor: cursor })
     works.push(work)
     process.keep(job)
     ret work
 end
 
-# start a command in the background
+# wait for completion, a request to keep this child, or the initial PTY deadline
 # ---
-# command: the command
-# ret:     what the model is told
-fun job_start(command: str) str do
-    if not job_can() do
-        fail "background jobs are not available, the jobs extension is disabled"
+# job:     process number
+# wait_ms: initial wait in milliseconds, negative for an ordinary command
+# ret:     the status and bounded output snapshot
+fun command_wait(job: int, wait_ms: int) rec do
+    var limit: int = session.setting("output_limit") as int
+    if not job_can() or works.len >= session.setting("max_jobs") do
+        ret process.wait(job, "", limit, true, wait_ms)
     end
-    if works.len >= session.setting("max_jobs") do
-        fail "the limit of {works.len} background jobs is reached. stop one first"
+    journal.tell("work.held", { job: job })
+    var result: rec = nil
+    var failure: err = try do
+        result = process.wait(job, "work.detach", limit, true, wait_ms, true)
     end
-    var work: int = job_keep(process.start(command), command, time.now())
-    ret "running in the background as job {work}"
-end
-
-# run an interactive PTY command, keeping it in jobs only if it outlives wait_ms
-# ---
-# input: tool input with command, rows, cols, and wait_ms
-# ret:   output or live pty job handle summary
-fun command_run_pty(input: any) any do
-    if not job_can() do
-        fail "background jobs are not available, the jobs extension is disabled"
+    journal.tell("work.released", { job: job })
+    if failure != nil do
+        fail failure
     end
-    if works.len >= session.setting("max_jobs") do
-        fail "the limit of {works.len} background jobs is reached. stop one first"
-    end
-
-    var rows: int = math.min(math.max(input.rows or 24, 1), 500) as int
-    var cols: int = math.min(math.max(input.cols or 80, 1), 500) as int
-    var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), 30000) as int
-    var started: num = time.now()
-
-    var job: int = process.start_pty(input.command, rows, cols, 0)
-    process.wait_output(job, wait_ms, 0)
-
-    var result: rec = process.look(job, 0)
-    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
-
-    if result.ended == "running" do
-        var work: int = journal.append("work.start", {
-            kind: "job", title: input.command, job: job, started: started, pty: true, cursor: result.offset
-        })
-        works.push(work)
-        process.keep(job)
-        if output == "" do
-            ret "pty job {work} running ({rows}x{cols})"
-        end
-        ret "pty job {work} running ({rows}x{cols})\n" + output
-    end
-
-    if result.ended == "flooded" do
-        fail "stopped, output exceeded 64 MB\n" + output
-    end
-    if result.code != 0 do
-        fail "exit {result.code}\n" + output
-    end
-    if output == "" do
-        ret "exit 0, no output"
-    end
-    ret output
+    ret result
 end
 
 # tool.shell
 # ---
 # input: { command, seconds, background, pty, rows, cols, wait_ms }
-# ret:   the output. fails with the exit code and the output when the command does
+# ret:   a job handle while running, or the final output and any error
 fun command_run(input: any) any do
-    if input.pty == true do
-        ret command_run_pty(input)
+    if input.pty == true or input.background == true do
+        if not job_can() do
+            fail "background jobs are not available, the jobs extension is disabled"
+        end
+        if works.len >= session.setting("max_jobs") do
+            fail "the limit of {works.len} background jobs is reached. stop one first"
+        end
     end
-    if input.background == true do
-        ret job_start(input.command)
-    end
-    var seconds: num = math.min(input.seconds or session.setting("timeout"), session.setting("max_timeout"))
     var started: num = time.now()
-    var job: int = process.start(input.command, seconds)
-    var until: str = ""
-    if job_can() do
-        until = "work.detach"
-        journal.tell("work.held")
+    var job: int = 0
+    var rows: int = 0
+    var cols: int = 0
+    var wait_ms: int = -1
+    var seconds: num = 0
+    if input.pty == true do
+        rows = math.min(math.max(input.rows or 24, 1), 500) as int
+        cols = math.min(math.max(input.cols or 80, 1), 500) as int
+        wait_ms = math.min(math.max(input.wait_ms or 500, 0), 30000) as int
+        job = process.start_pty(input.command, rows, cols, 0)
     end
-    var result: rec = process.wait(job, until)
-    # errors and results are at the start and at the end
-    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
+    or input.background == true do
+        var work: int = job_keep(process.start(input.command), input.command, started)
+        ret "running in the background as job {work}"
+    end
+    or do
+        seconds = math.min(input.seconds or session.setting("timeout"), session.setting("max_timeout"))
+        job = process.start(input.command, seconds)
+    end
 
+    var result: rec = command_wait(job, wait_ms)
     if result.ended == "running" do
+        # release the foreground deadline before doing any more work. completion spills the log
+        if result.is_pty do
+            var work: int = job_keep(job, input.command, started, true, result.offset as int)
+            var shown: str = "pty job {work} running ({rows}x{cols})"
+            if result.offset > 0 do
+                shown = shown + "\n" + output_spill(job, result, input.command)
+            end
+            ret shown
+        end
         var work: int = job_keep(job, input.command, started)
-        ret "moved to the background by the user as job {work}. output so far:\n" + output
+        ret "moved to the background by the user as job {work}. output so far:\n" + process.excerpt(result)
+    end
+
+    var output: str = output_spill(job, result, input.command)
+    if result.ended == "" do
+        fail output
+    end
+    if result.ended == "write_error" do
+        fail "stopped, could not save output\n" + output
     end
     if result.ended == "flooded" do
         fail "stopped, output exceeded 64 MB\n" + output
     end
-
     if result.ended == "time" do
         fail "timed out after {seconds} seconds\n" + output
     end

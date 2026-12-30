@@ -2,6 +2,7 @@
 
 use std.math
 use std.text
+use zunk.journal
 use zunk.view
 
 # the model that is asked, as context.model tells it
@@ -64,6 +65,28 @@ fun model_list() any do
         items.push({ id: "size", label: "Context size unknown", page: "context" })
     end
     ret { sum: model.provider or "", items: items }
+end
+
+# recover the last measurement since the last reset, even if a later answer omitted counts
+fun restore() do
+    for entry in journal.read(1, ["model"]) do
+        entry_take(entry)
+    end
+    journal.walk(["message", "undo", "compact"], ["role", "usage"], fun(entry: any) bool do
+        if entry.kind == "undo" or entry.kind == "compact" do
+            is_size_lost = true
+            ret true
+        end
+        if entry.kind == "message" and entry.data.role == "assistant" do
+            var latest: any = entry.data.usage
+            if latest != nil and latest.input != nil do
+                usage = latest
+                ret true
+            end
+            is_size_lost = true
+        end
+        ret false
+    end, true)
 end
 
 # take in what the journal says of the model and what it took

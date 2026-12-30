@@ -39,6 +39,7 @@ use zunk.core.ext.instance.instance_finish;
 use zunk.core.ext.instance.instance_load;
 use zunk.core.ext.instance.instance_make;
 use zunk.core.ext.instance.instance_make_spare;
+use zunk.core.ext.instance.instance_prepare;
 use zunk.core.ext.instance.instance_start;
 use zunk.core.ext.instance.instance_stop;
 use zunk.core.ext.manifest.Manifest;
@@ -241,63 +242,65 @@ pub rec ExtensionKept {
 
 # a running zunk
 # ---
-# workspace: the folder it works in, absolute and with its links followed
-# session:   the session's id, "" when it is not saved
-# journal:   the session's journal
-# replay:    decoded payloads while extensions load
-# roles:     the role table
-# running:   the lead of every extension, in the order they were added
-# instances: every instance there is, each extension's lead before its spares
-# problems:  what is wrong with the extensions. no tool runs while there is something
-# warnings:  what a person should put right, though zunk goes on
-# modules:   the modules extensions can import
-# count:     how many modules there are
-# screen:    there is a terminal, so an extension that needs one can be loaded
-# started:   roles can be called
-# working:   how many things go on whatever the extensions do, as a command in the background
-# shared:    the folder every zunk of the person shares, or nil
-# owner:     the core an agent works for, which outlives it, or nil
-# agent:     what the agent is, or nil
-# worktree:  whether the agent runs in a separate worktree from its owner
-# store:     keeps changed settings and extensions, its functions nil when nothing does
-# changing:  held while a setting changes or all are read
-# lock:      guards over, again, next, farewell and kept
-# ended:     broadcast once over
-# over:      zunk was asked to end
-# again:     zunk was asked to open the session again, with the extensions there are then
-# next:      the session to open then, "" for a new one, or nil for this one
-# farewell:  what to print once the terminal is back, or nil
-# kept:      what extensions want back then
-# claim:     keeps other zunks out of the session, nil when nobody has to be
+# workspace:   the folder it works in, absolute and with its links followed
+# session:     the session's id, "" when it is not saved
+# journal:     the session's journal
+# replay:      decoded payloads while extensions load
+# roles:       the role table
+# running:     the lead of every extension, in the order they were added
+# instances:   every instance there is, each extension's lead before its spares
+# problems:    what is wrong with the extensions. no tool runs while there is something
+# warnings:    what a person should put right, though zunk goes on
+# modules:     the modules extensions can import
+# count:       how many modules there are
+# screen:      there is a terminal, so an extension that needs one can be loaded
+# restore_end: last entry before live delivery began
+# started:     roles can be called
+# working:     how many things go on whatever the extensions do, as a command in the background
+# shared:      the folder every zunk of the person shares, or nil
+# owner:       the core an agent works for, which outlives it, or nil
+# agent:       what the agent is, or nil
+# worktree:    whether the agent runs in a separate worktree from its owner
+# store:       keeps changed settings and extensions, its functions nil when nothing does
+# changing:    held while a setting changes or all are read
+# lock:        guards over, again, next, farewell and kept
+# ended:       broadcast once over
+# over:        zunk was asked to end
+# again:       zunk was asked to open the session again, with the extensions there are then
+# next:        the session to open then, "" for a new one, or nil for this one
+# farewell:    what to print once the terminal is back, or nil
+# kept:        what extensions want back then
+# claim:       keeps other zunks out of the session, nil when nobody has to be
 pub rec Core {
-    workspace: str;
-    session:   str;
-    journal:   Journal;
-    replay:    Replay;
-    roles:     RoleTable;
-    running:   Vector[*Instance];
-    instances: Vector[*Instance];
-    problems:  Vector[ExtensionProblem];
-    warnings:  Vector[str];
-    modules:   *Module;
-    count:     usize;
-    screen:    bool;
-    started:   bool;
-    working:   i64;
-    shared:    str;
-    owner:     *Core;
-    agent:     *AgentStart;
-    worktree:  bool;
-    store:     Store;
-    changing:  mutex.Mutex;
-    lock:      mutex.Mutex;
-    ended:     condition.Condition;
-    over:      bool;
-    again:     bool;
-    next:      str;
-    farewell:  str;
-    kept:      Vector[ExtensionKept];
-    claim:     *Lock;
+    workspace:   str;
+    session:     str;
+    journal:     Journal;
+    replay:      Replay;
+    roles:       RoleTable;
+    running:     Vector[*Instance];
+    instances:   Vector[*Instance];
+    problems:    Vector[ExtensionProblem];
+    warnings:    Vector[str];
+    modules:     *Module;
+    count:       usize;
+    screen:      bool;
+    restore_end: i64;
+    started:     bool;
+    working:     i64;
+    shared:      str;
+    owner:       *Core;
+    agent:       *AgentStart;
+    worktree:    bool;
+    store:       Store;
+    changing:    mutex.Mutex;
+    lock:        mutex.Mutex;
+    ended:       condition.Condition;
+    over:        bool;
+    again:       bool;
+    next:        str;
+    farewell:    str;
+    kept:        Vector[ExtensionKept];
+    claim:       *Lock;
 }
 
 # what a native function finds with vm.host: the extension that called it, and its core
@@ -444,6 +447,40 @@ pub fun core_find_agent_file(owner: *Core, id: i64) str {
 # why:   receives why it was not taken in
 # ret:   whether it was added or skipped
 pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting], why: *Bytes) bool {
+    var ready: Prepared;
+    fin { prepared_drop(?ready); }
+    ret core_prepare(core, files, given, ?ready, why) && core_activate(core, ?ready, why);
+}
+
+# a private program, not visible to the rest of the core. it stays in place until prepared_drop
+# ---
+# lead:     its first vm, nil when skipped or handed to the core
+# compiled: whether made owns a compiler arena
+# made:     the compiler's result, shared by all the instances of the extension
+pub rec Prepared {
+    lead:     *Instance;
+    compiled: bool;
+    made:     compile.Result;
+}
+
+# release the compiler's storage and any vm not taken by the core
+# ---
+# ready: an extension being prepared
+pub fun prepared_drop(ready: *Prepared) {
+    if (ready.lead != nil) { core_drop_instance(ready.lead); }
+    if (ready.compiled)    { compile.dnit(?ready.made); }
+}
+
+# prepare one extension in isolation. only the workspace, screen flag and module list are shared
+# ---
+# core:  the core, not started yet
+# files: its approved files
+# given: setting overrides, or nil
+# ready: receives the program, released with prepared_drop even on failure
+# why:   receives what is wrong
+# ret:   whether the extension can load or is skipped for lack of a terminal
+pub fun core_prepare(core: *Core, files: *Bundle, given: *Vector[Setting], ready: *Prepared, why: *Bytes) bool {
+    @ready = Prepared{};
     val file:     *BundleFile = bundle_find(files, BUNDLE_MANIFEST);
     var manifest: Manifest;
     if (!manifest_read(file.text, file.len, ?manifest, why)) {
@@ -472,19 +509,51 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
         ret true;
     }
 
-    # it is compiled once, however many instances run it
-    var made: compile.Result;
-    fin { compile.dnit(?made); }
-    if (!instance_compile(files, core.modules, core.count, ?made, why)) {
-        manifest_drop(?manifest);
-        ret false;
+    # only embedded files have a program. a folder with the same name still compiles here
+    ready.made.image = files.image;
+    if (files.image.data == nil) {
+        ready.compiled = true;
+        if (!instance_compile(files, core.modules, core.count, ?ready.made, why)) {
+            manifest_drop(?manifest);
+            ret false;
+        }
     }
+    ready.lead = instance_make(manifest, files.dir, core_on_fault);
+    core_prepare_instance(core, ready.lead);
+    ret true;
+}
 
-    val first: usize     = core.instances.len;
-    val lead:  *Instance = instance_make(manifest, files.dir, core_on_fault);
-    var ok:    bool      = core_load_instance(core, lead, made.image, why);
+# give an instance its private host and bindings, before publishing it
+# ---
+# core:     the core
+# instance: the new instance
+fun core_prepare_instance(core: *Core, instance: *Instance) {
+    val host: *ExtensionHost = object_make[ExtensionHost]();
+    host.core     = core;
+    host.instance = instance;
+    instance.host = host;
+    instance_prepare(instance, core.modules, core.count, core_on_print);
+}
+
+# publish and run a prepared extension in registration order, taking ownership of its instances
+# ---
+# core:  the core, not started yet
+# ready: the program, still released with prepared_drop
+# why:   receives what is wrong
+# ret:   whether it was added or skipped
+pub fun core_activate(core: *Core, ready: *Prepared, why: *Bytes) bool {
+    val lead: *Instance = ready.lead;
+    if (lead == nil) { ret true; }
+    ready.lead = nil;
+
+    val first: usize = core.instances.len;
+    var ok:    bool  = core_load_instance(core, lead, ready.made.image, why);
     if (ok && role_needs_spares(?core.roles, lead)) {
-        for (ok && lead.spares.len < ROLE_SPARE_COUNT) { ok = core_load_instance(core, instance_make_spare(lead), made.image, why); }
+        for (ok && lead.spares.len < ROLE_SPARE_COUNT) {
+            val spare: *Instance = instance_make_spare(lead);
+            core_prepare_instance(core, spare);
+            ok = core_load_instance(core, spare, ready.made.image, why);
+        }
     }
     if (!ok) {
         core_discard_instances(core, first);
@@ -502,14 +571,10 @@ pub fun core_add_extension(core: *Core, files: *Bundle, given: *Vector[Setting],
 # why:      receives why it did not load
 # ret:      whether it did, a spare with the same functions as its lead
 fun core_load_instance(core: *Core, instance: *Instance, image: Image, why: *Bytes) bool {
-    val host: *ExtensionHost = object_make[ExtensionHost]();
-    host.core     = core;
-    host.instance = instance;
-    instance.host = host;
     vector_push[*Instance](?core.instances, instance);
 
-    if (!instance_load(instance, image, core.modules, core.count, core_on_print, why)) { ret false; }
-    if (instance.hooks.len == instance.lead.hooks.len)                                 { ret true; }
+    if (!instance_load(instance, image, why))          { ret false; }
+    if (instance.hooks.len == instance.lead.hooks.len) { ret true; }
     bytes_append_str(why, "the program does not register the same functions each time it loads, which is_stateless requires");
     ret false;
 }
@@ -809,7 +874,13 @@ fun core_note_flaw(core: *Core, why: str) {
 pub fun core_start(core: *Core) bool {
     replay_drop(?core.replay);
     role_table_settle(?core.roles, ?core.running);
-    core.started = true;
+
+    # an append either belongs to the snapshot or is delivered by core_on_entry, never both
+    mutex.lock(?core.journal.lock);
+    core.restore_end = core.journal.entries.len::i64;
+    core.started     = true;
+    mutex.unlock(?core.journal.lock);
+
     var i: usize = 0;
     for (i < core.instances.len) {
         if (!instance_start(core.instances.data[i])) { ret false; }

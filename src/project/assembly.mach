@@ -4,6 +4,7 @@
 # it and open it to other sessions, so none can be exchanged for another one afterwards.
 
 use std.collections.vector.Vector;
+use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -14,8 +15,9 @@ use std.types.string.str_len;
 use zunk.core.core.AgentStart;
 use zunk.core.core.Core;
 use zunk.core.core.ExtensionKept;
+use zunk.core.core.Prepared;
 use zunk.core.core.Store;
-use zunk.core.core.core_add_extension;
+use zunk.core.core.core_activate;
 use zunk.core.core.core_belong;
 use zunk.core.core.core_close;
 use zunk.core.core.core_describe_problem_with_fix;
@@ -24,10 +26,12 @@ use zunk.core.core.core_find_problem;
 use zunk.core.core.core_note_failure;
 use zunk.core.core.core_note_warning;
 use zunk.core.core.core_open;
+use zunk.core.core.core_prepare;
 use zunk.core.core.core_resolve_agent_folder;
 use zunk.core.core.core_settle_roles;
 use zunk.core.core.core_start;
 use zunk.core.core.core_take_kept;
+use zunk.core.core.prepared_drop;
 use zunk.core.ext.bundle.BUNDLE_MANIFEST;
 use zunk.core.ext.bundle.Bundle;
 use zunk.core.ext.bundle.BundleFile;
@@ -251,13 +255,89 @@ fun assembly_check_settings(core: *Core, config: *Config, extension: *ExtensionC
     ret is_sound;
 }
 
-# add an extension to a core, unless the config leaves it out. one that cannot run is noted as a
-# problem
+# bound both compiler arenas and open bundles, including when an agent opens a core
+val PREPARING: usize = 4;
+
+# one slot in the preparation window. the worker owns the files, program and diagnostics until
+# joined. it cannot run the program or publish anything to the core
 # ---
+# core:      supplies the workspace and modules
+# extension: a fixed entry of the settled config
+# files:     the exact bytes checked and compiled
+# opened:    whether files must be released
+# approved:  whether the files can be used
+# program:   the private vm and compiler storage
+# ready:     whether the program can be activated
+# why:       what failed
+# worker:    thread for an installed extension
+# started:   whether it must be joined
+rec Preparation {
+    core:      *Core;
+    extension: *ExtensionConfig;
+    files:     Bundle;
+    opened:    bool;
+    approved:  bool;
+    program:   Prepared;
+    ready:     bool;
+    why:       Bytes;
+    worker:    thread.Thread;
+    started:   bool;
+}
+
+# read, check and compile an extension from one snapshot
+# ---
+# arg: the preparation slot
+fun assembly_prepare(arg: *u8) {
+    val one:       *Preparation     = arg::*Preparation;
+    val extension: *ExtensionConfig = one.extension;
+    one.opened = extension_open_files(extension, ?one.files, ?one.why);
+    if (!one.opened) { ret; }
+    one.approved = extension_is_approved(?one.files);
+    if (!one.approved) {
+        bytes_append_str(?one.why, "new or changed since it was approved");
+        ret;
+    }
+
+    # keep the approved source for a later review, not the program
+    approved_keep(?one.files);
+    one.ready = core_prepare(one.core, ?one.files, ?extension.settings, ?one.program, ?one.why);
+}
+
+# start preparing one extension. the caller can take the work itself without a worker
+# ---
+# one:       slot to use, not moved until assembly_add_extension
 # core:      the core
-# config:    the config
 # extension: what the config says about it
-fun assembly_add_extension(core: *Core, config: *Config, extension: *ExtensionConfig) {
+fun assembly_begin(one: *Preparation, core: *Core, extension: *ExtensionConfig) {
+    @one = Preparation{core: core, extension: extension, why: vector_make[u8]()};
+    if (extension.off || extension.lacks != nil || extension_is_missing(extension)) { ret; }
+    if (extension.dir != nil) {
+        var c: thread.Config;
+        thread.config_default(?c);
+        c.name          = "prepare";
+        c.stack_reserve = 8 << 20;
+        val began: thread.Operation = thread.spawn_with_config(assembly_prepare, one::*u8, ?c, ?one.worker);
+        if (!sel began.err) {
+            one.started = true;
+            ret;
+        }
+    }
+    assembly_prepare(one::*u8);
+}
+
+# collect the result in config order. only this thread loads programs and reports diagnostics
+# ---
+# one:    slot to consume
+# config: the config
+fun assembly_add_extension(one: *Preparation, config: *Config) {
+    if (one.started) { val joined: thread.Operation = thread.join(?one.worker); }
+    fin {
+        prepared_drop(?one.program);
+        if (one.opened) { bundle_drop(?one.files); }
+        vector_drop[u8](?one.why);
+    }
+    val core:      *Core            = one.core;
+    val extension: *ExtensionConfig = one.extension;
     if (extension_is_missing(extension)) {
         assembly_note_unknown(core, config, extension.name, nil);
 
@@ -284,33 +364,19 @@ fun assembly_add_extension(core: *Core, config: *Config, extension: *ExtensionCo
         ret;
     }
 
-    var fix:   str   = ASSEMBLY_FIX;
-    var said:  Bytes = vector_make[u8]();
-    var files: Bundle;
-    fin { vector_drop[u8](?said); }
-
+    var fix: str = ASSEMBLY_FIX;
     if (extension.lacks != nil) {
-        bytes_append_str(?said, "requires ");
-        bytes_append_str(?said, extension.lacks);
-        bytes_append_str(?said, ", which is not enabled");
+        bytes_append_str(?one.why, "requires ");
+        bytes_append_str(?one.why, extension.lacks);
+        bytes_append_str(?one.why, ", which is not enabled");
         fix = "Enable both or neither in /extensions";
     }
-    or (extension_open_files(extension, ?files, ?said)) {
-        fin { bundle_drop(?files); }
-        if (!extension_is_approved(?files)) {
-            bytes_append_str(?said, "new or changed since it was approved");
-            fix = "Review it in /extensions or with zunk approve";
-        }
-        or {
-            if (!assembly_check_settings(core, config, extension, ?files)) { ret; }
-
-            # without them a person only sees later that it changed, and not what
-            approved_keep(?files);
-            if (core_add_extension(core, ?files, ?extension.settings, ?said)) { ret; }
-        }
+    or (one.opened && !one.approved) { fix = "Review it in /extensions or with zunk approve"; }
+    or (one.approved) {
+        if (extension.settings.len > 0 && !assembly_check_settings(core, config, extension, ?one.files)) { ret; }
+        if (one.ready && core_activate(core, ?one.program, ?one.why))                                    { ret; }
     }
-
-    core_note_failure(core, extension.name, bytes_str(?said), fix);
+    core_note_failure(core, extension.name, bytes_str(?one.why), fix);
 }
 
 # claim the session the options ask for and open a core on it
@@ -650,20 +716,45 @@ pub fun assembly_add_extensions(core: *Core, config: *Config) {
         vector_push[RoleChoice](?core.roles.choices, RoleChoice{role: text_copy(one.role), name: text_copy(one.name), flaw: assembly_find_flaw(config, one.name)});
     }
 
-    # built-in extensions load first, so any other finds the roles it takes from them. one that
-    # replaces a built-in one is as any other
+    # finish growing the config before any worker borrows a pointer into it
     i = 0;
     for (i < BUILTIN_COUNT) {
-        val extension: *ExtensionConfig = config_find_extension(config, BUILTIN_NAMES[i]);
-        if (extension.dir == nil) { assembly_add_extension(core, config, extension); }
+        config_find_extension(config, BUILTIN_NAMES[i]);
+        i = i + 1;
+    }
+    var others: Vector[*ExtensionConfig] = vector_make[*ExtensionConfig]();
+    fin { vector_drop[*ExtensionConfig](?others); }
+    i = 0;
+    for (i < config.all.len) {
+        val extension: *ExtensionConfig = ?config.all.data[i];
+        if (extension.dir != nil || !builtin_exists(extension.name)) { vector_push[*ExtensionConfig](?others, extension); }
         i = i + 1;
     }
 
+    # read installed extensions while the built-ins register the roles they can replace
+    var slots: [PREPARING]Preparation;
     i = 0;
-    for (i < config.all.len) {
-        val extension:  *ExtensionConfig = ?config.all.data[i];
-        val is_carried: bool             = extension.dir == nil && builtin_exists(extension.name);
-        if (!is_carried) { assembly_add_extension(core, config, extension); }
+    for (i < others.len && i < PREPARING) {
+        assembly_begin(?slots[i], core, others.data[i]);
+        i = i + 1;
+    }
+    i = 0;
+    for (i < BUILTIN_COUNT) {
+        val extension: *ExtensionConfig = config_find_extension(config, BUILTIN_NAMES[i]);
+        if (extension.dir == nil) {
+            var one: Preparation;
+            assembly_begin(?one, core, extension);
+            assembly_add_extension(?one, config);
+        }
+        i = i + 1;
+    }
+
+    # an earlier extension always registers first, even when it was slower to compile
+    i = 0;
+    for (i < others.len) {
+        val slot: *Preparation = ?slots[i % PREPARING];
+        assembly_add_extension(slot, config);
+        if (i + PREPARING < others.len) { assembly_begin(slot, core, others.data[i + PREPARING]); }
         i = i + 1;
     }
     core_settle_roles(core, ASSEMBLY_CHOOSE);

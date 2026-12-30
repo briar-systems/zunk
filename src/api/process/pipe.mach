@@ -1,7 +1,7 @@
 # bidirectional piped process session with separate stdin, stdout, and stderr streams
 #
 # a PipeSession spawns an argv-only child with three OS pipes: writable stdin,
-# readable stdout (buffered up to PROCESS_OUTPUT_MAX), and readable stderr
+# readable stdout (spooled up to PROCESS_OUTPUT_MAX), and readable stderr
 # (captured in a separate bounded tail buffer). dedicated reader threads drain
 # stdout and stderr concurrently so stderr never mixes with stdout and never
 # blocks the child.
@@ -26,6 +26,7 @@ use std.types.string.str_equals;
 #[testing]
 use std.types.string.str_len;
 use std.types.view.View;
+use zunk.api.process.output;
 use zunk.util.clock.clock_after;
 use zunk.util.clock.clock_now;
 use zunk.util.memory.Bytes;
@@ -46,6 +47,7 @@ use zunk.util.process.PROCESS_FLOODED;
 use zunk.util.process.PROCESS_OUTPUT_MAX;
 use zunk.util.process.PROCESS_STOPPED;
 use zunk.util.process.PROCESS_TIMED_OUT;
+use zunk.util.process.PROCESS_WRITE_ERROR;
 use zunk.util.process.ProcessEnd;
 use zunk.util.process.ProcessListener;
 
@@ -81,16 +83,17 @@ val PIPE_REAP_POLL_NS: i64 = 2000000;
 # killed:         true once exec.kill_group has been issued
 # out_r:          parent read end of child stdout, owned by stdout reader until joined
 # err_r:          parent read end of child stderr, owned by stderr reader until joined
-# state_lock:     guards stdout_buf, stderr_buf, stderr_head, stderr_wrapped,
-#                 seq, total_bytes, flooded, out_eof, err_eof, and done
+# state_lock:     guards log, stderr_buf, stderr_head, stderr_wrapped,
+#                 seq, total_bytes, failure, out_eof, err_eof, and done
 # cond:           notifies waiters when stdout arrives, readers hit EOF, or session ends
-# stdout_buf:     captured stdout bytes indexed by cursor offset
+# log:            captured stdout bytes followed on exit by the stderr tail
+# saved_err:      length of the saved stderr tail
 # stderr_buf:     bounded rolling tail buffer of captured stderr bytes
 # stderr_head:    oldest-byte index in stderr_buf once wrapped
 # stderr_wrapped: true once stderr_buf has wrapped into a fixed-size ring
 # seq:            monotonically incremented each time stdout bytes arrive
 # total_bytes:    total stdout bytes read for flood protection
-# flooded:        true once stdout exceeded PROCESS_OUTPUT_MAX
+# failure:        PROCESS_FLOODED or PROCESS_WRITE_ERROR when output capture fails
 # out_eof:        true once the stdout reader thread reached EOF
 # err_eof:        true once the stderr reader thread reached EOF
 # done:           true once readers joined, pipes closed, and child reaped
@@ -106,13 +109,14 @@ pub rec PipeSession {
     err_r:          usize;
     state_lock:     mutex.Mutex;
     cond:           condition.Condition;
-    stdout_buf:     Bytes;
+    log:            output.Output;
+    saved_err:      usize;
     stderr_buf:     Bytes;
     stderr_head:    usize;
     stderr_wrapped: bool;
     seq:            u64;
     total_bytes:    usize;
-    flooded:        bool;
+    failure:        ProcessEnd;
     out_eof:        bool;
     err_eof:        bool;
     done:           bool;
@@ -171,11 +175,10 @@ fun pipe_stderr_copy_bounded(s: *PipeSession, out: *Bytes, cap: usize) {
     if (s.stderr_head > 0) { bytes_append(out, s.stderr_buf.data, s.stderr_head); }
 }
 
-# reader thread draining child stdout into stdout_buf until EOF
+# reader thread draining child stdout into log until EOF
 fun pipe_stdout_reader(arg: *u8) {
-    val s:         *PipeSession = arg::*PipeSession;
-    var buf:       [PIPE_READ_BUF]u8;
-    var hit_flood: bool         = false;
+    val s:   *PipeSession = arg::*PipeSession;
+    var buf: [PIPE_READ_BUF]u8;
 
     for {
         val n: i64 = os.read(s.out_r, ?buf[0], PIPE_READ_BUF);
@@ -183,14 +186,11 @@ fun pipe_stdout_reader(arg: *u8) {
 
         val got: usize = n::usize;
         mutex.lock(?s.state_lock);
-        if (!hit_flood) {
+        if (s.failure == 0) {
             s.total_bytes = s.total_bytes + got;
-            if (s.total_bytes > PROCESS_OUTPUT_MAX) {
-                s.flooded = true;
-                hit_flood = true;
-            }
+            if (s.total_bytes > PROCESS_OUTPUT_MAX)                { s.failure = PROCESS_FLOODED; }
+            or (!output.output_append(?s.log, ?buf[0], got, true)) { s.failure = PROCESS_WRITE_ERROR; }
             or {
-                bytes_append(?s.stdout_buf, ?buf[0], got);
                 s.seq = s.seq + 1;
             }
             condition.broadcast(?s.cond);
@@ -245,6 +245,9 @@ pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
     val exec_path: str = found.ok;
     fin { text_drop(exec_path); }
 
+    var log: output.Output;
+    if (!output.output_open(?log, why)) { ret nil; }
+
     var in_r:  usize = os.INVALID_HANDLE;
     var in_w:  usize = os.INVALID_HANDLE;
     var out_r: usize = os.INVALID_HANDLE;
@@ -257,6 +260,7 @@ pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
     if (rc == 0) { rc = os.pipe(?err_r, ?err_w); }
     if (rc < 0) {
         close_if_open(?in_r);
+        output.output_drop(?log);
         close_if_open(?in_w);
         close_if_open(?out_r);
         close_if_open(?out_w);
@@ -282,6 +286,7 @@ pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
     close_if_open(?err_w);
 
     if (sel spawned.err) {
+        output.output_drop(?log);
         close_if_open(?in_w);
         close_if_open(?out_r);
         close_if_open(?err_r);
@@ -300,7 +305,7 @@ pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
     s.err_r      = err_r;
     s.state_lock = mutex.make();
     s.cond       = condition.make();
-    s.stdout_buf = vector_make[u8]();
+    s.log        = log;
     s.stderr_buf = vector_make[u8]();
     ret s;
 }
@@ -386,22 +391,22 @@ pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, l
 
     for {
         mutex.lock(?s.state_lock);
-        val eof_all: bool = s.out_eof && s.err_eof;
-        val flooded: bool = s.flooded;
+        val eof_all: bool       = s.out_eof && s.err_eof;
+        val failure: ProcessEnd = s.failure;
         mutex.unlock(?s.state_lock);
 
         if (how == PROCESS_EXITED) {
             val last: i64 = atomic.load(until);
             if (atomic.load(stop) != 0)          { how = PROCESS_STOPPED; }
             or (last != 0 && clock_now() > last) { how = PROCESS_TIMED_OUT; }
-            or (flooded)                         { how = PROCESS_FLOODED; }
+            or (failure != 0)                    { how = failure; }
 
             if (how != PROCESS_EXITED) { pipe_session_stop(s); }
         }
 
         if (listener != nil && clock_now() >= next) {
             follow.len = 0;
-            pipe_session_read(s, cursor, ?follow, ?cursor);
+            output.output_follow(?s.log, ?cursor, ?follow);
             if (follow.len > 0) { listener(context, View{data: follow.data, len: follow.len}); }
             next = clock_now() + PIPE_FOLLOW_MS;
         }
@@ -409,7 +414,7 @@ pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, l
         if (eof_all) { brk; }
 
         mutex.lock(?s.state_lock);
-        if (!(s.out_eof && s.err_eof) && !s.flooded && atomic.load(stop) == 0) {
+        if (!(s.out_eof && s.err_eof) && s.failure == 0 && atomic.load(stop) == 0) {
             val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(PIPE_POLL_MS));
         }
         mutex.unlock(?s.state_lock);
@@ -435,6 +440,15 @@ pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, l
 # s: the session
 pub fun pipe_session_mark_done(s: *PipeSession) {
     mutex.lock(?s.state_lock);
+    var tail: Bytes = vector_make[u8]();
+    pipe_stderr_copy_bounded(s, ?tail, PIPE_STDERR_MAX);
+    if (output.output_append(?s.log, tail.data, tail.len, false)) {
+        s.saved_err = tail.len;
+        vector_drop[u8](?s.stderr_buf);
+        s.stderr_buf = vector_make[u8]();
+    }
+    vector_drop[u8](?tail);
+    output.output_close(?s.log);
     s.done = true;
     condition.broadcast(?s.cond);
     mutex.unlock(?s.state_lock);
@@ -489,7 +503,7 @@ pub fun pipe_session_drop(s: *PipeSession) {
     pipe_session_close_input(s);
     close_if_open(?s.out_r);
     close_if_open(?s.err_r);
-    vector_drop[u8](?s.stdout_buf);
+    output.output_drop(?s.log);
     vector_drop[u8](?s.stderr_buf);
     object_drop[PipeSession](s);
 }
@@ -575,17 +589,12 @@ pub fun pipe_session_wait_output(s: *PipeSession, stop: *i64, wait_ms: i64, idle
 # read captured stdout bytes starting at byte offset from
 # ---
 # s:           the session
-# from:        byte offset in stdout_buf
+# from:        byte offset in log
 # out:         receives newly appended stdout bytes
 # next_offset: receives total stdout bytes captured so far
 pub fun pipe_session_read(s: *PipeSession, from: usize, out: *Bytes, next_offset: *usize) {
-    mutex.lock(?s.state_lock);
-    fin { mutex.unlock(?s.state_lock); }
-
-    var start: usize = from;
-    if (start > s.stdout_buf.len) { start = s.stdout_buf.len; }
-    if (s.stdout_buf.len > start) { bytes_append(out, ?s.stdout_buf.data[start], s.stdout_buf.len - start); }
-    @next_offset = s.stdout_buf.len;
+    @next_offset = output.output_size(?s.log);
+    output.output_read(?s.log, from, @next_offset, out);
 }
 
 # read captured stderr bytes (up to the latest PIPE_STDERR_MAX bytes)
@@ -595,16 +604,19 @@ pub fun pipe_session_read(s: *PipeSession, from: usize, out: *Bytes, next_offset
 pub fun pipe_session_read_stderr(s: *PipeSession, out: *Bytes) {
     mutex.lock(?s.state_lock);
     fin { mutex.unlock(?s.state_lock); }
+    if (s.saved_err > 0) {
+        val at: usize = output.output_size(?s.log);
+        output.output_read(?s.log, at, at + s.saved_err, out);
+        ret;
+    }
     pipe_stderr_copy_bounded(s, out, PIPE_STDERR_MAX);
 }
 
 test pipe_stderr__bounded_ring_preserves_tail_order {
     if (!memory_test_init()) { ret 1; }
     var s: PipeSession;
-    s.stdout_buf = vector_make[u8]();
     s.stderr_buf = vector_make[u8]();
     fin {
-        vector_drop[u8](?s.stdout_buf);
         vector_drop[u8](?s.stderr_buf);
     }
 

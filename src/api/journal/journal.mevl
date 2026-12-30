@@ -23,11 +23,20 @@ fun tell(kind: str, data: any = nil)
 # f:    called with each entry
 fun on(kind: str, f: fun(any))
 
-# read entries in journal order, optionally stopping at an id or selecting kinds
+# rebuild private state on the extension's thread before its first listener, timer or role.
+# register once at load. all readers see the same history through the end of registration.
+# later entries wait for listeners. wait is unavailable here. stateless copies do not restore.
+# ---
+# f: called once with read and last limited to that history
+fun restore(f: fun())
+
+# read entries in journal order
 # ---
 # from: the first id
-# to:   the last id, 0 for the newest entry, or an array of kinds to read through the newest
-#       entry. for example, ["tool", "undo"] includes tool.call. [] matches nothing
+# to:   the last id (0 for the newest), an array of kinds, or { to, kinds, fields }, all optional.
+#       ["tool", "undo"] includes tool.call. [] matches nothing. fields names the top-level keys
+#       to copy into each data record, as in { kinds: ["message"], fields: ["role", "usage"] }.
+#       with fields, [] or a non-record payload gives an empty record
 # ret:  each matching entry once
 fun read(from: int, to: any = 0) []any
 
@@ -35,6 +44,45 @@ fun read(from: int, to: any = 0) []any
 # ---
 # ret: the id, 0 when there is none
 fun last() int
+
+# walk the journal in small batches until enough has been read
+# ---
+# kinds:  kinds to read, as for read
+# fields: data keys to read, nil for the entire payload
+# take:   called for each match. return true to stop
+# latest: start with the newest entry and walk backwards
+fun walk(kinds: []str, fields: []str, take: fun(any) bool, latest: bool = false) do
+    var first:  int = 1
+    var end_id: int = last()
+    for first <= end_id do
+        var from: int = first
+        var to:   int = end_id
+        if to - from >= 64 do
+            if latest do
+                from = to - 63
+            end
+            or do
+                to = from + 63
+            end
+        end
+        var entries: []any = read(from, { to: to, kinds: kinds, fields: fields })
+        for i in 1..entries.len do
+            var at: int = i
+            if latest do
+                at = entries.len + 1 - i
+            end
+            if take(entries[at]) do
+                ret
+            end
+        end
+        if latest do
+            end_id = from - 1
+        end
+        or do
+            first = to + 1
+        end
+    end
+end
 
 # wait for an entry
 # ---
@@ -50,6 +98,14 @@ fun wait(kind: str, after: int, seconds: num = 0) any
 # hash: the hash
 # ret:  the contents, or nil when they are not stored
 fun blob(hash: str) str
+
+# verify stored contents without loading the blob into the VM
+# ---
+# hash:  lowercase sha256 hex hash
+# bytes: expected byte count
+# lines: expected line count, ignoring the empty line after a final newline
+# ret:   whether the journal's blob store holds a matching file
+fun blob_matches(hash: str, bytes: int, lines: int) bool
 
 # store text in the journal's blob folder by hash (64 MB max)
 # ---

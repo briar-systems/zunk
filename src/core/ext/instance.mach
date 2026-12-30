@@ -53,6 +53,7 @@ use zunk.util.memory.object_make;
 use zunk.util.memory.text_copy;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
+use zunk.util.memory.vector_insert;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
 
@@ -111,6 +112,8 @@ pub rec RoleWait {
 # dir:           the folder it came from, or nil for a built-in extension. spares use the lead's
 # program:       its vm
 # loaded:        its program is in the vm
+# restore:       optional first hook on the lead, registered during load
+# restoring:     journal reads stop at the startup boundary while inside this hook
 # hooks:         the functions it registered, each held in the vm
 # subscriptions: the journal entries it wants to be told of
 # mailbox:       the messages waiting for it
@@ -128,6 +131,8 @@ pub rec Instance {
     dir:           str;
     program:       vm.Vm;
     loaded:        bool;
+    restore:       opt[usize];
+    restoring:     bool;
     hooks:         Vector[vm.Value];
     subscriptions: Vector[Subscription];
     mailbox:       Mailbox;
@@ -298,16 +303,13 @@ pub fun instance_check(files: *Bundle, modules: *Module, count: usize, why: *Byt
     ret instance_compile(files, modules, count, ?made, why);
 }
 
-# run the top level of an extension's program, where it registers its functions
+# bind a private vm without running any extension code
 # ---
 # x:       the instance, its host set
-# image:   the program as instance_compile made it, copied
 # modules: the modules it can import
 # count:   how many modules there are
 # out:     called with what the program prints and the instance's host
-# why:     receives why it did not load
-# ret:     whether it ran
-pub fun instance_load(x: *Instance, image: Image, modules: *Module, count: usize, out: vm.Output, why: *Bytes) bool {
+pub fun instance_prepare(x: *Instance, modules: *Module, count: usize, out: vm.Output) {
     vm.init(?x.program, memory_allocator, vm.Options{threads: 1, ctx: x.host, out: out, err: out, limit: INSTANCE_LOAD_SECONDS});
     x.loaded = true;
 
@@ -321,7 +323,15 @@ pub fun instance_load(x: *Instance, image: Image, modules: *Module, count: usize
         modules[i].bind(?x.program);
         i = i + 1;
     }
+}
 
+# run the top level, where an extension registers its functions
+# ---
+# x:     the prepared instance
+# image: the compiled program, copied
+# why:   receives why it did not load
+# ret:   whether it ran
+pub fun instance_load(x: *Instance, image: Image, why: *Bytes) bool {
     # the limit is for the top level only. a message may take as long as it needs
     if (!vm.load(?x.program, image)) {
         val said: View = vm.failure(?x.program);
@@ -353,6 +363,16 @@ pub fun instance_start(instance: *Instance) bool {
     c.stack_reserve = INSTANCE_STACK_SIZE;
     c.name          = "extension";
 
+    # a timer or listener may already be waiting. restore runs before either
+    if (instance == instance.lead) {
+        if (sel instance.restore.some) {
+            mutex.lock(?instance.mailbox.lock);
+            vector_insert[Message](?instance.mailbox.queue, 0, Message{hook: instance.restore.some, data: text_copy("")});
+            mutex.unlock(?instance.mailbox.lock);
+            instance.restoring = true;
+        }
+    }
+
     val began: thread.Operation = thread.spawn_with_config(instance_run, instance::*u8, ?c, ?instance.worker);
     if (sel began.err) { ret false; }
     instance.started = true;
@@ -366,7 +386,12 @@ fun instance_run(arg: *u8) {
     val instance: *Instance = arg::*Instance;
     var message:  Message;
     for (mailbox_take(?instance.mailbox, ?message)) {
+        if (instance.restoring) { vm.limit(?instance.program, INSTANCE_LOAD_SECONDS); }
         val is_done: bool = instance_handle(instance, ?message);
+        if (instance.restoring) {
+            instance.restoring = false;
+            vm.limit(?instance.program, 0.0);
+        }
         instance_drop_resources(instance);
         if (is_done || !instance_continue(instance, ?message)) {
             mailbox_finish(?instance.mailbox);
@@ -575,6 +600,12 @@ pub fun instance_drop(instance: *Instance) {
 
     vector_drop[Subscription](?instance.subscriptions);
     vector_drop[vm.Value](?instance.hooks);
+    # messages can remain if loading failed or a thread could not start
+    i = 0;
+    for (i < instance.mailbox.queue.len) {
+        text_drop(instance.mailbox.queue.data[i].data);
+        i = i + 1;
+    }
     vector_drop[Message](?instance.mailbox.queue);
 
     vector_drop[*Instance](?instance.spares);

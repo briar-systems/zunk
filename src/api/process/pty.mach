@@ -25,6 +25,7 @@ use std.types.string.str_len;
 use std.types.view.View;
 use vt_key:    vt.key;
 use vt_screen: vt.screen;
+use zunk.api.process.output;
 use zunk.util.clock.clock_after;
 use zunk.util.clock.clock_now;
 use zunk.util.memory.Bytes;
@@ -45,6 +46,7 @@ use zunk.util.process.PROCESS_FLOODED;
 use zunk.util.process.PROCESS_OUTPUT_MAX;
 use zunk.util.process.PROCESS_STOPPED;
 use zunk.util.process.PROCESS_TIMED_OUT;
+use zunk.util.process.PROCESS_WRITE_ERROR;
 use zunk.util.process.ProcessCommand;
 use zunk.util.process.ProcessEnd;
 use zunk.util.process.ProcessListener;
@@ -115,7 +117,9 @@ pub rec PtyScreen {
 # cond:        notifies waiters when new output arrives or the session ends
 # vt:          headless terminal emulator tracking the visible screen
 # stripper:    incremental escape stripper feeding log
-# log:         readable plain-text log indexed by cursor offset
+# log:         stripped bytes followed on exit by the final screen text
+# screen:      final viewport metadata and title
+# saved_text:  size of the final screen text on disk
 # seq:         monotonically incremented each time output bytes arrive
 # total_bytes: total raw bytes read from the PTY for flood protection
 # done:        true once job state is finalized after the reader finishes
@@ -128,7 +132,9 @@ pub rec PtySession {
     cond:        condition.Condition;
     vt:          vt_screen.Vt;
     stripper:    PtyStripper;
-    log:         Bytes;
+    log:         output.Output;
+    screen:      PtyScreen;
+    saved_text:  usize;
     seq:         u64;
     total_bytes: usize;
     done:        bool;
@@ -370,11 +376,14 @@ pub fun pty_session_start(command: ProcessCommand, cwd: str, rows: u16, cols: u1
     s.ctl_lock   = mutex.make();
     s.state_lock = mutex.make();
     s.cond       = condition.make();
-    s.log        = vector_make[u8]();
+    if (!output.output_open(?s.log, why)) {
+        object_drop[PtySession](s);
+        ret nil;
+    }
 
     val vt_err: err[A.Error] = vt_screen.init(?s.vt, memory_allocator, rows::i32, cols::i32, PTY_HISTORY_LIMIT);
     if (sel vt_err.err) {
-        vector_drop[u8](?s.log);
+        output.output_drop(?s.log);
         object_drop[PtySession](s);
         bytes_append_str(why, "could not initialize terminal emulator");
         ret nil;
@@ -395,7 +404,7 @@ pub fun pty_session_start(command: ProcessCommand, cwd: str, rows: u16, cols: u1
             bytes_append_str(why, "program not found: ");
             bytes_append_str(why, command.args[0]);
             vt_screen.dnit(?s.vt);
-            vector_drop[u8](?s.log);
+            output.output_drop(?s.log);
             object_drop[PtySession](s);
             ret nil;
         }
@@ -407,7 +416,7 @@ pub fun pty_session_start(command: ProcessCommand, cwd: str, rows: u16, cols: u1
     if (sel spawned.err) {
         bytes_append_str(why, pty.message(spawned.err));
         vt_screen.dnit(?s.vt);
-        vector_drop[u8](?s.log);
+        output.output_drop(?s.log);
         object_drop[PtySession](s);
         ret nil;
     }
@@ -419,17 +428,27 @@ pub fun pty_session_start(command: ProcessCommand, cwd: str, rows: u16, cols: u1
 }
 
 # record raw PTY bytes into VT state and stripped log, and collect any VT reply
-fun pty_session_ingest(s: *PtySession, data: *u8, len: usize, reply: *Bytes, overflow: *bool) {
+# ---
+# s:     the session
+# data:  output to feed
+# len:   number of raw bytes
+# reply: receives replies to terminal queries
+# plain: scratch space for stripped output
+# ret:   zero on success or the reason to stop the child
+fun pty_session_ingest(s: *PtySession, data: *u8, len: usize, reply: *Bytes, plain: *Bytes) ProcessEnd {
     mutex.lock(?s.state_lock);
+    fin { mutex.unlock(?s.state_lock); }
     s.total_bytes = s.total_bytes + len;
-    if (s.total_bytes > PROCESS_OUTPUT_MAX) { @overflow = true; }
+    if (s.total_bytes > PROCESS_OUTPUT_MAX) { ret PROCESS_FLOODED; }
 
     val ferr: err[A.Error] = vt_screen.feed(?s.vt, data, len);
-    pty_stripper_feed(?s.stripper, data, len, ?s.log);
+    plain.len = 0;
+    pty_stripper_feed(?s.stripper, data, len, plain);
+    if (!output.output_append(?s.log, plain.data, plain.len, true)) { ret PROCESS_WRITE_ERROR; }
     val rerr: err[A.Error] = vt_screen.take_reply(?s.vt, reply);
     s.seq = s.seq + 1;
     condition.broadcast(?s.cond);
-    mutex.unlock(?s.state_lock);
+    ret 0;
 }
 
 # write raw bytes to pty_handle while ctl_lock is held
@@ -463,10 +482,12 @@ pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, lis
     var how:    ProcessEnd = PROCESS_EXITED;
     var next:   i64        = clock_now() + PTY_FOLLOW_MS;
     var buf:    [PTY_READ_BUF]u8;
+    var plain:  Bytes      = vector_make[u8]();
     var reply:  Bytes      = vector_make[u8]();
     var follow: Bytes      = vector_make[u8]();
     var cursor: usize      = 0;
     fin {
+        vector_drop[u8](?plain);
         vector_drop[u8](?reply);
         vector_drop[u8](?follow);
     }
@@ -488,19 +509,18 @@ pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, lis
             if (n.ok == 0) { brk; }
 
             reply.len = 0;
-            var overflow: bool = false;
-            pty_session_ingest(s, ?buf[0], n.ok, ?reply, ?overflow);
+            val failure: ProcessEnd = pty_session_ingest(s, ?buf[0], n.ok, ?reply, ?plain);
             if (reply.len > 0) { pty_session_write_locked(s, reply.data, reply.len, nil); }
 
-            if (overflow && how == PROCESS_EXITED) {
-                how = PROCESS_FLOODED;
+            if (failure != 0 && how == PROCESS_EXITED) {
+                how = failure;
                 pty_session_stop(s);
             }
         }
 
         if (listener != nil && clock_now() >= next) {
             follow.len = 0;
-            pty_session_read(s, cursor, ?follow, ?cursor);
+            output.output_follow(?s.log, ?cursor, ?follow);
             if (follow.len > 0) { listener(context, View{data: follow.data, len: follow.len}); }
             next = clock_now() + PTY_FOLLOW_MS;
         }
@@ -531,6 +551,14 @@ pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, lis
 # s: the session
 pub fun pty_session_mark_done(s: *PtySession) {
     mutex.lock(?s.state_lock);
+    pty_snapshot_locked(s, ?s.screen);
+    vt_screen.dnit(?s.vt);
+    if (output.output_append(?s.log, s.screen.text.data, s.screen.text.len, false)) {
+        s.saved_text = s.screen.text.len;
+        vector_drop[u8](?s.screen.text);
+        s.screen.text = vector_make[u8]();
+    }
+    output.output_close(?s.log);
     s.done = true;
     condition.broadcast(?s.cond);
     mutex.unlock(?s.state_lock);
@@ -553,8 +581,13 @@ pub fun pty_session_stop(s: *PtySession) {
 # s: the session to release
 pub fun pty_session_drop(s: *PtySession) {
     if (s == nil) { ret; }
-    vt_screen.dnit(?s.vt);
-    vector_drop[u8](?s.log);
+    if (s.done)   { pty_screen_drop(?s.screen); }
+    or {
+        pty_session_stop(s);
+        pty.close_output(?s.pty_output);
+        vt_screen.dnit(?s.vt);
+    }
+    output.output_drop(?s.log);
     object_drop[PtySession](s);
 }
 
@@ -586,6 +619,11 @@ pub fun pty_session_send_key(s: *PtySession, spec: View, why: *Bytes) bool {
     fin { vector_drop[u8](?encoded); }
 
     mutex.lock(?s.state_lock);
+    if (s.done) {
+        mutex.unlock(?s.state_lock);
+        bytes_append_str(why, "process has already ended");
+        ret false;
+    }
     val enc_err: err[A.Error] = vt_screen.encode_key(?s.vt, k, ?encoded);
     mutex.unlock(?s.state_lock);
     if (sel enc_err.err) {
@@ -605,6 +643,11 @@ pub fun pty_session_send_key(s: *PtySession, spec: View, why: *Bytes) bool {
 # ret:  true on success
 pub fun pty_session_resize(s: *PtySession, rows: u16, cols: u16, why: *Bytes) bool {
     mutex.lock(?s.state_lock);
+    if (s.done) {
+        mutex.unlock(?s.state_lock);
+        bytes_append_str(why, "process has already ended");
+        ret false;
+    }
     val vt_err: err[A.Error] = vt_screen.resize(?s.vt, rows::i32, cols::i32);
     mutex.unlock(?s.state_lock);
     if (sel vt_err.err) {
@@ -693,32 +736,35 @@ pub fun pty_session_wait_output(s: *PtySession, stop: *i64, wait_ms: i64, idle_m
     ret true;
 }
 
-# read stripped plain-text output starting at byte offset from
-# ---
-# s:           the session
-# from:        byte offset in log (<= 0 reads from start)
-# out:         receives newly appended output bytes
-# next_offset: receives new cursor offset
-pub fun pty_session_read(s: *PtySession, from: usize, out: *Bytes, next_offset: *usize) {
-    mutex.lock(?s.state_lock);
-    fin { mutex.unlock(?s.state_lock); }
-
-    var start: usize = from;
-    if (start > s.log.len) { start = s.log.len; }
-    if (s.log.len > start) { bytes_append(out, ?s.log.data[start], s.log.len - start); }
-    @next_offset = s.log.len;
-}
-
 # snapshot the rendered terminal screen state
 # ---
 # s:   the session
 # out: receives the snapshot, released with pty_screen_drop
 pub fun pty_session_screen(s: *PtySession, out: *PtyScreen) {
-    out.text  = vector_make[u8]();
-    out.title = vector_make[u8]();
-
     mutex.lock(?s.state_lock);
     fin { mutex.unlock(?s.state_lock); }
+    if (!s.done) {
+        pty_snapshot_locked(s, out);
+        ret;
+    }
+    @out      = s.screen;
+    out.title = vector_make[u8]();
+    bytes_append(?out.title, s.screen.title.data, s.screen.title.len);
+    out.text = vector_make[u8]();
+    if (s.saved_text > 0) {
+        val at: usize = output.output_size(?s.log);
+        output.output_read(?s.log, at, at + s.saved_text, ?out.text);
+    }
+    or { bytes_append(?out.text, s.screen.text.data, s.screen.text.len); }
+}
+
+# capture a live viewport while holding state_lock
+# ---
+# s:   the session
+# out: receives the snapshot, released with pty_screen_drop
+fun pty_snapshot_locked(s: *PtySession, out: *PtyScreen) {
+    out.text  = vector_make[u8]();
+    out.title = vector_make[u8]();
 
     val serr: err[A.Error] = vt_screen.snapshot_text(?s.vt, ?out.text);
     out.rows       = s.vt.rows::i64;

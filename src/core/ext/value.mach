@@ -11,7 +11,6 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
-#[testing]
 use std.types.string.str_equals;
 use std.types.string.str_len;
 use std.types.view.View;
@@ -186,6 +185,50 @@ pub fun value_read(program: *vm.Vm, text: *u8, n: usize) vm.Value {
     ret out;
 }
 
+# read only selected fields without decoding or caching the other subtrees
+# ---
+# program: the receiving vm
+# text:    the payload as json
+# fields:  top-level keys to include
+# ret:     a fresh record, empty for a non-object
+pub fun value_read_fields(program: *vm.Vm, text: str, fields: *Vector[str]) vm.Value {
+    var doc: JsonDoc;
+    if (fields.len == 0 || !json_doc_parse(text, str_len(text), ?doc)) { ret vm.record(program); }
+    fin { json_doc_drop(?doc); }
+    val root: *JsonValue = json_doc_root(?doc);
+    if (!json_value_is_object(root)) { ret vm.record(program); }
+    ret value_record(program, root, fields);
+}
+
+# copy an object in its original key order
+# ---
+# program: the receiving vm
+# value:   the parsed object
+# fields:  keys to include, nil for all of them
+# ret:     a fresh record
+fun value_record(program: *vm.Vm, value: *JsonValue, fields: *Vector[str]) vm.Value {
+    val out:  vm.Value = vm.record(program);
+    var name: Bytes    = vector_make[u8]();
+    fin { vector_drop[u8](?name); }
+    var i: usize = 0;
+    for (i < json_value_count(value)) {
+        name.len = 0;
+        json_value_append_key(value, i, ?name);
+        val key: str = bytes_str(?name);
+        if (fields != nil) {
+            var j: usize = 0;
+            for (j < fields.len && !str_equals(key, fields.data[j])) { j = j + 1; }
+            if (j == fields.len) {
+                i = i + 1;
+                cnt;
+            }
+        }
+        vm.put(program, out, key, value_from_json(program, json_value_at(value, i)));
+        i = i + 1;
+    }
+    ret out;
+}
+
 # make a vm value from a parsed one
 # ---
 # program: the vm to make it in
@@ -213,18 +256,7 @@ pub fun value_from_json(program: *vm.Vm, value: *JsonValue) vm.Value {
         ret list;
     }
 
-    if (json_value_is_object(value)) {
-        val rec_: vm.Value = vm.record(program);
-        var i:    usize    = 0;
-        for (i < json_value_count(value)) {
-            var name: Bytes = vector_make[u8]();
-            json_value_append_key(value, i, ?name);
-            vm.put(program, rec_, bytes_str(?name), value_from_json(program, json_value_at(value, i)));
-            vector_drop[u8](?name);
-            i = i + 1;
-        }
-        ret rec_;
-    }
+    if (json_value_is_object(value)) { ret value_record(program, value, nil); }
 
     if (json_value_is_bool(value)) { ret vm.bool(json_value_bool(value)); }
     if (json_value_is_int(value))  { ret vm.int(program, json_value_int(value)); }

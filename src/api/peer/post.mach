@@ -18,12 +18,15 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
+use std.types.path.is_abs;
 use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_compare;
 use std.types.string.str_ends_with;
 use std.types.string.str_equals;
+use std.types.string.str_len;
+use std.types.string.str_starts_with;
 use zunk.core.core.CORE_NAME;
 use zunk.core.core.Core;
 use zunk.core.ext.instance.Instance;
@@ -31,6 +34,7 @@ use zunk.core.grant.GRANT_SESSION;
 use zunk.core.grant.grant_list_allows;
 use zunk.core.journal.blob.blob_hash;
 use zunk.core.journal.journal.journal_append;
+use zunk.core.shared.shared_is_name;
 use zunk.util.clock.clock_now;
 use zunk.util.clock.clock_wall;
 use zunk.util.json.JsonDoc;
@@ -323,6 +327,18 @@ fun post_take_mail(post: *Post) {
     }
 }
 
+# peer ids become inbox directory names. grants compare absolute, clean folder paths
+# ---
+# id:     what the peer calls itself
+# folder: the workspace it reports
+# ret:    whether these can be used, not whether they authenticate a sender
+fun peer_address_is_valid(id: str, folder: str) bool {
+    if (!shared_is_name(id) || !is_abs(folder)) { ret false; }
+    val clean: str = path_resolve(folder, ".");
+    fin { text_drop(clean); }
+    ret str_equals(folder, clean);
+}
+
 # journal something that was sent to a session
 # ---
 # post: the session
@@ -334,8 +350,14 @@ fun post_take_file(post: *Post, file: str) bool {
     fin { post_drop_file(?had); }
     val root: *JsonValue = json_doc_root(?had.doc);
 
-    val from: str = json_value_copy_text(json_value_get(json_value_get(root, "from"), "folder"));
-    fin { text_drop(from); }
+    val sender: *JsonValue = json_value_get(root, "from");
+    val id:     str        = json_value_copy_text(json_value_get(sender, "id"));
+    val from:   str        = json_value_copy_text(json_value_get(sender, "folder"));
+    fin {
+        text_drop(id);
+        text_drop(from);
+    }
+    if (!peer_address_is_valid(id, from)) { ret true; }
     mutex.lock(post.instance.guard);
     val is_heard: bool = grant_list_allows(?post.instance.about.grants, GRANT_SESSION, from);
     mutex.unlock(post.instance.guard);
@@ -378,26 +400,33 @@ pub fun peer_drop(peer: *Peer) {
 # read what an open session told, and remove what one left behind that is gone
 # ---
 # file: its file
+# name: the file name, including POST_SUFFIX
 # peer: receives the session, released with peer_drop when this returned true
 # ret:  whether it is open
-fun peer_read(file: str, peer: *Peer) bool {
+fun peer_read(file: str, name: str, peer: *Peer) bool {
     var had: PostFile;
     if (!post_read_file(file, ?had)) { ret false; }
     fin { post_drop_file(?had); }
 
     val root: *JsonValue = json_doc_root(?had.doc);
-    val age:  i64        = clock_wall() - json_value_int(json_value_get(root, "at"));
+    val at:   i64        = json_value_int(json_value_get(root, "at"));
+    val now:  i64        = clock_wall();
+    if (at <= 0 || at > now) { ret false; }
+    val age: i64 = now - at;
     if (age > POST_SWEEP_MS) { val gone: err[io_error.Error] = fs.remove_file(file); }
     if (age > POST_GONE_MS)  { ret false; }
 
+    val id:     str = json_value_copy_text(json_value_get(root, "id"));
+    val folder: str = json_value_copy_text(json_value_get(root, "folder"));
+    if (!peer_address_is_valid(id, folder) || !str_starts_with(name, id) || !str_equals(?name[str_len(id)], POST_SUFFIX)) {
+        text_drop(id);
+        text_drop(folder);
+        ret false;
+    }
     var about: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?about); }
     json_write_value(?about, json_value_get(root, "about"));
-    @peer = Peer{
-        id:     json_value_copy_text(json_value_get(root, "id")),
-        folder: json_value_copy_text(json_value_get(root, "folder")),
-        about:  text_copy(bytes_str(?about))
-    };
+    @peer = Peer{id: id, folder: folder, about: text_copy(bytes_str(?about))};
     ret true;
 }
 
@@ -417,7 +446,7 @@ pub fun peer_visit(post: *Post, visit: fun(*Peer, ptr), ctx: ptr) {
     for (name != nil) {
         val file: str = path_resolve(dir, name);
         var peer: Peer;
-        if (peer_read(file, ?peer)) {
+        if (peer_read(file, name, ?peer)) {
             if (!str_equals(peer.id, post.id)) { visit(?peer, ctx); }
             peer_drop(?peer);
         }

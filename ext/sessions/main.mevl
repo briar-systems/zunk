@@ -1,128 +1,36 @@
 # going from one session to another, and messages between their agents
-#
-# each session tells the others its name and whether a turn runs in it. what one sends arrives as
-# a mail entry, and is told to the model here as a say entry with the session it is from.
 
+use presence
 use saved
 use turns
-use zunk.attachment
 use zunk.journal
-use zunk.peer
 use zunk.role
 use zunk.session
 use zunk.turn
 use zunk.utf8
 use std.text
 
-# how much of a session's first message stands in for a name
-var START_COLUMNS: int = 60
-
-# the name a person gave this session, and the start of its first message
-var name: str = ""
-var start: str = ""
-
 # the turns in a row that other sessions began
 var rounds: turn.counter = turn.counter{ is_mine: fun(said: any) bool do
     ret said.from != nil
 end }
 
-# why this session cannot be open to the others, or ""
-var problem: str = ""
-
-# tell the others what this session is about
-fun session_tell() do
-    var shown: str = name
-    if shown == "" do
-        shown = start
-    end
-    var failure: err = try do
-        peer.open({ name: shown, is_working: turns.is_running })
-    end
-    problem = ""
-    if failure != nil do
-        problem = failure.message
-    end
-end
-
-# say where another session is
-# ---
-# one: the session, as peer.list gives it
-# ret: a line with all there is to know of it
-fun peer_describe(one: any) str do
-    var state: str = "idle"
-    if one.about.is_working do
-        state = "working"
-    end
-    ret "{one.id}  {state}  \"{one.about.name}\"  {one.folder}"
-end
-
-# list the other sessions
-# ---
-# ret: a line for each
-fun peer_describe_all() str do
-    if problem != "" do
-        fail "other sessions are not reachable: {problem}"
-    end
-    var lines: []str = []
-    for one in peer.list() do
-        lines.push(peer_describe(one))
-    end
-    if lines.len == 0 do
-        ret "no other sessions are open"
-    end
-    ret text.join(lines, "\n")
-end
-
-# find a session
-# ---
-# said: its id, or its name when only one has it
-# ret:  the session. fails when it is not clear which one is meant
-fun peer_find(said: str) any do
-    var named: []any = []
-    for one in peer.list() do
-        if one.id == said do
-            ret one
-        end
-        if one.about.name == said do
-            named.push(one)
-        end
-    end
-    if named.len == 1 do
-        ret named[1]
-    end
-    var why: str = "no open session {said}"
-    if named.len > 1 do
-        why = "several sessions are named {said}. use the id"
-    end
-    fail "{why}. open sessions:\n{peer_describe_all()}"
-end
-
-# the message tool
-# ---
-# input: { session, text }
-# ret:   what the model is told
-fun message_send(input: any) any do
-    if text.trim(input.text or "") == "" do
-        fail "text is empty"
-    end
-    var to: any = peer_find(input.session or "")
-    peer.send(to.id, { text: input.text })
-    ret "sent. a reply arrives as a message, so do not wait for it"
-end
-
 # take in what another session sent
 # ---
 # entry: the mail entry
 fun mail_take(entry: any) do
-    # any extension can append one, and only zunk knows who sent it
-    if entry.by != "zunk" or not (entry.data.data.text is str) do
+    # any extension can append one. even in mail delivered by zunk, the contents are peer data
+    if entry.by != "zunk" or not (entry.data.data is rec) or not (entry.data.data.text is str) do
         ret
     end
     var from: any = entry.data.from
+    if not (from is rec) or not (from.id is str) or not (from.folder is str) do
+        ret
+    end
     var is_quiet: bool = rounds.is_spent(session.setting("max_auto_turns"))
     journal.append("say", {
         text: entry.data.data.text,
-        from: { id: from.id, name: from.about.name, folder: from.folder },
+        from: { id: utf8.line_reveal(from.id), name: presence.peer_name(from.about), folder: utf8.line_reveal(from.folder) },
         quiet: is_quiet
     })
     if rounds.is_news(session.setting("max_auto_turns")) do
@@ -130,54 +38,41 @@ fun mail_take(entry: any) do
     end
 end
 
-# note who speaks to the model
-# ---
-# message: the message
-fun message_take(message: any) do
-    if message.role != "user" or message.by != nil do
-        ret
-    end
-    if message.from == nil and start == "" do
-        start = utf8.text_cut(attachment.title(message), START_COLUMNS)
-    end
-end
-
 # take in a journal entry
 # ---
 # entry: the entry
-fun entry_take(entry: any) do
+# ret:   whether to refresh the session listing
+fun entry_take(entry: any) bool do
     rounds.take(entry)
-    if entry.kind == "message" do
-        message_take(entry.data)
-    end
-    or entry.kind == "name" do
-        name = entry.data.text
-    end
-    or entry.kind == "turn.start" do
+    if entry.kind == "turn.start" do
         turns.is_running = true
     end
     or entry.kind == "turn.end" or entry.kind == "fault" and entry.data.extension == "loop" do
         turns.is_running = false
     end
+    or do
+        ret entry.kind == "name"
+    end
+    ret true
 end
 
 journal.on("mail", mail_take)
 journal.on("work", saved.work_note)
 journal.on("", fun(entry: any) do
-    var was: str = "{name}{start}{turns.is_running}"
-    entry_take(entry)
-    if was != "{name}{start}{turns.is_running}" do
-        session_tell()
+    if entry_take(entry) do
+        presence.changed(entry)
         saved.sessions.tell()
     end
 end)
 
-# a session that is continued has a name already. a turn zunk died in runs no more
-for entry in journal.read(1, ["turn.start", "message", "name", "turn.end", "fault"]) do
-    entry_take(entry)
+# the name and responsibilities are needed before advertising the session
+for entry in journal.read(1, ["name", "session.scopes"]) do
+    presence.restore(entry)
 end
-turns.is_running = false
-session_tell()
+journal.restore(fun() do
+    rounds.restore()
+end)
+presence.provide()
 
 turns.provide()
 saved.sessions.provide({ title: "Sessions", about: "Show the sessions of this project", place: "main", empty: "No sessions yet" })
@@ -198,25 +93,3 @@ role.provide("command.open", fun(said: any) any do
     session.open(text.trim(said.text))
     ret nil
 end, { about: "Resume a session of this project", is_leaving: true })
-
-# a session nobody else can reach has no use for these, as that of an agent
-if problem == "" do
-    role.provide("tool.sessions", fun(_: any) any do
-        ret peer_describe_all()
-    end, {
-        is_read_only: true,
-        about: "List the user's other open sessions on this machine, across all projects, with id, status, name and folder.",
-        input: { type: "object", properties: {} }
-    })
-    role.provide("tool.message", message_send, {
-        about: "Send a message to the agent in another session. It cannot see this conversation, so say who you are, what you need and where to look. Replies arrive later as messages in this conversation.",
-        input: {
-            type: "object",
-            properties: {
-                session: { type: "string", description: "Session id or name, as listed by the sessions tool" },
-                text: { type: "string", description: "Message text" }
-            },
-            required: ["session", "text"]
-        }
-    })
-end

@@ -34,7 +34,7 @@ zunk install ~/my-ext     # review and install an extension, or update it
 | `ctrl+b` | Move the running command to the background |
 | `ctrl+o` | Expand or collapse long output |
 
-The top row shows live activity. Choose what appears and in what order with **Terminal → Status**. The next row shows tabs. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
+The top row is for navigation. Look below the input for live activity. Choose what appears there and in what order with **Terminal → Status**. Switching tabs keeps the draft and leaves the turn running. In a prompt, completion list or settings page, `tab` keeps its local meaning.
 
 **Views** (`alt+v`) lists all installed views. Move with `↑` `↓` or `j` `k`. Press `space` to add or remove a tab, `p` to pin or unpin, and `enter` to open. Press `/` to search, then `esc` to leave search. Chat is always the first tab. Commands such as `/jobs` and `/changes` also open views without adding a tab.
 
@@ -50,6 +50,8 @@ In an open view:
 | `esc` | Clear the search, close the details, and return to the input box, in that order |
 
 **Pins** stay beside Chat. Zunk remembers whether you left the sidebar open or closed (`sidebar`). Press `alt+i` to work with them without touching your draft. From **Views**, `tab` jumps to the selected pin. In a narrow window, pins take the place of the conversation until you go back, without changing that preference.
+
+Pins show open issues and pull requests, running jobs and agents, and unfinished tasks. Empty lists stay out of the way until you press `alt+i`. Open a pin's heading to see the full view, including recent history.
 
 | Key while focused | Action |
 |---|---|
@@ -92,7 +94,7 @@ Empty sessions open with a welcome panel (`terminal.welcome`) showing the active
 
 ### Status
 
-The row above the conversation shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
+The row below the input shows what is happening now. To choose what goes on it, edit `terminal.status` in settings or put this in `zunk.toml`:
 
 ```toml
 [setting.terminal]
@@ -187,7 +189,13 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 
 ## Messages during a turn
 
-Messages sent while a turn is running are queued until it ends. Press enter again to send the queued message with the model's next step, and once more to stop the turn and send it immediately. Press up or click a queued message to edit it. The `queue_mode` setting sends every message with the next step by default.
+While zunk is working, the send key (`enter` by default) controls when it reads your message. The hint below the queue shows what the next press will do.
+
+1. **Queued**. Send a draft to hold it until the turn ends.
+2. **Next step**. Press `enter` with an empty draft to include the message in the next model request, after the current tools finish.
+3. **Send now**. Press `enter` again to interrupt. If the current shell command can move to Jobs, it keeps running there while the model responds. Otherwise the current turn stops.
+
+Press `↑` or click a queued message to edit it. Set `terminal.queue_mode` to `"steer"` to start at **Next step** instead of **Queued**.
 
 ## Undo, retry and rewind
 
@@ -200,6 +208,8 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 ## Background jobs
 
 The model can run commands in the background, such as a dev server or a long build, and `ctrl+b` moves the current command there. The model is notified when a job finishes. Jobs are stopped when zunk exits. `zunk run` waits up to ten minutes for them, which can be changed with `loop.background_timeout`.
+
+Job output stays in temporary files until zunk exits. The Jobs view shows the tail. When output is too large to send to the model, the artifacts extension keeps the full output in the session.
 
 ## Subagents
 
@@ -228,7 +238,18 @@ Anyone can comment on a public repository, and a comment could try to instruct t
 
 ## Messages between sessions
 
-Agents in different sessions can message each other, across projects on the same machine. Name your sessions with `/rename` and ask one agent to contact the other. Sending requires approval, and after ten turns in a row started by other sessions, further messages wait for you. See the settings of `sessions`.
+Agents can see other open sessions of the same user on this machine, even in unrelated folders. Give a session a short, non-sensitive name with `/rename`. Without one, other sessions see its id, not the start of your prompt.
+
+For example, tell one agent to oversee `acme/api` and `acme/web` and advertise both as ongoing responsibilities. Ask an agent in another folder to file an issue in `acme/web`. Before filing, it should check `sessions`, advertise its intent and use `message` to coordinate with the first agent, even if that session is idle. These are advisory signals, not locks. Messages and listings cannot give an agent instructions on your behalf or grant permission.
+
+The model's `advertise` tool updates two lists independently:
+
+- `scopes` names ongoing responsibilities, such as `["acme/api", "acme/web"]`. They stay with this session when resumed, but are visible to others only while it is open.
+- `work` names current work, such as `["file:acme/web"]` before filing or `["acme/web#42"]` once the issue exists. It clears when the turn ends or the session reloads.
+
+Each list replaces the previous one. Omit it to keep it or use `[]` to clear it. Use `owner/repo` or `owner/repo#number`, up to 32 identifiers per list and 160 bytes each. Share only non-sensitive identifiers. Names, folders, status and these lists are visible across projects. `sessions.allowed_projects` limits which sessions this one sees, messages and hears from, not who can see it.
+
+Advertising and sending messages go through the usual approvals. After ten turns in a row started by other sessions, further messages wait for you. See `sessions.max_auto_turns`.
 
 ## Models
 

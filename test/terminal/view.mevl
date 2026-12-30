@@ -79,6 +79,31 @@ role.provide("test.views", fun(_: any) any do
     setting.change("terminal", "tabs", ["bells"])
     test_draw()
     test_expect(area.current() == "" and area.focus == "input" and not session.setting("sidebar"), "start in Chat without pins")
+    test_expect(header_height() == 1 and header.rows.len == 1 and test_rows_have(header.rows, "Chat"), "one navigation row")
+    turn_is_running = true
+    turn_started = time.now()
+    queue.queue_add({ text: "change course" })
+    test_draw()
+    test_expect(not test_rows_have(header.rows, "thinking") and test_rows_have([status_row], "thinking"), "live status stays with the draft")
+    test_expect(test_rows_have(main_lay(96).rows, "enter  Send at next step · enter again to send now"), "the queue teaches both presses")
+    queue.queue[1].say = 42
+    test_expect(test_rows_have(main_lay(96).rows, "Interrupt and send now"), "the next press interrupts")
+    work.is_held = true
+    test_expect(test_rows_have(main_lay(96).rows, "command continues in Jobs"), "a running command survives")
+    test_expect(test_rows_have(main_lay(46).rows, "enter  Send now · shell keeps running"), "compact handoff still explains the shell")
+    test_expect(test_rows_have(main_lay(28).rows, "enter  Send now"), "the key and next action fit")
+    work.is_handing_off = true
+    test_expect(queue_hint(96) == "" and test_rows_have(main_lay(96).rows, "Sending"), "no more presses during handoff")
+    work.entry_take({ kind: "work.held", data: { job: 27 } })
+    var detaches: []any = journal.read(journal.last(), ["work.detach.now"])
+    test_expect(not work.is_held and detaches.len == 1 and detaches[1].data == 27, "a late detach follows the still-pending say")
+    work.is_handing_off = false
+    queue.queue[1].from = { id: "peer" }
+    test_expect(queue_hint(96) == "", "a peer cannot prompt the person to interrupt")
+    queue.queue = []
+    work.is_held = false
+    turn_is_running = false
+    test_draw()
     test_press(["tab"])
     test_expect(area.current() == "bells" and area.focus == "views", "tab opens the first view in place of Chat")
     var items: []any = [{ kind: "title", label: "Doors" }]
@@ -182,15 +207,22 @@ role.provide("test.pins", fun(_: any) any do
     test_press(["tab", "alt+b"])
     test_expect(session.setting("sidebar"), "remember showing the sidebar")
     test_expect(area.current() == "" and area.focus == "input" and view_columns < 140, "pins beside Chat do not take the keys")
+    var done: any = { id: "old", label: "Finished", pin: false, has_details: true }
     var items: []any = []
     for i in 1..45 do
+        if i == 4 do
+            items.push(done)
+        end
         items.push({ id: "t{i}", label: "Task {i}", has_details: true })
     end
-    views.view_take({ name: "tasks", items: items })
+    items.push({ kind: "title", label: "Archived" })
+    items.push({ id: "older", label: "Earlier", pin: false })
+    views.view_take({ name: "tasks", sum: "2/47 done", pin_sum: "45 left", items: items })
     views.view_take({ name: "bells", items: [{ id: "b1", label: "Ring", part: 0.5, pin: { about: "At noon" }, has_details: true }] })
     test_draw()
     test_expect(test_rows_count(area.side_rows, "Bells") == 1 and test_rows_have(area.side_rows, "Ring"), "the first pin appears once")
     test_expect(test_rows_have(area.side_rows, "Task 5") and not test_rows_have(area.side_rows, "Task 6"), "pins limit long lists")
+    test_expect(test_rows_have(area.side_rows, "45 left") and not test_rows_have(area.side_rows, "Finished"), "only unfinished items count toward a page")
     test_expect(not test_rows_have(area.side_rows, "Work") and not test_rows_have(area.side_rows, "Usage"), "no groups or automatic views")
     editor.draft.start("draft")
     test_press(["alt+i", "d"])
@@ -211,7 +243,9 @@ role.provide("test.pins", fun(_: any) any do
     test_press(["m", "right", "escape", "s"])
     test_expect(not test_rows_have(area.side_rows, "Task ") and test_rows_have(area.side_rows, "Tasks"), "summary keeps just the heading")
     event_take({ kind: "paste", text: "ignored" })
-    test_press(["c", "left", "down", "enter"])
+    test_press(["c", "left"])
+    test_expect(not test_rows_have(area.side_rows, "Archived"), "no heading for an entirely hidden group")
+    test_press(["down", "enter"])
     test_expect(area.open_key() == "tasks/t43" and not area.inspecting and editor.draft.said == "draft", "last short page opens the right item and preserves the draft")
     test_press(["escape", "escape", "alt+i", "r", "escape"])
     test_expect(test_rows_have(area.side_rows, "1–5 of 45") and test_rows_have(area.side_rows, "At noon"), "reset just this pin")
@@ -253,7 +287,20 @@ role.provide("test.pins", fun(_: any) any do
     test_expect(view_columns == 40, "the conversation keeps some room: {view_columns}")
     test_press(["escape"])
 
-    test_press(["alt+b"])
+    area.side.pages.tasks = 3
+    views.view_take({ name: "tasks", sum: "1/1 done", pin_sum: "0 left", items: [done] })
+    test_draw()
+    test_expect(area.side.pages.tasks == 1 and not test_rows_have(area.side_rows, "Tasks") and not test_rows_have(area.side_rows, "Finished"), "finishing the last item resets the page and hides the section")
+    test_expect(test_rows_have(area.side_rows, "Ring") and not test_rows_have(area.side_rows, "No active items"), "keep only busy pins")
+    views.view_take({ name: "bells", items: [] })
+    test_draw()
+    test_expect(test_rows_count(area.side_rows, "No active items") == 1, "a single empty state")
+    test_press(["alt+i"])
+    test_expect(test_rows_have(area.side_rows, "Tasks") and test_rows_have(area.side_rows, "Bells") and not test_rows_have(area.side_rows, "Finished"), "inactive lists can still be arranged")
+    test_press(["escape"])
+    test_press(["tab"])
+    test_expect(test_marked() == "tasks/old" and test_rows_have(area.main_lay(80, 30), "1/1 done"), "full view keeps finished items and progress")
+    test_press(["escape", "alt+b"])
     test_expect(not area.side_is_shown() and area.focus == "input", "hide pins from Chat")
     test_expect(not session.setting("sidebar"), "remember hiding the sidebar")
     ret nil
