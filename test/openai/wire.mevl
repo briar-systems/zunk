@@ -1,0 +1,63 @@
+# the chat API signs the first call of each step, not every call of a batch
+
+# stream the pieces of a batch as separate deltas
+# ---
+# pieces: the calls in wire form
+# ret:    the answer for the loop
+fun test_stream(pieces: []any) any do
+    var got: any = wire.answer_begin()
+    for piece in pieces do
+        wire.chunk_take(got, { choices: [{ delta: { tool_calls: [piece] } }] })
+    end
+    wire.chunk_take(got, { choices: [{ finish_reason: "tool_calls" }] })
+    var answer: any = wire.answer_end(got)
+    if answer.thought != "" or text.find(json.write(answer.calls), "thought_signature") != 0 do
+        fail "provider data escaped into thoughts or executable calls"
+    end
+    ret answer
+end
+
+# check the requests after the loop has run the tools and context has read the journal
+role.provide("provider.signed", fun(asked: any) any do
+    var sent: any = json.parse(wire.request_build(asked, {})).messages
+    if sent.len == 2 do
+        ret test_stream([
+            { index: 0, id: "a", function: { name: "read", arguments: "\{\"path\":" }, extra_content: { google: { thought_signature: "a+/=" } } },
+            { index: 0, function: { arguments: " \"file\"}" } }
+        ])
+    end
+
+    var first: any = sent[3].tool_calls[1]
+    if first.id != "a" or first.extra_content == nil or first.extra_content.google.thought_signature != "a+/=" do
+        fail "lost the signature of the first step"
+    end
+    if first.function.arguments != "\{\"path\": \"file\"}" or sent[4].tool_call_id != "a" or text.find(sent[4].content, "sample") == 0 do
+        fail "changed the signed arguments or lost the read result"
+    end
+    if sent.len == 4 do
+        ret test_stream([
+            { index: 0, id: "b", function: { name: "read", arguments: json.write({ path: "file" }) } },
+            { index: 1, id: "c", function: { name: "read", arguments: json.write({ path: "file" }) } },
+            { index: 0, extra_content: { google: { thought_signature: "second" } } }
+        ])
+    end
+
+    var pair: any = sent[5].tool_calls
+    if pair[1].id != "b" or pair[1].extra_content.google.thought_signature != "second" or pair[2].id != "c" or pair[2].extra_content != nil do
+        fail "changed which call was signed"
+    end
+    ret { text: "replayed", calls: [] }
+end)
+
+# an unsigned API can send whole calls without indices, even one with invalid JSON
+var plain: any = test_stream([
+    { id: "u", function: { name: "read", arguments: json.write({ path: "file" }) } },
+    { id: "v", function: { name: "read", arguments: "\{" } }
+])
+var back: any = wire.message_convert({ role: "assistant", text: "", calls: plain.calls, kept: plain.kept })
+if plain.kept != nil or plain.calls[1].input.path != "file" or back.tool_calls[1].extra_content != nil do
+    fail "changed unsigned calls"
+end
+if plain.calls[2].input != nil or back.tool_calls[2].function.arguments != "\{" do
+    fail "lost invalid JSON"
+end
