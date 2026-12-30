@@ -21,6 +21,7 @@ use zunk.core.ext.instance.instance_add_hook;
 use zunk.core.ext.replay.replay_read;
 use zunk.core.ext.value.value_from_text;
 use zunk.core.ext.value.value_read;
+use zunk.core.ext.value.value_read_fields;
 use zunk.core.journal.blob.blob_read;
 use zunk.core.journal.blob.blob_store;
 use zunk.core.journal.journal.JournalEntry;
@@ -139,10 +140,11 @@ fun journal_api_text(program: *vm.Vm, text: str) vm.Value {
 
 # build a fresh record in journal_entry_write order. only the payload is json
 # ---
-# call:  the native call
-# entry: the entry, or nil
-# ret:   the value, nil for nil
-fun journal_api_entry(call: *vm.Call, entry: *JournalEntry) vm.Value {
+# call:   the native call
+# entry:  the entry, or nil
+# fields: payload keys to copy, nil for the full payload
+# ret:    the value, nil for nil
+fun journal_api_entry(call: *vm.Call, entry: *JournalEntry, fields: *Vector[str]) vm.Value {
     if (entry == nil) { ret vm.NIL; }
     val host: *ExtensionHost = vm.host(call);
     val m:    *vm.Vm         = call.vm;
@@ -151,7 +153,8 @@ fun journal_api_entry(call: *vm.Call, entry: *JournalEntry) vm.Value {
     vm.put(m, out, "at", vm.int(m, entry.at));
     vm.put(m, out, "by", journal_api_text(m, entry.by));
     vm.put(m, out, "kind", journal_api_text(m, entry.kind));
-    vm.put(m, out, "data", replay_read(?host.core.replay, m, entry));
+    if (fields == nil) { vm.put(m, out, "data", replay_read(?host.core.replay, m, entry)); }
+    or                 { vm.put(m, out, "data", value_read_fields(m, entry.data, fields)); }
     ret out;
 }
 
@@ -169,6 +172,26 @@ fun journal_api_matches(kind: str, kinds: *Vector[str]) bool {
     ret false;
 }
 
+# borrow the vm's terminated strings for the duration of a read
+# ---
+# call: the native call
+# list: an array of kinds or field names
+# out:  receives the strings
+# ret:  whether the array was valid
+fun journal_api_names(call: *vm.Call, list: vm.Value, out: *Vector[str]) bool {
+    if (!vm.is_array(list)) { ret false; }
+    var i: u64 = 0;
+    for (i < vm.len(list)) {
+        val item: vm.Value = vm.item(call.vm, list, i);
+        if (!vm.is_str(item)) { ret false; }
+        val name: View = vm.as_str(item);
+        if (str_len(name.data) != name.len) { ret false; }
+        vector_push[str](out, name.data);
+        i = i + 1;
+    }
+    ret true;
+}
+
 # zunk.journal.read
 # ---
 # call: the native call
@@ -176,32 +199,44 @@ fun journal_api_matches(kind: str, kinds: *Vector[str]) bool {
 fun journal_api_read(call: *vm.Call) vm.Value {
     val host:  *ExtensionHost = vm.host(call);
     var from:  i64            = vm.arg_int(call, 0);
-    val limit: vm.Value       = vm.arg(call, 1);
+    var limit: vm.Value       = vm.arg(call, 1);
     if (call.failed) { ret vm.NIL; }
 
-    # borrow the vm's terminated strings for the duration of this call
-    var kinds: Vector[str] = vector_make[str]();
-    fin { vector_drop[str](?kinds); }
-    var to: i64 = 0;
-    if (vm.is_array(limit)) {
-        if (vm.len(limit) == 0) { ret vm.array(call.vm); }
-        var i: u64 = 0;
-        for (i < vm.len(limit)) {
-            val item: vm.Value = vm.item(call.vm, limit, i);
-            if (!vm.is_str(item)) { ret vm.fail(call, "journal kinds must be strings"); }
-            val kind: View = vm.as_str(item);
-            if (str_len(kind.data) != kind.len) { ret vm.fail(call, "journal kinds cannot contain a zero byte"); }
-            vector_push[str](?kinds, kind.data);
-            i = i + 1;
-        }
+    var wanted: vm.Value = vm.NIL;
+    var keys:   vm.Value = vm.NIL;
+    if (vm.is_record(limit)) {
+        wanted = vm.at(call.vm, limit, "kinds");
+        keys   = vm.at(call.vm, limit, "fields");
+        limit  = vm.at(call.vm, limit, "to");
+        if (vm.is_nil(limit)) { limit = vm.int(call.vm, 0); }
     }
-    or {
-        # a number literal passed to any is a num, even for the default 0
-        to = vm.as_int(limit);
-        if (!vm.is_int(limit) && !(vm.is_num(limit) && vm.as_num(limit) == to::f64)) {
-            ret vm.fail(call, "expected a last id or an array of journal kinds");
-        }
+    or (vm.is_array(limit)) {
+        wanted = limit;
+        limit  = vm.int(call.vm, 0);
     }
+
+    # a number literal passed to any is a num, even for the default 0
+    var to: i64 = vm.as_int(limit);
+    if (!vm.is_int(limit) && !(vm.is_num(limit) && vm.as_num(limit) == to::f64)) {
+        ret vm.fail(call, "expected a last id, an array of journal kinds or read options");
+    }
+    var kinds:  Vector[str]  = vector_make[str]();
+    var fields: Vector[str]  = vector_make[str]();
+    var copy:   *Vector[str] = nil;
+    fin {
+        vector_drop[str](?kinds);
+        vector_drop[str](?fields);
+    }
+    if (!vm.is_nil(wanted) && !journal_api_names(call, wanted, ?kinds)) {
+        ret vm.fail(call, "journal kinds must be an array of strings without zero bytes");
+    }
+    if (!vm.is_nil(keys)) {
+        if (!journal_api_names(call, keys, ?fields)) {
+            ret vm.fail(call, "journal fields must be an array of strings without zero bytes");
+        }
+        copy = ?fields;
+    }
+    if (!vm.is_nil(wanted) && kinds.len == 0) { ret vm.array(call.vm); }
 
     # clamp the range to the entries there are, 0 meaning the last
     val end: i64 = journal_last_for(host);
@@ -212,7 +247,7 @@ fun journal_api_read(call: *vm.Call) vm.Value {
     for (from <= to) {
         val entry: *JournalEntry = journal_get(?host.core.journal, from);
         if (kinds.len == 0 || journal_api_matches(entry.kind, ?kinds)) {
-            vm.push(call.vm, all, journal_api_entry(call, entry));
+            vm.push(call.vm, all, journal_api_entry(call, entry, copy));
         }
         from = from + 1;
     }
@@ -247,7 +282,7 @@ fun journal_api_wait(call: *vm.Call) vm.Value {
     if (seconds > 0.0) { until = clock_now() + (seconds * 1000.0)::i64; }
     val entry: *JournalEntry = journal_wait(?host.core.journal, kind, after, until, ?host.instance.mailbox.stop);
     if (entry == nil && atomic.load(?host.instance.mailbox.stop) != 0) { ret vm.fail(call, ROLE_STOPPED); }
-    ret journal_api_entry(call, entry);
+    ret journal_api_entry(call, entry, nil);
 }
 
 # zunk.journal.blob

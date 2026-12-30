@@ -94,20 +94,36 @@ fun letters_find(said: str) str do
     ret text.join(parts)
 end
 
-# take note of what the model writes into its calls, which may end up on a forge
+# collect what the model writes into its calls, which may end up on a forge
 # ---
 # calls: the calls of a message
-fun input_take(calls: []any) do
+# ret:   the strings in call and field order
+fun input_strings(calls: []any) []str do
+    var found: []str = []
     for call in calls do
         for _, value in (call.input or {}) as rec do
             if value is str do
-                inputs.push(letters_find(value))
+                found.push(value)
             end
         end
     end
-    for inputs.len > INPUTS do
-        list.remove(inputs, 1)
-    end
+    ret found
+end
+
+# walk backwards only until the window is full. a single call can supply several strings
+fun inputs_restore() do
+    journal.walk(["message"], ["role", "calls"], fun(entry: any) bool do
+        if entry.kind == "message" and entry.data.role == "assistant" do
+            var found: []str = input_strings(entry.data.calls or [])
+            for i in 1..found.len do
+                list.insert(inputs, 1, letters_find(found[found.len + 1 - i]))
+                if inputs.len == INPUTS do
+                    ret true
+                end
+            end
+        end
+        ret false
+    end, true)
 end
 
 # whether the model wrote a text itself, so that it is no news
@@ -681,7 +697,12 @@ end
 fun entry_take(entry: any) do
     rounds.take(entry)
     if entry.kind == "message" and entry.data.role == "assistant" do
-        input_take(entry.data.calls or [])
+        for value in input_strings(entry.data.calls or []) do
+            inputs.push(letters_find(value))
+        end
+        for inputs.len > INPUTS do
+            list.remove(inputs, 1)
+        end
     end
     if entry.kind == "watch.start" and entry.by == "git" do
         var said: any = entry.data
@@ -814,7 +835,9 @@ if not is_agent do
     journal.on("", entry_hear)
 
     # a session that is opened again goes on to watch what it did
-    for entry in journal.read(1, ["turn.start", "message", "watch.start", "watch.seen", "watch.end"]) do
+    rounds.restore()
+    inputs_restore()
+    for entry in journal.read(1, ["watch.start", "watch.seen", "watch.end"]) do
         entry_take(entry)
     end
     if watches.len > 0 do
