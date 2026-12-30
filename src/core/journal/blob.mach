@@ -6,8 +6,11 @@
 
 use crypto.hash.sha256;
 use std.collections.vector.Vector;
+use std.crypto.rand;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.io.stream;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -105,6 +108,90 @@ pub fun blob_store(dir: str, data: *u8, n: usize, out: *Bytes) bool {
 
     val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, at, data, n, 0o600, 0o700);
     ret !sel wrote.err;
+}
+
+# stream one immutable snapshot of a growing file into the blob store. write in the blob
+# folder so publication is atomic even when scratch and session storage are on different disks.
+# ---
+# dir:   the blob folder, or nil without storage
+# path:  source file
+# from:  first byte to include
+# end:   one past the last byte to include
+# lines: receives the line count without an empty line after a final newline
+# out:   receives the hash, appended
+# ret:   whether the entire snapshot is stored
+pub fun blob_store_range(dir: str, path: str, from: usize, end: usize, lines: *i64, out: *Bytes) bool {
+    if (dir == nil || from > end) { ret false; }
+    var reader: res[stream.File, io_error.Error] = fs.open(path);
+    if (sel reader.err) { ret false; }
+    fin { stream.close(?reader.ok); }
+    val pos: res[i64, io_error.Error] = stream.seek(reader.ok, from::i64, stream.SEEK_SET);
+    if (sel pos.err) { ret false; }
+
+    val folder: err[fs.FsError] = fs.create_dir_all(memory_allocator, dir, 0o700);
+    if (sel folder.err) { ret false; }
+    var random: [32]u8;
+    val made:   err[io_error.Error] = rand.fill(?random[0], 32);
+    if (sel made.err) { ret false; }
+    var name: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?name); }
+    bytes_append_str(?name, ".incoming-");
+    blob_hash_append(?random[0], ?name);
+    val tmp: str = path_resolve(dir, bytes_str(?name));
+    fin { text_drop(tmp); }
+    var fd: usize = os.INVALID_HANDLE;
+    if (os.open(os.working_dir(), tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, ?fd) < 0) { ret false; }
+    var published: bool = false;
+    fin {
+        if (fd != os.INVALID_HANDLE) { os.close(fd); }
+        if (!published)              { fs.remove_file(tmp); }
+    }
+
+    var state: sha256.State = sha256.make();
+    var buf:   [32768]u8;
+    var last:  u8           = '\n';
+    @lines = 0;
+    for (from < end) {
+        var want: usize = end - from;
+        if (want > $length_of(buf)) { want = $length_of(buf); }
+        val got: res[usize, io_error.Error] = stream.read(reader.ok, ?buf[0], want);
+        if (sel got.err) { ret false; }
+        if (got.ok == 0) { ret false; }
+        sha256.update(?state, ?buf[0], got.ok);
+        var i: usize = 0;
+        for (i < got.ok) {
+            if (buf[i] == '\n') { @lines = @lines + 1; }
+            i = i + 1;
+        }
+        last = buf[got.ok - 1];
+        i    = 0;
+        for (i < got.ok) {
+            val n: i64 = os.write(fd, ?buf[i], got.ok - i);
+            if (n <= 0) { ret false; }
+            i = i + n::usize;
+        }
+        from = from + got.ok;
+    }
+    if (last != '\n') { @lines = @lines + 1; }
+    val closed: i64 = os.close(fd);
+    fd = os.INVALID_HANDLE;
+    if (closed < 0) { ret false; }
+
+    var raw: [32]u8;
+    sha256.final(?state, ?raw[0]);
+    val start: usize = out.len;
+    blob_hash_append(?raw[0], out);
+    val at: str = blob_path(dir, ?bytes_str(out)[start]);
+    fin { text_drop(at); }
+    val has: res[bool, io_error.Error] = fs.exists(at);
+    if (sel has.ok && has.ok) { ret true; }
+    val up: str = path_resolve(at, "..");
+    fin { text_drop(up); }
+    val ready: err[fs.FsError] = fs.create_dir_all(memory_allocator, up, 0o700);
+    if (sel ready.err) { ret false; }
+    val moved: err[io_error.Error] = fs.rename(tmp, at);
+    published = !sel moved.err;
+    ret published;
 }
 
 # read the bytes a hash names

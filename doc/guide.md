@@ -203,6 +203,8 @@ Messages sent while a turn is running are queued until it ends. Press enter agai
 
 The model can run commands in the background, such as a dev server or a long build, and `ctrl+b` moves the current command there. The model is notified when a job finishes. Jobs are stopped when zunk exits. `zunk run` waits up to ten minutes for them, which can be changed with `loop.background_timeout`.
 
+Job output stays in temporary files until zunk exits. The Jobs view shows the tail. When output is too large to send to the model, the artifacts extension keeps the full output in the session.
+
 ## Subagents
 
 The model can delegate tasks to subagents. Each has its own context window and returns only its final message. Two types are built in: `general` can do everything the main agent can, and `explore` is read-only. More can be defined in the `agents.types` setting, each with its own instructions, model and tools. Subagents ask for approval like the main agent, and undo covers their changes. By default they cannot start subagents of their own, see `agents.max_depth`.

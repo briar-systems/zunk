@@ -14,13 +14,14 @@ use zunk.api.call.call_is_granted;
 use zunk.api.call.effect_add_text;
 use zunk.api.call.effect_begin;
 use zunk.api.call.effect_record;
+use zunk.api.process.job.JOB_RUNNING;
 use zunk.api.process.job.JOB_SHELL_SCOPE;
 use zunk.api.process.job.Job;
 use zunk.api.process.job.job_drop_args;
 use zunk.api.process.job.job_end_unkept;
 use zunk.api.process.job.job_find;
 use zunk.api.process.job.job_keep;
-use zunk.api.process.job.job_read_from;
+use zunk.api.process.job.job_output;
 use zunk.api.process.job.job_scope;
 use zunk.api.process.job.job_start;
 use zunk.api.process.job.job_start_pipe;
@@ -28,6 +29,7 @@ use zunk.api.process.job.job_start_pty;
 use zunk.api.process.job.job_state;
 use zunk.api.process.job.job_stop;
 use zunk.api.process.job.job_wait;
+use zunk.api.process.output;
 use zunk.api.process.pipe.pipe_session_close_input;
 use zunk.api.process.pipe.pipe_session_read_stderr;
 use zunk.api.process.pipe.pipe_session_wait_output;
@@ -49,6 +51,7 @@ use zunk.core.ext.instance.resource_hold;
 use zunk.core.ext.value.value_from_str;
 use zunk.core.ext.value.value_from_text;
 use zunk.core.grant.GRANT_RUN;
+use zunk.core.journal.blob.blob_store_range;
 use zunk.core.journal.journal.journal_last_id;
 use zunk.core.role.role.ROLE_STOPPED;
 use zunk.util.json.json_write_close;
@@ -71,7 +74,7 @@ use zunk.util.process.ProcessEnd;
 pub val PROCESS_API_DECLARATIONS: [_]u8;
 
 # what the ends of a program are called, by ProcessEnd. what is not started has no name
-val PROCESS_API_ENDS: [6]str = [6]str{"", "exit", "time", "stopped", "flooded", "running"};
+val PROCESS_API_ENDS: [7]str = [7]str{"", "exit", "time", "stopped", "flooded", "write_error", "running"};
 
 # the host's name as extensions see it
 $if ($mach.build.sys == $mach.sys.windows) { val PROCESS_API_HOST: str = "windows"; }
@@ -174,33 +177,84 @@ fun process_api_begin(call: *vm.Call, is_quiet: bool) *Job {
     ret job;
 }
 
-# make a value of what a job came to
+# make a value of what a job came to, reading only the requested ranges
 # ---
-# call: the native call
-# job:  the job
-# from: byte offset to read incremental output from
-# ret:  { code, output, stderr, ended, is_pty, is_pipe, offset }. fails when it could not run
-fun process_api_result(call: *vm.Call, job: *Job, from: usize) vm.Value {
-    val how:  ProcessEnd = job_state(job);
-    var out:  Bytes      = vector_make[u8]();
-    var err:  Bytes      = vector_make[u8]();
-    var next: usize      = from;
+# call:  the native call
+# job:   the command
+# from:  first byte of the requested output
+# limit: maximum preview bytes, negative for all
+# both:  split a limited preview between the beginning and end
+# ret:   status, preview and absolute end offset
+fun process_api_result(call: *vm.Call, job: *Job, from: usize, limit: i64, both: bool) vm.Value {
+    val how: ProcessEnd = job_state(job);
+    if (how == PROCESS_NOT_STARTED && limit < 0) { ret vm.fail(call, bytes_str(?job.why)); }
+    var code: i64 = 0;
+    if (how != JOB_RUNNING) { code = job.code; }
+    val log: *output.Output = job_output(job);
+    val end: usize          = output.output_size(log);
+    if (from > end) { from = end; }
+    var start: usize = from;
+    var head:  Bytes = vector_make[u8]();
+    var out:   Bytes = vector_make[u8]();
+    var err:   Bytes = vector_make[u8]();
     fin {
+        vector_drop[u8](?head);
         vector_drop[u8](?out);
         vector_drop[u8](?err);
     }
-    job_read_from(job, from, ?out, ?next);
-    if (how == PROCESS_NOT_STARTED) { ret vm.fail(call, bytes_str(?out)); }
-    if (job.pipe != nil)            { pipe_session_read_stderr(job.pipe, ?err); }
-
+    if (limit >= 0 && end - from > limit::usize) {
+        var tail: usize = limit::usize;
+        if (both && tail > 0) {
+            tail = tail / 2;
+            if (!output.output_read(log, from, from + tail + 1, ?head)) { ret vm.fail(call, "could not read job output"); }
+            head.len = tail;
+            for (head.len > 0 && (head.data[head.len] & 0xc0) == 0x80) { head.len = head.len - 1; }
+        }
+        start = end - tail;
+    }
+    if (!output.output_read(log, start, end, ?out)) { ret vm.fail(call, "could not read job output"); }
+    var skip: usize = 0;
+    if (start > from) {
+        for (skip < out.len && (out.data[skip] & 0xc0) == 0x80) { skip = skip + 1; }
+    }
+    if (job.pipe != nil && limit != 0) { pipe_session_read_stderr(job.pipe, ?err); }
     val gave: vm.Value = vm.record(call.vm);
-    vm.put(call.vm, gave, "code", vm.int(call.vm, job.code));
-    vm.put(call.vm, gave, "output", value_from_text(call.vm, out.data, out.len));
+    vm.put(call.vm, gave, "code", vm.int(call.vm, code));
+    vm.put(call.vm, gave, "output", value_from_text(call.vm, ?out.data[skip], out.len - skip));
     vm.put(call.vm, gave, "stderr", value_from_text(call.vm, err.data, err.len));
     vm.put(call.vm, gave, "ended", value_from_str(call.vm, PROCESS_API_ENDS[how]));
     vm.put(call.vm, gave, "is_pty", vm.bool(job.pty != nil));
     vm.put(call.vm, gave, "is_pipe", vm.bool(job.pipe != nil));
-    vm.put(call.vm, gave, "offset", vm.int(call.vm, next::i64));
+    vm.put(call.vm, gave, "offset", vm.int(call.vm, end::i64));
+    if (limit >= 0) {
+        vm.put(call.vm, gave, "head", value_from_text(call.vm, head.data, head.len));
+        vm.put(call.vm, gave, "skipped", vm.int(call.vm, (start + skip - from - head.len)::i64));
+        if (how == PROCESS_NOT_STARTED) { vm.put(call.vm, gave, "output", value_from_text(call.vm, job.why.data, job.why.len)); }
+    }
+    ret gave;
+}
+
+# store the precise range seen by a previous look without passing the log through the VM
+# ---
+# call: the native call
+# ret:  blob hash and output counts
+fun process_api_store(call: *vm.Call) vm.Value {
+    val job:  *Job = process_api_job(call);
+    val from: i64  = vm.arg_int(call, 1);
+    val end:  i64  = vm.arg_int(call, 2);
+    if (job == nil || call.failed) { ret vm.NIL; }
+    val log: *output.Output = job_output(job);
+    if (from < 0 || from > end || end > output.output_size(log)) { ret vm.fail(call, "invalid job output range"); }
+    var hash: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?hash); }
+    var lines: i64 = 0;
+    if (!blob_store_range(job.host.core.journal.blobs, log.file.path, from::usize, end::usize, ?lines, ?hash)) {
+        ret vm.fail(call, "could not store job output");
+    }
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "hash", value_from_text(call.vm, hash.data, hash.len));
+    vm.put(call.vm, gave, "chars", vm.int(call.vm, end - from));
+    vm.put(call.vm, gave, "lines", vm.int(call.vm, lines));
     ret gave;
 }
 
@@ -215,7 +269,7 @@ fun process_api_finish(call: *vm.Call, is_quiet: bool) vm.Value {
     if (job == nil)                                       { ret vm.NIL; }
     if (!job_wait(job, ?host.instance.mailbox.stop, nil)) { ret vm.fail(call, ROLE_STOPPED); }
     if (job_state(job) == PROCESS_FLOODED)                { ret vm.fail(call, "stopped, output exceeded 64 MB"); }
-    ret process_api_result(call, job, 0);
+    ret process_api_result(call, job, 0, -1, false);
 }
 
 # zunk.process.run and zunk.process.shell
@@ -352,7 +406,7 @@ fun process_api_wait(call: *vm.Call) vm.Value {
     var kind: str = until;
     if (until[0] == 0)                                     { kind = nil; }
     if (!job_wait(job, ?host.instance.mailbox.stop, kind)) { ret vm.fail(call, ROLE_STOPPED); }
-    ret process_api_result(call, job, 0);
+    ret process_api_result(call, job, 0, vm.arg_int(call, 2), vm.arg_bool(call, 3));
 }
 
 # zunk.process.look
@@ -365,7 +419,7 @@ fun process_api_look(call: *vm.Call) vm.Value {
     if (call.count > 1)            { from = vm.arg_int(call, 1); }
     if (job == nil || call.failed) { ret vm.NIL; }
     if (from < 0)                  { from = 0; }
-    ret process_api_result(call, job, from::usize);
+    ret process_api_result(call, job, from::usize, vm.arg_int(call, 2), vm.arg_bool(call, 3));
 }
 
 # zunk.process.keep
@@ -540,6 +594,7 @@ pub fun process_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.process.start_pipe", process_api_start_pipe);
     vm.native(program, "zunk.process.wait", process_api_wait);
     vm.native(program, "zunk.process.look", process_api_look);
+    vm.native(program, "zunk.process.store", process_api_store);
     vm.native(program, "zunk.process.keep", process_api_keep);
     vm.native(program, "zunk.process.stop", process_api_stop);
     vm.native(program, "zunk.process.write", process_api_write);

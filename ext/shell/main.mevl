@@ -23,18 +23,15 @@ fun job_can() bool do
     ret role.list("tool.job").len > 0
 end
 
-# truncate oversized output and spill the full text into an artifact when available
+# show both ends and stream the full output to a session artifact when available
 # ---
-# raw:     full command output
-# limit:   maximum characters kept inline
+# job:     process number
+# result:  bounded preview and offset
 # command: command string used for the artifact title
 # ret:     inline output with an artifact pointer appended when spilled
-fun output_spill(raw: str, limit: int, command: str) str do
-    if raw.len <= limit do
-        ret raw
-    end
-    var shown: str = utf8.ends_keep(raw, limit)
-    if role.list("artifacts.put").len == 0 do
+fun output_spill(job: int, result: rec, command: str) str do
+    var shown: str = process.excerpt(result)
+    if result.skipped == 0 or role.list("artifacts.register").len == 0 do
         ret shown
     end
     var title: str = utf8.text_cut(text.trim(text.replace(command, "\n", " ")), 120)
@@ -43,7 +40,8 @@ fun output_spill(raw: str, limit: int, command: str) str do
     end
     var stored: any = nil
     var failure: err = try do
-        stored = role.call("artifacts.put", { text: raw, kind: "output", title: title, source: "shell" })
+        var blob: rec = process.store(job, 0, result.offset as int)
+        stored = role.call("artifacts.register", { hash: blob.hash, chars: blob.chars, lines: blob.lines, kind: "output", title: title, source: "shell" })
     end
     if failure != nil or stored == nil do
         ret shown
@@ -100,8 +98,8 @@ fun command_run_pty(input: any) any do
     var job: int = process.start_pty(input.command, rows, cols, 0)
     process.wait_output(job, wait_ms, 0)
 
-    var result: rec = process.look(job, 0)
-    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
+    var result: rec = process.look(job, 0, session.setting("output_limit") as int, true)
+    var output: str = output_spill(job, result, input.command)
 
     if result.ended == "running" do
         var work: int = journal.append("work.start", {
@@ -115,6 +113,12 @@ fun command_run_pty(input: any) any do
         ret "pty job {work} running ({rows}x{cols})\n" + output
     end
 
+    if result.ended == "" do
+        fail output
+    end
+    if result.ended == "write_error" do
+        fail "stopped, could not save output\n" + output
+    end
     if result.ended == "flooded" do
         fail "stopped, output exceeded 64 MB\n" + output
     end
@@ -146,13 +150,16 @@ fun command_run(input: any) any do
         until = "work.detach"
         journal.tell("work.held")
     end
-    var result: rec = process.wait(job, until)
+    var result: rec = process.wait(job, until, session.setting("output_limit") as int, true)
     # errors and results are at the start and at the end
-    var output: str = output_spill(result.output, session.setting("output_limit") as int, input.command)
+    var output: str = output_spill(job, result, input.command)
 
     if result.ended == "running" do
         var work: int = job_keep(job, input.command, started)
         ret "moved to the background by the user as job {work}. output so far:\n" + output
+    end
+    if result.ended == "" do
+        fail output
     end
     if result.ended == "flooded" do
         fail "stopped, output exceeded 64 MB\n" + output

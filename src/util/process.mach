@@ -32,7 +32,8 @@ pub val PROCESS_NOT_STARTED: ProcessEnd = 0;  # it could not be started
 pub val PROCESS_EXITED:      ProcessEnd = 1;  # by itself
 pub val PROCESS_TIMED_OUT:   ProcessEnd = 2;  # its time was up
 pub val PROCESS_STOPPED:     ProcessEnd = 3;  # whoever ran it was told to stop
-pub val PROCESS_FLOODED:     ProcessEnd = 4;  # it wrote more than MOST
+pub val PROCESS_FLOODED:     ProcessEnd = 4;  # it wrote more than PROCESS_OUTPUT_MAX
+pub val PROCESS_WRITE_ERROR: ProcessEnd = 5;  # its output could not be saved
 
 # the most a program may write
 pub val PROCESS_OUTPUT_MAX: usize = 64 << 20;
@@ -163,7 +164,10 @@ pub fun process_run(command: ProcessCommand, cwd: str, from: str, ms: i64, stop:
         bytes_append_str(out, "could not create a file for its output");
         ret PROCESS_NOT_STARTED;
     }
-    fin { fs.temp_close_and_remove(?kept.ok); }
+    fin {
+        fs.temp_close_and_remove(?kept.ok);
+        text_drop(kept.ok.path);
+    }
 
     var until: i64        = clock_now() + ms;
     val how:   ProcessEnd = process_run_into(?kept.ok, command, cwd, from, ?until, stop, code, out, listener, context);
@@ -237,6 +241,7 @@ fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, cod
     var how:  ProcessEnd = PROCESS_EXITED;
     var next: i64        = clock_now() + PROCESS_FOLLOW_MS;
 
+    var cursor: usize = 0;
     # the program is followed through a handle of its own, which has its own place in the file
     var reader: res[stream.File, io_error.Error] = fs.open(written);
     fin {
@@ -249,6 +254,7 @@ fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, cod
         if (sel seen.err) { ret how; }
 
         if (sel seen.ok.some) {
+            if (how == PROCESS_EXITED && process_output_size(written) > PROCESS_OUTPUT_MAX) { how = PROCESS_FLOODED; }
             @code = exec.code(seen.ok.some)::i64;
             if (exec.signaled(seen.ok.some)) { @code = 128 + exec.signal(seen.ok.some)::i64; }
             ret how;
@@ -265,7 +271,7 @@ fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, cod
         }
 
         if (clock_now() >= next) {
-            if (sel reader.ok) { process_follow(reader.ok, listener, context); }
+            if (sel reader.ok) { process_follow(reader.ok, ?cursor, process_output_size(written), listener, context); }
             next = clock_now() + PROCESS_FOLLOW_MS;
         }
 
@@ -276,19 +282,24 @@ fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, cod
 
 # hand on what a running program wrote since the last time
 # ---
-# reader:   its output, at the place read last
+# reader:   its output
+# cursor:   first unseen byte
+# end:      end of the snapshot
 # listener: called with the newest of it, when there is any
 # context:  the listener's first argument
-fun process_follow(reader: stream.File, listener: ProcessListener, context: ptr) {
-    var piece: [PROCESS_FOLLOW_BYTES]u8;
-    var last:  usize = 0;
-    for {
-        val got: res[usize, io_error.Error] = stream.read(reader, ?piece[0], PROCESS_FOLLOW_BYTES);
-        if (sel got.err) { brk; }
-        if (got.ok == 0) { brk; }
-        last = got.ok;
+fun process_follow(reader: stream.File, cursor: *usize, end: usize, listener: ProcessListener, context: ptr) {
+    if (end <= @cursor) { ret; }
+    if (end - @cursor > PROCESS_FOLLOW_BYTES) {
+        val start: usize                    = end - PROCESS_FOLLOW_BYTES;
+        val pos:   res[i64, io_error.Error] = stream.seek(reader, start::i64, stream.SEEK_SET);
+        if (sel pos.err) { ret; }
+        @cursor = start;
     }
-    if (last > 0) { listener(context, View{data: ?piece[0], len: last}); }
+    var piece: [PROCESS_FOLLOW_BYTES]u8;
+    val got:   res[usize, io_error.Error] = stream.read(reader, ?piece[0], end - @cursor);
+    if (sel got.err) { ret; }
+    @cursor = @cursor + got.ok;
+    if (got.ok > 0) { listener(context, View{data: ?piece[0], len: got.ok}); }
 }
 
 # the size of an output file

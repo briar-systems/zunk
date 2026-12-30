@@ -74,29 +74,21 @@ fun artifact_note(id: int, lines: int, chars: int) str do
     ret "\n[full output stored as artifact {id} ({lines} lines, {chars} chars); use artifact_search or artifact_read with id {id}]"
 end
 
-# truncate oversized job output and spill the full text into an artifact when available
+# show a bounded preview and optionally register its full byte range as an artifact
 # ---
-# one:       the command
-# raw:       full or incremental output
-# limit:     maximum characters kept inline
-# keep_full: true to cache artifact_id for full-output reads of the same length
-# ret:       inline output with an artifact pointer appended when spilled
-fun output_spill(one: work, raw: str, limit: int, keep_full: bool) str do
-    if raw.len <= limit do
-        ret raw
-    end
-    var shown: str = ""
-    if keep_full do
-        shown = utf8.end_keep(raw, limit)
-    end
-    or do
-        shown = utf8.ends_keep(raw, limit)
-    end
-    if role.list("artifacts.put").len == 0 do
+# one:    the command
+# result: the bounded look or wait result
+# from:   first byte requested, or 0 for the whole output
+# spill:  whether to offer omitted output as an artifact
+# ret:    output with a pointer to the artifact when stored
+fun output_show(one: work, result: rec, from: int, spill: bool) str do
+    var shown: str = process.excerpt(result)
+    if not spill or result.skipped == 0 or role.list("artifacts.register").len == 0 do
         ret shown
     end
-    if keep_full and one.artifact_id > 0 and one.spilled_len == raw.len do
-        ret shown + artifact_note(one.artifact_id, one.spilled_lines, raw.len)
+    var size: int = (result.offset as int) - from
+    if from == 0 and one.artifact_id > 0 and one.spilled_len == size do
+        ret shown + artifact_note(one.artifact_id, one.spilled_lines, size)
     end
     var title: str = utf8.text_cut(text.trim(text.replace(one.title, "\n", " ")), 120)
     if title == "" do
@@ -104,37 +96,35 @@ fun output_spill(one: work, raw: str, limit: int, keep_full: bool) str do
     end
     var stored: any = nil
     var failure: err = try do
-        stored = role.call("artifacts.put", { text: raw, kind: "output", title: title, source: "job {one.id}" })
+        var blob: rec = process.store(one.job, from, result.offset as int)
+        stored = role.call("artifacts.register", { hash: blob.hash, chars: blob.chars, lines: blob.lines, kind: "output", title: title, source: "job {one.id}" })
     end
     if failure != nil or stored == nil do
         ret shown
     end
-    if keep_full do
+    if from == 0 do
         one.artifact_id = stored.id as int
-        one.spilled_len = raw.len
+        one.spilled_len = size
         one.spilled_lines = stored.lines as int
     end
-    ret shown + artifact_note(stored.id as int, stored.lines as int, raw.len)
+    ret shown + artifact_note(stored.id as int, stored.lines as int, size)
 end
 
-# read what a command wrote
+# read the end of a command's output
 # ---
 # one:   the command
-# most:  how many characters of it
-# spill: whether oversized output should spill into an artifact
+# most:  maximum preview bytes
+# spill: whether to store omitted output
 # ret:   the end of it, or a word on why there is none
 fun output_read(one: work, most: int, spill: bool = false) str do
     if one.job == 0 do
         ret "(output not available, it ran in an earlier zunk process)"
     end
-    var output: str = process.look(one.job).output
+    var output: str = output_show(one, process.look(one.job, 0, most), 0, spill)
     if output == "" do
         ret "(no output)"
     end
-    if spill do
-        ret output_spill(one, output, most, true)
-    end
-    ret utf8.end_keep(output, most)
+    ret output
 end
 
 # write a time
@@ -176,6 +166,12 @@ fun end_describe(one: work, result: any) str do
     if result.ended == "stopped" do
         ret "stopped"
     end
+    if result.ended == "write_error" do
+        ret "stopped, could not save output"
+    end
+    if result.ended == "time" do
+        ret "timed out"
+    end
     if result.ended == "flooded" do
         ret "stopped, output exceeded 64 MB"
     end
@@ -214,14 +210,21 @@ end
 fun job_take_end(entry: any) do
     for one in works do
         if one.job == entry.data.job and one.job != 0 and one.ended == "" do
-            var result: any = process.look(one.job)
+            var limit: int = session.setting("output_limit") as int
+            if one.stopped == "model" do
+                limit = 0
+            end
+            var result: rec = process.look(one.job, 0, limit)
             one.took = time.now() - one.started
             one.ended = end_describe(one, result)
             var output: str = ""
             if one.stopped != "model" do
-                output = output_read(one, session.setting("output_limit"), true)
+                output = output_show(one, result, 0, true)
+                if output == "" do
+                    output = "(no output)"
+                end
             end
-            work_end(one, output, result.ended == "stopped" or result.code == 0)
+            work_end(one, output, result.ended == "stopped" or result.ended == "exit" and result.code == 0)
         end
     end
 end
@@ -287,15 +290,15 @@ fun job_interact_pty(one: work, input: any) str do
     if input.stop == true and one.ended == "" do
         one.stopped = "model"
         process.stop(one.job)
-        process.wait(one.job)
-        var final_res: rec = process.look(one.job, one.cursor)
-        one.cursor = final_res.offset as int
+        process.wait(one.job, "", 0)
+        var final_res: rec = process.look(one.job, one.cursor, session.setting("output_limit") as int, true)
         var parts: []str = ["stopped"]
         if input.screen == true do
             parts.push(pty_screen_format(one))
         end
-        if final_res.output != "" do
-            parts.push(output_spill(one, final_res.output, session.setting("output_limit") as int, false))
+        if final_res.offset > one.cursor do
+            parts.push(output_show(one, final_res, one.cursor, true))
+            one.cursor = final_res.offset as int
         end
         ret text.join(parts, "\n\n")
     end
@@ -332,15 +335,15 @@ fun job_interact_pty(one: work, input: any) str do
         end
     end
 
-    var looked: rec = process.look(one.job, one.cursor)
-    one.cursor = looked.offset as int
+    var looked: rec = process.look(one.job, one.cursor, session.setting("output_limit") as int, true)
 
     var blocks: []str = [state_describe(one)]
     if input.screen == true do
         blocks.push(pty_screen_format(one))
     end
-    if looked.output != "" do
-        blocks.push(output_spill(one, looked.output, session.setting("output_limit") as int, false))
+    if looked.offset > one.cursor do
+        blocks.push(output_show(one, looked, one.cursor, true))
+        one.cursor = looked.offset as int
     end
     or input.screen != true do
         blocks.push("(no new output)")
@@ -376,7 +379,7 @@ fun job_read(input: any) any do
         # its end is taken in after this
         one.stopped = "model"
         process.stop(one.job)
-        process.wait(one.job)
+        process.wait(one.job, "", 0)
         ret "stopped. final output:\n" + output_read(one, session.setting("output_limit"), true)
     end
     ret "{state_describe(one)}\n{output_read(one, session.setting("output_limit"), true)}"

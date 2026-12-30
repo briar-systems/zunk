@@ -1,0 +1,132 @@
+# a command's scratch file. only the writer holds a descriptor between calls. readers take
+# their own snapshot boundary so a growing log never turns a read into a wait for EOF.
+
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.stream;
+use std.sync.atomic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append;
+use zunk.util.memory.bytes_append_str;
+use zunk.util.memory.memory_allocator;
+use zunk.util.memory.text_drop;
+use zunk.util.process.PROCESS_OUTPUT_MAX;
+
+# output kept until the job is dropped
+# ---
+# file:   scratch file, also the child's stdout for ordinary commands
+# direct: the child writes to the file itself
+# size:   bytes published by a pipe or PTY reader, excluding any final snapshot
+# closed: the writer has finished
+pub rec Output {
+    file:   fs.TempFile;
+    direct: bool;
+    size:   i64;
+    closed: bool;
+}
+
+# open an empty log
+# ---
+# log: receives the file
+# why: receives the reason on failure
+# ret: whether the file is ready
+pub fun output_open(log: *Output, why: *Bytes) bool {
+    val file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-run");
+    if (sel file.err) {
+        bytes_append_str(why, "could not create a file for its output");
+        ret false;
+    }
+    log.file = file.ok;
+    ret true;
+}
+
+# close the writer without losing the log
+# ---
+# log: the output
+pub fun output_close(log: *Output) {
+    if (!log.closed) { fs.temp_close(?log.file); }
+    log.closed = true;
+}
+
+# release a log after the last reader
+# ---
+# log: the output
+pub fun output_drop(log: *Output) {
+    output_close(log);
+    fs.temp_remove(?log.file);
+    text_drop(log.file.path);
+}
+
+# append to a pipe or PTY log
+# ---
+# log:     the output
+# data:    bytes to write
+# len:     how many
+# publish: count these bytes as stdout rather than private snapshot data
+# ret:     whether all bytes were written
+pub fun output_append(log: *Output, data: *u8, len: usize, publish: bool) bool {
+    var at: usize = 0;
+    for (at < len) {
+        val n: res[usize, io_error.Error] = stream.write(log.file.file, ?data[at], len - at);
+        if (sel n.err) { ret false; }
+        if (n.ok == 0) { ret false; }
+        at = at + n.ok;
+    }
+    if (publish) { atomic.fetch_add(?log.size, len::i64); }
+    ret true;
+}
+
+# take a snapshot boundary, also bounding overshoot between flood checks
+# ---
+# log: the output
+# ret: available stdout bytes
+pub fun output_size(log: *Output) usize {
+    if (!log.direct) { ret atomic.load(?log.size)::usize; }
+    val meta: res[fs.Metadata, io_error.Error] = fs.metadata(log.file.path);
+    if (sel meta.err)                      { ret 0; }
+    if (meta.ok.size > PROCESS_OUTPUT_MAX) { ret PROCESS_OUTPUT_MAX; }
+    ret meta.ok.size;
+}
+
+# read a byte range without disturbing the writer
+# ---
+# log:  the output
+# from: first byte
+# end:  one past the last byte
+# out:  receives the bytes, appended
+# ret:  whether the entire range was available
+pub fun output_read(log: *Output, from: usize, end: usize, out: *Bytes) bool {
+    if (from >= end) { ret true; }
+    var reader: res[stream.File, io_error.Error] = fs.open(log.file.path);
+    if (sel reader.err) { ret false; }
+    fin { stream.close(?reader.ok); }
+    val pos: res[i64, io_error.Error] = stream.seek(reader.ok, from::i64, stream.SEEK_SET);
+    if (sel pos.err) { ret false; }
+    var buf: [16384]u8;
+    for (from < end) {
+        var want: usize = end - from;
+        if (want > $length_of(buf)) { want = $length_of(buf); }
+        val got: res[usize, io_error.Error] = stream.read(reader.ok, ?buf[0], want);
+        if (sel got.err) { ret false; }
+        if (got.ok == 0) { ret false; }
+        bytes_append(out, ?buf[0], got.ok);
+        from = from + got.ok;
+    }
+    ret true;
+}
+
+# read only the newest output for a live preview
+# ---
+# log:    the output
+# cursor: first unread byte, advanced to the snapshot boundary
+# out:    receives at most 4096 bytes
+pub fun output_follow(log: *Output, cursor: *usize, out: *Bytes) {
+    val end: usize = output_size(log);
+    if (end > @cursor + 4096)                { @cursor = end - 4096; }
+    if (output_read(log, @cursor, end, out)) { @cursor = end; }
+}

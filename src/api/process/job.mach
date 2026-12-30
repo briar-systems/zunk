@@ -4,31 +4,27 @@
 # ended with its extension at the latest.
 
 use std.collections.vector.Vector;
-use fs:       std.filesystem;
-use io_error: std.io.error;
 use std.sync.atomic;
+use std.sync.condition;
 use std.sync.mutex;
 use std.sync.thread;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.error.err;
-use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.view.View;
+use zunk.api.process.output;
 use zunk.api.process.pipe.PipeSession;
 use zunk.api.process.pipe.pipe_session_drop;
 use zunk.api.process.pipe.pipe_session_mark_done;
-use zunk.api.process.pipe.pipe_session_read;
 use zunk.api.process.pipe.pipe_session_run;
 use zunk.api.process.pipe.pipe_session_start;
 use zunk.api.process.pipe.pipe_session_stop;
 use zunk.api.process.pty.PtySession;
 use zunk.api.process.pty.pty_session_drop;
 use zunk.api.process.pty.pty_session_mark_done;
-use zunk.api.process.pty.pty_session_read;
 use zunk.api.process.pty.pty_session_run;
 use zunk.api.process.pty.pty_session_start;
 use zunk.api.process.pty.pty_session_stop;
@@ -46,10 +42,8 @@ use zunk.util.json.json_write_key;
 use zunk.util.json.json_write_open;
 use zunk.util.json.json_write_string_n;
 use zunk.util.memory.Bytes;
-use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
-use zunk.util.memory.memory_allocator;
 use zunk.util.memory.object_drop;
 use zunk.util.memory.object_make;
 use zunk.util.memory.text_drop;
@@ -57,14 +51,12 @@ use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
 use zunk.util.memory.vector_push;
 use zunk.util.memory.vector_remove;
-use zunk.util.process.PROCESS_NOT_STARTED;
 use zunk.util.process.ProcessCommand;
 use zunk.util.process.ProcessEnd;
-use zunk.util.process.process_read_output;
 use zunk.util.process.process_run_into;
 
 # the state of a job that has not ended, besides the ends ProcessEnd has
-pub val JOB_RUNNING: ProcessEnd = 5;
+pub val JOB_RUNNING: ProcessEnd = 6;
 
 # the scope of a run grant that allows the host's shell
 pub val JOB_SHELL_SCOPE: str = "shell";
@@ -87,7 +79,10 @@ val JOB_POLL_NS: i64 = 4000000;
 # code:     its exit code
 # why:      why it could not be started
 # worker:   the thread that waits for it
-# lock:     guards how and is_kept
+# lock:     guards how, is_kept and finished
+# ended:    wakes teardown after the detached worker makes its last use of the job
+# finished: worker has sent its notifications
+# detached: the worker releases its own thread resources
 # how:      how it ended, or JOB_RUNNING
 # is_kept:  it outlives its message, and its end is told
 # pty:      interactive PTY session state, or nil for other jobs
@@ -100,13 +95,16 @@ pub rec Job {
     args:     Vector[str];
     is_shell: bool;
     is_quiet: bool;
-    kept:     fs.TempFile;
+    kept:     output.Output;
     until:    i64;
     stop:     i64;
     code:     i64;
     why:      Bytes;
     worker:   thread.Thread;
     lock:     mutex.Mutex;
+    ended:    condition.Condition;
+    finished: bool;
+    detached: bool;
     how:      ProcessEnd;
     is_kept:  bool;
     pty:      *PtySession;
@@ -134,6 +132,7 @@ pub fun job_drop_args(args: *Vector[str]) {
 
 # spawn the worker thread for a job and register it in job_all
 fun job_launch(host: *ExtensionHost, job: *Job, entry: fun(*u8), why: *Bytes) bool {
+    job.ended = condition.make();
     atomic.fetch_add(?host.core.working, 1);
     val spawned: thread.Operation = thread.spawn_with(entry, job::*u8, ?job.worker);
     if (sel spawned.err) {
@@ -164,12 +163,12 @@ fun job_launch(host: *ExtensionHost, job: *Job, entry: fun(*u8), why: *Bytes) bo
 # why:      receives the reason on failure, appended
 # ret:      the job, or nil when there is no thread or file for it
 pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_quiet: bool, ms: i64, began: i64, why: *Bytes) *Job {
-    val file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-run");
-    if (sel file.err) {
+    var log: output.Output;
+    if (!output.output_open(?log, why)) {
         job_drop_args(?args);
-        bytes_append_str(why, "could not create a file for its output");
         ret nil;
     }
+    log.direct = true;
 
     val job: *Job = object_make[Job]();
     job.host     = host;
@@ -177,7 +176,7 @@ pub fun job_start(host: *ExtensionHost, args: Vector[str], is_shell: bool, is_qu
     job.args     = args;
     job.is_shell = is_shell;
     job.is_quiet = is_quiet;
-    job.kept     = file.ok;
+    job.kept     = log;
     job.why      = vector_make[u8]();
     job.lock     = mutex.make();
     job.how      = JOB_RUNNING;
@@ -258,16 +257,29 @@ pub fun job_start_pipe(host: *ExtensionHost, args: Vector[str], ms: i64, began: 
 fun job_drop(job: *Job) {
     if (job.pty != nil)  { pty_session_drop(job.pty); }
     or (job.pipe != nil) { pipe_session_drop(job.pipe); }
-    or {
-        val gone: err[io_error.Error] = fs.temp_close_and_remove(?job.kept);
-    }
+    or                   { output.output_drop(?job.kept); }
     job_drop_args(?job.args);
     vector_drop[u8](?job.why);
     object_drop[Job](job);
 }
 
 # record job completion and notify listeners if kept
+# ---
+# job: the job
+# how: its final state
 fun job_finish(job: *Job, how: ProcessEnd) {
+    # retain only the program name needed for grant checks
+    var i: usize = 1;
+    for (i < job.args.len) {
+        text_drop(job.args.data[i]);
+        job.args.data[i] = nil;
+        i                = i + 1;
+    }
+    if (job.is_shell) {
+        job_drop_args(?job.args);
+        job.args = vector_make[str]();
+    }
+    if (job.pty == nil && job.pipe == nil) { output.output_close(?job.kept); }
     mutex.lock(?job.lock);
     job.how = how;
     val is_kept: bool = job.is_kept;
@@ -276,6 +288,10 @@ fun job_finish(job: *Job, how: ProcessEnd) {
     if (job.pipe != nil) { pipe_session_mark_done(job.pipe); }
     if (is_kept)         { job_tell_end(job); }
     atomic.fetch_add(?job.host.core.working, -1);
+    mutex.lock(?job.lock);
+    job.finished = true;
+    condition.broadcast(?job.ended);
+    mutex.unlock(?job.lock);
 }
 
 # the thread of a job: run its command and tell of the end
@@ -285,7 +301,7 @@ fun job_run(arg: *u8) {
     val job:     *Job           = arg::*Job;
     var command: ProcessCommand = ProcessCommand.args{job.args.data};
     if (job.is_shell) { command = ProcessCommand.shell{job.args.data[0]}; }
-    val how: ProcessEnd = process_run_into(?job.kept, command, job.host.core.workspace, nil, ?job.until, ?job.stop, ?job.code, ?job.why, job_on_output, job);
+    val how: ProcessEnd = process_run_into(?job.kept.file, command, job.host.core.workspace, nil, ?job.until, ?job.stop, ?job.code, ?job.why, job_on_output, job);
     job_finish(job, how);
 }
 
@@ -383,43 +399,14 @@ pub fun job_state(job: *Job) ProcessEnd {
     ret job.how;
 }
 
-# read what a job wrote from offset `from`, returning the next cursor offset
-# ---
-# job:         the job
-# from:        byte offset to read from
-# out:         receives new output bytes, appended
-# next_offset: receives the updated cursor offset
-pub fun job_read_from(job: *Job, from: usize, out: *Bytes, next_offset: *usize) {
-    if (job_state(job) == PROCESS_NOT_STARTED) {
-        bytes_append(out, job.why.data, job.why.len);
-        @next_offset = 0;
-        ret;
-    }
-    if (job.pty != nil) {
-        pty_session_read(job.pty, from, out, next_offset);
-        ret;
-    }
-    if (job.pipe != nil) {
-        pipe_session_read(job.pipe, from, out, next_offset);
-        ret;
-    }
-
-    var all: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?all); }
-    process_read_output(?job.kept, ?all);
-    var start: usize = from;
-    if (start > all.len) { start = all.len; }
-    if (all.len > start) { bytes_append(out, ?all.data[start], all.len - start); }
-    @next_offset = all.len;
-}
-
-# read what a job wrote so far, or why it was not started
+# select the log for any kind of child
 # ---
 # job: the job
-# out: receives it, appended
-pub fun job_read(job: *Job, out: *Bytes) {
-    var unused: usize = 0;
-    job_read_from(job, 0, out, ?unused);
+# ret: its output, borrowed for the job's lifetime
+pub fun job_output(job: *Job) *output.Output {
+    if (job.pty != nil)  { ret ?job.pty.log; }
+    if (job.pipe != nil) { ret ?job.pipe.log; }
+    ret ?job.kept;
 }
 
 # wait for the end of a job
@@ -452,7 +439,11 @@ pub fun job_keep(job: *Job) {
     mutex.lock(?job.lock);
     val is_new:  bool = !job.is_kept;
     val is_over: bool = job.how != JOB_RUNNING;
-    job.is_kept = true;
+    if (is_new) {
+        val released: thread.Operation = thread.detach(?job.worker);
+        job.detached = sel released.ok;
+        job.is_kept  = true;
+    }
     mutex.unlock(?job.lock);
 
     # its thread told nobody
@@ -473,7 +464,12 @@ pub fun job_stop(job: *Job) {
 # job: the job
 fun job_end(job: *Job) {
     job_stop(job);
-    val joined: thread.Operation = thread.join(?job.worker);
+    if (job.detached) {
+        mutex.lock(?job.lock);
+        for (!job.finished) { condition.wait(?job.ended, ?job.lock); }
+        mutex.unlock(?job.lock);
+    }
+    or { thread.join(?job.worker); }
     mutex.lock(?job_lock);
     var i: usize = 0;
     for (i < job_all.len && job_all.data[i] != job) { i = i + 1; }
