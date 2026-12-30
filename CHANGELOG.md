@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-30
+
+### Added
+
+- While Zunk is working, press `enter` to queue a message. Press it again with an empty draft to send at the next step, then once more to send now. A running shell command can continue in Jobs while the model answers. Use `ctrl+b` to move just the command to Jobs (#366).
+- Agents can use `advertise` to share ongoing responsibilities and current work with other local sessions. They check `sessions` for overlap and can coordinate by message. These notices are advisory, not locks (#367).
+
+### Changed
+
+- The header is for navigation. Live status and shortcuts now sit by the input, with a hint under queued messages showing what the next press of `enter` will do (#370).
+- Pins show active items only. Open the full view for history or press `alt+i` to manage pins, including empty ones (#365).
+- Zunk ships built-in extensions precompiled and prepares installed extensions in parallel. Extensions can use `journal.restore` to rebuild private state from the same snapshot before handling live messages. Resuming a session reads fewer fields and waits to lay out older exchanges until you scroll to them (#362, #364, #368, #369).
+
+### Fixed
+
+- Jobs keep output in temporary files instead of holding entire logs in memory. Previews have a byte limit and large results stream into searchable artifacts. Finished jobs release their live process resources (#361).
+
 ## [0.4.3] - 2026-12-30
 
 ### Fixed
