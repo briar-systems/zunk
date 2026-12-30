@@ -1619,13 +1619,30 @@ test turn__is_not_prolonged_by_what_is_quiet {
     if (!scenario_call(?s, "loop", "{\"text\":\"on\"}") || !scenario_said(?s, "beta") || !scenario_has_entry(?s, "message", "by the way")) { ret 5; }
 }
 
+# wait for the other session's worker to publish a change
+# ---
+# s:    the observer
+# part: text expected in the live listing
+# ret:  whether it appeared
+#[testing]
+fun scenario_sees_peer(s: *Scenario, part: str) bool {
+    var tries: usize = 0;
+    for (tries < 100) {
+        if (!scenario_call(s, "tool.sessions", "{}")) { ret false; }
+        if (scenario_said(s, part))                   { ret true; }
+        os.sleep(20000000);
+        tries = tries + 1;
+    }
+    ret false;
+}
+
 test sessions__write_to_each_other {
     var a: Scenario;
-    if (!scenario_open_shared(?a, nil, nil)) { ret 2; }
+    if (!scenario_open_shared(?a, nil, nil)) { ret 1; }
     fin { scenario_close(?a); }
     {
         var b: Scenario;
-        if (!scenario_open_shared(?b, ?a, nil)) { ret 3; }
+        if (!scenario_open_shared(?b, ?a, nil)) { ret 2; }
         fin { scenario_close(?b); }
         val folder_a: str = scenario_copy_folder(?a);
         val folder_b: str = scenario_copy_folder(?b);
@@ -1634,29 +1651,46 @@ test sessions__write_to_each_other {
             text_drop(folder_b);
         }
 
-        # a session is known by what it was first asked
-        if (!scenario_call(?b, "loop", "{\"text\":\"watch the oven\"}")) { ret 4; }
-        var tries: usize = 0;
-        for (tries < 100) {
-            if (!scenario_call(?a, "tool.sessions", "{}")) { ret 5; }
-            if (scenario_said(?a, "watch the oven"))       { brk; }
-            os.sleep(20000000);
-            tries = tries + 1;
-        }
-        if (!scenario_said(?a, folder_b) || scenario_said(?a, folder_a)) { ret 6; }
+        # even idle, an unnamed session shares explicit responsibilities, not its first prompt
+        if (!scenario_call(?b, "loop", "{\"text\":\"private recipe\"}"))                                                         { ret 3; }
+        if (!scenario_call(?b, "tool.advertise", "{\"scopes\":[\"Bakery/Oven\",\"bakery/bread\"]}"))                             { ret 4; }
+        if (!scenario_sees_peer(?a, "bakery/bread") || !scenario_said(?a, "bakery/oven") || scenario_said(?a, "private recipe")) { ret 5; }
+        if (!scenario_said(?a, folder_b) || scenario_said(?a, folder_a))                                                         { ret 6; }
 
-        if (scenario_call(?a, "tool.message", "{\"session\":\"nobody\",\"text\":\"hi\"}"))                 { ret 7; }
-        if (!scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"is it hot\"}")) { ret 8; }
-        if (!scenario_gets_entry(?b, "say", "is it hot") || !scenario_has_entry(?b, "say", folder_a))      { ret 9; }
+        # work and explicit names are discoverable but not instructions in the system prompt
+        if (journal_append(?b.core.journal, "terminal", "name", "{\"text\":\"watch the oven\"}") == 0)                                                                  { ret 7; }
+        if (!scenario_call(?b, "tool.advertise", "{\"work\":[\"bakery/oven#42\"]}"))                                                                                    { ret 8; }
+        if (!scenario_sees_peer(?a, "bakery/oven#42") || !scenario_said(?a, "watch the oven") || !scenario_said(?a, "bakery/bread"))                                    { ret 9; }
+        if (!scenario_call(?a, "context", "{}") || !scenario_said(?a, "Before filing an issue") || scenario_said(?a, "watch the oven") || scenario_said(?a, "bakery/")) { ret 10; }
+
+        if (scenario_call(?a, "tool.message", "{\"session\":\"nobody\",\"text\":\"hi\"}"))                 { ret 11; }
+        if (!scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"is it hot\"}")) { ret 12; }
+        if (!scenario_gets_entry(?b, "say", "is it hot") || !scenario_has_entry(?b, "say", folder_a))      { ret 13; }
 
         # the model is told who wrote it
-        if (!scenario_call(?b, "loop", "{\"text\":\"\"}"))                                        { ret 10; }
-        if (!scenario_call(?b, "context", "{}") || !scenario_said(?b, "not written by the user")) { ret 11; }
+        if (!scenario_call(?b, "loop", "{\"text\":\"\"}"))                                                               { ret 14; }
+        if (!scenario_call(?b, "context", "{}") || !scenario_said(?b, "not written by the user"))                        { ret 15; }
+        if (!scenario_call(?b, "tool.sessions", "{}") || scenario_said(?b, "#42") || !scenario_said(?b, "bakery/bread")) { ret 16; }
     }
 
     # one that ended is not there any more
-    if (scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"hi\"}")) { ret 12; }
-    if (!scenario_said(?a, "no other sessions are open"))                                      { ret 13; }
+    if (scenario_call(?a, "tool.message", "{\"session\":\"watch the oven\",\"text\":\"hi\"}")) { ret 17; }
+    if (!scenario_said(?a, "no other sessions are open"))                                      { ret 18; }
+}
+
+test sessions__resume_only_explicit_responsibilities {
+    var s: Scenario;
+    if (!scenario_open_shared(?s, nil, nil)) { ret 1; }
+    fin { scenario_close(?s); }
+
+    if (!scenario_call(?s, "tool.advertise", "{\"scopes\":[\"a/b\"],\"work\":[\"file:a/b\"]}")) { ret 2; }
+    if (scenario_call(?s, "tool.advertise", "{\"scopes\":[],\"work\":[\"raw prompt\"]}"))       { ret 3; }
+    if (journal_append(?s.core.journal, "other", "session.scopes", "[\"c/d\"]") == 0)           { ret 4; }
+    if (!scenario_reopen(?s))                                                                   { ret 5; }
+    s.core.shared = path_resolve(s.root, "shared");
+    if (!scenario_add_builtin(?s, "sessions", nil, nil) || !core_start(?s.core))                                                          { ret 6; }
+    if (!scenario_call(?s, "tool.sessions", "{}") || !scenario_said(?s, "a/b") || scenario_said(?s, "file:") || scenario_said(?s, "c/d")) { ret 7; }
+    if (!scenario_call(?s, "tool.advertise", "{\"scopes\":[]}") || scenario_said(?s, "a/b"))                                              { ret 8; }
 }
 
 test sessions__are_left_for_a_new_one {
@@ -1918,7 +1952,7 @@ test sessions__only_reach_the_projects_they_may {
     fin { scenario_close(?a); }
     if (!scenario_open_shared(?b, ?a, "[]")) { ret 3; }
     fin { scenario_close(?b); }
-    if (!scenario_call(?b, "loop", "{\"text\":\"alone\"}")) { ret 4; }
+    if (journal_append(?b.core.journal, "terminal", "name", "{\"text\":\"alone\"}") == 0) { ret 4; }
     var is_sent: bool  = false;
     var tries:   usize = 0;
     for (!is_sent && tries < 100) {

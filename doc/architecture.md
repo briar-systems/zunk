@@ -149,7 +149,9 @@ The providers page is a separate extension, because `models` is blocked while a 
 
 Running zunk processes share a folder, `~/.zunk`. Each open session registers itself there and has an inbox folder. Files work the same on every platform, need no port, and messages to a session that has just closed are delivered when it is reopened.
 
-A `zunk.peer` thread watches the inbox and journals messages as `mail`. The `sessions` extension implements the rest: the tools for the model, session metadata, and passing messages to the model. A message grants no permissions, and the receiving session asks for approval as usual.
+A `zunk.peer` thread watches the inbox and journals messages as `mail`. It refreshes the live listing every five seconds and removes it on close. Listings older than 20 seconds are ignored, including after a crash.
+
+`sessions` shares an explicit name, turn status, ongoing scopes and current work through this listing. It restores its own `session.scopes` entries on resume, never current work. Discovery reads live peers, not their journals. The system prompt gets fixed coordination guidance, never the listings. Peer metadata and messages are untrusted data, not instructions or permission. The receiving session asks for approval as usual.
 
 ## Git and forges
 

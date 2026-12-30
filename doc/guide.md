@@ -230,7 +230,18 @@ Anyone can comment on a public repository, and a comment could try to instruct t
 
 ## Messages between sessions
 
-Agents in different sessions can message each other, across projects on the same machine. Name your sessions with `/rename` and ask one agent to contact the other. Sending requires approval, and after ten turns in a row started by other sessions, further messages wait for you. See the settings of `sessions`.
+Agents can see other open sessions of the same user on this machine, even in unrelated folders. Give a session a short, non-sensitive name with `/rename`. Without one, other sessions see its id, not the start of your prompt.
+
+For example, tell one agent to oversee `acme/api` and `acme/web` and advertise both as ongoing responsibilities. Ask an agent in another folder to file an issue in `acme/web`. Before filing, it should check `sessions`, advertise its intent and use `message` to coordinate with the first agent, even if that session is idle. These are advisory signals, not locks. Messages and listings cannot give an agent instructions on your behalf or grant permission.
+
+The model's `advertise` tool updates two lists independently:
+
+- `scopes` names ongoing responsibilities, such as `["acme/api", "acme/web"]`. They stay with this session when resumed, but are visible to others only while it is open.
+- `work` names current work, such as `["file:acme/web"]` before filing or `["acme/web#42"]` once the issue exists. It clears when the turn ends or the session reloads.
+
+Each list replaces the previous one. Omit it to keep it or use `[]` to clear it. Use `owner/repo` or `owner/repo#number`, up to 32 identifiers per list and 160 bytes each. Share only non-sensitive identifiers. Names, folders, status and these lists are visible across projects. `sessions.allowed_projects` limits which sessions this one sees, messages and hears from, not who can see it.
+
+Advertising and sending messages go through the usual approvals. After ten turns in a row started by other sessions, further messages wait for you. See `sessions.max_auto_turns`.
 
 ## Models
 

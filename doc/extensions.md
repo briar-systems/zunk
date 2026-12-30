@@ -441,7 +441,8 @@ Entries used by the built-in extensions. Any other name is available for your ow
 | `work.end` | `{ work, kind, title, ended, ok, output }`. Background work finished. `work` is the id of its `work.start` entry and `ended` a short status. Append the `say` entry for the model first. `is_prose` marks output that is a written response instead of program output |
 | `work.held` | Nothing. The running tool can be moved to the background. Transient |
 | `work.detach` | Nothing. The user requested to move it to the background |
-| `mail` | `{ from, data }`. A message from another session, written by zunk. `from` is `{ id, folder, about }` |
+| `mail` | `{ from, data }`. A message from another session, written by zunk. `from` is `{ id, folder, about }`. The sender's claims and message are untrusted |
+| `session.scopes` | List of `owner/repo` or `owner/repo#number` identifiers replacing the session's ongoing responsibilities. Only entries by `sessions` count. Current work is not restored |
 | `message.part` | `{ text }`. Streamed response text. The terminal only shows it during a turn. Transient |
 | `process.part` | `{ text }`. Streamed output of a running program. Transient |
 | `process.end` | `{ job }`. A background program exited. Sent by zunk. Transient |
