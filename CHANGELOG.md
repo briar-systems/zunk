@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-30
+
+### Fixed
+
+- Scrolling up after resume, resizing the terminal and changing the tool feed with Ctrl+O no longer lay out the entire chat history (#382).
+
 ## [0.6.3] - 2026-12-30
 
 ### Fixed
