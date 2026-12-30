@@ -1,6 +1,6 @@
 # the conversation on the terminal
 #
-# it hears of every journal entry and every key, and draws the screen after each. a turn is
+# it hears of every journal entry and every key, drawing once for a burst of them. a turn is
 # sent to the loop without waiting for it, so the screen stays alive while the turn runs.
 
 use draw.clock
@@ -162,13 +162,12 @@ fun talk_span_clear() do
     end
 end
 
-# minimum seconds between intermediate redraws while more messages wait in the mailbox
+# how long to collect changes before asking for a frame when the mailbox stays busy
 var DRAW_COALESCE_SECONDS: num = 0.016
 
-# something to say in the status until the next key, and monotonic timestamp of last draw
+# something to say in the status until the next key
 var retry_message: transcript.block = nil
 var notice: str = ""
-var last_draw: num = 0
 
 # whether the last turn ended because the quota of the provider is used up. until something changes,
 # what comes in from the background waits, since a turn for it would send the whole conversation in vain
@@ -2272,8 +2271,16 @@ fun part_offer(name: str) do
     journal.tell("choice", { setting: "terminal." + name, choices: names })
 end
 
-# do something and draw the result. zunk does not tell an extension of its own faults, so
-# one is shown here. what cannot be drawn is most likely in a menu, which is closed then
+# a frame due during a burst is unnecessary if the last update already drew it
+var draw_pending: bool = false
+var draw_timer: int = timer.make(fun() do
+    if draw_pending do
+        screen_flush()
+    end
+end)
+
+# take an update and arrange to draw it. zunk does not tell an extension of its own faults,
+# so one is shown here
 # ---
 # take: what to do
 # with: what it is called with
@@ -2285,12 +2292,22 @@ fun screen_update(take: fun(any), with: any) do
         transcript.main.block_add("bad", "the terminal failed: {failure.message}", "{failure.file}:{failure.line}")
     end
 
-    if terminal.has_pending() and time.clock() - last_draw < DRAW_COALESCE_SECONDS do
+    # read the rest of a burst before drawing. the last message might not draw at all, for
+    # example an idle tick. give the frame its own place in the mailbox either way
+    if terminal.has_pending() do
+        if not draw_pending do
+            draw_pending = true
+            timer.set(draw_timer, DRAW_COALESCE_SECONDS)
+        end
         ret
     end
+    screen_flush()
+end
 
-    last_draw = time.clock()
-    failure = try do
+# draw the latest state once. what cannot be drawn is most likely in a menu, which is closed then
+fun screen_flush() do
+    draw_pending = false
+    var failure: err = try do
         screen_draw()
     end
     if failure != nil do
