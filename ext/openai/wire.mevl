@@ -193,11 +193,142 @@ var ENDED: rec = {
     error: "the provider failed before the response was complete"
 }
 
+# the field that arrives in pieces, by the type of a part. a part of any other type comes whole
+var GROWING: rec = { text: "text", thinking: "thinking" }
+GROWING["reasoning.text"] = "text"
+GROWING["reasoning.summary"] = "summary"
+
+# assemble the parts of a list that is sent in pieces. a part goes on until one of another type or index
+# comes, or it was signed, as a signature is for all of the part and nothing after it
+# ---
+# parts: the parts so far, each { whole, field, pieces }, whole being all but the field that grows
+# piece: the piece, as the api sent it
+fun part_append_piece(parts: []any, piece: any) do
+    var field: str = GROWING[piece.type]
+    var part: any = nil
+    if parts.len > 0 do
+        part = parts[parts.len]
+    end
+    if part == nil or field == nil or part.whole.type != piece.type or part.whole.index != piece.index or (part.whole.signature or "") != "" do
+        part = { whole: {}, field: field, pieces: [] }
+        parts.push(part)
+    end
+
+    for key, value in piece as rec do
+        if key != field do
+            part.whole[key] = value
+        end
+        or value is []any do
+            for inner in value as []any do
+                part_append_piece(part.pieces, inner)
+            end
+        end
+        or value != nil do
+            (part.pieces as []any).push(value)
+        end
+    end
+end
+
+# put the parts of a list together
+# ---
+# parts: the parts as part_append_piece has them
+# ret:   the list as the api would have sent it at once
+fun part_list(parts: []any) []any do
+    var all: []any = []
+    for part in parts do
+        if part.field == "thinking" do
+            part.whole.thinking = part_list(part.pieces)
+        end
+        or part.field != nil do
+            part.whole[part.field] = text.join(part.pieces)
+        end
+        all.push(part.whole)
+    end
+    ret all
+end
+
 # begin an answer
 # ---
-# ret: accumulator for streaming chunks
-fun answer_begin() any do
-    ret { parts: [], thoughts: [], calls: [], usage: nil, reason: nil, failed: nil }
+# field: the field the api wants back with what the model thought, "" for none
+# ret:   accumulator for streaming chunks
+fun answer_begin(field: str = "") any do
+    ret { parts: [], thoughts: [], calls: [], field: field, back: nil, is_listed: false, usage: nil, reason: nil, failed: nil }
+end
+
+# take in a piece of what the model thought
+# ---
+# got:   the answer so far
+# piece: the piece
+fun thought_take(got: any, piece: str) do
+    if piece != "" do
+        (got.thoughts as []any).push(piece)
+        journal.tell("thought.part", { text: piece })
+    end
+end
+
+# take in a piece of what the model says
+# ---
+# got:   the answer so far
+# piece: the piece
+fun text_take(got: any, piece: str) do
+    if piece != "" do
+        (got.parts as []any).push(piece)
+        journal.tell("message.part", { text: piece })
+    end
+end
+
+# take in the content of a chunk, a text or a list of parts that can be thoughts
+# ---
+# got:     the answer so far
+# content: the content
+fun content_take(got: any, content: any) do
+    if content is str do
+        text_take(got, content)
+        ret
+    end
+    for part in (content or []) as []any do
+        if part.type == "text" do
+            text_take(got, part.text)
+        end
+        for inner in (part.thinking or []) as []any do
+            thought_take(got, inner.text or "")
+        end
+    end
+end
+
+# collect what goes back to the api. a field that is there but empty goes back too, as an api can tell
+# that from one that is missing
+# ---
+# got:   the answer so far
+# delta: what a chunk adds to the message
+fun back_take(got: any, delta: any) do
+    var piece: any = delta[got.field]
+    if piece == nil do
+        ret
+    end
+
+    # a content has thoughts only once it is a list, and a text before or after that is a part of it
+    if got.field == "content" and piece is str do
+        if got.back == nil or piece == "" do
+            ret
+        end
+        piece = [{ type: "text", text: piece }]
+    end
+    if got.back == nil do
+        got.back = []
+        got.is_listed = piece is []any
+        if got.field == "content" and (got.parts as []any).len > 0 do
+            part_append_piece(got.back, { type: "text", text: text.join(got.parts) })
+        end
+    end
+
+    if not got.is_listed do
+        (got.back as []any).push(piece)
+        ret
+    end
+    for one in piece as []any do
+        part_append_piece(got.back, one)
+    end
 end
 
 # take in a parsed chat completions chunk
@@ -215,21 +346,16 @@ fun chunk_take(got: any, chunk: any) do
 
     for choice in (chunk.choices or []) as []any do
         var delta: any = choice.delta or {}
-        var thought: str = ""
         if delta.reasoning_content is str and delta.reasoning_content != "" do
-            thought = delta.reasoning_content
+            thought_take(got, delta.reasoning_content)
         end
-        or delta.reasoning is str and delta.reasoning != "" do
-            thought = delta.reasoning
+        or delta.reasoning is str do
+            thought_take(got, delta.reasoning)
         end
-        if thought != "" do
-            (got.thoughts as []any).push(thought)
-            journal.tell("thought.part", { text: thought })
-        end
-        if delta.content != nil and delta.content != "" do
-            (got.parts as []any).push(delta.content)
-            journal.tell("message.part", { text: delta.content })
-        end
+
+        # what goes back can need the text that was there before this chunk
+        back_take(got, delta)
+        content_take(got, delta.content)
         for piece in (delta.tool_calls or []) as []any do
             call_append_piece(got.calls, piece)
         end
@@ -256,13 +382,27 @@ fun answer_end(got: any) any do
     end
     var calls: []any = []
     var answer: any = { text: text.join(got.parts), thought: text.join(got.thoughts), calls: calls, usage: got.usage }
+    var is_kept: bool = got.back != nil
     for given in got.calls as []any do
         calls.push(call_parse(given))
 
-        # keep the original message for the same model when any call carries metadata such as a Gemini signature
-        if given.extra_content != nil and answer.kept == nil do
-            answer.kept = { role: "assistant", content: answer.text, tool_calls: got.calls }
-        end
+        # a call can carry metadata such as a Gemini signature
+        is_kept = is_kept or given.extra_content != nil
+    end
+    if not is_kept do
+        ret answer
+    end
+
+    # the message as the api sent it, for the same model
+    answer.kept = { role: "assistant", content: answer.text }
+    if calls.len > 0 do
+        answer.kept.tool_calls = got.calls
+    end
+    if got.is_listed do
+        answer.kept[got.field] = part_list(got.back)
+    end
+    or got.back != nil do
+        answer.kept[got.field] = text.join(got.back)
     end
     ret answer
 end
@@ -270,10 +410,11 @@ end
 # read an answer from its events, telling its text as it arrives
 # ---
 # stream: the stream
+# field:  the field the api wants back with what the model thought, "" for none
 # ret:    { text, thought, calls, usage, kept }, or { failed, is_told } when the api gave up, is_told being whether
 #         some of its text was told
-fun answer_read(stream: rec) any do
-    var got: any = answer_begin()
+fun answer_read(stream: rec, field: str) any do
+    var got: any = answer_begin(field)
     for got.failed == nil do
         var event: rec = provider.event_next(stream, got)
         if event == nil or event.data == "[DONE]" do

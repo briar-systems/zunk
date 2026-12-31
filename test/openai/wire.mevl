@@ -72,3 +72,62 @@ end
 if test_stream([{ id: "w", function: { name: "list", arguments: "" } }]).calls[1].input == nil do
     fail "refused a call without arguments"
 end
+
+# stream an answer that has a thought before its text
+# ---
+# field:  the field the api wants back with the thought, "" for none
+# deltas: what each chunk adds
+# ret:    what goes back with the next request, as json
+fun test_back(field: str, deltas: []any) str do
+    var got: any = wire.answer_begin(field)
+    for delta in deltas do
+        wire.chunk_take(got, { choices: [{ delta: delta }] })
+    end
+    wire.chunk_take(got, { choices: [{ finish_reason: "stop" }] })
+    var answer: any = wire.answer_end(got)
+    if answer.thought != "one two" or answer.text != "so it is" do
+        fail "misread {field}: {answer.thought} / {answer.text}"
+    end
+    ret json.write(wire.message_convert({ role: "assistant", text: answer.text, calls: [], kept: answer.kept }))
+end
+
+# check what goes back to an api
+# ---
+# sent:   the message as json
+# wanted: the message it has to be
+fun test_same(sent: str, wanted: any) do
+    if sent != json.write(wanted) do
+        fail "sent back {sent}"
+    end
+end
+
+# an api that is not known to want thoughts back never gets any
+var spoken: []any = [{ reasoning_content: "" }, { reasoning_content: "one " }, { reasoning_content: "two" }, { content: "so it is" }]
+test_same(test_back("", spoken), { role: "assistant", content: "so it is" })
+test_same(test_back("reasoning_content", spoken), { role: "assistant", content: "so it is", reasoning_content: "one two" })
+
+# a signature ends its part, and what is encrypted is never joined
+test_same(test_back("reasoning_details", [
+    { reasoning: "one ", reasoning_details: [{ type: "reasoning.text", text: "one ", index: 0 }] },
+    { reasoning: "two", reasoning_details: [{ type: "reasoning.text", text: "two", index: 0 }] },
+    { reasoning_details: [{ type: "reasoning.text", signature: "a+/=", index: 0 }] },
+    { reasoning_details: [{ type: "reasoning.text", text: "", signature: "b", index: 0 }] },
+    { reasoning_details: [{ type: "reasoning.encrypted", data: "x" }, { type: "reasoning.encrypted", data: "y" }] },
+    { content: "so it is" }
+]), {
+    role: "assistant", content: "so it is", reasoning_details: [
+        { type: "reasoning.text", text: "one two", signature: "a+/=", index: 0 },
+        { type: "reasoning.text", text: "", signature: "b", index: 0 },
+        { type: "reasoning.encrypted", data: "x" },
+        { type: "reasoning.encrypted", data: "y" }
+    ]
+})
+
+# a content turns from a list into a text once the model is done thinking
+test_same(test_back("content", [
+    { content: [{ type: "thinking", thinking: [{ type: "text", text: "one " }] }] },
+    { content: [{ type: "thinking", thinking: [{ type: "text", text: "two" }] }, { type: "text", text: "so " }] },
+    { content: "it is" }
+]), {
+    role: "assistant", content: [{ type: "thinking", thinking: [{ type: "text", text: "one two" }] }, { type: "text", text: "so it is" }]
+})
