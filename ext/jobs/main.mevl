@@ -29,6 +29,7 @@ use zunk.view
 # artifact_id:   id of the last spilled output artifact, or 0
 # spilled_len:   byte length of the output stored in artifact_id
 # spilled_lines: line count of the output stored in artifact_id
+# say:           the id of the say entry that told of its end, or 0
 def work as {
     id:            int
     job:           int
@@ -43,6 +44,7 @@ def work as {
     artifact_id:   int
     spilled_len:   int
     spilled_lines: int
+    say:           int
 }
 
 # every command, oldest first
@@ -50,6 +52,15 @@ var works: []work = []
 
 # how often the output of a command that is open is read again, in seconds
 var OUTPUT_SECONDS: num = 1
+
+# the longest one call waits, in milliseconds. what the user says meanwhile only reaches the model after it
+var WAIT_MOST: int = 30000
+
+# how much of a wait is one step, in milliseconds. the view and its actions get their turn in between
+var WAIT_STEP: int = 100
+
+# the fields of tool.job that need a pty
+var PTY_FIELDS: []str = ["input", "keys", "rows", "cols", "interrupt", "screen"]
 
 # find a command
 # ---
@@ -157,6 +168,17 @@ fun state_describe(one: work) str do
     ret "{one.ended} after {duration_write(one.took)}"
 end
 
+# say how a command does, and whether the user had it end
+# ---
+# one: the command
+# ret: what state_describe gives, with who stopped it
+fun state_tell(one: work) str do
+    if one.ended != "" and one.stopped == "person" do
+        ret "{state_describe(one)} by the user"
+    end
+    ret state_describe(one)
+end
+
 # say how a command ended
 # ---
 # one:    the command
@@ -188,13 +210,9 @@ end
 # is_ok:  whether it ended well
 fun work_end(one: work, output: str, is_ok: bool) do
     one.is_bad = not is_ok
-    var by: str = ""
-    if one.stopped == "person" do
-        by = " by the user"
-    end
     if one.stopped != "model" do
-        journal.append("say", {
-            text: "background job {one.id} finished: {state_describe(one)}{by}\n$ {one.title}\n{output}",
+        one.say = journal.append("say", {
+            text: "background job {one.id} finished: {state_tell(one)}\n$ {one.title}\n{output}",
             by: "jobs", work: one.id, quiet: one.stopped != "" or one.job == 0
         })
     end
@@ -206,29 +224,36 @@ end
 
 # take in that a job has ended
 # ---
+# one: the job, whose end was not taken in yet
+fun job_end(one: work) do
+    var limit: int = session.setting("output_limit") as int
+    if one.stopped == "model" do
+        limit = 0
+    end
+    var result: rec = process.look(one.job, 0, limit)
+    # a command can finish on its own before the stop reaches it
+    if result.ended != "stopped" do
+        one.stopped = ""
+    end
+    one.took = time.now() - one.started
+    one.ended = end_describe(one, result)
+    var output: str = ""
+    if one.stopped != "model" do
+        output = output_show(one, result, 0, true)
+        if output == "" do
+            output = "(no output)"
+        end
+    end
+    work_end(one, output, result.ended == "stopped" or result.ended == "exit" and result.code == 0)
+end
+
+# take in the end of a job, unless a wait did already
+# ---
 # entry: the process.end entry
 fun job_take_end(entry: any) do
     for one in works do
         if one.job == entry.data.job and one.job != 0 and one.ended == "" do
-            var limit: int = session.setting("output_limit") as int
-            if one.stopped == "model" do
-                limit = 0
-            end
-            var result: rec = process.look(one.job, 0, limit)
-            # a command can finish on its own before the stop reaches it
-            if result.ended != "stopped" do
-                one.stopped = ""
-            end
-            one.took = time.now() - one.started
-            one.ended = end_describe(one, result)
-            var output: str = ""
-            if one.stopped != "model" do
-                output = output_show(one, result, 0, true)
-                if output == "" do
-                    output = "(no output)"
-                end
-            end
-            work_end(one, output, result.ended == "stopped" or result.ended == "exit" and result.code == 0)
+            job_end(one)
         end
     end
 end
@@ -345,7 +370,7 @@ fun job_interact_pty(one: work, input: any) str do
     if one.ended == "" do
         var want_wait: bool = input.wait_ms != nil or has_action
         if want_wait do
-            var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), 30000) as int
+            var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), WAIT_MOST) as int
             process.wait_output(one.job, wait_ms)
         end
     end
@@ -366,15 +391,71 @@ fun job_interact_pty(one: work, input: any) str do
     ret text.join(blocks, "\n\n")
 end
 
+# describe a job with the end of its output
+# ---
+# one: the job
+# ret: what the model is told
+fun job_describe(one: work) str do
+    ret "{state_tell(one)}\n{output_read(one, session.setting("output_limit"), true)}"
+end
+
+# wait for the end of a job without a pty, a step at a time
+# ---
+# one:    the job, which ran when the wait began
+# until:  when the time is up, by time.clock
+# is_cut: whether the model asked for more than WAIT_MOST
+# ret:    the next step, or what the model is told
+fun job_wait(one: work, until: num, is_cut: bool) any do
+    if one.ended == "" do
+        var left: int = math.max((until - time.clock()) * 1000, 0) as int
+        var result: rec = process.wait(one.job, "", 0, false, math.min(left, WAIT_STEP) as int)
+        if result.ended != "running" do
+            job_end(one)
+        end
+        or left > WAIT_STEP do
+            ret fun() any do
+                ret job_wait(one, until, is_cut)
+            end
+        end
+    end
+
+    # this answer tells of the end, so the model does not have to hear of it again
+    if one.say != 0 do
+        journal.append("say.back", { say: one.say })
+        one.say = 0
+    end
+    if one.ended == "" and is_cut do
+        ret "{job_describe(one)}\n[the wait was cut to {WAIT_MOST} ms, the longest possible. you are notified when the job finishes]"
+    end
+    ret job_describe(one)
+end
+
+# list the fields of a call that need a pty
+# ---
+# input: tool.job arguments
+# ret:   their names
+fun pty_field_list(input: any) []str do
+    var names: []str = []
+    for name in PTY_FIELDS do
+        if input[name] != nil and input[name] != false do
+            names.push(name)
+        end
+    end
+    ret names
+end
+
 # tool.job
 # ---
 # input: { id, stop, input, keys, rows, cols, interrupt, screen, wait_ms }
 # ret:   what the model is told
 fun job_read(input: any) any do
-    var has_pty_args: bool = input.input != nil or input.keys != nil or input.rows != nil or input.cols != nil or input.interrupt == true or input.screen == true or input.wait_ms != nil
+    var pty_fields: []str = pty_field_list(input)
     if input.id == nil do
-        if has_pty_args do
-            fail "id is required for pty operations"
+        if input.wait_ms != nil do
+            pty_fields.push("wait_ms")
+        end
+        if pty_fields.len > 0 do
+            fail "id is required with {text.join(pty_fields, ", ")}"
         end
         ret work_describe_all()
     end
@@ -383,18 +464,22 @@ fun job_read(input: any) any do
     if one == nil do
         fail "unknown job {input.id}. existing jobs:\n{work_describe_all()}"
     end
-    if has_pty_args and not one.is_pty do
-        fail "job {one.id} is not a pty session"
-    end
     if one.is_pty do
         ret job_interact_pty(one, input)
+    end
+    if pty_fields.len > 0 do
+        fail "job {one.id} is not a pty job, so it cannot take {text.join(pty_fields, ", ")}"
     end
 
     if input.stop == true and one.ended == "" do
         var state: str = job_stop(one)
         ret "{state}. final output:\n" + output_read(one, session.setting("output_limit"), true)
     end
-    ret "{state_describe(one)}\n{output_read(one, session.setting("output_limit"), true)}"
+    if input.wait_ms != nil and one.ended == "" do
+        var wait_ms: int = math.min(math.max(input.wait_ms, 0), WAIT_MOST) as int
+        ret job_wait(one, time.clock() + wait_ms / 1000, input.wait_ms > WAIT_MOST)
+    end
+    ret job_describe(one)
 end
 
 # how many that have ended the list still shows
@@ -499,13 +584,13 @@ role.provide("tool.job", job_read, {
         properties: {
             id: { type: "integer", description: "Job ID" },
             stop: { type: "boolean", description: "Stop the job" },
-            input: { type: "string", description: "Raw text to write to a pty job stdin (include \\n when sending a line)" },
-            keys: { type: "array", items: { type: "string" }, description: "Structured key presses to send to a pty job (for example ctrl+c, alt+enter, up, enter, f5, q)" },
-            rows: { type: "integer", description: "Resize terminal rows for a pty job" },
-            cols: { type: "integer", description: "Resize terminal columns for a pty job" },
-            interrupt: { type: "boolean", description: "Send Ctrl-C interrupt to a pty job" },
-            screen: { type: "boolean", description: "Include a rendered terminal screen snapshot and cursor state" },
-            wait_ms: { type: "integer", description: "Wait up to this many milliseconds for output or exit before reading" }
+            input: { type: "string", description: "Pty jobs only: raw text to write to stdin (include \\n when sending a line)" },
+            keys: { type: "array", items: { type: "string" }, description: "Pty jobs only: key presses to send (for example ctrl+c, alt+enter, up, enter, f5, q)" },
+            rows: { type: "integer", description: "Pty jobs only: resize terminal rows" },
+            cols: { type: "integer", description: "Pty jobs only: resize terminal columns" },
+            interrupt: { type: "boolean", description: "Pty jobs only: send Ctrl-C" },
+            screen: { type: "boolean", description: "Pty jobs only: include a rendered terminal screen snapshot and cursor state" },
+            wait_ms: { type: "integer", description: "Wait up to this many milliseconds (at most {WAIT_MOST}) for the job to finish, or for new output of a pty job, before reading" }
         }
     }
 })
