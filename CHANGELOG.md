@@ -30,6 +30,7 @@
 - Stopping a pty job no longer waits for processes that left its group and still hold the terminal (#403).
 - When the agent loop fails, the answer it was writing ends there, and the next one no longer goes on in it (#405).
 - A wide character at the end of a row of the draft is no longer cut in half (#405).
+- What is allowed by how a command begins no longer covers options that run another program or write a file, as `rg --pre`, `fd -x`, `sort -o` and `git grep -O` do. `git config`, `git bisect run`, `go run` and others are no longer offered (#407).
 
 ## [0.7.1] - 2026-12-31
 
