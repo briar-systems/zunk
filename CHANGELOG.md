@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-31
+
+### Fixed
+
+- Watching a repository alongside an issue, pull request or branch no longer repeats the same event in an update. Separate comments with identical text still appear (#395).
+
 ## [0.7.0] - 2026-12-30
 
 ### Added
