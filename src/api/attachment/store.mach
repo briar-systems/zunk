@@ -3,6 +3,7 @@
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.io.stream;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -24,6 +25,7 @@ use zunk.util.media.Media;
 use zunk.util.media.media_find;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
+use zunk.util.memory.bytes_reserve;
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
 use zunk.util.memory.vector_drop;
@@ -96,6 +98,34 @@ fun attachment_measure(p: str, size: *usize) bool {
     ret true;
 }
 
+# how much of a file tells what it is
+val ATTACHMENT_HEAD_SIZE: usize = 256 << 10;
+
+# read the start of a file
+# ---
+# p:   its path
+# out: receives it, without a character that does not end in it
+# ret: whether it could be read
+fun attachment_read_head(p: str, out: *Bytes) bool {
+    var opened: res[stream.File, io_error.Error] = fs.open(p);
+    if (sel opened.err) { ret false; }
+    fin { stream.close(?opened.ok); }
+
+    val room: *u8 = bytes_reserve(out, ATTACHMENT_HEAD_SIZE);
+    for (out.len < ATTACHMENT_HEAD_SIZE) {
+        val got: res[usize, io_error.Error] = stream.read(opened.ok, ?room[out.len], ATTACHMENT_HEAD_SIZE - out.len);
+        if (sel got.err) { ret false; }
+        if (got.ok == 0) { ret true; }
+        out.len = out.len + got.ok;
+    }
+
+    # step back over at most the first three bytes of one
+    var n: usize = 0;
+    for (n < 3 && (out.data[out.len - 1 - n] & 0xc0) == 0x80) { n = n + 1; }
+    if (out.data[out.len - 1 - n] >= 0xc0) { out.len = out.len - 1 - n; }
+    ret true;
+}
+
 # say what attachment a file would be
 # ---
 # p:   its path
@@ -107,10 +137,10 @@ pub fun attachment_look(p: str, out: *Bytes) bool {
 
     var media: Media = Media{kind: "", width: 0, height: 0};
     if (size <= ATTACHMENT_SIZE_MAX) {
-        var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
-        if (sel got.err) { ret false; }
-        media = media_find(View{data: got.ok.data, len: got.ok.len});
-        vector_drop[u8](?got.ok);
+        var head: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?head); }
+        if (!attachment_read_head(p, ?head)) { ret false; }
+        media = media_find(View{data: head.data, len: head.len});
     }
     attachment_write(?media, attachment_name(p), p, size, nil, out);
     ret true;
