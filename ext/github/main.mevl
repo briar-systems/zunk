@@ -25,7 +25,7 @@ var ROLLUP: str = "commits(last:1)\{nodes\{commit\{statusCheckRollup\{state}}}}"
 var CHECKS: str = "commits(last:1)\{nodes\{commit\{statusCheckRollup\{state contexts(first:100)\{nodes\{__typename ... on CheckRun\{databaseId name status conclusion detailsUrl checkSuite\{workflowRun\{databaseId workflow\{name}}}} ... on StatusContext\{context state targetUrl}}}}}}}"
 
 # what somebody wrote
-var NOTE: str = "databaseId author\{login __typename} authorAssociation createdAt url body"
+var NOTE: str = "databaseId author\{login __typename} authorAssociation createdAt publishedAt url body"
 
 # the open issues and pull requests, and those that ended last
 var ITEMS: str = text.join([
@@ -129,25 +129,24 @@ fun ci_is_pending(one: any) bool do
     ret false
 end
 
-# read a list of a repository when it changed
+# read a list of a repository when it changed, which makes that untold
 # ---
-# one:  what is known of the repository, which receives it
+# held: what is known of the repository, which receives it
 # name: what it is kept as
 # path: where it is
 # find: finds the list in the answer
 # item: reads one of them
-# ret:  whether it changed
-fun list_read(one: any, name: str, path: str, find: fun(any) any, item: fun(any) any) bool do
+fun list_read(held: any, name: str, path: str, find: fun(any) any, item: fun(any) any) do
     var got: any = api.get(path)
-    if got.is_same and one[name] != nil do
-        ret false
+    if got.is_same and held.found[name] != nil do
+        ret
     end
     var items: []any = []
     for said in find(got.value) do
         items.push(item(said))
     end
-    one[name] = items
-    ret true
+    held.found[name] = items
+    held.is_untold = true
 end
 
 # forge.github.look
@@ -156,17 +155,26 @@ end
 # ret:   the repository, or { is_same } when nothing changed since the last time
 fun repo_look(asked: any) any do
     var repo: str = asked.repo
-    var one: any = known[repo] or {}
     var wants: []any = asked.wants or ["items", "runs"]
-    var has_changed: bool = asked.fresh == true
     var base: str = "/repos/" + repo
     repo_split(repo)
 
+    # what was read before a look failed stays untold until one succeeds, as the next request for it
+    # only says that it is the same
+    if known[repo] == nil do
+        known[repo] = { found: {}, is_untold: true, is_behind: true }
+    end
+    var held: any = known[repo]
+    var one: any = held.found
+    if asked.fresh do
+        held.is_untold = true
+    end
+
     # runs come first, since the checks of a pull request change with them
     if list.find(wants, "runs") != 0 do
-        has_changed = list_read(one, "runs", base + "/actions/runs?per_page=50", fun(said: any) any do
+        list_read(held, "runs", base + "/actions/runs?per_page=50", fun(said: any) any do
             ret said.workflow_runs
-        end, read.workflow_run) or has_changed
+        end, read.workflow_run)
     end
     for want in ["releases", "tags"] do
         if list.find(wants, want) != 0 do
@@ -176,25 +184,28 @@ fun repo_look(asked: any) any do
                     ret { tag: said.name, head: said.commit.sha }
                 end
             end
-            has_changed = list_read(one, want, "{base}/{want}?per_page=30", fun(said: any) any do
+            list_read(held, want, "{base}/{want}?per_page=30", fun(said: any) any do
                 ret said
-            end, item) or has_changed
+            end, item)
         end
     end
 
     # the newest change to any of them says whether it is worth to read them all
     if list.find(wants, "items") != 0 do
         var newest: any = api.get(base + "/issues?state=all&sort=updated&direction=desc&per_page=1")
-        if not newest.is_same or has_changed or one.issues == nil or ci_is_pending(one) do
+        if not newest.is_same do
+            held.is_behind = true
+        end
+        if held.is_behind or held.is_untold or one.issues == nil or ci_is_pending(one) do
             items_read(repo, one)
-            has_changed = true
+            held.is_behind = false
+            held.is_untold = true
         end
     end
-    var is_new: bool = known[repo] == nil
-    known[repo] = one
-    if not has_changed and not is_new do
+    if not held.is_untold do
         ret { is_same: true }
     end
+    held.is_untold = false
     ret one
 end
 
@@ -251,7 +262,7 @@ end
 fun note_read(repo: str, said: any, kind: str) any do
     var who: any = read.author(said.author)
     ret {
-        id: "{kind}-{said.databaseId}", kind: kind, author: who, text: said.body, at: date.read(said.createdAt), url: said.url,
+        id: "{kind}-{said.databaseId}", kind: kind, author: who, text: said.body, at: date.read(said.publishedAt or said.createdAt), url: said.url,
         is_writer: not who.is_bot and author_is_writer(repo, who.name, said.authorAssociation), state: text.lower(said.state or "")
     }
 end

@@ -167,13 +167,18 @@ end
 fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str) bool) num do
     var newest: num = since
     var count: int = 0
+    var more: int = 0
     var from: str = session.setting("comments_from")
     for i, note in notes do
         if note.at <= since do
             cnt
         end
         newest = note.at
-        if note.author.is_bot and not session.setting("include_bots") or is_own(note.text) or count == MOST_AT_ONCE do
+        if note.author.is_bot and not session.setting("include_bots") or is_own(note.text) do
+            cnt
+        end
+        if count == MOST_AT_ONCE do
+            more = more + 1
             cnt
         end
         count = count + 1
@@ -199,6 +204,9 @@ fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str
         or do
             to.news.push("{said}:\n{utf8.start_keep(quote(note.text, note.author.name, not note.is_writer), NOTE_LIMIT)}")
         end
+    end
+    if more > 0 and first(to, "more {name}") do
+        to.asides.push("{more} more comments on {name}")
     end
     ret newest
 end
@@ -279,10 +287,9 @@ end
 # to:     the report
 # is_own: tells whether the model wrote a text itself
 fun item_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
-    var item: any = forge.item_find(on, (parse.int(one.ref) as int))
-    if item == nil do
-        ret
-    end
+    # the lists of the repository only have what changed last
+    var number: int = parse.int(one.ref) as int
+    var item: any = forge.item_find(on, number) or item_read(to, on, { number: number })
     var had: any = one.seen
     var now: any = item_keep(item)
     now.at = had.at
@@ -486,15 +493,18 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
     var since: num = one.seen.at
     var newest: num = since
     var count: int = 0
+    var more: int = 0
     for items in [on.known.issues or [], on.known.pulls or []] do
         for item in items do
-            if item.updated <= since or count == MOST_AT_ONCE do
+            if item.updated <= since do
+                cnt
+            end
+            newest = math.max(newest, item.updated)
+            if count == MOST_AT_ONCE do
+                more = more + 1
                 cnt
             end
             count = count + 1
-            if item.updated > newest do
-                newest = item.updated
-            end
             var name: str = words.item_name(item.kind, item.number)
             if item.created > since do
                 # whoever opened it wrote its title too
@@ -513,6 +523,9 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
                 note_report(to, name, item_read(to, on, item).notes, since, is_own)
             end
         end
+    end
+    if more > 0 do
+        to.asides.push("{more} more issues and pull requests changed")
     end
 
     var sum: any = forge.branch_look(on, on.known.branch or "")

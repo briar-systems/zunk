@@ -7,6 +7,7 @@
 - `journal.read` and `journal.walk` take `fields` by kind, as in `{ fields: { message: ["role"] } }`, which leaves the kinds it does not name whole (#397).
 - `file.lines` reads some lines of a file of any size (#402).
 - `terminal.row_starts` finds the rows of a text that is being written (#405).
+- `file.find` tells the state of each file with `marks`, which changes once the file is written (#412).
 
 ### Changed
 
@@ -18,6 +19,7 @@
 - Showing the session list no longer reads the file of the open session again (#402).
 - A key typed into a draft of 50 kB shows after 2 ms instead of 85 ms, and a long block of code no longer costs more with every line that is written (#405).
 - The terminal draws at most about 30 frames a second for what others do. A fast answer takes less than a third of the CPU it did (#408).
+- A call to a language server no longer reads every source file to find what changed. In a project of 3000 files that takes 18 ms instead of 121 ms (#412).
 
 ### Fixed
 
@@ -31,6 +33,8 @@
 - When the agent loop fails, the answer it was writing ends there, and the next one no longer goes on in it (#405).
 - A wide character at the end of a row of the draft is no longer cut in half (#405).
 - What is allowed by how a command begins no longer covers options that run another program or write a file, as `rg --pre`, `fd -x`, `sort -o` and `git grep -O` do. `git config`, `git bisect run`, `go run` and others are no longer offered (#407).
+- Watches no longer lose what changed on GitHub when a look fails halfway, tell of reviews by when they were submitted, look at issues and pull requests that are not among the latest, say how much they left out, and do not end with one that fails (#410).
+- An MCP server over HTTP that forgot the session gets a new one, and the call is made again (#411).
 
 ## [0.7.1] - 2026-12-31
 
