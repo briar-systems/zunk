@@ -1,7 +1,6 @@
 # changing a zunk.toml for a person: what is said in it now, and saying something else
 #
-# a file is only written when it reads back as meant, so one written in a way the edit does not
-# know is left alone.
+# a file is only written when it reads back as meant, with everything else in it as it was.
 
 use std.collections.vector.Vector;
 use fs: std.filesystem;
@@ -31,7 +30,6 @@ use zunk.project.config.config.config_drop;
 use zunk.project.config.config.config_is_approved;
 use zunk.project.config.config.config_make;
 use zunk.project.config.config.config_read_text;
-use zunk.project.config.edit.edit_remove;
 use zunk.project.config.edit.edit_set;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
@@ -153,13 +151,14 @@ pub fun change_write(sources: *ConfigSources, origin: SettingOrigin, heading: st
     fin { vector_drop[u8](?text); }
     val was_approved: bool = config_is_approved(?text);
 
-    var is_said: bool = true;
-    if (json == nil) { edit_remove(?text, heading, name); }
-    or               { is_said = edit_set(?text, heading, name, json); }
-    if (!is_said || !change_is_said(?text, file, origin, heading, name, json)) {
+    var fault: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?fault); }
+    if (!edit_set(?text, heading, name, json, ?fault) || !change_is_valid(?text, file, origin, ?fault)) {
         bytes_append_str(why, "cannot update this setting in ");
         bytes_append_str(why, file);
-        bytes_append_str(why, " automatically. edit the file instead");
+        bytes_append_str(why, " automatically: ");
+        bytes_append(why, fault.data, fault.len);
+        bytes_append_str(why, ". edit the file instead");
         ret false;
     }
 
@@ -183,26 +182,15 @@ pub fun change_write(sources: *ConfigSources, origin: SettingOrigin, heading: st
     ret true;
 }
 
-# whether a text is a valid zunk.toml that says something about a name
+# whether a text is a valid zunk.toml
 # ---
-# text:    the text
-# file:    the path of its file
-# origin:  whose file it is
-# heading: the heading the name is under, without its brackets
-# name:    the name
-# json:    the value it should have as json text, or nil for none
-# ret:     whether it does
-fun change_is_said(text: *Bytes, file: str, origin: SettingOrigin, heading: str, name: str, json: str) bool {
-    var why:    Bytes  = vector_make[u8]();
+# text:   the text
+# file:   the path of its file
+# origin: whose file it is
+# why:    receives what is wrong with it, appended
+# ret:    whether it is
+fun change_is_valid(text: *Bytes, file: str, origin: SettingOrigin, why: *Bytes) bool {
     var config: Config = config_make();
-    fin {
-        vector_drop[u8](?why);
-        config_drop(?config);
-    }
-    if (!config_read_text(?config, text, file, origin, ?why)) { ret false; }
-
-    val said: str = change_copy_said(text, heading, name);
-    fin { text_drop(said); }
-    if (said == nil || json == nil) { ret said == nil && json == nil; }
-    ret str_equals(said, json);
+    fin { config_drop(?config); }
+    ret config_read_text(?config, text, file, origin, why);
 }
