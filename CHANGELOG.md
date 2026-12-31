@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- A tool can name the calls that are harmless with `harmless`, in the form of `reads`, where `is_harmless` covers all of them or none (#446).
+
+### Changed
+
+- Typing into an interactive job asks for approval, as every shell command does. Looking at jobs, waiting for them and stopping them still does not. `job` is no longer in the default of `approve.allowed_tools`, and adding it there brings back the old behavior (#446).
+
 ## [0.10.0] - 2026-12-31
 
 ### Added

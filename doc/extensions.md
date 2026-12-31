@@ -163,7 +163,7 @@ In scopes, `*` matches anything, and in names it can stand for any part, such as
 | `zunk.crypto` | Random values, hashes and signed tokens |
 | `zunk.view` | A view with details and actions, available as a tab or pin |
 | `zunk.page` | A page with settings, accounts or actions |
-| `zunk.reads` | Tell from the metadata of a tool which calls only read, and what to offer the model when nothing may change |
+| `zunk.reads` | Tell from the metadata of a tool which calls only read or are harmless, and what to offer the model when nothing may change |
 | `zunk.diff` | Compare two texts line by line, and tell what changes in a file or in several |
 | `zunk.date` | Read the ISO 8601 times that APIs return, and write a time as a date |
 | `zunk.outside` | Mark a text by somebody who must not be taken for the user or for zunk, such as a server or a stranger, before the model reads it. No permission required |
@@ -376,6 +376,7 @@ Plan mode offers and runs only what changes nothing, and by default a call that 
 | `is_read_only: true` | Every call | Every call runs without approval |
 | `reads` | Calls that fit it | Calls that fit it run without approval |
 | `is_harmless: true` | Not offered, unless it also has `reads` | Every call runs without approval |
+| `harmless` | Not offered, unless it also has `reads` | Calls that fit it run without approval |
 
 `is_harmless` is for a tool that does change something, but nothing the user would want to be asked about, such as a checklist of the session. `reads` describes the calls that change nothing:
 
@@ -400,7 +401,13 @@ In Plan mode the model sees the tool with `reads.about`, if there is one, and wi
 
 If `reads` is there, it decides instead of `is_read_only` what runs in Plan. A declaration that is malformed, names an input the schema does not have, or has a key other than `about` and `input` allows nothing. A tool with `runs` never runs in Plan.
 
-`zunk.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows` and `reads.offer`.
+`harmless` names the calls that are harmless if not all of them are. It has only `input`, in the same form as that of `reads`, and is as strict: if it is there, it decides instead of `is_harmless`, and a malformed one allows nothing. `job` uses it to let the model look at jobs, wait for them and stop them, but not type into them:
+
+```
+harmless: { input: { id: true, stop: true, wait_ms: true } }
+```
+
+`zunk.reads` implements this. An extension that replaces `approve` or `context` can use `reads.allows`, `reads.harms_nothing` and `reads.offer`.
 
 ### Commands
 
