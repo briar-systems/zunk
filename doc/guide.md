@@ -357,6 +357,7 @@ model = "box/qwen3-coder"
 [setting.openai.providers.box]  # a custom provider named "box"
 url = "http://192.168.0.9:8080/v1"
 key = "BOX_KEY"                 # environment variable with the API key, optional
+thoughts = "reasoning_content"  # field of the reasoning that the API wants back, optional
 
 [setting.check]
 command = "make test"           # must pass after a turn that changed files

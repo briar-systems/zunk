@@ -272,13 +272,33 @@ fun server_find(api: any) str do
     ret url
 end
 
+# find what the person set for an api, which can change while zunk runs
+# ---
+# api: the api
+# ret: { url, title, key, thoughts }, or nil for nothing
+fun own_find(api: any) any do
+    ret (session.setting("providers") as rec)[api.setting or api.name]
+end
+
+# find which field of an answer an api wants back with what the model thought
+# ---
+# api: the api
+# ret: the field, "" for none
+fun thoughts_find(api: any) str do
+    var own: any = own_find(api)
+    if own != nil and text.trim(own.thoughts or "") != "" do
+        ret text.trim(own.thoughts)
+    end
+    ret api.thoughts or ""
+end
+
 # find where an api is, which can change while zunk runs
 # ---
 # api: the api
 # ret: its address, without a / at the end
 fun url_find(api: any) str do
     var url: str = api.url
-    var own: any = (session.setting("providers") as rec)[api.setting or api.name]
+    var own: any = own_find(api)
     if own != nil and (own.url or "") != "" do
         url = text.trim(own.url)
     end
@@ -311,12 +331,13 @@ fun model_ask(of: provider.provider, api: any, asked: any) any do
     if (asked.effort or "") != "" do
         extra["reasoning_effort"] = asked.effort
     end
+    var field: str = thoughts_find(api)
     var answer: any = provider.ask(of, provider.request{
         method: "POST", url: url_find(api) + "/chat/completions", headers: headers,
         body: wire.request_build(asked, extra),
         quiet: session.setting("timeout"), tries: session.setting("retries") as int
     }, fun(stream: rec) any do
-        ret wire.answer_read(stream, api.thoughts or "")
+        ret wire.answer_read(stream, field)
     end)
     if answer.failed == nil do
         answer.model = asked.model
