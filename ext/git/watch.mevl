@@ -45,12 +45,25 @@ def watch as {
     seen:  any
 }
 
+# shared by the watches of one repository for one poll
+# ---
+# items: details read once so every watch sees the same ordered notes
+# told:  events already included in a report
+# queue: merge queue event ids already reported
+def poll as {
+    items: rec
+    told:  rec
+    queue: rec
+}
+
 # what came of a look
 # ---
+# shared:   this poll of the repository
 # news:     what is to be told to the model now
 # asides:   what it only gets to know with the next thing it is told
 # has_ended: there is nothing more to watch
 def report as {
+    shared:    poll
     news:      []str
     asides:    []str
     has_ended: bool
@@ -116,6 +129,33 @@ fun place_quote(place: str, is_model: bool) str do
     ret path
 end
 
+# whether this watch is the first to report an event in this poll
+# ---
+# to:  the report
+# key: what happened, independent of the words used to describe it
+# ret: whether to include it
+fun first(to: report, key: str) bool do
+    if to.shared.told[key] do
+        ret false
+    end
+    to.shared.told[key] = true
+    ret true
+end
+
+# read the details of an issue or pull request once per poll
+# ---
+# to:   the report
+# on:   the repository
+# item: the item in the list
+# ret:  its details
+fun item_read(to: report, on: forge.place, item: any) any do
+    var key: str = "{item.number as int}"
+    if to.shared.items[key] == nil do
+        to.shared.items[key] = forge.ask(on, "item", { number: item.number })
+    end
+    ret to.shared.items[key]
+end
+
 # add what somebody wrote to a report
 # ---
 # to:     the report
@@ -128,7 +168,7 @@ fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str
     var newest: num = since
     var count: int = 0
     var from: str = session.setting("comments_from")
-    for note in notes do
+    for i, note in notes do
         if note.at <= since do
             cnt
         end
@@ -137,6 +177,9 @@ fun note_report(to: report, name: str, notes: []any, since: num, is_own: fun(str
             cnt
         end
         count = count + 1
+        if not first(to, "note {name} {i}") do
+            cnt
+        end
 
         var said: str = "{note.author.name} commented on {name}"
         if note.kind == "review" do
@@ -248,12 +291,8 @@ fun item_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
 
     # whoever only waits for the checks has no use for the rest
     var is_all: bool = one.until != "ci"
-    var whole: any = nil
-    if item.updated != had.updated do
-        whole = forge.ask(on, "item", { number: item.number })
-        if is_all do
-            now.at = note_report(to, name, whole.notes, had.at, is_own)
-        end
+    if is_all and item.updated != had.updated do
+        now.at = note_report(to, name, item_read(to, on, item).notes, had.at, is_own)
     end
     if is_all and now.head != had.head and (on != forge.home or now.head != forge.local_head) do
         to.news.push("{name}: new commits were pushed, the head is now {words.head(now.head)}")
@@ -270,8 +309,7 @@ fun item_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
         if settled != "" and settled != had.ci do
             var said: str = "CI {item.ci} on {name} at {words.head(item.head)}"
             if item.ci == "failed" do
-                whole = whole or forge.ask(on, "item", { number: item.number })
-                said = said + failure_describe(whole.checks)
+                said = said + failure_describe(item_read(to, on, item).checks)
             end
             to.news.push(said)
             to.has_ended = to.has_ended or one.until == "ci"
@@ -280,12 +318,24 @@ fun item_look(one: watch, on: forge.place, to: report, is_own: fun(str) bool) do
     end
     if now.state != had.state do
         var verbs: rec = { open: "was reopened", closed: "was closed", merged: "was merged" }
-        if not call_is_own(item, is_own) do
+        if not call_is_own(item, is_own) and first(to, "state {name}") do
             to.news.push("{name} {verbs[now.state] or now.state}")
         end
         to.has_ended = to.has_ended or now.state != "open"
     end
     one.seen = now
+end
+
+# report one settled result for a branch, even when it is also the default branch
+# ---
+# to:     the report
+# on:     the repository
+# branch: its name
+# sum:    the result of its checks
+fun branch_report(to: report, on: forge.place, branch: str, sum: any) do
+    if first(to, "branch {branch}") do
+        to.news.push("CI {sum.state} on branch {outside.line_mark("CI", branch)} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+    end
 end
 
 # look at a branch
@@ -303,7 +353,7 @@ fun branch_look(one: watch, on: forge.place, to: report) do
         settled = "{sum.head} {sum.state}"
     end
     if settled != "" and settled != one.seen.ci do
-        to.news.push("CI {sum.state} on branch {outside.line_mark("CI", one.ref)} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+        branch_report(to, on, one.ref, sum)
         to.has_ended = one.until == "ci"
     end
     one.seen = { ci: settled }
@@ -448,7 +498,7 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
             var name: str = words.item_name(item.kind, item.number)
             if item.created > since do
                 # whoever opened it wrote its title too
-                var whole: any = forge.ask(on, "item", { number: item.number })
+                var whole: any = item_read(to, on, item)
                 if whole.is_writer or session.setting("comments_from") == "everyone" do
                     to.news.push("{item.author.name} opened {name}, {title_quote(item.title, item.author.name, not whole.is_writer)}")
                 end
@@ -456,11 +506,11 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
                     to.asides.push("{item.author.name} opened {name}")
                 end
             end
-            if item.state != "open" and item.closed > since do
+            if item.state != "open" and item.closed > since and first(to, "state {name}") do
                 to.news.push("{name} was {item.state}")
             end
             if item.comments > 0 do
-                note_report(to, name, forge.ask(on, "item", { number: item.number }).notes, since, is_own)
+                note_report(to, name, item_read(to, on, item).notes, since, is_own)
             end
         end
     end
@@ -470,7 +520,7 @@ fun repository_look(one: watch, on: forge.place, to: report, is_own: fun(str) bo
     if sum != nil and sum.state != "pending" do
         settled = "{sum.head} {sum.state}"
         if settled != one.seen.ci and sum.state == "failed" do
-            to.news.push("CI failed on branch {outside.line_mark("CI", on.known.branch)} at {words.head(sum.head)}{run_describe(on, sum.runs)}")
+            branch_report(to, on, on.known.branch, sum)
         end
     end
     one.seen = { at: newest, ci: settled }
@@ -480,11 +530,12 @@ end
 # ---
 # one:    the watch, which keeps what it saw
 # on:     its place, up to date
+# shared: this poll of the repository
 # is_own: tells whether the model wrote a text itself
 # ret:    the report
-fun look(one: watch, on: forge.place, is_own: fun(str) bool) report do
-    var to: report = report{}
-    var queue: any = one.seen.queue
+fun look(one: watch, on: forge.place, shared: poll, is_own: fun(str) bool) report do
+    var to:    report = report{ shared: shared }
+    var queue: any    = one.seen.queue
     if one.kind == "issue" or one.kind == "pull_request" do
         item_look(one, on, to, is_own)
     end
