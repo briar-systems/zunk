@@ -8,7 +8,8 @@
 # is left to do, so the others get their turn in between, and whoever waits goes on waiting.
 
 use mevl.vm;
-use std.collections.vector.Vector;
+use A: std.allocator;
+use std.collections.deque;
 use std.sync.atomic;
 use std.sync.condition;
 use std.sync.mutex;
@@ -16,12 +17,15 @@ use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
 use std.types.option.opt;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use zunk.util.clock.clock_after;
 use zunk.util.clock.clock_now;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_str;
+use zunk.util.memory.memory_allocator;
+use zunk.util.memory.memory_refuse;
 use zunk.util.memory.memory_test_init;
 use zunk.util.memory.object_drop;
 use zunk.util.memory.object_make;
@@ -29,8 +33,9 @@ use zunk.util.memory.text_copy;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
-use zunk.util.memory.vector_push;
-use zunk.util.memory.vector_remove;
+
+# a queue with more room than this gives it back once it is empty
+val MAILBOX_KEPT_ROOM: usize = 64;
 
 # a call somebody waits for
 # ---
@@ -81,7 +86,7 @@ pub rec Message {
 pub rec Mailbox {
     lock:   mutex.Mutex;
     more:   condition.Condition;
-    queue:  Vector[Message];
+    queue:  deque.Deque[Message];
     closed: bool;
     busy:   i64;
     hook:   usize;
@@ -93,7 +98,42 @@ pub rec Mailbox {
 # ---
 # ret: the mailbox
 pub fun mailbox_make() Mailbox {
-    ret Mailbox{lock: mutex.make(), more: condition.make(), queue: vector_make[Message](), closed: false, busy: 0, asked: nil, stop: 0};
+    ret Mailbox{lock: mutex.make(), more: condition.make(), queue: deque.init[Message](memory_allocator), closed: false, busy: 0, asked: nil, stop: 0};
+}
+
+# release the messages still waiting and the room they took. nobody uses the mailbox any more
+# ---
+# mailbox: the mailbox
+pub fun mailbox_drop(mailbox: *Mailbox) {
+    for {
+        val oldest: opt[Message] = mailbox_shift(mailbox);
+        if (sel oldest.none) { brk; }
+        text_drop(oldest.some.data);
+    }
+    deque.dnit[Message](?mailbox.queue);
+}
+
+# look at a waiting message. the caller holds the lock
+# ---
+# mailbox: the mailbox
+# i:       how many are older, less than the number waiting
+# ret:     the message, valid until the queue changes
+fun mailbox_at(mailbox: *Mailbox, i: usize) *Message {
+    val at: opt[*Message] = deque.get[Message](?mailbox.queue, i);
+    if (sel at.none) { ret nil; }
+    ret at.some;
+}
+
+# remove the oldest message. the caller holds the lock
+# ---
+# mailbox: the mailbox
+# ret:     the message, or none when no message is waiting
+fun mailbox_shift(mailbox: *Mailbox) opt[Message] {
+    val oldest: opt[Message] = deque.pop_front[Message](?mailbox.queue);
+
+    # one that once fell far behind does not keep the memory for it
+    if (mailbox.queue.len == 0 && mailbox.queue.cap > MAILBOX_KEPT_ROOM) { deque.dnit[Message](?mailbox.queue); }
+    ret oldest;
 }
 
 # make an unanswered request
@@ -191,9 +231,23 @@ pub fun mailbox_post(b: *Mailbox, hook: usize, data: str, request: *Request) boo
     fin { mutex.unlock(?b.lock); }
     if (b.closed) { ret false; }
 
-    vector_push[Message](?b.queue, Message{hook: hook, data: text_copy(data), request: request});
+    val pushed: res[usize, A.Error] = deque.push_back[Message](?b.queue, Message{hook: hook, data: text_copy(data), request: request});
+    if (sel pushed.err) { memory_refuse(); }
     condition.signal(?b.more);
     ret true;
+}
+
+# add a message ahead of those waiting, for which nobody waits
+# ---
+# mailbox: the mailbox
+# hook:    the index of the function to call
+# data:    its argument as json text, copied
+pub fun mailbox_post_first(mailbox: *Mailbox, hook: usize, data: str) {
+    mutex.lock(?mailbox.lock);
+    fin { mutex.unlock(?mailbox.lock); }
+    val pushed: res[usize, A.Error] = deque.push_front[Message](?mailbox.queue, Message{hook: hook, data: text_copy(data)});
+    if (sel pushed.err) { memory_refuse(); }
+    condition.signal(?mailbox.more);
 }
 
 # take the oldest message, waiting for one
@@ -205,13 +259,16 @@ pub fun mailbox_take(mailbox: *Mailbox, out: *Message) bool {
     mutex.lock(?mailbox.lock);
     fin { mutex.unlock(?mailbox.lock); }
 
-    for (mailbox.queue.len == 0) {
+    for {
+        val oldest: opt[Message] = mailbox_shift(mailbox);
+        if (sel oldest.some) {
+            @out = oldest.some;
+            brk;
+        }
         if (mailbox.closed) { ret false; }
         condition.wait(?mailbox.more, ?mailbox.lock);
     }
 
-    @out = mailbox.queue.data[0];
-    vector_remove[Message](?mailbox.queue, 0, 1);
     mailbox.hook  = out.hook;
     mailbox.asked = out.request;
     if (out.stopped) { atomic.store(?mailbox.stop, 1); }
@@ -241,7 +298,8 @@ pub fun mailbox_put_back(mailbox: *Mailbox, message: *Message) bool {
     if (mailbox.closed || atomic.load(?mailbox.stop) != 0) { ret false; }
 
     message.stopped = false;
-    vector_push[Message](?mailbox.queue, @message);
+    val pushed: res[usize, A.Error] = deque.push_back[Message](?mailbox.queue, @message);
+    if (sel pushed.err) { memory_refuse(); }
     mailbox.asked = nil;
     atomic.store(?mailbox.busy, 0);
     ret true;
@@ -279,8 +337,9 @@ pub fun mailbox_target(mailbox: *Mailbox, hook: usize) bool {
     var i: usize = 0;
     for (i < mailbox.queue.len) {
         # one that was given up is only there to be cleaned up
-        if (mailbox.queue.data[i].hook == hook && !mailbox.queue.data[i].dropped) {
-            mailbox.queue.data[i].stopped = true;
+        val message: *Message = mailbox_at(mailbox, i);
+        if (message.hook == hook && !message.dropped) {
+            message.stopped = true;
             brk;
         }
         i = i + 1;
@@ -309,7 +368,7 @@ pub fun mailbox_cancel(mailbox: *Mailbox, request: *Request, why: str) bool {
 
     var i: usize = 0;
     for (i < mailbox.queue.len) {
-        val message: *Message = ?mailbox.queue.data[i];
+        val message: *Message = mailbox_at(mailbox, i);
         if (message.request == request) {
             # only the thread of the extension lets go of what its vm holds
             if (sel message.next.some) {
@@ -318,7 +377,13 @@ pub fun mailbox_cancel(mailbox: *Mailbox, request: *Request, why: str) bool {
             }
             or {
                 text_drop(message.data);
-                vector_remove[Message](?mailbox.queue, i, 1);
+
+                # the older ones move up into its place
+                for (i > 0) {
+                    @mailbox_at(mailbox, i) = @mailbox_at(mailbox, i - 1);
+                    i                       = i - 1;
+                }
+                mailbox_shift(mailbox);
             }
             request_refuse(request, why);
             ret false;
@@ -353,19 +418,56 @@ test mailbox_cancel__refuses_only_what_waits {
     if (mailbox.queue.len != 0)                                               { ret 6; }
 }
 
+test mailbox_cancel__keeps_the_order_of_the_others {
+    if (!memory_test_init()) { ret 1; }
+    var mailbox: Mailbox = mailbox_make();
+    fin { mailbox_drop(?mailbox); }
+    var given:   Request = request_make();
+    var message: Message;
+
+    # start near the end of the room for 8, so the queue goes on at its beginning
+    var i: usize = 0;
+    for (i < 6) {
+        mailbox_post(?mailbox, 0, nil, nil);
+        mailbox_take(?mailbox, ?message);
+        text_drop(message.data);
+        i = i + 1;
+    }
+    for (i < 12) {
+        var request: *Request = nil;
+        if (i == 9) { request = ?given; }
+        mailbox_post(?mailbox, i, nil, request);
+        i = i + 1;
+    }
+    mutex.lock(?mailbox.lock);
+    mailbox_cancel(?mailbox, ?given, "no");
+    mutex.unlock(?mailbox.lock);
+    if (!given.done || mailbox.queue.len != 5) { ret 2; }
+
+    i = 6;
+    for (i < 12) {
+        if (i != 9) {
+            mailbox_take(?mailbox, ?message);
+            text_drop(message.data);
+            if (message.hook != i) { ret 3; }
+        }
+        i = i + 1;
+    }
+}
+
 test mailbox_target__passes_over_what_was_given_up {
     if (!memory_test_init()) { ret 1; }
     var mailbox: Mailbox = mailbox_make();
     if (!mailbox_post(?mailbox, 1, "1", nil) || !mailbox_post(?mailbox, 1, "2", nil)) { ret 2; }
-    mailbox.queue.data[0].dropped = true;
-    if (mailbox_target(?mailbox, 1))                                     { ret 3; }
-    if (mailbox.queue.data[0].stopped || !mailbox.queue.data[1].stopped) { ret 4; }
+    mailbox_at(?mailbox, 0).dropped = true;
+    if (mailbox_target(?mailbox, 1))                                         { ret 3; }
+    if (mailbox_at(?mailbox, 0).stopped || !mailbox_at(?mailbox, 1).stopped) { ret 4; }
 }
 
 test mailbox_finish__only_shutdown_stops_the_rest_of_the_queue {
     if (!memory_test_init()) { ret 1; }
     var mailbox: Mailbox = mailbox_make();
-    fin { vector_drop[Message](?mailbox.queue); }
+    fin { mailbox_drop(?mailbox); }
     var message: Message;
     if (!mailbox_post(?mailbox, 1, nil, nil) || !mailbox_post(?mailbox, 2, nil, nil) || !mailbox_post(?mailbox, 3, nil, nil)) { ret 2; }
     if (!mailbox_take(?mailbox, ?message))                                                                                    { ret 3; }
