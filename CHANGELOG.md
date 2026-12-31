@@ -19,6 +19,7 @@
 - A turn with tools no longer stops after its first step on DeepSeek, which by its documentation refuses requests without the earlier reasoning (#417).
 - The reasoning of Mistral models is shown as reasoning, where raw data stood in the answer (#417).
 - A failure whose first line is very long is cut as other results are, where it filled the screen (#420).
+- The model can wait for any background job with `wait_ms`, for up to 30 seconds. That failed for every job without a pty (#424).
 
 ## [0.8.0] - 2026-12-31
 
