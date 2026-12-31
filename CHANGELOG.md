@@ -6,6 +6,7 @@
 
 - `journal.read` and `journal.walk` take `fields` by kind, as in `{ fields: { message: ["role"] } }`, which leaves the kinds it does not name whole (#397).
 - `file.lines` reads some lines of a file of any size (#402).
+- `terminal.row_starts` finds the rows of a text that is being written (#405).
 
 ### Changed
 
@@ -15,6 +16,7 @@
 - `read` returns at most `max_read_size` of text, 200 kB by default, and says where it stopped (#402).
 - The end of a command is noticed at once, and one that runs for long is looked at less often (#402).
 - Showing the session list no longer reads the file of the open session again (#402).
+- A key typed into a draft of 50 kB shows after 2 ms instead of 85 ms, and a long block of code no longer costs more with every line that is written (#405).
 
 ### Fixed
 
@@ -25,6 +27,8 @@
 - MCP and language servers are no longer killed once they wrote 64 MB in total. Only output that was not read yet counts (#403).
 - A server that does not read its input no longer blocks its extension or the exit of zunk (#403).
 - Stopping a pty job no longer waits for processes that left its group and still hold the terminal (#403).
+- When the agent loop fails, the answer it was writing ends there, and the next one no longer goes on in it (#405).
+- A wide character at the end of a row of the draft is no longer cut in half (#405).
 
 ## [0.7.1] - 2026-12-31
 

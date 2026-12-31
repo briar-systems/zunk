@@ -23,6 +23,7 @@ var MOVES: any = { left: true, right: true, up: true, down: true, home: true, en
 # past:    what it was before each change, the last one last, each { said, cursor }
 # next:    what undo took back, the last one last, in the same form
 # grown:   where the cursor was after a character was typed, so that a word is undone as one, or -1
+# laid:    where the rows started when it was last laid out, { said, columns, starts }, or nil
 def textbox as {
     said:    str
     cursor:  int
@@ -32,6 +33,7 @@ def textbox as {
     past:    []any
     next:    []any
     grown:   int = -1
+    laid:    any = nil
 }
 
 # how many changes undo can take back
@@ -265,7 +267,7 @@ end
 # row:    the row, from 1
 # column: how many columns into it. a shorter row takes the cursor at its end
 fun textbox.cursor_set_row(laid: any, row: int, column: int) do
-    var starts: []int = laid.starts
+    var starts: []any = laid.starts
     var at: int = starts[row]
     var used: int = 0
     for at < this.said.len and this.said[at + 1] != "\n" do
@@ -355,7 +357,7 @@ end
 fun textbox.cursor_move(step: int) bool do
     var laid: any = this.lay(this.columns)
     var row: int = (laid.y as int) + step
-    if row < 0 or row == (laid.lines as []any).len do
+    if row < 0 or row == (laid.starts as []any).len do
         ret false
     end
     this.cursor_set_row(laid, row + 1, laid.x as int)
@@ -446,65 +448,58 @@ end
 # lay the text out, broken between words where possible
 # ---
 # columns: how wide a line may be, one column of it left free for the cursor
-# ret:     { lines, starts, x, y }: the rows, how many bytes come before each, and the
-#          cursor's column and row from 0
+# ret:     { starts, x, y }: how many bytes come before each row, and the cursor's column and row
+#          from 0
 fun textbox.lay(columns: int) any do
     this.columns = columns
-    var lines: []str = []
-    var starts: []int = [0]
-    var word: int = 0
-    var used: int = 0
 
-    var at: int = 0
-    for at < this.said.len do
-        var size: int = utf8.character_size(this.said, at + 1)
-        var character: str = this.said[(at + 1)..(at + size)]
-        var wide: int = said_width(character)
-        if character == "\n" do
-            lines.push(this.said[(starts[starts.len] + 1)..at])
-            starts.push(at + size)
-            word = at + size
-            used = 0
-        end
-
-        # spaces never start a row, so they may go past the end of one
-        or character == " " or character == "\t" do
-            word = at + size
-            used = used + wide
-        end
-        or used + wide < columns do
-            used = used + wide
-        end
-
-        # the word goes to the next row, or is cut when it is longer than one
-        or do
-            var from: int = at
-            if word > starts[starts.len] do
-                from = word
-            end
-            lines.push(this.said[(starts[starts.len] + 1)..from])
-            starts.push(from)
-            used = said_width(this.said[(from + 1)..(at + size)])
-        end
-        at = at + size
+    # most frames change neither the text nor its width
+    if this.laid == nil or this.laid.columns != columns or this.laid.said != this.said do
+        this.laid = { said: this.said, columns: columns, starts: terminal.row_starts(this.said, columns) }
     end
-    lines.push(this.said[(starts[starts.len] + 1)..])
+    var starts: []any = this.laid.starts
 
-    # spaces past the end are not shown
-    for i, line in lines do
-        for said_width(line) >= columns do
-            line = line[..(line.len - 1)]
-        end
-        lines[i] = line
-    end
-
-    # a place between two rows belongs to the second
+    # find the last row that starts at the cursor or before it. a place between two rows belongs to
+    # the second
     var y: int = 1
-    for y < starts.len and starts[y + 1] <= this.cursor do
-        y = y + 1
+    var after: int = starts.len + 1
+    for after - y > 1 do
+        var middle: int = (y + after) // 2
+        if starts[middle] <= this.cursor do
+            y = middle
+        end
+        or do
+            after = middle
+        end
     end
     var before: int = said_width(this.said[(starts[y] + 1)..this.cursor])
-    ret { lines: lines, starts: starts, x: math.min(before, columns - 1) as int, y: y - 1 }
+    ret { starts: starts, x: math.min(before, columns - 1) as int, y: y - 1 }
+end
+
+# read a row
+# ---
+# laid: the text as lay gives it
+# row:  the row, from 1
+# ret:  its text, without a newline and without spaces past its end
+fun textbox.row_read(laid: any, row: int) str do
+    var starts: []any = laid.starts
+    var end_: int = this.said.len
+    if row < starts.len do
+        end_ = starts[row + 1]
+    end
+    var line: str = this.said[(starts[row] + 1)..end_]
+    if text.ends(line, "\n") do
+        line = line[..(line.len - 1)]
+    end
+
+    # what is typed after spaces that fill the row shows on the next one
+    var past: int = said_width(line) - this.columns
+    var kept: int = line.len
+    for past >= 0 and kept > 0 and character_is_space(line[kept]) do
+        past = past - said_width(line[kept..kept])
+        kept = kept - 1
+    end
+    ret line[..kept]
 end
 
 # take a press of the mouse: put the cursor there, or select a word or a line
@@ -534,7 +529,7 @@ end
 # column: the column, from 0
 fun textbox.drag(row: int, column: int) do
     var laid: any = this.lay(this.columns)
-    var last: int = (laid.lines as []any).len
+    var last: int = (laid.starts as []any).len
     this.cursor_set_row(laid, math.clamp(row, 1, last) as int, math.max(column, 0) as int)
 end
 
@@ -544,7 +539,7 @@ end
 # row:  the row, from 1
 # ret:  its parts
 fun textbox.row_show(laid: any, row: int) []any do
-    var line: str = laid.lines[row]
+    var line: str = this.row_read(laid, row)
     var from: int = laid.starts[row]
     var held: any = this.selection_find()
     var first: int = math.clamp(held.from - from, 0, line.len) as int

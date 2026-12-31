@@ -493,11 +493,26 @@ end
 # width:  columns the settled prefix was laid out for
 # offset: 1-based byte offset in trimmed source where the unsettled tail begins
 # rows:   immutable rows for completed units before offset
+# fence:  what the block of code that offset is in started with, or nil when it is in none
+# label:  the language of that block while none of its lines is in rows yet, else ""
 def stream_state as {
     width:  int
     offset: int
     rows:   []any = []
+    fence:  any = nil
+    label:  str = ""
 }
+
+# forget what was laid out
+# ---
+# columns: how wide a row may be from here on
+fun stream_state.reset(columns: int) do
+    this.width = columns
+    this.offset = 1
+    this.rows = []
+    this.fence = nil
+    this.label = ""
+end
 
 # lay out a streamed markdown answer incrementally, caching completed blocks and lines
 # ---
@@ -508,15 +523,11 @@ def stream_state as {
 fun markdown_lay_stream(state: stream_state, source: str, columns: int) []any do
     var trimmed: str = text.trim(source)
     if trimmed == "" do
-        state.width = columns
-        state.offset = 1
-        state.rows = []
+        state.reset(columns)
         ret markdown_lay(source, columns)
     end
     if state.width != columns or state.offset < 1 or state.offset > trimmed.len + 1 do
-        state.width = columns
-        state.offset = 1
-        state.rows = []
+        state.reset(columns)
     end
 
     var room: int = columns - look.margin.len
@@ -525,27 +536,33 @@ fun markdown_lay_stream(state: stream_state, source: str, columns: int) []any do
     var lines: []str = text.split(trimmed[state.offset..], "\n")
     var pos: int = state.offset
     var table: []str = []
-    var fence: any = nil
-    var code: []str = []
+    var fence: any = state.fence
+
+    # the language of a block goes with its first line, which stands alone when the block is empty
+    var label: str = state.label
 
     for i, line in lines do
         var next_pos: int = pos + line.len + 1
         if fence != nil do
+            # only the last line can still change
+            var receiver: []any = settled
+            if i == lines.len do
+                receiver = tail_rows
+            end
             if fence_is_end(line, fence) do
-                if i < lines.len do
-                    code_lay(settled, code, fence.language, columns)
-                    state.offset = next_pos
-                end
-                or do
-                    code_lay(tail_rows, code, fence.language, columns)
-                end
+                code_lay(receiver, [], label, columns)
                 fence = nil
-                code = []
             end
             or do
-                code.push(indent_drop(line, fence.indent as int))
+                code_lay(receiver, [indent_drop(line, fence.indent as int)], label, columns)
             end
+            label = ""
             pos = next_pos
+            if i < lines.len do
+                state.offset = pos
+                state.fence = fence
+                state.label = label
+            end
             cnt
         end
 
@@ -561,8 +578,18 @@ fun markdown_lay_stream(state: stream_state, source: str, columns: int) []any do
         end
 
         fence = fence_read(line)
-        code = []
-        if fence == nil do
+        if fence != nil do
+            label = fence.language
+            if i < lines.len do
+                state.offset = next_pos
+                state.fence = fence
+                state.label = label
+            end
+            or do
+                code_lay(tail_rows, [], label, columns)
+            end
+        end
+        or do
             if i < lines.len do
                 line_lay(settled, line, room)
                 state.offset = next_pos
@@ -577,14 +604,8 @@ fun markdown_lay_stream(state: stream_state, source: str, columns: int) []any do
     if table.len > 0 do
         table_lay(tail_rows, table, room)
     end
-    if fence != nil do
-        code_lay(tail_rows, code, fence.language, columns)
-    end
 
-    var out: []any = []
-    for row in settled do
-        out.push(row)
-    end
+    var out: []any = settled[..]
     for row in tail_rows do
         out.push(row)
     end
