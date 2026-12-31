@@ -306,6 +306,62 @@ fun terminal_api_wrap(call: *vm.Call) vm.Value {
     ret all;
 }
 
+# zunk.terminal.row_starts
+# ---
+# call: the native call
+# ret:  an array of how many bytes come before each row
+fun terminal_api_row_starts(call: *vm.Call) vm.Value {
+    val said: View = vm.arg_text(call, 0);
+    val wide: i64  = vm.arg_int(call, 1);
+    if (call.failed) { ret vm.NIL; }
+
+    val all:  vm.Value = vm.array(call.vm);
+    var from: usize    = 0;
+    var word: usize    = 0;
+    var used: i64      = 0;
+    var past: i64      = 0;
+    var at:   usize    = 0;
+    vm.push(call.vm, all, vm.int(call.vm, 0));
+    for (at < said.len) {
+        val c: u8 = said.data[at];
+        if (c == '\n') {
+            at   = at + 1;
+            from = at;
+            word = at;
+            used = 0;
+            past = 0;
+            vm.push(call.vm, all, vm.int(call.vm, at::i64));
+            cnt;
+        }
+
+        # past is how wide the row is up to the word, which moves to the next row with the rest
+        val one: columns.Char = columns.next(?said.data[at], said.len - at);
+        var w:   i64          = one.width::i64;
+        if (c == '\t') { w = 4; }
+        if (c == ' ' || c == '\t') {
+            used = used + w;
+            word = at + one.len;
+            past = used;
+        }
+        or (used + w < wide) { used = used + w; }
+        or {
+            # a word that is longer than a row is cut
+            if (word > from) {
+                from = word;
+                used = used - past + w;
+            }
+            or {
+                from = at;
+                used = w;
+            }
+            past = 0;
+            vm.push(call.vm, all, vm.int(call.vm, from::i64));
+        }
+        at = at + one.len;
+    }
+    ret all;
+}
+
 # zunk.terminal.has_pending
 # ---
 # call: the native call
@@ -327,5 +383,6 @@ pub fun terminal_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.terminal.draw", terminal_api_draw);
     vm.native(program, "zunk.terminal.width", terminal_api_width);
     vm.native(program, "zunk.terminal.wrap", terminal_api_wrap);
+    vm.native(program, "zunk.terminal.row_starts", terminal_api_row_starts);
     vm.native(program, "zunk.terminal.has_pending", terminal_api_has_pending);
 }
