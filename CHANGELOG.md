@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Models on OpenRouter, DeepSeek, Groq and Mistral get their own reasoning back in later requests, as their APIs document. For a custom provider, `thoughts` names the field that goes back (#417).
+
+### Fixed
+
+- A turn with tools no longer stops after its first step on DeepSeek, which by its documentation refuses requests without the earlier reasoning (#417).
+- The reasoning of Mistral models is shown as reasoning, where raw data stood in the answer (#417).
+
 ## [0.8.0] - 2026-12-31
 
 ### Added
