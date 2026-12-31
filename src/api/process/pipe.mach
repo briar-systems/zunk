@@ -1,10 +1,11 @@
 # bidirectional piped process session with separate stdin, stdout, and stderr streams
 #
 # a PipeSession spawns an argv-only child with three OS pipes: writable stdin,
-# readable stdout (spooled up to PROCESS_OUTPUT_MAX), and readable stderr
-# (captured in a separate bounded tail buffer). dedicated reader threads drain
-# stdout and stderr concurrently so stderr never mixes with stdout and never
-# blocks the child.
+# readable stdout (spooled, with up to PROCESS_OUTPUT_MAX that nobody read yet),
+# and readable stderr (captured in a separate bounded tail buffer). dedicated
+# reader threads drain stdout and stderr concurrently so stderr never mixes with
+# stdout and never blocks the child. a third thread writes stdin, so a child that
+# does not read blocks nobody.
 
 use std.memory;
 use std.process.exec;
@@ -33,6 +34,8 @@ use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_str;
 #[testing]
+use zunk.util.memory.bytes_reserve;
+#[testing]
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
 #[testing]
@@ -54,6 +57,9 @@ use zunk.util.process.ProcessListener;
 # maximum stderr bytes retained in the rolling tail buffer
 pub val PIPE_STDERR_MAX: usize = 256 << 10;
 
+# the most input that may wait for the child to read it
+val PIPE_INPUT_MAX: usize = 64 << 20;
+
 # read chunk size for stdout and stderr reader threads
 val PIPE_READ_BUF: usize = 4096;
 
@@ -74,9 +80,14 @@ val PIPE_REAP_POLL_NS: i64 = 2000000;
 # lock discipline: ctl_lock, proc_lock, and state_lock are leaf locks that are
 # never nested.
 # ---
-# ctl_lock:       guards in_w and in_open
-# in_w:           parent write end of child stdin, os.INVALID_HANDLE when closed
-# in_open:        whether stdin is still open for writing
+# ctl_lock:       guards in_w, in_open, in_queue, in_sent and in_failure
+# in_w:           parent write end of child stdin, os.INVALID_HANDLE when closed. only the
+#                 writer thread uses it once that runs
+# in_open:        whether stdin still takes input. what is queued is written after that too
+# in_more:        wakes the writer thread for more input or its end
+# in_queue:       input the writer thread has yet to take
+# in_sent:        how much input the writer thread has taken and not yet written
+# in_failure:     the error that ended writing, or 0
 # proc_lock:      guards child, child_live, and killed
 # child:          spawned child handle
 # child_live:     true until exec.try_wait or exec.wait reaps child
@@ -93,6 +104,7 @@ val PIPE_REAP_POLL_NS: i64 = 2000000;
 # stderr_wrapped: true once stderr_buf has wrapped into a fixed-size ring
 # seq:            monotonically incremented each time stdout bytes arrive
 # total_bytes:    total stdout bytes read for flood protection
+# read_bytes:     how many of these were read by whoever started the session
 # failure:        PROCESS_FLOODED or PROCESS_WRITE_ERROR when output capture fails
 # out_eof:        true once the stdout reader thread reached EOF
 # err_eof:        true once the stderr reader thread reached EOF
@@ -101,6 +113,10 @@ pub rec PipeSession {
     ctl_lock:       mutex.Mutex;
     in_w:           usize;
     in_open:        bool;
+    in_more:        condition.Condition;
+    in_queue:       Bytes;
+    in_sent:        usize;
+    in_failure:     i64;
     proc_lock:      mutex.Mutex;
     child:          exec.Child;
     child_live:     bool;
@@ -116,6 +132,7 @@ pub rec PipeSession {
     stderr_wrapped: bool;
     seq:            u64;
     total_bytes:    usize;
+    read_bytes:     usize;
     failure:        ProcessEnd;
     out_eof:        bool;
     err_eof:        bool;
@@ -188,7 +205,7 @@ fun pipe_stdout_reader(arg: *u8) {
         mutex.lock(?s.state_lock);
         if (s.failure == 0) {
             s.total_bytes = s.total_bytes + got;
-            if (s.total_bytes > PROCESS_OUTPUT_MAX)                { s.failure = PROCESS_FLOODED; }
+            if (s.total_bytes - s.read_bytes > PROCESS_OUTPUT_MAX) { s.failure = PROCESS_FLOODED; }
             or (!output.output_append(?s.log, ?buf[0], got, true)) { s.failure = PROCESS_WRITE_ERROR; }
             or {
                 s.seq = s.seq + 1;
@@ -222,6 +239,44 @@ fun pipe_stderr_reader(arg: *u8) {
     s.err_eof = true;
     condition.broadcast(?s.cond);
     mutex.unlock(?s.state_lock);
+}
+
+# writer thread handing queued input to the child, until stdin is closed or the child is gone
+fun pipe_stdin_writer(arg: *u8) {
+    val s:    *PipeSession = arg::*PipeSession;
+    var data: Bytes        = vector_make[u8]();
+    fin { vector_drop[u8](?data); }
+
+    mutex.lock(?s.ctl_lock);
+    for (s.in_failure == 0) {
+        for (s.in_queue.len == 0 && s.in_open) { condition.wait(?s.in_more, ?s.ctl_lock); }
+        if (s.in_queue.len == 0) { brk; }
+
+        # take all there is, and leave the emptied buffer for what comes next
+        val taken: Bytes = s.in_queue;
+        s.in_queue     = data;
+        s.in_queue.len = 0;
+        s.in_sent      = taken.len;
+        data           = taken;
+        mutex.unlock(?s.ctl_lock);
+
+        var sent: usize = 0;
+        var rc:   i64   = 1;
+        for (sent < data.len && rc > 0) {
+            rc = os.write(s.in_w, ?data.data[sent], data.len - sent);
+            if (rc > 0) { sent = sent + rc::usize; }
+        }
+
+        mutex.lock(?s.ctl_lock);
+        s.in_sent = 0;
+        if (rc <= 0) {
+            s.in_open    = false;
+            s.in_failure = rc;
+            if (rc == 0) { s.in_failure = -1; }
+        }
+    }
+    close_if_open(?s.in_w);
+    mutex.unlock(?s.ctl_lock);
 }
 
 # start an argv-only child process connected via three separate OS pipes
@@ -298,6 +353,8 @@ pub fun pipe_session_start(args: *str, cwd: str, why: *Bytes) *PipeSession {
     s.ctl_lock   = mutex.make();
     s.in_w       = in_w;
     s.in_open    = true;
+    s.in_more    = condition.make();
+    s.in_queue   = vector_make[u8]();
     s.proc_lock  = mutex.make();
     s.child      = spawned.ok;
     s.child_live = true;
@@ -361,6 +418,7 @@ fun pipe_session_reap(s: *PipeSession, until: *i64, stop: *i64, code: *i64, how:
 pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
     var out_thread: thread.Thread;
     var err_thread: thread.Thread;
+    var in_thread:  thread.Thread;
 
     val out_spawned: thread.Operation = thread.spawn_with(pipe_stdout_reader, s::*u8, ?out_thread);
     if (sel out_spawned.err) {
@@ -382,6 +440,10 @@ pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, l
         pipe_session_reap(s, until, stop, code, ?dummy_how);
         ret PROCESS_STOPPED;
     }
+
+    # without it the child would wait for input that never comes, so it is ended
+    val in_spawned: thread.Operation = thread.spawn_with(pipe_stdin_writer, s::*u8, ?in_thread);
+    if (sel in_spawned.err) { pipe_session_stop(s); }
 
     var how:    ProcessEnd = PROCESS_EXITED;
     var next:   i64        = clock_now() + PIPE_FOLLOW_MS;
@@ -427,6 +489,7 @@ pub fun pipe_session_run(s: *PipeSession, until: *i64, stop: *i64, code: *i64, l
     close_if_open(?s.err_r);
     pipe_session_close_input(s);
     pipe_session_reap(s, until, stop, code, ?how);
+    if (sel in_spawned.ok) { thread.join(?in_thread); }
 
     if (how == PROCESS_EXITED && atomic.load(stop) != 0) { how = PROCESS_STOPPED; }
     ret how;
@@ -454,22 +517,21 @@ pub fun pipe_session_mark_done(s: *PipeSession) {
     mutex.unlock(?s.state_lock);
 }
 
-# close stdin cleanly without killing the child process
+# close stdin cleanly without killing the child process, once it was given what is queued
 # ---
 # s: the session
 pub fun pipe_session_close_input(s: *PipeSession) {
     mutex.lock(?s.ctl_lock);
     fin { mutex.unlock(?s.ctl_lock); }
-    if (!s.in_open) { ret; }
-    close_if_open(?s.in_w);
     s.in_open = false;
+    condition.broadcast(?s.in_more);
 }
 
 # terminate the child process group, close stdin, and wake waiters
 # ---
 # s: the session
 pub fun pipe_session_stop(s: *PipeSession) {
-    # kill the group before taking ctl_lock so any blocked os.write unblocks with EPIPE
+    # this also ends a write that waits for the child to read
     mutex.lock(?s.proc_lock);
     if (s.child_live && !s.killed) {
         val kerr: err[exec.Error] = exec.kill_group(s.child);
@@ -500,15 +562,16 @@ pub fun pipe_session_drop(s: *PipeSession) {
     }
     mutex.unlock(?s.proc_lock);
 
-    pipe_session_close_input(s);
+    close_if_open(?s.in_w);
     close_if_open(?s.out_r);
     close_if_open(?s.err_r);
+    vector_drop[u8](?s.in_queue);
     output.output_drop(?s.log);
     vector_drop[u8](?s.stderr_buf);
     object_drop[PipeSession](s);
 }
 
-# write raw bytes to the child's stdin pipe, failing if stdin is already closed
+# queue raw bytes for the child's stdin, failing if stdin is already closed
 # ---
 # s:    the session
 # data: input bytes
@@ -520,25 +583,29 @@ pub fun pipe_session_write(s: *PipeSession, data: *u8, len: usize, why: *Bytes) 
     fin { mutex.unlock(?s.ctl_lock); }
 
     if (!s.in_open) {
-        if (why != nil) { bytes_append_str(why, "stdin is already closed"); }
+        if (why != nil && s.in_failure != 0) { bytes_append_str(why, os.error_message(s.in_failure)); }
+        or (why != nil)                      { bytes_append_str(why, "stdin is already closed"); }
+        ret false;
+    }
+    if (s.in_queue.len + s.in_sent + len > PIPE_INPUT_MAX) {
+        if (why != nil) { bytes_append_str(why, "the program does not read its input"); }
         ret false;
     }
     if (len == 0) { ret true; }
 
-    var sent: usize = 0;
-    for (sent < len) {
-        val n: i64 = os.write(s.in_w, ?data[sent], len - sent);
-        if (n < 0) {
-            if (why != nil) { bytes_append_str(why, os.error_message(n)); }
-            ret false;
-        }
-        if (n == 0) {
-            if (why != nil) { bytes_append_str(why, "could not write to stdin"); }
-            ret false;
-        }
-        sent = sent + n::usize;
-    }
+    bytes_append(?s.in_queue, data, len);
+    condition.broadcast(?s.in_more);
     ret true;
+}
+
+# note how much of stdout was read, which then no longer counts against PROCESS_OUTPUT_MAX
+# ---
+# s:    the session
+# upto: the offset before which everything was read
+pub fun pipe_session_note_read(s: *PipeSession, upto: usize) {
+    mutex.lock(?s.state_lock);
+    if (upto > s.read_bytes && upto <= s.total_bytes) { s.read_bytes = upto; }
+    mutex.unlock(?s.state_lock);
 }
 
 # wait briefly for stdout bytes or session exit, settling once stdout pauses for idle_ms
@@ -717,6 +784,51 @@ test pipe_session__bidirectional_stderr_separation_close_input_and_stop {
         pipe_session_read_stderr(s, ?err);
         if (!str_equals(bytes_str(?out), "BYE_OUT\n"))                     { ret 12; }
         if (!str_equals(bytes_str(?err), "ERR_ONE\nERR:alpha\nBYE_ERR\n")) { ret 13; }
+        ret 0;
+    }
+}
+
+# a write the child never reads neither waits nor keeps the session from ending
+test pipe_session__stop_ends_a_write_nobody_reads {
+    if (!memory_test_init()) { ret 1; }
+    os.ignore_sigpipe();
+
+    $if ($mach.build.sys == $mach.sys.windows) {
+        ret 0;
+    }
+    $or {
+        var argv: [3]str;
+        argv[0] = "sleep";
+        argv[1] = "60";
+        argv[2] = nil;
+
+        var why: Bytes = vector_make[u8]();
+        var big: Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?why);
+            vector_drop[u8](?big);
+        }
+        val s: *PipeSession = pipe_session_start(?argv[0], nil, ?why);
+        if (s == nil) { ret 2; }
+        fin { pipe_session_drop(s); }
+
+        var until:   i64              = 0;
+        var stop:    i64              = 0;
+        var code:    i64              = 0;
+        var ctx:     PipeTestRunner   = PipeTestRunner{s: s, until: ?until, stop: ?stop, code: ?code};
+        var worker:  thread.Thread;
+        val spawned: thread.Operation = thread.spawn_with(pipe_test_runner, (?ctx)::*u8, ?worker);
+        if (sel spawned.err) { ret 3; }
+
+        bytes_reserve(?big, 1 << 20);
+        big.len = 1 << 20;
+        if (!pipe_session_write(s, big.data, big.len, ?why)) { ret 4; }
+        if (!pipe_session_write(s, big.data, big.len, ?why)) { ret 5; }
+        atomic.store(?stop, 1);
+        pipe_session_stop(s);
+
+        val joined: thread.Operation = thread.join(?worker);
+        if (ctx.how != PROCESS_STOPPED) { ret 6; }
         ret 0;
     }
 }

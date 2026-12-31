@@ -65,6 +65,10 @@ val PTY_READ_POLL_MS: i64 = 50;
 # step interval for condition waits so extension stop flags cancel promptly
 val PTY_WAIT_STEP_MS: i64 = 25;
 
+# how long a stopped session is still read. a process that left the group can hold the terminal
+# open for as long as it runs
+val PTY_DRAIN_MS: i64 = 500;
+
 # how often live output listeners are notified
 val PTY_FOLLOW_MS: i64 = 250;
 
@@ -481,6 +485,7 @@ fun pty_session_write_locked(s: *PtySession, data: *u8, len: usize, why: *Bytes)
 pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
     var how:    ProcessEnd = PROCESS_EXITED;
     var next:   i64        = clock_now() + PTY_FOLLOW_MS;
+    var ended:  i64        = 0;
     var buf:    [PTY_READ_BUF]u8;
     var plain:  Bytes      = vector_make[u8]();
     var reply:  Bytes      = vector_make[u8]();
@@ -493,7 +498,11 @@ pub fun pty_session_run(s: *PtySession, until: *i64, stop: *i64, code: *i64, lis
     }
 
     for {
-        if (how == PROCESS_EXITED) {
+        if (how != PROCESS_EXITED) {
+            if (ended == 0)                         { ended = clock_now(); }
+            if (clock_now() - ended > PTY_DRAIN_MS) { brk; }
+        }
+        or {
             val last: i64 = atomic.load(until);
             if (atomic.load(stop) != 0)          { how = PROCESS_STOPPED; }
             or (last != 0 && clock_now() > last) { how = PROCESS_TIMED_OUT; }
