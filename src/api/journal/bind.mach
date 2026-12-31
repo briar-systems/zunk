@@ -160,6 +160,66 @@ fun journal_api_entry(call: *vm.Call, entry: *JournalEntry, fields: *Vector[str]
     ret out;
 }
 
+# the payload keys a read copies of the entries of a kind
+# ---
+# kind:  the kind, or one above it. "" is every kind
+# names: the keys
+rec JournalPick {
+    kind:  str;
+    names: Vector[str];
+}
+
+# read which keys are asked for
+# ---
+# call:   the native call
+# fields: an array of keys for every kind, or a record with one for each kind it names
+# out:    receives what is asked for, released with journal_api_picks_drop whatever is returned
+# ret:    whether it was valid
+fun journal_api_picks(call: *vm.Call, fields: vm.Value, out: *Vector[JournalPick]) bool {
+    if (!vm.is_record(fields)) {
+        vector_push[JournalPick](out, JournalPick{kind: "", names: vector_make[str]()});
+        ret journal_api_names(call, fields, ?out.data[0].names);
+    }
+
+    var place: u64      = 0;
+    var key:   vm.Value = vm.NIL;
+    var held:  vm.Value = vm.NIL;
+    for (vm.next(call.vm, fields, ?place, ?key, ?held)) {
+        if (!vm.is_str(key)) { ret false; }
+        val kind: View = vm.as_str(key);
+        if (str_len(kind.data) != kind.len) { ret false; }
+        vector_push[JournalPick](out, JournalPick{kind: kind.data, names: vector_make[str]()});
+        if (!journal_api_names(call, held, ?out.data[out.len - 1].names)) { ret false; }
+    }
+    ret true;
+}
+
+# release what journal_api_picks read
+# ---
+# picks: the keys asked for
+fun journal_api_picks_drop(picks: *Vector[JournalPick]) {
+    var i: usize = 0;
+    for (i < picks.len) {
+        vector_drop[str](?picks.data[i].names);
+        i = i + 1;
+    }
+    vector_drop[JournalPick](picks);
+}
+
+# find which keys to copy of an entry
+# ---
+# picks: the keys asked for
+# kind:  the entry's kind
+# ret:   the keys, or nil for the entire payload
+fun journal_api_pick(picks: *Vector[JournalPick], kind: str) *Vector[str] {
+    var i: usize = 0;
+    for (i < picks.len) {
+        if (journal_kind_matches(kind, picks.data[i].kind)) { ret ?picks.data[i].names; }
+        i = i + 1;
+    }
+    ret nil;
+}
+
 # whether a read selects an entry
 # ---
 # kind:  the entry's kind
@@ -222,21 +282,17 @@ fun journal_api_read(call: *vm.Call) vm.Value {
     if (!vm.is_int(limit) && !(vm.is_num(limit) && vm.as_num(limit) == to::f64)) {
         ret vm.fail(call, "expected a last id, an array of journal kinds or read options");
     }
-    var kinds:  Vector[str]  = vector_make[str]();
-    var fields: Vector[str]  = vector_make[str]();
-    var copy:   *Vector[str] = nil;
+    var kinds: Vector[str]         = vector_make[str]();
+    var picks: Vector[JournalPick] = vector_make[JournalPick]();
     fin {
         vector_drop[str](?kinds);
-        vector_drop[str](?fields);
+        journal_api_picks_drop(?picks);
     }
     if (!vm.is_nil(wanted) && !journal_api_names(call, wanted, ?kinds)) {
         ret vm.fail(call, "journal kinds must be an array of strings without zero bytes");
     }
-    if (!vm.is_nil(keys)) {
-        if (!journal_api_names(call, keys, ?fields)) {
-            ret vm.fail(call, "journal fields must be an array of strings without zero bytes");
-        }
-        copy = ?fields;
+    if (!vm.is_nil(keys) && !journal_api_picks(call, keys, ?picks)) {
+        ret vm.fail(call, "journal fields must be an array of strings without zero bytes, or a record of such arrays by kind");
     }
     if (!vm.is_nil(wanted) && kinds.len == 0) { ret vm.array(call.vm); }
 
@@ -249,7 +305,7 @@ fun journal_api_read(call: *vm.Call) vm.Value {
     for (from <= to) {
         val entry: *JournalEntry = journal_get(?host.core.journal, from);
         if (kinds.len == 0 || journal_api_matches(entry.kind, ?kinds)) {
-            vm.push(call.vm, all, journal_api_entry(call, entry, copy));
+            vm.push(call.vm, all, journal_api_entry(call, entry, journal_api_pick(?picks, entry.kind)));
         }
         from = from + 1;
     }
