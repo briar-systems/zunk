@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `journal.read` and `journal.walk` take `fields` by kind, as in `{ fields: { message: ["role"] } }`, which leaves the kinds it does not name whole (#397).
+
+### Changed
+
+- Opening a long session, its first turn and the memory it holds afterwards take less than half as much. A 30 MB session shows its first frame in 0.2 s instead of 0.46 s, and its first request leaves in 0.09 s instead of 0.38 s (#397).
+
 ## [0.7.1] - 2026-12-31
 
 ### Fixed

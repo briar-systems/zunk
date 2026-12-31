@@ -33,13 +33,27 @@ use std.time
 # The terminal selection lasts until the session is closed, and is kept when zunk opens it again.
 var terminal_mode: str = (session.kept() or {}).mode or "build"
 
+# a message of the conversation. most of a long one is behind a summary and never told again, so only
+# what is told is kept whole
+# ---
+# id:   the id of its entry
+# role: who said it
+# body: the message with that id, once it is told and until a summary stands for it
+# size: about how many characters of the model's window it takes, -1 until that is asked
+def utterance as {
+    id:   int
+    role: str
+    body: any = nil
+    size: int = -1
+}
+
 # a turn of the conversation
 # ---
 # id:       the id of its turn.start entry
-# messages: what was said in it, each with the id of its entry
+# messages: what was said in it
 def turn as {
     id:       int
-    messages: []any
+    messages: []utterance
 }
 
 # what the model is told in the place of a part of the conversation
@@ -82,6 +96,39 @@ var windows: rec = {}
 
 # the last answer whose tokens are known, { id, tokens }, or nil when none is among what is told
 var counted: any = nil
+
+# read a message from the journal, without keeping it
+# ---
+# ret: the message, with the id of its entry
+fun utterance.read() any do
+    if this.body != nil do
+        ret this.body
+    end
+    var message: any = journal.read(this.id, this.id)[1].data
+    message.id = this.id
+
+    # how a change looks is only for the person
+    message.diff = nil
+    ret message
+end
+
+# the message as it is told, which is kept for the next time
+# ---
+# ret: the message
+fun utterance.tell() any do
+    this.body = this.read()
+    ret this.body
+end
+
+# how much of the model's window the message takes
+# ---
+# ret: about how many characters
+fun utterance.measure() int do
+    if this.size < 0 do
+        this.size = message_size(this.tell())
+    end
+    ret this.size
+end
 
 # how much of the model's window a message takes
 # ---
@@ -136,7 +183,7 @@ fun turn_size(t: turn, to: int) int do
     var size: int = 0
     for message in t.messages do
         if message.id > to do
-            size = size + message_size(message)
+            size = size + message.measure()
         end
     end
     ret size
@@ -165,9 +212,10 @@ end
 
 # take in a message
 # ---
-# message: the message, with its id
-fun message_take(message: any) do
-    turns[turns.len].messages.push(message)
+# id:      the id of its entry
+# message: its role, model and usage
+fun message_take(id: int, message: any) do
+    turns[turns.len].messages.push(utterance{ id: id, role: message.role })
     var usage: any = message.usage
     if usage == nil do
         ret
@@ -176,9 +224,27 @@ fun message_take(message: any) do
         windows[message.model] = usage.window
     end
     if usage.input != nil do
-        counted = { id: message.id, tokens: usage.input + (usage.output or 0) }
+        counted = { id: id, tokens: usage.input + (usage.output or 0) }
         if sent_size > 0 and usage.input > 0 do
             token_size = math.clamp(sent_size / usage.input, 2, 6)
+        end
+    end
+end
+
+# let go of the messages the summary stands for
+fun turn_forget_told() do
+    var told: summary = summary_find()
+    if told == nil do
+        ret
+    end
+    for t in turns do
+        if t.id > told.to do
+            ret
+        end
+        for message in t.messages do
+            if message.id <= told.to do
+                message.body = nil
+            end
         end
     end
 end
@@ -187,21 +253,20 @@ end
 fun turn_read_new() do
     # skip unmatched entries at the end, but not anything appended after the read
     var through: int = journal.last()
-    for entry in journal.read(last_read + 1, ["turn.start", "message", "compact", "undo"]) do
+    var kinds: []str = ["turn.start", "message", "compact", "undo"]
+    var is_summed: bool = false
+    for entry in journal.read(last_read + 1, { kinds: kinds, fields: { message: ["role", "model", "usage"] } }) do
         last_read = entry.id as int
 
         if entry.kind == "turn.start" do
             turns.push(turn{ id: last_read })
         end
         or entry.kind == "message" and turns.len > 0 do
-            entry.data.id = last_read
-
-            # how a change looks is only for the person
-            entry.data.diff = nil
-            message_take(entry.data)
+            message_take(last_read, entry.data)
         end
         or entry.kind == "compact" do
             summary_take(last_read, entry.data)
+            is_summed = true
         end
         or entry.kind == "undo" do
             turn_remove(entry.data.turn as int)
@@ -209,6 +274,9 @@ fun turn_read_new() do
     end
     if last_read < through do
         last_read = through
+    end
+    if is_summed do
+        turn_forget_told()
     end
 end
 
@@ -246,10 +314,11 @@ end
 # messages: receives them
 fun turn_append(t: turn, to: int, messages: []any) do
     var open: []any = []
-    for message in t.messages do
-        if message.id <= to do
+    for one in t.messages do
+        if one.id <= to do
             cnt
         end
+        var message: any = one.tell()
 
         # results follow their calls, so any other message ends the open ones
         if message.role != "tool" do
@@ -482,7 +551,7 @@ fun token_count(size: num) int do
     var more: int = 0
     for message in turns[turns.len].messages do
         if message.id > counted.id do
-            more = more + message_size(message)
+            more = more + message.measure()
         end
     end
     ret (counted.tokens + more // TOKEN_SIZE) as int
@@ -1111,8 +1180,9 @@ end
 # ret: single-line cut preview
 fun turn_preview(t: turn) str do
     var fallback: any = nil
-    for message in t.messages do
-        if message.role == "user" do
+    for one in t.messages do
+        if one.role == "user" do
+            var message: any = one.read()
             var title: str = text.trim(attachment.title({ text: message.text or "", attachments: message.attachments }))
             if message.by == nil and title != "" do
                 ret utf8.text_cut(title, HISTORY_TURN_COLUMNS)
@@ -1319,7 +1389,7 @@ fun history_messages(input: any, max_chars: int) str do
         end
         var lines: []str = ["=== Turn #{i} (entry {t.id}) [{state}] ==="]
         for message in t.messages do
-            lines.push(message_format(message, tool_cap))
+            lines.push(message_format(message.read(), tool_cap))
         end
         if t.messages.len == 0 do
             lines.push("[no messages]")

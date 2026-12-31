@@ -3143,14 +3143,27 @@ screen_load()
 kept = session.kept()
 terminal.open(screen_on_event)
 
+# the parts of a message that say what it is, without what was said or what a tool gave
+var MESSAGE_PARTS: []str = ["role", "by", "say", "call", "calls", "attachments", "model", "provider", "usage", "omitted"]
+
+# read a message of the restored entries whole
+# ---
+# entries: the entries, of which it takes its place
+# at:      which one it is
+# ret:     the entry
+fun history_fill(entries: []any, at: int) any do
+    entries[at] = journal.read(entries[at].id, entries[at].id)[1]
+    ret entries[at]
+end
+
 # restore session state once, in journal order. only the transcript needs the bodies of old
 # exchanges, and only as the layout reaches them
 fun history_restore() do
-    var entries: []any = journal.read(1, [
+    var entries: []any = journal.read(1, { fields: { message: MESSAGE_PARTS }, kinds: [
         "turn.start", "turn.end", "undo", "message", "thought.part", "compact", "process.part",
         "note", "print", "refused", "warning", "fault", "check",
         "name", "provider.change", "model", "say", "work"
-    ])
+    ] })
     var at: int = 1
     for at <= entries.len do
         var entry: any = entries[at]
@@ -3158,15 +3171,20 @@ fun history_restore() do
         queue.entry_take(entry)
         work.entry_take(entry)
         if entry.kind == "message" do
-            if entry.data.role == "user" and entry.data.by == nil do
-                editor.history_add(entry.data.text)
-            end
             if entry.data.role == "assistant" and at <= entries.len - transcript.HISTORY_SIZE do
+                # without calls only its text tells whether there is anything to show
+                if (entry.data.calls or []).len == 0 do
+                    history_fill(entries, at)
+                end
                 var saved: int = transcript.main.history_save(entries, at)
                 if saved > 0 do
                     at = at + saved
                     cnt
                 end
+            end
+            entry = history_fill(entries, at)
+            if entry.data.role == "user" and entry.data.by == nil do
+                editor.history_add(entry.data.text)
             end
         end
         var active_turn: int = transcript.main.turn_now
