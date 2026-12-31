@@ -862,47 +862,40 @@ fun hidden_lay(hidden: int) []any do
     ret [look.quiet("... {hidden} more lines ({key.key_show(key.keys.expand)} to expand)", look.color.muted)]
 end
 
-# add rows, and only a part of them when there are many
-# ---
-# rows:  receives the rows
-# lines: the rows to add
-# cut:   where many are cut: "" to show them all, "end" to keep the start, "start" to keep the end
-fun cut_append(rows: []any, lines: []any, cut: str) do
-    var hidden: int = lines.len - lines_shown
-    # a cut that hides a single line would take as much room as the line
-    if cut == "" or is_expanded or hidden < 2 do
-        hidden = 0
-    end
-
-    # the hidden lines follow this many shown ones
-    var before: int = lines_shown
-    if cut == "start" do
-        before = 0
-    end
-    for i, line in lines do
-        if hidden > 0 and i == before + 1 do
-            rows.push(hidden_lay(hidden))
-        end
-        if hidden == 0 or i <= before or i > before + hidden do
-            rows.push(line)
-        end
-    end
-end
-
-# add a text as rows
+# add a text as rows, and only a part of them when there are many
 # ---
 # rows:    receives the rows
 # said:    the text
 # columns: how wide a row may be
 # margin:  what every row starts with
 # fg:      its color
-# cut:     where a long text is cut, as cut_append takes it
+# cut:     where a long text is cut: "" to show all of it, "end" to keep the start, "start" to keep the end
 fun line_append(rows: []any, said: str, columns: int, margin: str, fg: str, cut: str = "") do
-    var lines: []any = []
-    for line in look.text_lay(newline_drop(said), columns - terminal.width(margin), fg) do
-        lines.push(look.row_join([look.quiet(margin, fg)], line))
+    # a cut that hides a single line would take as much room as the line
+    var most: int = lines_shown + 1
+    if cut == "" or is_expanded do
+        most = -1
     end
-    cut_append(rows, lines, cut)
+    var laid: any = look.text_lay_part(newline_drop(said), columns - terminal.width(margin), fg, most, cut == "start")
+    var lines: []any = laid.rows
+    var hidden: int = 0
+    if laid.count > lines.len do
+        hidden = (laid.count as int) - lines_shown
+    end
+
+    if hidden > 0 and cut == "start" do
+        rows.push(hidden_lay(hidden))
+        lines = lines[2..]
+    end
+    or hidden > 0 do
+        lines = lines[..lines_shown]
+    end
+    for line in lines do
+        rows.push(look.row_join([look.quiet(margin, fg)], line))
+    end
+    if hidden > 0 and cut == "end" do
+        rows.push(hidden_lay(hidden))
+    end
 end
 
 # say what a call did to a file when there are no lines to show for it
@@ -944,43 +937,60 @@ end
 # told:     the change, as diff.change_tell or diff.change_join gives it
 # columns:  how wide a row may be
 # is_whole: whether with the lines around what changed
-# leads:    receives for each row whether it says nothing without the ones below it: the space above a
-#           file, its name, and the start of a part
-# ret:      the rows, those of several files each below the name of the file
-fun files_lay(told: any, columns: int, is_whole: bool, leads: []bool) []any do
+# most:     about how many rows to make, or -1 for all of them. what is said about a file itself, such as
+#           its name, is not cut, and can add a few
+# ret:      { count, rows, leads }: how many rows there are, the first of them, those of several files each
+#           below the name of the file, and for each row made whether it says nothing without the ones
+#           below it: the space above a file, its name, and the start of a part
+fun files_lay(told: any, columns: int, is_whole: bool, most: int) any do
     var rows: []any = []
+    var leads: []bool = []
+    var count: int = 0
     for one in diff.file_list(told) do
+        # what is said about the file itself is short
+        var about: []any = []
         if told.files != nil do
-            if rows.len > 0 do
-                rows.push("")
-                leads.push(true)
+            if count > 0 do
+                about.push("")
             end
             for row in diff.title_lay(plain.line_reveal(path_shorten(one.path)), one, columns) do
-                rows.push(row)
-                leads.push(true)
+                about.push(row)
             end
         end
-
+        var names: int = about.len
         var said: str = change_describe(one)
         if said != "" do
-            line_append(rows, plain.hidden_reveal(said), columns, "", look.color.muted)
-            for leads.len < rows.len do
-                leads.push(false)
+            line_append(about, plain.hidden_reveal(said), columns, "", look.color.muted)
+        end
+        count = count + about.len
+        if most < 0 or rows.len < most do
+            for i, row in about do
+                rows.push(row)
+                leads.push(i <= names)
             end
+        end
+        if said != "" do
             cnt
+        end
+
+        var left: int = -1
+        if most >= 0 do
+            left = math.max(most - rows.len, 0) as int
         end
         var lines: str = plain.hidden_reveal(text.replace(one.text, "\r", ""))
         if not is_whole do
             lines = comparison.around_drop(lines)
         end
-        for row in diff.diff_lay(lines, columns) do
+        var laid: any = diff.diff_lay_part(lines, columns, left)
+        count = count + (laid.count as int)
+        for row in laid.rows as []any do
             # one that goes on from the row before is not a start
             var first: any = (row as []any)[1]
             rows.push(row)
             leads.push(text.starts(first.text, "@@") and first.join == nil)
         end
     end
-    ret rows
+    ret { count: count, rows: rows, leads: leads }
 end
 
 # lay out what a call changed. when there is too much of it, the lines around the changes go first, and
@@ -990,22 +1000,29 @@ end
 # columns: how wide a row may be
 # ret:     the rows
 fun change_lay(told: any, columns: int) []any do
-    var whole: []any = files_lay(told, columns, true, [])
-    if is_expanded or whole.len - lines_shown < CHANGE_CUT_LEAST do
-        ret whole
+    if is_expanded do
+        ret files_lay(told, columns, true, -1).rows
     end
-    var leads: []bool = []
-    var changed: []any = files_lay(told, columns, false, leads)
-    if changed.len - lines_shown >= CHANGE_CUT_LEAST do
+
+    # what is shown whole has less than this many rows, since each of the two cuts below is only made
+    # when it hides enough
+    var most: int = lines_shown + 2 * CHANGE_CUT_LEAST
+    var whole: any = files_lay(told, columns, true, most)
+    if whole.count - lines_shown < CHANGE_CUT_LEAST do
+        ret whole.rows
+    end
+    var laid: any = files_lay(told, columns, false, most)
+    var changed: []any = laid.rows
+    if laid.count - lines_shown >= CHANGE_CUT_LEAST do
         changed = changed[..lines_shown]
-        for changed.len > 1 and leads[changed.len] do
+        for changed.len > 1 and laid.leads[changed.len] do
             changed = changed[..(changed.len - 1)]
         end
     end
-    if whole.len - changed.len < CHANGE_CUT_LEAST do
-        ret whole
+    if whole.count - changed.len < CHANGE_CUT_LEAST do
+        ret whole.rows
     end
-    changed.push(hidden_lay(whole.len - changed.len))
+    changed.push(hidden_lay((whole.count as int) - changed.len))
     ret changed
 end
 
@@ -1054,28 +1071,27 @@ end
 # lay out what a call has to show below its title
 # ---
 # b:       the call
+# said:    what it returned, as result_find_text gives it, or "" while it runs
 # columns: how wide a row may be
 # ret:     the rows, none when the title says it all
-fun call_lay_body(b: block, columns: int) []any do
+fun call_lay_body(b: block, said: str, columns: int) []any do
     var rows: []any = []
 
     # while it runs, the last lines it wrote (all of them in verbose mode)
     if b.result == nil do
         if b.live != "" do
-            var lines: []any = terminal.wrap(newline_drop(plain.output_clean(b.live)), columns)
-            var from: int = 1
-            if not is_expanded do
-                from = math.max(lines.len - lines_live + 1, 1) as int
+            var most: int = lines_live
+            if is_expanded do
+                most = -1
             end
-            for i in from..lines.len do
-                rows.push([look.dim(lines[i])])
+            for line in terminal.wrap_part(newline_drop(plain.output_clean(b.live)), columns, most, true).lines as []any do
+                rows.push([look.dim(line.text)])
             end
         end
         ret rows
     end
 
     # one that failed changed nothing, so only its reason counts
-    var said: str = result_find_text(b)
     if not b.result.ok do
         ret failure_lay(said, columns)
     end
@@ -1092,9 +1108,10 @@ end
 
 # say what a call returned, when that is short enough for the line of its title
 # ---
-# b:   the call
-# ret: the result, or ""
-fun result_describe(b: block) str do
+# b:    the call
+# said: what it returned, as result_find_text gives it
+# ret:  the result, or ""
+fun result_describe(b: block, said: str) str do
     if b.result == nil or not b.result.ok do
         ret ""
     end
@@ -1102,13 +1119,12 @@ fun result_describe(b: block) str do
         ret plain.line_reveal(change_describe(b.result.diff))
     end
     if b.result.attachments != nil do
-        var said: []str = []
+        var files: []str = []
         for one in b.result.attachments as []any do
-            said.push(attachment.measure(one) + omitted_describe(b, one))
+            files.push(attachment.measure(one) + omitted_describe(b, one))
         end
-        ret text.join(said, ", ")
+        ret text.join(files, ", ")
     end
-    var said: str = result_find_text(b)
     if result_is_counted(b, said) or text.find(said, "\n") != 0 do
         ret ""
     end
@@ -1137,14 +1153,14 @@ end
 
 # say in numbers what a call changed or returned
 # ---
-# b:   the call
-# ret: the parts of a row, none when there are no numbers
-fun call_count(b: block) []any do
+# b:    the call
+# said: what it returned, as result_find_text gives it, or "" while it runs
+# ret:  the parts of a row, none when there are no numbers
+fun call_count(b: block, said: str) []any do
     if b.result == nil or not b.result.ok do
         ret []
     end
     if b.result.diff == nil do
-        var said: str = result_find_text(b)
         if b.result.attachments == nil and result_is_counted(b, said) do
             ret [look.dim(lines_describe(b, said))]
         end
@@ -1239,7 +1255,7 @@ fun compact_summary(b: block) []any do
     end
 
     if b.result.diff != nil do
-        var parts: []any = call_count(b)
+        var parts: []any = call_count(b, result_find_text(b))
         if parts.len == 0 do
             parts.push(look.dim(plain.line_reveal(change_describe(b.result.diff))))
         end
@@ -1550,7 +1566,11 @@ fun call_lay(rows: []any, b: block, columns: int) do
 
     # the lines of a change can be cut and those of a file are not shown, so the title says how many
     # there are, and leaves room for that
-    var count: []any = call_count(b)
+    var returned: str = ""
+    if b.result != nil do
+        returned = result_find_text(b)
+    end
+    var count: []any = call_count(b, returned)
     var taken: int = more.len
     if count.len > 0 do
         count = look.row_join([look.dim("  ")], count)
@@ -1595,12 +1615,12 @@ fun call_lay(rows: []any, b: block, columns: int) do
     rows[rows.len] = look.row_join(rows[rows.len], count)
 
     # a short result fits on the line of the title
-    var said: str = result_describe(b)
+    var said: str = result_describe(b, returned)
     if rows.len == 1 and said != "" and look.row_width(rows[1]) + terminal.width(said) + 2 <= edge do
         (rows[1] as []any).push(look.dim("  " + said))
         ret
     end
-    look.well_lay(rows, call_lay_body(b, look.well_room(columns)), columns, look.color.panel)
+    look.well_lay(rows, call_lay_body(b, returned, look.well_room(columns)), columns, look.color.panel)
 end
 
 # lay out the start of what an agent said, as an answer in a well

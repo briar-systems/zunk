@@ -4,6 +4,10 @@ use loom.core.buffer;
 use loom.core.cell;
 use columns: loom.core.width;
 use mevl.vm;
+use std.collections.vector.Vector;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.view.View;
@@ -31,9 +35,12 @@ use zunk.core.role.mailbox.mailbox_post;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_byte;
 use zunk.util.memory.bytes_append_str;
+#[testing]
+use zunk.util.memory.memory_test_init;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+use zunk.util.memory.vector_push;
 
 # the module's declarations
 #[embed("terminal.mevl")]
@@ -229,22 +236,108 @@ fun terminal_api_width(call: *vm.Call) vm.Value {
     ret vm.int(call.vm, columns.text(text.data, text.len)::i64);
 }
 
-# add part of a text to an array of lines, without the spaces it was broken at
+# a line of a wrapped text, by its bytes there
 # ---
-# call: the native call
-# all:  the array
-# text: the text
-# from: where the line starts
-# to:   where it ends
-fun terminal_api_push_line(call: *vm.Call, all: vm.Value, text: *Bytes, from: usize, to: usize) {
+# from:     where it starts
+# to:       where it ends, without the spaces after it
+# gap:      where the spaces start that the text was broken at to begin this line. they end at from
+# is_first: whether the text has a newline before it, or nothing, and it was not broken
+rec WrappedLine {
+    from:     usize;
+    to:       usize;
+    gap:      usize;
+    is_first: bool;
+}
+
+# add a line to those of a wrapped text
+# ---
+# lines:    the lines
+# text:     the text
+# from:     where the line starts
+# to:       where it ends, spaces after it included
+# is_first: whether it is the first of a line of the text itself
+fun terminal_api_push_line(lines: *Vector[WrappedLine], text: *Bytes, from: usize, to: usize, is_first: bool) {
     var end: usize = to;
     for (end > from && text.data[end - 1] == ' ') { end = end - 1; }
-    # a line that is only spaces is kept as an empty one
-    if (from == end) {
-        vm.push(call.vm, all, value_from_str(call.vm, ""));
-        ret;
+
+    var gap: usize = from;
+    if (!is_first) { gap = lines.data[lines.len - 1].to; }
+    vector_push[WrappedLine](lines, WrappedLine{from: from, to: end, gap: gap, is_first: is_first});
+}
+
+# break a text into lines, between words where possible
+# ---
+# said:  the text
+# wide:  how many columns a line may have
+# text:  receives the text the lines are in, which has spaces for each tab
+# lines: receives the lines
+fun terminal_api_wrap_lines(said: View, wide: i64, text: *Bytes, lines: *Vector[WrappedLine]) {
+    # tabs become spaces, since a tab has no width of its own
+    var i: usize = 0;
+    for (i < said.len) {
+        if (said.data[i] == '\t') { bytes_append_str(text, "    "); }
+        or (said.data[i] != '\r') { bytes_append_byte(text, said.data[i]); }
+        i = i + 1;
     }
-    vm.push(call.vm, all, value_from_text(call.vm, ?text.data[from], end - from));
+
+    var from:     usize = 0;
+    var at:       usize = 0;
+    var used:     i64   = 0;
+    var space:    usize = 0;
+    var is_first: bool  = true;
+    for (at < text.len) {
+        if (text.data[at] == '\n') {
+            terminal_api_push_line(lines, text, from, at, is_first);
+            at       = at + 1;
+            from     = at;
+            space    = at;
+            used     = 0;
+            is_first = true;
+            cnt;
+        }
+
+        val one: columns.Char = columns.next(?text.data[at], text.len - at);
+        val w:   i64          = one.width::i64;
+        if (used + w > wide && at > from) {
+            # break after the last space, or here when the line is one long word
+            var cut: usize = at;
+            if (space > from && text.data[at] != ' ') { cut = space; }
+            terminal_api_push_line(lines, text, from, cut, is_first);
+            for (cut < text.len && text.data[cut] == ' ') { cut = cut + 1; }
+
+            from     = cut;
+            space    = cut;
+            at       = cut;
+            used     = 0;
+            is_first = false;
+            cnt;
+        }
+
+        used = used + w;
+        if (text.data[at] == ' ') { space = at + 1; }
+        at = at + one.len;
+    }
+
+    terminal_api_push_line(lines, text, from, text.len, is_first);
+}
+
+test terminal_api_wrap_lines__keeps_the_spaces_between_lines_apart {
+    if (!memory_test_init()) { ret 1; }
+
+    var text:  Bytes               = vector_make[u8]();
+    var lines: Vector[WrappedLine] = vector_make[WrappedLine]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[WrappedLine](?lines);
+    }
+    terminal_api_wrap_lines(View{data: "ab   cdef g\n\tx", len: 14}, 4, ?text, ?lines);
+
+    # ab, cdef, g, an empty one for the tab, and x
+    if (lines.len != 5)                                                                { ret 2; }
+    if (lines.data[0].to != 2 || !lines.data[0].is_first)                              { ret 3; }
+    if (lines.data[1].gap != 2 || lines.data[1].from != 5 || lines.data[1].is_first)   { ret 4; }
+    if (lines.data[3].from != 12 || lines.data[3].to != 12 || !lines.data[3].is_first) { ret 5; }
+    if (lines.data[4].gap != 12 || lines.data[4].from != 16 || lines.data[4].is_first) { ret 6; }
 }
 
 # zunk.terminal.wrap
@@ -256,54 +349,64 @@ fun terminal_api_wrap(call: *vm.Call) vm.Value {
     val wide: i64  = vm.arg_int(call, 1);
     if (call.failed) { ret vm.NIL; }
 
-    # tabs become spaces, since a tab has no width of its own
-    val all:  vm.Value = vm.array(call.vm);
-    var text: Bytes    = vector_make[u8]();
-    fin { vector_drop[u8](?text); }
-    var i: usize = 0;
-    for (i < said.len) {
-        if (said.data[i] == '\t') { bytes_append_str(?text, "    "); }
-        or (said.data[i] != '\r') { bytes_append_byte(?text, said.data[i]); }
+    var text:  Bytes               = vector_make[u8]();
+    var lines: Vector[WrappedLine] = vector_make[WrappedLine]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[WrappedLine](?lines);
+    }
+    terminal_api_wrap_lines(said, wide, ?text, ?lines);
+
+    val all: vm.Value = vm.array(call.vm);
+    var i:   usize    = 0;
+    for (i < lines.len) {
+        val line: WrappedLine = lines.data[i];
+        vm.push(call.vm, all, value_from_text(call.vm, ?text.data[line.from], line.to - line.from));
+        i = i + 1;
+    }
+    ret all;
+}
+
+# zunk.terminal.wrap_part
+# ---
+# call: the native call
+# ret:  { count, lines }, each of the lines { text, join }
+fun terminal_api_wrap_part(call: *vm.Call) vm.Value {
+    val said:   View = vm.arg_text(call, 0);
+    val wide:   i64  = vm.arg_int(call, 1);
+    val most:   i64  = vm.arg_int(call, 2);
+    val is_end: bool = vm.arg_bool(call, 3);
+    if (call.failed) { ret vm.NIL; }
+
+    var text:  Bytes               = vector_make[u8]();
+    var lines: Vector[WrappedLine] = vector_make[WrappedLine]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[WrappedLine](?lines);
+    }
+    terminal_api_wrap_lines(said, wide, ?text, ?lines);
+
+    var i:  usize = 0;
+    var to: usize = lines.len;
+    if (most >= 0 && most < lines.len) {
+        if (is_end) { i = lines.len - most::usize; }
+        or          { to = most::usize; }
+    }
+
+    val made: vm.Value = vm.array(call.vm);
+    for (i < to) {
+        val line: WrappedLine = lines.data[i];
+        val one:  vm.Value    = vm.record(call.vm);
+        vm.put(call.vm, one, "text", value_from_text(call.vm, ?text.data[line.from], line.to - line.from));
+        if (!line.is_first) { vm.put(call.vm, one, "join", value_from_text(call.vm, ?text.data[line.gap], line.from - line.gap)); }
+        vm.push(call.vm, made, one);
         i = i + 1;
     }
 
-    var from:  usize = 0;
-    var at:    usize = 0;
-    var used:  i64   = 0;
-    var space: usize = 0;
-    for (at < text.len) {
-        if (text.data[at] == '\n') {
-            terminal_api_push_line(call, all, ?text, from, at);
-            at    = at + 1;
-            from  = at;
-            space = at;
-            used  = 0;
-            cnt;
-        }
-
-        val one: columns.Char = columns.next(?text.data[at], text.len - at);
-        val w:   i64          = one.width::i64;
-        if (used + w > wide && at > from) {
-            # break after the last space, or here when the line is one long word
-            var cut: usize = at;
-            if (space > from && text.data[at] != ' ') { cut = space; }
-            terminal_api_push_line(call, all, ?text, from, cut);
-            for (cut < text.len && text.data[cut] == ' ') { cut = cut + 1; }
-
-            from  = cut;
-            space = cut;
-            at    = cut;
-            used  = 0;
-            cnt;
-        }
-
-        used = used + w;
-        if (text.data[at] == ' ') { space = at + 1; }
-        at = at + one.len;
-    }
-
-    terminal_api_push_line(call, all, ?text, from, text.len);
-    ret all;
+    val part: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, part, "count", vm.int(call.vm, lines.len::i64));
+    vm.put(call.vm, part, "lines", made);
+    ret part;
 }
 
 # zunk.terminal.row_starts
@@ -383,6 +486,7 @@ pub fun terminal_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.terminal.draw", terminal_api_draw);
     vm.native(program, "zunk.terminal.width", terminal_api_width);
     vm.native(program, "zunk.terminal.wrap", terminal_api_wrap);
+    vm.native(program, "zunk.terminal.wrap_part", terminal_api_wrap_part);
     vm.native(program, "zunk.terminal.row_starts", terminal_api_row_starts);
     vm.native(program, "zunk.terminal.has_pending", terminal_api_has_pending);
 }
