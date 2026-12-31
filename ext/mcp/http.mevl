@@ -13,6 +13,7 @@ use zunk.outside
 # url:          MCP endpoint URL
 # headers:      extra user-configured HTTP headers
 # session_id:   server-assigned Mcp-Session-Id header value
+# is_expired:   whether the server no longer knows the session, so another has to begin
 # next_id:      next JSON-RPC request identifier
 # server_info:  serverInfo returned by initialize
 # capabilities: capabilities returned by initialize
@@ -22,6 +23,7 @@ def connection as {
     url:          str
     headers:      rec = {}
     session_id:   str = ""
+    is_expired:   bool = false
     next_id:      int = 1
     server_info:  any = nil
     capabilities: any = nil
@@ -182,6 +184,7 @@ fun post_rpc(conn: connection, payload: str, expected_id: any, method: str, time
             var err_body: str = text.trim(read_stream_body(stream))
             if stream.status == 404 and conn.session_id != "" do
                 conn.session_id = ""
+                conn.is_expired = true
             end
             if err_body != "" do
                 fail "HTTP {stream.status}, {outside.line_mark(protocol.server_say(conn.name), err_body)}"
@@ -216,14 +219,14 @@ fun post_rpc(conn: connection, payload: str, expected_id: any, method: str, time
     ret result
 end
 
-# send a JSON-RPC request over Streamable HTTP
+# send a JSON-RPC request once, in whatever session there is
 # ---
 # conn:        HTTP connection
 # method:      JSON-RPC method name
 # params:      optional params record, or nil
 # timeout_sec: timeout in seconds
 # ret:         unwrapped JSON-RPC result
-fun request(conn: connection, method: str, params: any, timeout_sec: num) any do
+fun request_send(conn: connection, method: str, params: any, timeout_sec: num) any do
     var id: int = conn.next_id
     conn.next_id = conn.next_id + 1
     var payload: str = protocol.request_encode(id, method, params)
@@ -239,6 +242,46 @@ end
 fun notify(conn: connection, method: str, params: any = nil, timeout_sec: num = 30) do
     var payload: str = protocol.notification_encode(method, params)
     post_rpc(conn, payload, nil, method, timeout_sec)
+end
+
+# begin a session with the initialize handshake
+# ---
+# conn:        HTTP connection without a session, which receives what the server says of itself
+# timeout_sec: handshake timeout in seconds
+fun session_begin(conn: connection, timeout_sec: num) do
+    var init_res: any = request_send(conn, "initialize", protocol.initialize_params(), timeout_sec)
+    if init_res is rec do
+        conn.server_info = init_res.serverInfo
+        conn.capabilities = init_res.capabilities
+        conn.instructions = protocol.instructions_read(init_res)
+    end
+    notify(conn, "notifications/initialized", {}, timeout_sec)
+    conn.is_expired = false
+end
+
+# send a JSON-RPC request over Streamable HTTP. a server that forgot the session did nothing with the
+# request, so it is sent again in a new one
+# ---
+# conn:        HTTP connection
+# method:      JSON-RPC method name
+# params:      optional params record, or nil
+# timeout_sec: timeout in seconds
+# ret:         unwrapped JSON-RPC result
+fun request(conn: connection, method: str, params: any, timeout_sec: num) any do
+    if not conn.is_expired do
+        var result: any = nil
+        var failure: err = try do
+            result = request_send(conn, method, params, timeout_sec)
+        end
+        if failure == nil do
+            ret result
+        end
+        if not conn.is_expired do
+            fail failure
+        end
+    end
+    session_begin(conn, timeout_sec)
+    ret request_send(conn, method, params, timeout_sec)
 end
 
 # terminate an HTTP MCP session best-effort
@@ -276,12 +319,6 @@ fun connect(name: str, url: str, headers: rec, timeout_sec: num) connection do
     end
 
     var conn: connection = connection{ name: name, url: trimmed, headers: headers or {} }
-    var init_res: any = request(conn, "initialize", protocol.initialize_params(), timeout_sec)
-    if init_res is rec do
-        conn.server_info = init_res.serverInfo
-        conn.capabilities = init_res.capabilities
-        conn.instructions = protocol.instructions_read(init_res)
-    end
-    notify(conn, "notifications/initialized", {}, timeout_sec)
+    session_begin(conn, timeout_sec)
     ret conn
 end

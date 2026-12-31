@@ -72,7 +72,7 @@ var SYMBOL_KINDS: []str = [
 var servers: rec = {}
 
 # the files of the project that the servers of a call read by themselves, as the call found them before it
-# got to anything else: their hashes by path. see project_look
+# got to anything else: their marks by path. see project_look
 var on_disk: rec = {}
 # the names of these servers. another one can have been started between the steps of the look
 var looked_for: []str = []
@@ -826,17 +826,19 @@ fun project_look(names: []str, is_whole: bool, go_on: fun() any) any do
     end
 
     var way: kinds.walk = kinds.walk{}
-    var hashes: rec = {}
+    var marks: rec = {}
     var count: int = 0
     var step: fun() any = nil
     step = fun() any do
         # only the first files are looked at for changes, and any other one just for its kind
         if count < files_most do
-            for path in way.step(math.min(STEP_FILES, files_most - count) as int) do
-                count = count + 1
+            var got: any = way.step(math.min(STEP_FILES, files_most - count) as int, true)
+            count = count + (got.files as []any).len
+            for i, path in got.files as []any do
                 for cfg in cfgs do
-                    if hashes[path] == nil and server_reads(cfg, path) do
-                        hashes[path] = file.hash(path)
+                    if server_reads(cfg, path) do
+                        marks[path] = got.marks[i]
+                        brk
                     end
                 end
             end
@@ -848,7 +850,7 @@ fun project_look(names: []str, is_whole: bool, go_on: fun() any) any do
         if not way.is_over and (count < files_most or (is_whole and files_are_missing(cfgs))) do
             ret step
         end
-        on_disk = hashes
+        on_disk = marks
         looked_for = names
         ret go_on()
     end
@@ -1384,15 +1386,15 @@ end
 # pick the files a server reads by itself from those that were looked at
 # ---
 # cfg: server configuration
-# ret: the hash by path
+# ret: the mark by path
 fun files_of(cfg: any) rec do
-    var hashes: rec = {}
-    for path, hash in on_disk do
+    var marks: rec = {}
+    for path, mark in on_disk do
         if server_reads(cfg as rec, path) do
-            hashes[path] = hash
+            marks[path] = mark
         end
     end
-    ret hashes
+    ret marks
 end
 
 # tell a server what changed on disk since it was last asked, whoever changed it. most servers do
@@ -1406,11 +1408,11 @@ fun files_sync(srv: any) do
         fresh = files_of(srv.cfg)
     end
     var changes: []any = []
-    for path, hash in fresh do
+    for path, mark in fresh do
         if srv.files[path] == nil do
             changes.push({ uri: path_to_uri(path), type: 1 })
         end
-        or srv.files[path] != hash do
+        or srv.files[path] != mark do
             changes.push({ uri: path_to_uri(path), type: 2 })
         end
     end

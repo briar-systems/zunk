@@ -263,7 +263,7 @@ fun want_list(on: forge.place) []str do
     ret wants
 end
 
-# look at what is watched in a place
+# look at what is watched in a place. fails when one of the watches did, once all were looked at
 # ---
 # on:     the place, up to date
 # news:   receives what the model is told now
@@ -277,26 +277,37 @@ fun watch_look(on: forge.place, news: []str, asides: []str) do
     end
     var removed: []any      = watch.removals_read(on, here)
     var shared:  watch.poll = watch.poll{}
+
+    # one that fails does not keep the others from their news
+    var broken: err = nil
     for one in here do
-        var had: str          = "{one.seen}"
-        var got: watch.report = watch.look(one, on, shared, input_has)
-        watch.removals_take(one, removed, shared.queue, got.news)
-        var prefix: str = ""
-        if forge.is_named(on) do
-            prefix = "{on.repo}: "
+        var failure: err = try do
+            var had: str          = "{one.seen}"
+            var got: watch.report = watch.look(one, on, shared, input_has)
+            watch.removals_take(one, removed, shared.queue, got.news)
+            var prefix: str = ""
+            if forge.is_named(on) do
+                prefix = "{on.repo}: "
+            end
+            for said in got.news do
+                news.push(prefix + said)
+            end
+            for said in got.asides do
+                asides.push(prefix + said)
+            end
+            if got.has_ended do
+                watch_end(one)
+            end
+            or "{one.seen}" != had do
+                journal.append("watch.seen", { watch: one.id, seen: one.seen })
+            end
         end
-        for said in got.news do
-            news.push(prefix + said)
+        if failure != nil and broken == nil do
+            broken = failure
         end
-        for said in got.asides do
-            asides.push(prefix + said)
-        end
-        if got.has_ended do
-            watch_end(one)
-        end
-        or "{one.seen}" != had do
-            journal.append("watch.seen", { watch: one.id, seen: one.seen })
-        end
+    end
+    if broken != nil do
+        fail broken
     end
 end
 

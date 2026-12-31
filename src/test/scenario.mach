@@ -9011,6 +9011,7 @@ test terminal__lets_go_of_pages_that_are_closed {
 # instructions: JSON value initialize returns as instructions, or nil to leave the field out
 # is_odd:       whether its list of tools never ends, and its other lists have malformed items
 # is_failing:   whether its list of tools fails after a page, that of resources at once, and it has no prompts
+# is_expired:   not 0 while it has forgotten the session, until another begins
 #[testing]
 rec TestMcpHttpServer {
     socket:       tcp.Listener;
@@ -9020,6 +9021,7 @@ rec TestMcpHttpServer {
     instructions: str;
     is_odd:       bool;
     is_failing:   bool;
+    is_expired:   i64;
 }
 
 # send an HTTP/1.1 response with optional Mcp-Session-Id header
@@ -9137,6 +9139,7 @@ fun mcp_http_handle(srv: *TestMcpHttpServer, stream: *tcp.Stream) {
     fin { text_drop(method); }
 
     if (str_equals(method, "initialize")) {
+        atomic.store(?srv.is_expired, 0);
         var body: Bytes = vector_make[u8]();
         fin { vector_drop[u8](?body); }
         bytes_append_str(?body, "{\"jsonrpc\":\"2.0\",\"id\":");
@@ -9154,6 +9157,10 @@ fun mcp_http_handle(srv: *TestMcpHttpServer, stream: *tcp.Stream) {
     # all post-initialize calls must echo Mcp-Session-Id
     if (!str_contains(hdr_text, "sess-42")) {
         mcp_http_send(stream, "400 Bad Request", "text/plain", nil, "missing Mcp-Session-Id");
+        ret;
+    }
+    if (atomic.load(?srv.is_expired) != 0) {
+        mcp_http_send(stream, "404 Not Found", "text/plain", nil, "no such session");
         ret;
     }
 
@@ -9343,6 +9350,10 @@ test mcp__http_streamable_json_and_sse {
     # tool call receives SSE stream, ignores progress notification, and extracts response
     if (!scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"ping\",\"arguments\":{}}")) { ret 9; }
     if (!scenario_said(?s, "pong-sse"))                                                                    { ret 10; }
+
+    # a call after the server forgot the session begins another
+    atomic.store(?srv.is_expired, 1);
+    if (!scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"ping\",\"arguments\":{}}") || !scenario_said(?s, "pong-sse")) { ret 17; }
 
     # denied tool is blocked before calling server
     if (scenario_call(?s, "tool.mcp_call", "{\"server\":\"remote\",\"tool\":\"hidden\"}") || !scenario_said(?s, "not allowed")) { ret 11; }
