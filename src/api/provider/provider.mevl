@@ -447,8 +447,34 @@ fun cost_find(usage: any, price: any) num do
     ret (fresh * (price.input or 0) + cached * (price.cached or price.input or 0) + (usage.output or 0) * (price.output or 0)) / 1000000
 end
 
+# a provider that is not reached is tried again only so often, so that a wrong address is soon told
+var REACH_TRIES: int = 2
+
+# an answer that ended before it was whole, which nothing says will happen again
+var CUT_OFF: any = { code: "", message: "the response was cut off", passes: true }
+
+# read the next event of an answer
+# ---
+# stream: the stream
+# got:    the answer so far, whose failed is set when the connection is lost
+# ret:    the event, { name, data }, or nil when there is none
+fun event_next(stream: rec, got: any) rec do
+    var event: rec = nil
+    var failure: err = try do
+        event = http.next(stream)
+    end
+    if failure != nil and not http.is_lost(failure.message) do
+        fail failure
+    end
+    if failure != nil do
+        got.failed = { code: "", message: failure.message, passes: true }
+    end
+    ret event
+end
+
 # send a request for an answer as the account that is used, again with growing pauses while the
-# provider is busy, and once more with a new token when the one it has is not accepted
+# provider is busy or the connection is lost, and once more with a new token when the one it has is
+# not accepted
 #
 # when the api gives none, that is returned and does not fail, since a failure only carries its
 # words from one extension to another. answer hands it on as it is, and so who asked the model
@@ -466,6 +492,7 @@ fun ask(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str 
     var refused: str = ""
     var pause: num = 1
     var left: int = asked.tries
+    var reaches: int = 0
     for do
         var token: str = ""
         if of.ways.len > 0 and not (of.is_open and account_of(of) == nil) do
@@ -480,7 +507,20 @@ fun ask(of: provider, asked: request, read: fun(rec) any, explain: fun(any) str 
             headers[asked.header] = asked.prefix + token
         end
 
-        var stream: rec = http.open(http.request{ method: asked.method, url: asked.url, headers: headers, body: asked.body, seconds: asked.quiet })
+        var stream: rec = nil
+        var failure: err = try do
+            stream = http.open(http.request{ method: asked.method, url: asked.url, headers: headers, body: asked.body, seconds: asked.quiet })
+        end
+        if failure != nil do
+            if left == 0 or reaches == REACH_TRIES or not http.is_lost(failure.message) do
+                fail failure
+            end
+            left = left - 1
+            reaches = reaches + 1
+            session.sleep(pause)
+            pause = pause * 3
+            cnt
+        end
         var status: int = stream.status as int
         if of.read != nil do
             limit_tell(of, of.read(stream.headers))

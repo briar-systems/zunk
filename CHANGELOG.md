@@ -9,6 +9,13 @@
 ### Changed
 
 - Opening a long session, its first turn and the memory it holds afterwards take less than half as much. A 30 MB session shows its first frame in 0.2 s instead of 0.46 s, and its first request leaves in 0.09 s instead of 0.38 s (#397).
+- The steps of a turn share a connection to the provider where the server keeps it, instead of opening one for each request (#399).
+
+### Fixed
+
+- A lost connection no longer ends a turn when none of the answer was shown yet. The request is sent again within `retries` (#400).
+- An answer from an OpenAI-compatible API that hit the output limit or a content filter fails with that reason, instead of passing for a whole one (#400).
+- A tool call whose arguments are blank runs with an empty input (#400).
 
 ## [0.7.1] - 2026-12-31
 

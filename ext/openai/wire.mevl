@@ -154,8 +154,14 @@ end
 # ret:   the call with its input, or raw where that was not valid json
 fun call_parse(given: any) any do
     var call: any = { id: given.id, name: given.function.name }
+    var said: str = given.function.arguments
+
+    # some apis send nothing for a call without arguments
+    if text.trim(said) == "" do
+        said = "\{}"
+    end
     var failure: err = try do
-        call.input = json.parse(given.function.arguments) as rec
+        call.input = json.parse(said) as rec
     end
     if failure != nil do
         call.raw = given.function.arguments
@@ -178,11 +184,20 @@ fun usage_read(said: any) any do
     ret usage
 end
 
+# why an answer is not whole, by the reason it ended for. servers have names of their own for an
+# ordinary end, so any other reason is one
+var ENDED: rec = {
+    length: "the response reached the output limit or filled the model's context",
+    content_filter: "the provider's content filter stopped the response",
+    insufficient_system_resource: "the provider ran out of capacity",
+    error: "the provider failed before the response was complete"
+}
+
 # begin an answer
 # ---
 # ret: accumulator for streaming chunks
 fun answer_begin() any do
-    ret { parts: [], thoughts: [], calls: [], usage: nil, is_finished: false, failed: nil }
+    ret { parts: [], thoughts: [], calls: [], usage: nil, reason: nil, failed: nil }
 end
 
 # take in a parsed chat completions chunk
@@ -218,7 +233,7 @@ fun chunk_take(got: any, chunk: any) do
         for piece in (delta.tool_calls or []) as []any do
             call_append_piece(got.calls, piece)
         end
-        got.is_finished = got.is_finished or choice.finish_reason != nil
+        got.reason = choice.finish_reason or got.reason
     end
 end
 
@@ -233,8 +248,11 @@ fun answer_end(got: any) any do
     end
 
     # half an answer could be half a command, so none of it is used
-    if not got.is_finished do
-        ret { failed: { message: "the response was cut off", code: "" }, is_told: is_told }
+    if got.reason == nil do
+        ret { failed: provider.CUT_OFF, is_told: is_told }
+    end
+    if ENDED[got.reason] != nil do
+        ret { failed: { code: got.reason, message: ENDED[got.reason], passes: got.reason != "length" and got.reason != "content_filter" }, is_told: is_told }
     end
     var calls: []any = []
     var answer: any = { text: text.join(got.parts), thought: text.join(got.thoughts), calls: calls, usage: got.usage }
@@ -257,7 +275,7 @@ end
 fun answer_read(stream: rec) any do
     var got: any = answer_begin()
     for got.failed == nil do
-        var event: rec = http.next(stream)
+        var event: rec = provider.event_next(stream, got)
         if event == nil or event.data == "[DONE]" do
             brk
         end
