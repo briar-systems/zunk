@@ -202,6 +202,40 @@ fun edit_write_text(out: *Bytes, said: *Bytes) {
     text_drop(body.ok);
 }
 
+# write a text between three double quotes, with its lines as lines
+# ---
+# out:  receives it, appended
+# said: the text, without a 0 in it
+fun edit_write_lines(out: *Bytes, said: *Bytes) {
+    # the line break after the quotes is not part of the text
+    bytes_append_str(out, "\"\"\"\n");
+    var quotes: usize = 0;
+    var i:      usize = 0;
+    for (i < said.len) {
+        val c: u8 = said.data[i];
+        i = i + 1;
+
+        # quotes are plain, unless they would end the text
+        if (c == '"' && quotes < 2 && i < said.len) {
+            quotes = quotes + 1;
+            bytes_append_byte(out, c);
+            cnt;
+        }
+        quotes = 0;
+        if (c == '\n' || c == '\t') {
+            bytes_append_byte(out, c);
+            cnt;
+        }
+
+        val one:  [2]u8           = [2]u8{c, 0};
+        val body: res[str, Error] = write.escape(memory_allocator, ?one[0]);
+        if (sel body.err) { memory_refuse(); }
+        bytes_append_str(out, body.ok);
+        text_drop(body.ok);
+    }
+    bytes_append_str(out, "\"\"\"");
+}
+
 # write a name, in quotes unless it is one toml takes without them
 # ---
 # out:  receives the name, appended
@@ -439,6 +473,17 @@ fun edit_names_start(e: *Edit, v: *value.Value) usize {
     ret edit_skip_blanks(e.text, edit_skip_blanks(e.text, last) + 1);
 }
 
+# whether a value is a text between three quotes, which can have lines
+# ---
+# text: the text of the file
+# v:    the value, written in one piece
+# ret:  whether it is
+fun edit_has_lines(text: *Bytes, v: *value.Value) bool {
+    if (v.tag != value.TYPE_STRING || v.span.len < 6) { ret false; }
+    val quote: u8 = text.data[v.span.at];
+    ret text.data[v.span.at + 1] == quote && text.data[v.span.at + 2] == quote;
+}
+
 # write a value where another one is
 # ---
 # e:    the text
@@ -449,6 +494,17 @@ fun edit_put_value(e: *Edit, v: *value.Value, want: *JsonValue) EditStep {
     var put: Bytes = vector_make[u8]();
     fin { vector_drop[u8](?put); }
     if (!edit_write_value(?put, want, e.why)) { ret EDIT_REFUSED; }
+
+    # a text of several lines stays one where it was written as one
+    if (edit_has_lines(e.text, v) && json_value_is_string(want)) {
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        json_value_append_text(want, ?said);
+        if (bytes_find(said.data, said.len, '\n') < said.len) {
+            put.len = 0;
+            edit_write_lines(?put, ?said);
+        }
+    }
 
     # it is written like this already and still reads as something else
     if (put.len == v.span.len && memory.equal[u8](put.data, ?e.text.data[v.span.at], put.len)) {
@@ -1081,4 +1137,11 @@ test edit_set__says_why_it_cannot {
     }
     bytes_append_str(?text, "setting.x = 5\n");
     if (edit_set(?text, "setting.x", "s", "1", ?why) || !str_equals(bytes_str(?why), "setting.x is not a table")) { ret 2; }
+}
+
+test edit_set__keeps_a_text_of_several_lines_in_lines {
+    if (!memory_test_init())                                                                                                                                                                              { ret 1; }
+    if (!edit_test_changes("[setting.x]\ns = \"\"\"\na\nb\"\"\" # mine\n", "\"a\\n\\tsay \\\"b\\\" \\\\ \\\"\\\"\\\"\\\"\"", "[setting.x]\ns = \"\"\"\na\n\tsay \"b\" \\\\ \"\"\\\"\\\"\"\"\" # mine\n")) { ret 2; }
+    if (!edit_test_changes("[setting.x]\ns = \'\'\'a\nb\'\'\'\n", "\"one\"", "[setting.x]\ns = \"one\"\n"))                                                                                               { ret 3; }
+    if (!edit_test_changes("[setting.x]\ns = \"\"\n", "\"a\\nb\"", "[setting.x]\ns = \"a\\nb\"\n"))                                                                                                       { ret 4; }
 }

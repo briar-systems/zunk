@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- A text written between `"""` in `zunk.toml`, such as a saved prompt, keeps its lines when it is edited from zunk. It became one line with `\n` in it (#443).
 - A setting written as tables of its own in `zunk.toml`, such as `[setting.openai.providers.box]`, can be changed from zunk. Comments and everything else in the file stay as they are, and when a change is not possible zunk says why (#437).
 - The Jobs view and its Stop button work while the model waits for an interactive job. They stood still for up to 30 seconds. The model hears once, not twice, of such a job that ends during the wait (#432).
 - `+ Add` in a table of Settings refuses a name that is there already. It replaced its value with an empty one (#429).
