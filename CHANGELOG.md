@@ -13,6 +13,7 @@
 - The view of changes no longer keeps every earlier comparison in memory. After 100 edits of a 330 kB file zunk holds 48 MB instead of 330 MB (#422).
 - Typing `@` no longer holds up the terminal while the files of a large project are read. In one of 20000 files the key shows after 1 ms instead of 70 ms, and narrowing the suggestions down is faster (#421).
 - A long result or change is laid out only as far as it is shown. A result of 200 kB takes 3 ms instead of 13 ms, and a change of 5000 lines 19 ms instead of 116 ms (#420).
+- Removing or moving a large folder is about five times faster, as its files are backed up at the same time. Stopping it meanwhile ends it at once with nothing changed (#416).
 
 ### Fixed
 
@@ -20,6 +21,7 @@
 - The reasoning of Mistral models is shown as reasoning, where raw data stood in the answer (#417).
 - A failure whose first line is very long is cut as other results are, where it filled the screen (#420).
 - The model can wait for any background job with `wait_ms`, for up to 30 seconds. That failed for every job without a pty (#424).
+- The stored output of a command is on disk before it gets its name, so a crash cannot leave a part of it there (#416).
 
 ## [0.8.0] - 2026-12-31
 

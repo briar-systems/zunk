@@ -39,8 +39,11 @@ use zunk.core.core.ExtensionHost;
 use zunk.core.ext.value.value_from_str;
 use zunk.core.ext.value.value_from_text;
 use zunk.core.grant.GRANT_WRITE;
+use zunk.core.journal.blob.BlobFile;
 use zunk.core.journal.blob.blob_hash;
 use zunk.core.journal.blob.blob_store;
+use zunk.core.journal.blob.blob_store_files;
+use zunk.core.role.role.ROLE_STOPPED;
 use zunk.util.json.json_write_bool;
 use zunk.util.json.json_write_key;
 use zunk.util.memory.Bytes;
@@ -226,6 +229,17 @@ fun file_api_allow_change(call: *vm.Call, p: str) bool {
     ret call_is_granted(call, GRANT_WRITE, p);
 }
 
+# fail the call when the extension is told to stop
+# ---
+# call: the native call
+# ret:  whether it is
+fun file_api_is_stopped(call: *vm.Call) bool {
+    val host: *ExtensionHost = vm.host(call);
+    if (atomic.load(?host.instance.mailbox.stop) == 0) { ret false; }
+    vm.fail(call, ROLE_STOPPED);
+    ret true;
+}
+
 # zunk.file.read
 # ---
 # call: the native call
@@ -272,7 +286,7 @@ fun file_api_lines(call: *vm.Call) vm.Value {
     if (lines.until < from) { lines.until = 0x7FFF_FFFF_FFFF_FFFF; }
     fin { vector_drop[u8](?lines.out); }
     if (!lines_read(p, ?lines, ?host.instance.mailbox.stop)) {
-        if (atomic.load(?host.instance.mailbox.stop) != 0) { ret vm.fail(call, "stopped"); }
+        if (file_api_is_stopped(call)) { ret vm.NIL; }
         ret file_api_refuse(call, p, " could not be read");
     }
 
@@ -795,7 +809,7 @@ fun file_api_entry_kind(dir: str, name: str, entry: *fs.Entry) fs.Kind {
 # check_dst: whether to check write permissions on mapped destination paths
 # depth:     current recursion depth
 # out:       receives entries in pre-order
-# ret:       false when any check or read failed (call failed)
+# ret:       false when any check or read failed or the extension is told to stop (call failed)
 fun file_api_walk_dir(call: *vm.Call, src_dir: str, rel: str, dst_root: str, check_dst: bool, depth: usize, out: *Vector[FileTreeEntry]) bool {
     if (depth > FILE_WALK_MAX_DEPTH) {
         file_api_refuse(call, src_dir, " is nested too deeply");
@@ -832,6 +846,7 @@ fun file_api_walk_dir(call: *vm.Call, src_dir: str, rel: str, dst_root: str, che
 
     i = 0;
     for (i < listed.ok.len) {
+        if (file_api_is_stopped(call)) { ret false; }
         val entry: *fs.Entry = ?listed.ok.data[i];
         i = i + 1;
         if (!sel entry.listed.name) { cnt; }
@@ -881,24 +896,28 @@ fun file_api_walk_dir(call: *vm.Call, src_dir: str, rel: str, dst_root: str, che
     ret true;
 }
 
-# store backups of every regular file in a collected tree before journaling or mutating
+# store backups of every regular file in a collected tree before journaling or mutating. this is what
+# takes long and changes nothing, so it is where a call that is told to stop still ends
 # ---
 # host:    the calling extension
 # call:    the native call
 # entries: the collected tree entries
-# ret:     false when any file could not be read or stored
+# ret:     false when any file could not be read or stored or the extension is told to stop (call failed)
 fun file_api_store_tree_blobs(host: *ExtensionHost, call: *vm.Call, entries: *Vector[FileTreeEntry]) bool {
+    var files: Vector[BlobFile] = vector_make[BlobFile]();
+    fin { vector_drop[BlobFile](?files); }
     var i: usize = 0;
     for (i < entries.len) {
         val item: *FileTreeEntry = ?entries.data[i];
         i = i + 1;
-        if (item.is_dir) { cnt; }
-        if (!file_api_store_blob(host, item.src, ?item.blob) || item.blob.len == 0) {
-            file_api_refuse(call, item.src, " could not be backed up");
-            ret false;
-        }
+        if (!item.is_dir) { vector_push[BlobFile](?files, BlobFile{path: item.src, hash: ?item.blob}); }
     }
-    ret true;
+
+    var failed: usize = 0;
+    val stored: bool  = blob_store_files(host.core.journal.blobs, ?files, ?host.instance.mailbox.stop, ?failed);
+    if (file_api_is_stopped(call)) { ret false; }
+    if (!stored)                   { file_api_refuse(call, files.data[failed].path, " could not be backed up"); }
+    ret stored;
 }
 
 # remove a single regular file after journaling it
