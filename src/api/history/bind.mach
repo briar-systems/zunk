@@ -192,13 +192,20 @@ fun history_api_find(call: *vm.Call) vm.Value {
         vector_drop[u8](?out);
     }
 
-    mutex.lock(?host.core.changing);
-    fin { mutex.unlock(?host.core.changing); }
-    if (call.failed || !history_api_may(call)) {
-        vector_drop[u8](?why);
-        ret vm.NIL;
+    # a long session takes a while to read, and nothing else has to wait for that
+    var find_fn: fun(ptr, *Core, str, str, bool, *Bytes, *Bytes) bool;
+    var ctx:     ptr;
+    {
+        mutex.lock(?host.core.changing);
+        fin { mutex.unlock(?host.core.changing); }
+        if (call.failed || !history_api_may(call)) {
+            vector_drop[u8](?why);
+            ret vm.NIL;
+        }
+        find_fn = host.core.store.session_find;
+        ctx     = host.core.store.context;
     }
-    if (!host.core.store.session_find(host.core.store.context, host.core, id, kind, is_last, ?out, ?why)) { ret call_fail(call, ?why); }
+    if (!find_fn(ctx, host.core, id, kind, is_last, ?out, ?why)) { ret call_fail(call, ?why); }
     vector_drop[u8](?why);
     if (out.len == 0) { ret vm.NIL; }
     ret value_read(call.vm, out.data, out.len);

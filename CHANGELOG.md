@@ -5,17 +5,26 @@
 ### Added
 
 - `journal.read` and `journal.walk` take `fields` by kind, as in `{ fields: { message: ["role"] } }`, which leaves the kinds it does not name whole (#397).
+- `file.lines` reads some lines of a file of any size (#402).
 
 ### Changed
 
 - Opening a long session, its first turn and the memory it holds afterwards take less than half as much. A 30 MB session shows its first frame in 0.2 s instead of 0.46 s, and its first request leaves in 0.09 s instead of 0.38 s (#397).
 - The steps of a turn share a connection to the provider where the server keeps it, instead of opening one for each request (#399).
+- `read` takes the lines it was asked for without loading the rest of the file. A page of a 40 MB log takes 11 ms instead of 198 ms (#402).
+- `read` returns at most `max_read_size` of text, 200 kB by default, and says where it stopped (#402).
+- The end of a command is noticed at once, and one that runs for long is looked at less often (#402).
+- Showing the session list no longer reads the file of the open session again (#402).
 
 ### Fixed
 
 - A lost connection no longer ends a turn when none of the answer was shown yet. The request is sent again within `retries` (#400).
 - An answer from an OpenAI-compatible API that hit the output limit or a content filter fails with that reason, instead of passing for a whole one (#400).
 - A tool call whose arguments are blank runs with an empty input (#400).
+- Reading a pipe with `read` is refused, where it waited forever and kept zunk from exiting (#402).
+- MCP and language servers are no longer killed once they wrote 64 MB in total. Only output that was not read yet counts (#403).
+- A server that does not read its input no longer blocks its extension or the exit of zunk (#403).
+- Stopping a pty job no longer waits for processes that left its group and still hold the terminal (#403).
 
 ## [0.7.1] - 2026-12-31
 

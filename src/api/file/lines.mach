@@ -1,0 +1,178 @@
+# a part of a text file by its lines, read in blocks so that the size of the file does not matter
+
+use fs:       std.filesystem;
+use io_error: std.io.error;
+use std.io.stream;
+use std.sync.atomic;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+#[testing]
+use std.types.string.str_equals;
+use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append;
+use zunk.util.memory.bytes_find;
+#[testing]
+use zunk.util.memory.bytes_str;
+#[testing]
+use zunk.util.memory.memory_test_init;
+#[testing]
+use zunk.util.memory.vector_drop;
+#[testing]
+use zunk.util.memory.vector_make;
+
+# how much of a file is read at once
+val LINES_BLOCK_SIZE: usize = 64 << 10;
+
+# some lines of a file
+# ---
+# from:    the first line that is wanted, from 1
+# until:   the first one after it that is not wanted
+# most:    the most bytes to take
+# out:     the wanted lines, each but the last with its newline. more than most until lines_finish
+# last:    the last line in out
+# is_part: out has only the start of one line, as all of it is more than most
+# total:   how many lines the file has. until lines_finish, how many have ended
+# is_open: the last line has no newline
+pub rec Lines {
+    from:    i64;
+    until:   i64;
+    most:    usize;
+    out:     Bytes;
+    last:    i64;
+    is_part: bool;
+    total:   i64;
+    is_open: bool;
+}
+
+# take what is wanted of the next block of the file
+# ---
+# lines: the lines so far
+# data:  the block
+# len:   how long it is
+fun lines_take(lines: *Lines, data: *u8, len: usize) {
+    var at: usize = 0;
+    for (at < len) {
+        var n:     usize = bytes_find(?data[at], len - at, '\n');
+        val ended: bool  = at + n < len;
+        if (ended) { n = n + 1; }
+
+        # one byte more than there is room for tells that something was left out
+        val line: i64 = lines.total + 1;
+        if (line >= lines.from && line < lines.until) {
+            var room: usize = lines.most + 1 - lines.out.len;
+            if (room > n) { room = n; }
+            bytes_append(?lines.out, ?data[at], room);
+        }
+
+        if (ended) { lines.total = line; }
+        lines.is_open = !ended;
+        at            = at + n;
+    }
+}
+
+# end with whole lines that fit, or with the start of the first when that alone does not
+# ---
+# lines: the lines, after the last block
+fun lines_finish(lines: *Lines) {
+    if (lines.is_open) { lines.total = lines.total + 1; }
+    lines.last = lines.until - 1;
+    if (lines.last > lines.total) { lines.last = lines.total; }
+
+    val out: *Bytes = ?lines.out;
+    if (out.len <= lines.most) {
+        if (out.len > 0 && out.data[out.len - 1] == '\n') { out.len = out.len - 1; }
+        ret;
+    }
+
+    var end: usize = out.len - 1;
+    for (end > 0 && out.data[end] != '\n') { end = end - 1; }
+    if (out.data[end] == '\n') {
+        out.len    = end;
+        lines.last = lines.from;
+        var i: usize = 0;
+        for (i < end) {
+            i = i + bytes_find(?out.data[i], end - i, '\n') + 1;
+            if (i <= end) { lines.last = lines.last + 1; }
+        }
+        ret;
+    }
+
+    # no character is cut in two
+    end = lines.most;
+    for (end > 0 && (out.data[end] & 0xc0) == 0x80) { end = end - 1; }
+    out.len       = end;
+    lines.last    = lines.from;
+    lines.is_part = true;
+}
+
+# read some lines of a file
+# ---
+# p:     its path
+# lines: from, until, most and an empty out, receives the rest
+# stop:  gives up once this is not 0
+# ret:   whether the file could be read to its end
+pub fun lines_read(p: str, lines: *Lines, stop: *i64) bool {
+    var opened: res[stream.File, io_error.Error] = fs.open(p);
+    if (sel opened.err) { ret false; }
+    fin { stream.close(?opened.ok); }
+
+    var block: [LINES_BLOCK_SIZE]u8;
+    for (atomic.load(stop) == 0) {
+        val got: res[usize, io_error.Error] = stream.read(opened.ok, ?block[0], LINES_BLOCK_SIZE);
+        if (sel got.err) { ret false; }
+        if (got.ok == 0) {
+            lines_finish(lines);
+            ret true;
+        }
+        lines_take(lines, ?block[0], got.ok);
+    }
+    ret false;
+}
+
+# check what is taken of a text that comes in blocks of every size
+# ---
+# text:    the text
+# n:       its length
+# from:    the first line that is wanted
+# until:   the first one after it that is not
+# most:    the most bytes to take
+# want:    the lines there should be
+# last:    the last of them
+# is_part: whether that one is cut
+# total:   how many lines the text has
+# ret:     whether it is as wanted
+#[testing]
+fun lines_test(text: str, n: usize, from: i64, until: i64, most: usize, want: str, last: i64, is_part: bool, total: i64) bool {
+    var size: usize = 1;
+    for (size <= n) {
+        var lines: Lines = Lines{from: from, until: until, most: most, out: vector_make[u8]()};
+        fin { vector_drop[u8](?lines.out); }
+        var at: usize = 0;
+        for (at < n) {
+            var len: usize = n - at;
+            if (len > size) { len = size; }
+            lines_take(?lines, ?text[at], len);
+            at = at + len;
+        }
+        lines_finish(?lines);
+        if (!str_equals(bytes_str(?lines.out), want) || lines.last != last || lines.is_part != is_part || lines.total != total) { ret false; }
+        size = size + 1;
+    }
+    ret true;
+}
+
+test lines__take_whole_lines_that_fit {
+    if (!memory_test_init())                                                              { ret 1; }
+    if (!lines_test("one\ntwo\n\nfour\n", 14, 1, 9, 99, "one\ntwo\n\nfour", 4, false, 4)) { ret 2; }
+    if (!lines_test("one\ntwo\n\nfour\n", 14, 2, 4, 99, "two\n", 3, false, 4))            { ret 3; }
+    if (!lines_test("one\ntwo\nthree", 13, 3, 9, 99, "three", 3, false, 3))               { ret 4; }
+    if (!lines_test("one\ntwo\nthree", 13, 1, 9, 6, "one", 1, false, 3))                  { ret 5; }
+    if (!lines_test("one\ntwo\nthree", 13, 1, 9, 7, "one\ntwo", 2, false, 3))             { ret 9; }
+    if (!lines_test("one\ntwo\nthree", 13, 1, 9, 9, "one\ntwo", 2, false, 3))             { ret 6; }
+    if (!lines_test("ab\xc3\xa9z\nq", 7, 1, 9, 3, "ab", 1, true, 2))                      { ret 7; }
+    if (!lines_test("one\n", 4, 5, 9, 99, "", 1, false, 1))                               { ret 8; }
+}

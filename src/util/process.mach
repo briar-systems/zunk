@@ -38,8 +38,22 @@ pub val PROCESS_WRITE_ERROR: ProcessEnd = 5;  # its output could not be saved
 # the most a program may write
 pub val PROCESS_OUTPUT_MAX: usize = 64 << 20;
 
-# how long to sleep between looks at a running program
-val PROCESS_POLL_NS: i64 = 4000000;
+# how long to sleep between looks at a program that was just started, and at one that has run for
+# a while
+val PROCESS_POLL_NS:      i64 = 500000;
+val PROCESS_POLL_LONG_NS: i64 = 25000000;
+
+# find how long to sleep before the next look at a running program, so that its end is noticed soon
+# next to how long it took, and one that runs for hours costs next to nothing
+# ---
+# began: when it was started, on the clock of clock_now
+# ret:   the nanoseconds
+fun process_poll_find(began: i64) i64 {
+    val wait: i64 = (clock_now() - began) * (1000000 / 16);
+    if (wait < PROCESS_POLL_NS)      { ret PROCESS_POLL_NS; }
+    if (wait > PROCESS_POLL_LONG_NS) { ret PROCESS_POLL_LONG_NS; }
+    ret wait;
+}
 
 # the time between looks at what a running program has written
 val PROCESS_FOLLOW_MS: i64 = 250;
@@ -136,12 +150,13 @@ pub fun process_launch(args: *str, why: *Bytes) bool {
     val began: opt[exec.Child] = process_spawn(ProcessCommand.args{args}, options, why);
     if (sel began.none) { ret false; }
 
-    val until: i64 = clock_now() + PROCESS_LAUNCH_MS;
+    val start: i64 = clock_now();
+    val until: i64 = start + PROCESS_LAUNCH_MS;
     for (clock_now() < until) {
         val seen: res[opt[exec.ExitStatus], exec.Error] = exec.try_wait(began.some);
         if (sel seen.err)     { ret true; }
         if (sel seen.ok.some) { ret exec.code(seen.ok.some) == 0; }
-        os.sleep(PROCESS_POLL_NS);
+        os.sleep(process_poll_find(start));
     }
     ret true;
 }
@@ -238,8 +253,9 @@ pub fun process_run_into(kept: *fs.TempFile, command: ProcessCommand, cwd: str, 
 # context:  the listener's first argument
 # ret:      how it ended
 fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, code: *i64, listener: ProcessListener, context: ptr) ProcessEnd {
-    var how:  ProcessEnd = PROCESS_EXITED;
-    var next: i64        = clock_now() + PROCESS_FOLLOW_MS;
+    var how:   ProcessEnd = PROCESS_EXITED;
+    val began: i64        = clock_now();
+    var next:  i64        = began + PROCESS_FOLLOW_MS;
 
     var cursor: usize = 0;
     # the program is followed through a handle of its own, which has its own place in the file
@@ -275,7 +291,7 @@ fun process_attend(child: exec.Child, until: *i64, stop: *i64, written: str, cod
             next = clock_now() + PROCESS_FOLLOW_MS;
         }
 
-        os.sleep(PROCESS_POLL_NS);
+        os.sleep(process_poll_find(began));
     }
     ret how;
 }

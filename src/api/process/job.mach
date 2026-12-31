@@ -36,6 +36,7 @@ use zunk.core.journal.journal.JournalEntry;
 use zunk.core.journal.journal.journal_get;
 use zunk.core.journal.journal.journal_kind_matches;
 use zunk.core.journal.journal.journal_last_id;
+use zunk.util.clock.clock_after;
 use zunk.util.clock.clock_now;
 use zunk.util.json.json_write_close;
 use zunk.util.json.json_write_int;
@@ -63,8 +64,9 @@ pub val JOB_RUNNING: ProcessEnd = 6;
 # the scope of a run grant that allows the host's shell
 pub val JOB_SHELL_SCOPE: str = "shell";
 
-# how long a wait sleeps before it looks again, in nanoseconds
-val JOB_POLL_NS: i64 = 4000000;
+# how long a wait goes on before it looks at the journal and at whether it is stopped, in
+# milliseconds. the end of the job ends it at once
+val JOB_WAIT_SLICE_MS: i64 = 20;
 
 # a command that was started
 # ---
@@ -82,7 +84,8 @@ val JOB_POLL_NS: i64 = 4000000;
 # why:      why it could not be started
 # worker:   the thread that waits for it
 # lock:     guards how, is_kept and finished
-# ended:    wakes teardown after the detached worker makes its last use of the job
+# ended:    wakes who waits for how to change, and teardown after the detached worker makes its last
+#           use of the job
 # finished: worker has sent its notifications
 # detached: the worker releases its own thread resources
 # how:      how it ended, or JOB_RUNNING
@@ -285,6 +288,7 @@ fun job_finish(job: *Job, how: ProcessEnd) {
     mutex.lock(?job.lock);
     job.how = how;
     val is_kept: bool = job.is_kept;
+    condition.broadcast(?job.ended);
     mutex.unlock(?job.lock);
     if (job.pty != nil)  { pty_session_mark_done(job.pty); }
     if (job.pipe != nil) { pipe_session_mark_done(job.pipe); }
@@ -437,7 +441,14 @@ pub fun job_wait(job: *Job, stop: *i64, until: str, wait_ms: i64, targeted: bool
                 if (!targeted || str_equals(entry.data, "null") || str_equals(entry.data, bytes_str(?target))) { ret true; }
             }
         }
-        os.sleep(JOB_POLL_NS);
+
+        # a wait that is nearly over has a shorter slice
+        var slice: i64 = JOB_WAIT_SLICE_MS;
+        if (wait_ms >= 0 && started + wait_ms - clock_now() < slice) { slice = started + wait_ms - clock_now(); }
+        if (slice < 1)                                               { slice = 1; }
+        mutex.lock(?job.lock);
+        if (job.how == JOB_RUNNING) { condition.wait_until(?job.ended, ?job.lock, clock_after(slice)); }
+        mutex.unlock(?job.lock);
     }
     ret true;
 }

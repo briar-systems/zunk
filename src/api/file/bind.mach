@@ -10,6 +10,7 @@ use std.collections.sort;
 use std.collections.vector.Vector;
 use fs:       std.filesystem;
 use io_error: std.io.error;
+use std.sync.atomic;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -26,6 +27,8 @@ use zunk.api.call.call_is_granted;
 use zunk.api.call.effect_add_text;
 use zunk.api.call.effect_begin;
 use zunk.api.call.effect_record_at;
+use zunk.api.file.lines.Lines;
+use zunk.api.file.lines.lines_read;
 use zunk.api.file.reach.reach_allow_path;
 use zunk.api.file.reach.reach_allow_read;
 use zunk.api.file.reach.reach_can_read;
@@ -232,11 +235,53 @@ fun file_api_read(call: *vm.Call) vm.Value {
     fin { text_drop(p); }
     if (!reach_allow_read(call, p)) { ret vm.NIL; }
 
+    # opening a pipe would wait for whoever writes to it
+    val plain: res[bool, io_error.Error] = fs.is_file(p);
+    if (sel plain.err) { ret file_api_refuse(call, p, " could not be read"); }
+    if (!plain.ok)     { ret file_api_refuse(call, p, " could not be read"); }
+
     var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, p);
     if (sel got.err) { ret file_api_refuse(call, p, " could not be read"); }
     val v: vm.Value = value_from_text(call.vm, got.ok.data, got.ok.len);
     vector_drop[u8](?got.ok);
     ret v;
+}
+
+# zunk.file.lines
+# ---
+# call: the native call
+# ret:  { text, last, is_part, total }
+fun file_api_lines(call: *vm.Call) vm.Value {
+    val host:  *ExtensionHost = vm.host(call);
+    val p:     str            = file_api_path(call, 0);
+    val from:  i64            = vm.arg_int(call, 1);
+    val count: i64            = vm.arg_int(call, 2);
+    val most:  i64            = vm.arg_int(call, 3);
+    fin { text_drop(p); }
+    if (call.failed)                       { ret vm.NIL; }
+    if (from < 1 || count < 1 || most < 1) { ret vm.fail(call, "from, count and most must be at least 1"); }
+    if (!reach_allow_read(call, p))        { ret vm.NIL; }
+
+    # opening a pipe would wait for whoever writes to it
+    val plain: res[bool, io_error.Error] = fs.is_file(p);
+    if (sel plain.err) { ret file_api_refuse(call, p, " could not be read"); }
+    if (!plain.ok)     { ret file_api_refuse(call, p, " could not be read"); }
+
+    # a count that goes past the last number there is asks for all lines
+    var lines: Lines = Lines{from: from, until: from + count, most: most::usize, out: vector_make[u8]()};
+    if (lines.until < from) { lines.until = 0x7FFF_FFFF_FFFF_FFFF; }
+    fin { vector_drop[u8](?lines.out); }
+    if (!lines_read(p, ?lines, ?host.instance.mailbox.stop)) {
+        if (atomic.load(?host.instance.mailbox.stop) != 0) { ret vm.fail(call, "stopped"); }
+        ret file_api_refuse(call, p, " could not be read");
+    }
+
+    val gave: vm.Value = vm.record(call.vm);
+    vm.put(call.vm, gave, "text", value_from_text(call.vm, lines.out.data, lines.out.len));
+    vm.put(call.vm, gave, "last", vm.int(call.vm, lines.last));
+    vm.put(call.vm, gave, "is_part", vm.bool(lines.is_part));
+    vm.put(call.vm, gave, "total", vm.int(call.vm, lines.total));
+    ret gave;
 }
 
 # store what a file holds now
@@ -1430,6 +1475,7 @@ fun file_api_search(call: *vm.Call) vm.Value {
 # program: the vm to register the functions with
 pub fun file_api_bind(program: *vm.Vm) {
     vm.native(program, "zunk.file.read", file_api_read);
+    vm.native(program, "zunk.file.lines", file_api_lines);
     vm.native(program, "zunk.file.look", file_api_look);
     vm.native(program, "zunk.file.write", file_api_write);
     vm.native(program, "zunk.file.replace", file_api_replace);
