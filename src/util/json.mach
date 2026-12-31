@@ -23,6 +23,7 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
+use std.types.view.View;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_byte;
@@ -146,6 +147,26 @@ pub fun json_value_append_key(v: *JsonValue, i: usize, out: *Bytes) {
 
     if (sel got.err)   { ret; }
     if (got.ok <= raw) { out.len = out.len + got.ok; }
+}
+
+# find the text an object's last member was read from, so that it can be kept without writing it again
+# ---
+# v:   an object that is the whole of a document and has a member
+# src: the document's text
+# n:   its byte length
+# ret: the text of the member's value, a part of src
+pub fun json_value_last_text(v: *JsonValue, src: *u8, n: usize) View {
+    val last: usize    = value.value_count(v) - 1;
+    val key:  opt[str] = value.value_key(v, last);
+    if (sel key.none) { ret View{data: src, len: 0}; }
+
+    # the value is all there is between the colon behind the key and the end of the object
+    var from: usize = key.some::usize - src::usize + value.value_key_len(v, last) + 1;
+    for (src[from] != ':') { from = from + 1; }
+    from = from + 1;
+    var to: usize = n - 1;
+    for (src[to] != '}') { to = to - 1; }
+    ret View{data: ?src[from], len: to - from};
 }
 
 # count an array's elements or an object's members
@@ -304,6 +325,14 @@ pub fun json_write_close(out: *Bytes, c: u8) {
     bytes_append_byte(out, c);
 }
 
+# per ASCII byte, whether a string has it as it is
+val JSON_PLAIN: [128]bool = [128]bool{
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+};
+
 # write bytes as a string. bytes that are not UTF-8 are written as the replacement character
 # ---
 # out: the document so far
@@ -316,9 +345,24 @@ pub fun json_write_string_n(out: *Bytes, s: *u8, n: usize) {
 
     var i: usize = 0;
     for (i < n) {
-        val c: u8 = s[i];
+        # copy everything up to the next byte that is not written as it is in one go
+        val from: usize = i;
+        for (i < n) {
+            if (s[i] < 0x80) {
+                if (!JSON_PLAIN[s[i]]) { brk; }
+                i = i + 1;
+                cnt;
+            }
+            var cp:   u32   = 0;
+            val step: usize = utf8.decode(?s[i], n - i, ?cp);
+            if (step < 2) { brk; }
+            i = i + step;
+        }
+        if (i > from) { bytes_append(out, ?s[from], i - from); }
+        if (i == n)   { brk; }
 
-        # escape what json does not allow in a string
+        # escape what json does not allow in a string, and replace a byte that begins no character
+        val c: u8 = s[i];
         if (c == '"' || c == '\\') {
             bytes_append_byte(out, '\\');
             bytes_append_byte(out, c);
@@ -331,18 +375,7 @@ pub fun json_write_string_n(out: *Bytes, s: *u8, n: usize) {
             bytes_append_byte(out, hex[c >> 4]);
             bytes_append_byte(out, hex[c & 15]);
         }
-        or (c < 0x80) { bytes_append_byte(out, c); }
-        or {
-            # copy a whole character, or replace a byte that begins none
-            var cp:   u32   = 0;
-            val step: usize = utf8.decode(?s[i], n - i, ?cp);
-            if (step < 2) { bytes_append_str(out, "\xef\xbf\xbd"); }
-            or {
-                bytes_append(out, ?s[i], step);
-                i = i + step;
-                cnt;
-            }
-        }
+        or { bytes_append_str(out, "\xef\xbf\xbd"); }
         i = i + 1;
     }
     bytes_append_byte(out, '"');

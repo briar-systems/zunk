@@ -8,29 +8,23 @@ use zunk.journal
 var ids: []int = []
 var last_read: int = 0
 
-# bound the number of entries decoded together on the first compaction after a resume
-var PAGE: int = 256
-
 # take in new messages and undos, including those after the summary boundary
 fun words_update() do
     var through: int = journal.last()
-    for last_read < through do
-        var stop: int = last_read + PAGE
-        if stop > through do
-            stop = through
+    if through <= last_read do
+        ret
+    end
+    for entry in journal.read(last_read + 1, { to: through, kinds: ["undo", "message"], fields: ["turn", "role", "by", "from"] }) do
+        if entry.kind == "undo" do
+            for ids.len > 0 and ids[ids.len] >= entry.data.turn do
+                ids.pop()
+            end
         end
-        for entry in journal.read(last_read + 1, stop) do
-            if entry.kind == "undo" do
-                for ids.len > 0 and ids[ids.len] >= entry.data.turn do
-                    ids.pop()
-                end
-            end
-            or entry.kind == "message" and entry.data.role == "user" and entry.data.by == nil and entry.data.from == nil do
-                ids.push(entry.id as int)
-            end
-            last_read = entry.id as int
+        or entry.data.role == "user" and entry.data.by == nil and entry.data.from == nil do
+            ids.push(entry.id as int)
         end
     end
+    last_read = through
 end
 
 # a summary has no files, so it says which there were
