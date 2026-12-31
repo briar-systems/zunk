@@ -10,6 +10,7 @@
 
 - A terminal that takes its output slowly no longer holds up the rest of the interface (#422).
 - The view of changes no longer keeps every earlier comparison in memory. After 100 edits of a 330 kB file zunk holds 48 MB instead of 330 MB (#422).
+- Typing `@` no longer holds up the terminal while the files of a large project are read. In one of 20000 files the key shows after 1 ms instead of 70 ms, and narrowing the suggestions down is faster (#421).
 
 ### Fixed
 
