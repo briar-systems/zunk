@@ -49,6 +49,8 @@ use zunk.util.ignore.ignore_list_drop;
 use zunk.util.ignore.ignore_list_has;
 use zunk.util.ignore.ignore_list_make;
 use zunk.util.memory.Bytes;
+use zunk.util.memory.bytes_append_byte;
+use zunk.util.memory.bytes_append_int;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.memory_allocator;
 use zunk.util.memory.memory_test_init;
@@ -118,6 +120,7 @@ def SearchVisitor: fun(*SearchWalk, usize, str, str);
 # has_end: the walk is over, for whatever reason
 # visit:   what is done with each file
 # found:   receives the results
+# marks:   receives the state of each file that is found, or nil when nobody asked
 # regex:   what a line has to match, for a search
 # width:   how much of a line is given
 # size:    how big a file is searched
@@ -140,6 +143,7 @@ rec SearchWalk {
     has_end: bool;
     visit:   SearchVisitor;
     found:   vm.Value;
+    marks:   vm.Value;
     regex:   Regex;
     width:   usize;
     size:    i64;
@@ -447,14 +451,29 @@ fun search_count(walk: *SearchWalk, name: str) bool {
     ret true;
 }
 
-# keep the name of a file
+# keep the name of a file, and its state when that is asked for
 # ---
 # walk: the walk
 # dir:  the open folder
 # leaf: the file's name in it
 # name: its path as it is shown
 fun search_visit_name(walk: *SearchWalk, dir: usize, leaf: str, name: str) {
-    if (search_count(walk, name)) { vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name)); }
+    if (!search_count(walk, name)) { ret; }
+    vm.push(walk.call.vm, walk.found, value_from_str(walk.call.vm, name));
+    if (vm.is_nil(walk.marks)) { ret; }
+
+    # one that went away since it was listed has an empty state
+    var mark: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?mark); }
+    var st: os.stat_t;
+    if (os.stat_path(dir, leaf, ?st, os.AT_SYMLINK_NOFOLLOW) >= 0) {
+        bytes_append_int(?mark, st.st_size::i64);
+        bytes_append_byte(?mark, ' ');
+        bytes_append_int(?mark, st.st_mtime::i64);
+        bytes_append_byte(?mark, ' ');
+        bytes_append_int(?mark, st.st_mtime_nsec::i64);
+    }
+    vm.push(walk.call.vm, walk.marks, value_from_text(walk.call.vm, mark.data, mark.len));
 }
 
 # keep the lines of a file that match
@@ -596,10 +615,11 @@ fun search_walk(call: *vm.Call, real: str, options: vm.Value, walk: *SearchWalk)
 # ---
 # call: the native call
 # real: the real path of the folder
-# ret:  { files, more, next }
+# ret:  { files, marks, more, next }
 pub fun search_find(call: *vm.Call, real: str) vm.Value {
     val options: vm.Value   = vm.arg(call, 1);
-    var walk:    SearchWalk = SearchWalk{visit: search_visit_name, time: -1, next: vm.NIL};
+    var walk:    SearchWalk = SearchWalk{visit: search_visit_name, time: -1, next: vm.NIL, marks: vm.NIL};
+    if (vm.as_bool(vm.at(call.vm, options, "marks"))) { walk.marks = vm.array(call.vm); }
 
     val seconds: vm.Value = vm.at(call.vm, options, "seconds");
     if (!vm.is_nil(seconds)) {
@@ -613,6 +633,7 @@ pub fun search_find(call: *vm.Call, real: str) vm.Value {
 
     val gave: vm.Value = vm.record(call.vm);
     vm.put(call.vm, gave, "files", walk.found);
+    vm.put(call.vm, gave, "marks", walk.marks);
     vm.put(call.vm, gave, "more", vm.bool(walk.is_more));
     vm.put(call.vm, gave, "next", walk.next);
     ret gave;
