@@ -31,9 +31,12 @@ use zunk.util.json.JsonValue;
 use zunk.util.json.json_doc_drop;
 use zunk.util.json.json_doc_parse;
 use zunk.util.json.json_doc_root;
+use zunk.util.json.json_value_at;
 use zunk.util.json.json_value_copy_text;
+use zunk.util.json.json_value_count;
 use zunk.util.json.json_value_get;
 use zunk.util.json.json_value_int;
+use zunk.util.json.json_value_last_text;
 use zunk.util.json.json_write_close;
 use zunk.util.json.json_write_int;
 use zunk.util.json.json_write_key;
@@ -43,6 +46,8 @@ use zunk.util.json.json_write_string;
 use zunk.util.json.json_write_value;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append_byte;
+use zunk.util.memory.bytes_find;
+use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
 #[testing]
 use zunk.util.memory.memory_test_init;
@@ -70,9 +75,9 @@ pub rec JournalEntry {
     data: str;
 }
 
-# called with each new entry, in order and with the journal locked, so it may only hand the
-# entry on
-pub def JournalListener: fun(ptr, *JournalEntry);
+# called with each new entry and its json text, in order and with the journal locked, so it may only
+# hand the entry on
+pub def JournalListener: fun(ptr, *JournalEntry, str);
 
 # a session's journal
 # ---
@@ -122,15 +127,11 @@ pub fun journal_open(journal: *Journal, file: str, blobs: str) bool {
 
     # restore an entry from each complete line
     var from: usize = 0;
-    var i:    usize = 0;
-    for (i < got.ok.len) {
-        if (got.ok.data[i] != '\n') {
-            i = i + 1;
-            cnt;
-        }
-        if (!journal_restore_entry(journal, ?got.ok.data[from], i - from)) { ret false; }
-        i    = i + 1;
-        from = i;
+    for (from < got.ok.len) {
+        val n: usize = bytes_find(?got.ok.data[from], got.ok.len - from, '\n');
+        if (from + n == got.ok.len)                                 { brk; }
+        if (!journal_restore_entry(journal, ?got.ok.data[from], n)) { ret false; }
+        from = from + n + 1;
     }
 
     # cut the incomplete last line off the file, so the next entry starts a line
@@ -179,10 +180,18 @@ fun journal_restore_entry(journal: *Journal, line: *u8, n: usize) bool {
     entry.by   = json_value_copy_text(json_value_get(top, "by"));
     entry.kind = json_value_copy_text(json_value_get(top, "kind"));
 
-    var data: Bytes = vector_make[u8]();
-    json_write_value(?data, json_value_get(top, "data"));
-    entry.data = text_copy_n(data.data, data.len);
-    vector_drop[u8](?data);
+    # journal_entry_write puts the payload last, and what it wrote is kept as it is
+    val held: *JsonValue = json_value_get(top, "data");
+    if (held != nil && held == json_value_at(top, json_value_count(top) - 1)) {
+        val said: View = json_value_last_text(top, line, n);
+        entry.data = text_copy_n(said.data, said.len);
+    }
+    or {
+        var data: Bytes = vector_make[u8]();
+        json_write_value(?data, held);
+        entry.data = text_copy_n(data.data, data.len);
+        vector_drop[u8](?data);
+    }
     vector_push[*JournalEntry](?journal.entries, entry);
     ret true;
 }
@@ -233,9 +242,12 @@ pub fun journal_append(journal: *Journal, by: str, kind: str, data: str) i64 {
     mutex.lock(?journal.lock);
     fin { mutex.unlock(?journal.lock); }
     entry.id = journal.entries.len::i64 + 1;
+    var line: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?line); }
+    journal_entry_write(entry, ?line);
 
     # write it to the file first. nobody has seen the entry yet, so it can go when that fails
-    if (journal_is_saved(journal) && !journal_write_entry(journal, entry)) {
+    if (journal_is_saved(journal) && !journal_write_line(journal, ?line)) {
         text_drop(entry.by);
         text_drop(entry.kind);
         text_drop(entry.data);
@@ -245,22 +257,20 @@ pub fun journal_append(journal: *Journal, by: str, kind: str, data: str) i64 {
 
     # then let everyone know
     vector_push[*JournalEntry](?journal.entries, entry);
-    if (journal.listener != nil) { journal.listener(journal.context, entry); }
+    if (journal.listener != nil) { journal.listener(journal.context, entry, bytes_str(?line)); }
     condition.broadcast(?journal.grown);
     ret entry.id;
 }
 
-# write an entry at the end of the session's file
+# write a line at the end of the session's file
 # ---
 # journal: the journal, saved
-# entry:   the journal entry
+# line:    the line, which is left without its newline
 # ret:     whether it is on disk
-fun journal_write_entry(journal: *Journal, entry: *JournalEntry) bool {
-    var line: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?line); }
-    journal_entry_write(entry, ?line);
-    bytes_append_byte(?line, '\n');
+fun journal_write_line(journal: *Journal, line: *Bytes) bool {
+    bytes_append_byte(line, '\n');
     val wrote: err[fs.FsError] = fs.append_bytes(journal.file, line.data, line.len, 0o600);
+    line.len = line.len - 1;
     ret !sel wrote.err;
 }
 
