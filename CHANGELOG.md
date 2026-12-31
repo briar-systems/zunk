@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-31
+
 ### Added
 
 - A tool can name the calls that are harmless with `harmless`, in the form of `reads`, where `is_harmless` covers all of them or none (#446).
