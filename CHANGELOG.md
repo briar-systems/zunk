@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-31
+
 ### Added
 
 - `journal.read` and `journal.walk` take `fields` by kind, as in `{ fields: { message: ["role"] } }`, which leaves the kinds it does not name whole (#397).
@@ -11,7 +13,7 @@
 
 ### Changed
 
-- Opening a long session, its first turn and the memory it holds afterwards take less than half as much. A 30 MB session shows its first frame in 0.2 s instead of 0.46 s, and its first request leaves in 0.09 s instead of 0.38 s (#397).
+- A long session opens and begins its first turn in less than half the time, and holds less memory. A 30 MB session shows its first frame in 0.2 s instead of 0.46 s, its first request leaves in 0.09 s instead of 0.38 s, and after three turns it holds 185 MB instead of 306 MB (#397).
 - The steps of a turn share a connection to the provider where the server keeps it, instead of opening one for each request (#399).
 - `read` takes the lines it was asked for without loading the rest of the file. A page of a 40 MB log takes 11 ms instead of 198 ms (#402).
 - `read` returns at most `max_read_size` of text, 200 kB by default, and says where it stopped (#402).
@@ -20,7 +22,7 @@
 - A key typed into a draft of 50 kB shows after 2 ms instead of 85 ms, and a long block of code no longer costs more with every line that is written (#405).
 - The terminal draws at most about 30 frames a second for what others do. A fast answer takes less than a third of the CPU it did (#408).
 - A call to a language server no longer reads every source file to find what changed. In a project of 3000 files that takes 18 ms instead of 121 ms (#412).
-- The prompt of Claude models is cached on OpenRouter, which makes each step of a turn cheaper and faster (#415).
+- OpenRouter is asked to cache the prompt of Claude models, which it does not do by itself (#415).
 - A long text that is open in a menu is laid out once (#415).
 
 ### Fixed
