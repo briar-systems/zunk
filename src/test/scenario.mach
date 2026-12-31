@@ -4584,6 +4584,52 @@ test git__tells_the_model_what_it_watches {
     if (!scenario_call(?s, "tool.watch", "{}") || !scenario_said(?s, "nothing is watched"))        { ret 14; }
 }
 
+# count occurrences in watch updates, including repeats in a single update
+# ---
+# s:    the session
+# part: nonempty text to count
+# ret:  the count
+#[testing]
+fun watch_mentions(s: *Scenario, part: str) i64 {
+    var count: i64 = 0;
+    var id:    i64 = 1;
+    for (id <= journal_last_id(?s.core.journal)) {
+        val entry: *JournalEntry = journal_get(?s.core.journal, id);
+        id = id + 1;
+        if (!str_equals(entry.kind, "say")) { cnt; }
+        var rest: str = entry.data;
+        for {
+            val hit: opt[str] = str_find(rest, part);
+            if (sel hit.none) { brk; }
+            count = count + 1;
+            rest  = ?hit.some[str_len(part)];
+        }
+    }
+    ret count;
+}
+
+test git__reports_each_event_once_across_overlapping_watches {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    if (!scenario_add(?s, ?FORGE_MANIFEST[0], $length_of(FORGE_MANIFEST), ?FORGE_MAIN[0], $length_of(FORGE_MAIN), nil, nil)) { ret 2; }
+    if (!scenario_add_builtin(?s, "git", nil, nil) || !core_start(?s.core))                                                  { ret 3; }
+
+    # the repository sees the pull request first and the branch second
+    if (!scenario_call(?s, "tool.watch", "{\"type\":\"branch\",\"id\":\"main\",\"repo\":\"overlap/test\",\"only_ci\":true}")) { ret 4; }
+    if (!scenario_call(?s, "tool.watch", "{\"type\":\"repository\",\"repo\":\"overlap/test\"}"))                              { ret 5; }
+    if (!scenario_call(?s, "tool.watch", "{\"type\":\"pull_request\",\"id\":\"1\",\"repo\":\"overlap/test\"}"))               { ret 6; }
+    if (!scenario_call(?s, "forge.step", "null") || !scenario_gets_entry(?s, "say", "looks good"))                            { ret 7; }
+    if (!scenario_call(?s, "forge.step", "null") || !scenario_gets_entry(?s, "say", "CI failed on branch"))                   { ret 8; }
+    if (!scenario_call(?s, "forge.step", "null") || !scenario_gets_entry(?s, "say", "was merged"))                            { ret 9; }
+
+    if (watch_mentions(?s, "pull request #1 was merged") != 1 || watch_mentions(?s, "issue #2 was closed") != 1) { ret 10; }
+    if (watch_mentions(?s, "looks good") != 2 || watch_mentions(?s, "eve commented") != 1)                       { ret 11; }
+    if (watch_mentions(?s, "CI failed on branch") != 1 || watch_mentions(?s, "CI failed on pull request") != 1)  { ret 12; }
+    if (!scenario_call(?s, "tool.watch", "{}") || !scenario_said(?s, "repository in overlap/test"))              { ret 13; }
+    if (scenario_said(?s, "pull request") || scenario_said(?s, "CI on"))                                         { ret 14; }
+}
+
 test git__reports_each_merge_queue_removal_once_across_watches_and_reopen {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }
