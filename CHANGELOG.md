@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-31
+
 ### Added
 
 - `terminal.wrap_part` counts the lines of a wrapped text and gives the first or last of them (#420).
@@ -15,6 +17,7 @@
 - A long result or change is laid out only as far as it is shown. A result of 200 kB takes 3 ms instead of 13 ms, and a change of 5000 lines 19 ms instead of 116 ms (#420).
 - Removing or moving a large folder is about five times faster, as its files are backed up at the same time. Stopping it meanwhile ends it at once with nothing changed (#416).
 - An extension that fell far behind catches up quickly, as taking a message no longer takes longer the more are waiting. 200000 of them take 9 ms instead of over 30 s (#425).
+- Extensions search, split and replace in long texts faster, with mevl 0.12.4.
 
 ### Fixed
 
