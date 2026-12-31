@@ -6,6 +6,11 @@
 
 - Models on OpenRouter, DeepSeek, Groq and Mistral get their own reasoning back in later requests, as their APIs document. For a custom provider, `thoughts` names the field that goes back (#417).
 
+### Changed
+
+- A terminal that takes its output slowly no longer holds up the rest of the interface (#422).
+- The view of changes no longer keeps every earlier comparison in memory. After 100 edits of a 330 kB file zunk holds 48 MB instead of 330 MB (#422).
+
 ### Fixed
 
 - A turn with tools no longer stops after its first step on DeepSeek, which by its documentation refuses requests without the earlier reasoning (#417).
