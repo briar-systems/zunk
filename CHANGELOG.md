@@ -20,6 +20,8 @@
 - A key typed into a draft of 50 kB shows after 2 ms instead of 85 ms, and a long block of code no longer costs more with every line that is written (#405).
 - The terminal draws at most about 30 frames a second for what others do. A fast answer takes less than a third of the CPU it did (#408).
 - A call to a language server no longer reads every source file to find what changed. In a project of 3000 files that takes 18 ms instead of 121 ms (#412).
+- The prompt of Claude models is cached on OpenRouter, which makes each step of a turn cheaper and faster (#415).
+- A long text that is open in a menu is laid out once (#415).
 
 ### Fixed
 
@@ -35,6 +37,7 @@
 - What is allowed by how a command begins no longer covers options that run another program or write a file, as `rg --pre`, `fd -x`, `sort -o` and `git grep -O` do. `git config`, `git bisect run`, `go run` and others are no longer offered (#407).
 - Watches no longer lose what changed on GitHub when a look fails halfway, tell of reviews by when they were submitted, look at issues and pull requests that are not among the latest, say how much they left out, and do not end with one that fails (#410).
 - An MCP server over HTTP that forgot the session gets a new one, and the call is made again (#411).
+- The list of Claude models is asked for again when the API is busy, where the turn failed (#415).
 
 ## [0.7.1] - 2026-12-31
 
