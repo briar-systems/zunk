@@ -136,6 +136,22 @@ fun entry_items(on: layer.layer) []any do
     ret items
 end
 
+# describe the key name and its indefinite article for a table setting
+# ---
+# item: the table item
+# ret:  { kind, article }
+fun key_kind(item: any) any do
+    var kind: str = item.key or ""
+    if kind == "" do
+        kind = "name"
+    end
+    var article: str = "a"
+    if text.find("aeiou", text.lower(kind[1..1])) != 0 do
+        article = "an"
+    end
+    ret { kind: kind, article: article }
+end
+
 # list what a table has in it
 # ---
 # on:  the layer of the table
@@ -157,17 +173,13 @@ fun name_items(on: layer.layer) []any do
     end
 
     # a new name is asked for first, and then its value
-    var kind: str = on.item.key or "name"
-    var article: str = "a"
-    if text.find("aeiou", kind[1..1]) != 0 do
-        article = "an"
-    end
-    items.push({ kind: "action", id: "+add", label: "+ Add", about: "Add {article} {kind}", act: fun() do
+    var key_info: any = key_kind(on.item)
+    items.push({ kind: "action", id: "+add", label: "+ Add", about: "Add {key_info.article} {key_info.kind}", act: fun() do
         layer.layer_open({
-            kind: "text", label: "Add", about: "Enter {article} {kind}", value: "", offer: on.item.offer, offered: on.item.offered,
+            kind: "text", label: "Add", about: "Enter {key_info.article} {key_info.kind}", value: "", offer: on.item.offer, offered: on.item.offered,
             apply: fun(name: any) do
                 if text.trim(name) == "" do
-                    fail "enter {article} {kind}"
+                    fail "enter {key_info.article} {key_info.kind}"
                 end
                 var shape: any = on.item.item or { kind: "any" }
                 var next: any = value.value_make(shape)
@@ -177,6 +189,42 @@ fun name_items(on: layer.layer) []any do
         })
     end })
     ret items
+end
+
+# rename a user-added key of a table
+# ---
+# on:   the layer of the table
+# name: the key to rename
+fun name_rename(on: layer.layer, name: str) do
+    var key_info: any = key_kind(on.item)
+    layer.layer_open({
+        kind: "text", label: "Rename", about: "Enter {key_info.article} {key_info.kind} for \"{name}\"", value: name, offer: on.item.offer, offered: on.item.offered, is_loose: true,
+        apply: fun(wanted: any) do
+            var next_name: str = text.trim(text.replace(text.replace("{wanted or ""}", "\r", ""), "\n", " "))
+            if next_name == "" do
+                fail "enter {key_info.article} {key_info.kind}"
+            end
+            if next_name == name do
+                ret
+            end
+            var current: any = on.item.value or {}
+            if current[name] == nil do
+                fail "{name} no longer exists"
+            end
+            if current[next_name] != nil or (on.item.fields or {})[next_name] != nil do
+                fail "{next_name} already exists"
+            end
+            part_apply(on, value.table_renamed(current, name, next_name))
+            var held: menu.menu = on.state.menu
+            for i, entry in held.items do
+                if entry.id == next_name and held.shows(i) do
+                    held.marked = i
+                    held.is_following = true
+                    brk
+                end
+            end
+        end
+    })
 end
 
 # make an item for a name of a table
@@ -217,6 +265,11 @@ fun name_item(on: layer.layer, shape: any, name: str, held: any) any do
         end
         item.note = "changed" + value.default_describe(item, item.default)
         item.is_own = (on.item.fields or {})[name] == nil
+        if item.is_own and on.item.apply != nil do
+            item.rename = fun() do
+                name_rename(on, name)
+            end
+        end
     end
     ret item
 end
@@ -293,6 +346,12 @@ fun parts_key_take(on: layer.layer, event: any) bool do
             step = -1
         end
         entry_move(on, held.marked, step)
+        ret true
+    end
+    if name == "ctrl+r" and one != nil and one.rename != nil do
+        held.problem = ""
+        held.asked = ""
+        one.rename()
         ret true
     end
     if name == "space" and one != nil and one.kind == "switch" do
