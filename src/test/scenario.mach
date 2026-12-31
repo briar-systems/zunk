@@ -5171,6 +5171,65 @@ test prompts__loads_an_editable_draft_without_sending_or_queuing {
     if (!scenario_said(?s, "\"queued\":false") || scenario_has_entry(?s, "say", "") || scenario_has_entry(?s, "turn.start", "")) { ret 7; }
 }
 
+test prompts__views_edits_renames_and_deletes_saved_prompts {
+    var s: Scenario;
+    if (!scenario_open(?s)) { ret 1; }
+    fin { scenario_close(?s); }
+    var run: Vector[str] = vector_make[str]();
+    fin { vector_drop[str](?run); }
+    s.core.store = scenario_make_store(?s, ?run);
+
+    val test_: str =
+        \\journal.on("note", fun(entry: any) do
+        \\    journal.append("seen.note", entry.data)
+        \\end)
+        \\role.provide("test.prompts", fun(asked: any) any do
+        \\    if asked.open == true do
+        \\        area.view_focus("prompts")
+        \\        screen_draw()
+        \\    end
+        \\    ret { draft: editor.draft.said, focus: area.focus, current: area.current(), queued: queue.queue_find_last() != nil }
+        \\end)
+    ;
+    if (!scenario_add_builtin(?s, "prompts", "saved", "{\"triage\":\"Find root cause.\",\"review\":\"Check this.\\nList risks.\"}")) { ret 2; }
+    if (!scenario_add(?s, ?WATCHER_MANIFEST[0], $length_of(WATCHER_MANIFEST), ?WATCHER_MAIN[0], $length_of(WATCHER_MAIN), nil, nil)) { ret 3; }
+    if (!scenario_add_terminal(?s, test_, str_len(test_)))                                                                           { ret 4; }
+    if (!core_start(?s.core))                                                                                                        { ret 5; }
+
+    # view.prompts lists sorted prompts with previews and line counts
+    if (!scenario_call(?s, "view.prompts", "{}") || !scenario_gets_entry(?s, "seen", "\"name\":\"prompts\""))                { ret 6; }
+    if (!scenario_has_entry(?s, "seen", "\"sum\":\"2\"") || !scenario_has_entry(?s, "seen", "\"label\":\"review\""))         { ret 7; }
+    if (!scenario_has_entry(?s, "seen", "\"value\":\"2 lines\"") || !scenario_has_entry(?s, "seen", "\"label\":\"triage\"")) { ret 8; }
+
+    # details show the command, full text and actions
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"open\":true}") || !scenario_gets_entry(?s, "seen", "/prompt review"))                                      { ret 9; }
+    if (!scenario_has_entry(?s, "seen", "\"id\":\"load\"") || !scenario_has_entry(?s, "seen", "\"id\":\"rename\"") || !scenario_has_entry(?s, "seen", "\"id\":\"delete\"")) { ret 10; }
+
+    # loading from the view inserts into the draft and returns focus to the input box without sending
+    if (!scenario_call(?s, "test.prompts", "{\"open\":true}") || !scenario_said(?s, "\"current\":\"prompts\"") || !scenario_said(?s, "\"focus\":\"views\"")) { ret 11; }
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"load\"}"))                                                                          { ret 12; }
+    if (!scenario_call(?s, "test.prompts", "{}") || !scenario_said(?s, "Check this.\\nList risks."))                                                         { ret 13; }
+    if (!scenario_said(?s, "\"focus\":\"input\"") || !scenario_said(?s, "\"current\":\"\"") || !scenario_said(?s, "\"queued\":false"))                       { ret 14; }
+    if (scenario_has_entry(?s, "say", "") || scenario_has_entry(?s, "turn.start", ""))                                                                       { ret 15; }
+
+    # blank edits are refused and valid edits persist
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"edit\",\"value\":\"   \"}") || !scenario_gets_entry(?s, "note", "Prompt text cannot be empty")) { ret 16; }
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"edit\",\"value\":\"Updated review.\"}") || !scenario_gets_entry(?s, "seen", "Updated review.")) { ret 17; }
+
+    # blank and colliding renames are refused, and a valid rename updates open details and /prompt
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"rename\",\"value\":\"   \"}") || !scenario_gets_entry(?s, "note", "Enter a prompt name"))                                          { ret 18; }
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"rename\",\"value\":\"triage\"}") || !scenario_gets_entry(?s, "note", "already exists"))                                            { ret 19; }
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"review\",\"act\":\"rename\",\"value\":\"code-review\"}"))                                                                                             { ret 20; }
+    if (!scenario_gets_entry(?s, "seen", "\"rename\":\"code-review\"") || !scenario_gets_entry(?s, "seen", "/prompt code-review"))                                                                          { ret 21; }
+    if (!scenario_call(?s, "command.prompt", "{\"text\":\"review\"}") || !scenario_gets_entry(?s, "seen.note", "Open /prompts to manage them") || !scenario_has_entry(?s, "seen.note", "Prompt not found")) { ret 22; }
+    if (!scenario_call(?s, "command.prompt", "{\"text\":\"code-review\"}") || !scenario_call(?s, "test.prompts", "{}") || !scenario_said(?s, "Updated review."))                                            { ret 23; }
+
+    # deleting prompts updates the list and resets person/zunk.toml when the last prompt is removed
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"triage\",\"act\":\"delete\"}") || !scenario_gets_entry(?s, "seen", "\"sum\":\"1\""))     { ret 24; }
+    if (!scenario_call(?s, "view.prompts", "{\"id\":\"code-review\",\"act\":\"delete\"}") || !scenario_gets_entry(?s, "seen", "\"sum\":\"\"")) { ret 25; }
+    if (!scenario_file_is(?s, "person/zunk.toml", ""))                                                                                         { ret 26; }
+}
+
 test terminal__shows_any_text_safely {
     var s: Scenario;
     if (!scenario_open(?s)) { ret 1; }

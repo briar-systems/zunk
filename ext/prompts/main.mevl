@@ -1,9 +1,264 @@
-# retrieve a saved prompt for editing, never for direct delivery to the model
+# retrieve, edit, rename and delete saved prompts
 
+use std.list
 use std.text
 use zunk.journal
 use zunk.role
 use zunk.session
+use zunk.setting
+use zunk.view
+
+# list saved prompt names in alphabetical order
+# ---
+# saved:         the saved prompts table
+# include_empty: whether whitespace-only entries are included
+# ret:           the sorted names
+fun saved_names(saved: rec, include_empty: bool) []str do
+    var names: []str = []
+    for key, value in saved do
+        if include_empty or text.trim("{value or ""}") != "" do
+            names.push(key)
+        end
+    end
+    list.sort(names, fun(a: any, b: any) bool do
+        var al: str = text.lower(a as str)
+        var bl: str = text.lower(b as str)
+        if al != bl do
+            ret al < bl
+        end
+        ret (a as str) < (b as str)
+    end)
+    ret names
+end
+
+# find where the saved setting is currently configured
+# ---
+# ret: the origin name, or ""
+fun saved_origin() str do
+    for ext in setting.list() do
+        if ext.name == "prompts" do
+            for one in ext.settings as []any do
+                if one.name == "saved" do
+                    ret one.origin or ""
+                end
+            end
+        end
+    end
+    ret ""
+end
+
+# save the updated prompts table, resetting non-project configs when the last entry is deleted
+# ---
+# next:     the updated table
+# is_empty: whether the table has no entries left
+fun saved_write(next: rec, is_empty: bool) do
+    if is_empty and saved_origin() != "project" do
+        setting.reset("prompts", "saved")
+        ret
+    end
+    setting.change("prompts", "saved", next)
+end
+
+# copy the prompts table with one entry added or updated in place
+# ---
+# saved:  the table
+# name:   the entry name
+# prompt: its text
+# ret:    the copy
+fun table_copy_with(saved: rec, name: str, prompt: str) rec do
+    var next: rec = {}
+    var replaced: bool = false
+    for key, value in saved do
+        if key == name do
+            next[key] = prompt
+            replaced = true
+        end
+        or do
+            next[key] = value
+        end
+    end
+    if not replaced do
+        next[name] = prompt
+    end
+    ret next
+end
+
+# copy the prompts table with one entry renamed in place
+# ---
+# saved:    the table
+# old_name: the current name
+# new_name: its new name
+# ret:      the copy
+fun table_copy_renamed(saved: rec, old_name: str, new_name: str) rec do
+    var next: rec = {}
+    for key, value in saved do
+        if key == old_name do
+            next[new_name] = value
+        end
+        or do
+            next[key] = value
+        end
+    end
+    ret next
+end
+
+# find the first non-empty line of a prompt for list previews
+# ---
+# prompt: the prompt text
+# ret:    the trimmed line, or ""
+fun prompt_preview(prompt: str) str do
+    for line in text.split(text.replace(prompt, "\r", ""), "\n") do
+        var trimmed: str = text.trim(line)
+        if trimmed != "" do
+            ret trimmed
+        end
+    end
+    ret ""
+end
+
+# describe how many lines a prompt has
+# ---
+# prompt: the prompt text
+# ret:    "1 line" or "<n> lines"
+fun lines_describe(prompt: str) str do
+    var count: int = text.split(text.replace(prompt, "\r", ""), "\n").len
+    if count == 1 do
+        ret "1 line"
+    end
+    ret "{count} lines"
+end
+
+# list what can be done with a saved prompt
+# ---
+# name:   its name
+# prompt: its text
+# ret:    the actions
+fun action_list(name: str, prompt: str) []any do
+    var actions: []any = []
+    if role.list("terminal.draft").len > 0 and text.trim(prompt) != "" do
+        actions.push({ id: "load", label: "Load into draft", about: "Put this prompt into the input box for editing" })
+    end
+    actions.push({ id: "edit", label: "Edit", kind: "prose", value: prompt, about: "Edit the prompt text" })
+    actions.push({ id: "rename", label: "Rename", kind: "text", value: name, about: "Change the prompt name" })
+    actions.push({ id: "delete", label: "Delete", about: "Remove this saved prompt", confirm: "Delete prompt \"{name}\"? This cannot be undone." })
+    ret actions
+end
+
+# list the saved prompts for view.prompts
+# ---
+# ret: { sum, items }
+fun view_list() any do
+    var saved: rec = session.setting("saved")
+    var items: []any = []
+    for name in saved_names(saved, true) do
+        var prompt: str = saved[name] or ""
+        var item: any = {
+            id: name,
+            label: name,
+            about: prompt_preview(prompt),
+            value: lines_describe(prompt),
+            has_details: true,
+            actions: action_list(name, prompt)
+        }
+        if text.trim(prompt) == "" do
+            item.about = "Empty prompt"
+            item.value = "empty"
+            item.fg = "muted"
+        end
+        items.push(item)
+    end
+    var sum: str = ""
+    if items.len > 0 do
+        sum = "{items.len}"
+    end
+    ret { sum: sum, items: items }
+end
+
+# tell all about a saved prompt
+# ---
+# id:  the prompt name
+# ret: the details, or nil when it is gone
+fun view_details(id: str) any do
+    var saved: rec = session.setting("saved")
+    if saved[id] == nil do
+        ret nil
+    end
+    var prompt: str = saved[id] or ""
+    var items: []any = [{ kind: "fact", label: "Command", value: "/prompt {id}" }]
+    if text.trim(prompt) == "" do
+        items.push({ kind: "fact", label: "Status", value: "Empty prompt. Edit it to add text or delete it.", fg: "warn" })
+    end
+    or do
+        items.push({ kind: "text", value: prompt })
+    end
+    ret { title: id, items: items, actions: action_list(id, prompt) }
+end
+
+# do what the person chose for a saved prompt
+# ---
+# id:    the prompt name
+# act:   load, edit, rename or delete
+# value: the new text or name for edit and rename
+fun view_act(id: str, act: str, value: any) do
+    var saved: rec = session.setting("saved")
+    if saved[id] == nil do
+        fail "Prompt \"{id}\" no longer exists"
+    end
+    var prompt: str = saved[id] or ""
+    if act == "load" do
+        if role.list("terminal.draft").len == 0 do
+            fail "Use /prompt <name> in the terminal interface"
+        end
+        if text.trim(prompt) == "" do
+            fail "Prompt \"{id}\" is empty"
+        end
+        role.send("terminal.draft", { text: prompt, focus: true })
+        ret
+    end
+    if act == "edit" do
+        var written: str = "{value or ""}"
+        if text.trim(written) == "" do
+            fail "Prompt text cannot be empty. Delete the prompt instead."
+        end
+        var failure: err = try do
+            setting.change("prompts", "saved", table_copy_with(saved, id, written))
+        end
+        if failure != nil do
+            fail "Not saved: {failure.message}. You wrote:\n{written}"
+        end
+        ret
+    end
+    if act == "rename" do
+        var target: str = text.trim(text.replace(text.replace("{value or ""}", "\r", ""), "\n", " "))
+        if target == "" do
+            fail "Enter a prompt name"
+        end
+        if target == id do
+            ret
+        end
+        if saved[target] != nil do
+            fail "A prompt named \"{target}\" already exists"
+        end
+        setting.change("prompts", "saved", table_copy_renamed(saved, id, target))
+        shown.rename(id, target)
+        ret
+    end
+    if act == "delete" do
+        var next: rec = {}
+        var count: int = 0
+        for key, held in saved do
+            if key != id do
+                next[key] = held
+                count = count + 1
+            end
+        end
+        saved_write(next, count == 0)
+        ret
+    end
+    fail "Unknown prompt action \"{act}\""
+end
+
+var shown: view.view = view.view{ name: "prompts", list: view_list, details: view_details, act: view_act }
 
 # command.prompt: /prompt <name>
 # ---
@@ -13,19 +268,14 @@ fun prompt_load(asked: any) any do
     if role.list("terminal.draft").len == 0 do
         fail "Use /prompt <name> in the terminal interface"
     end
-    var name:   str = text.trim(asked.text)
+    var name:   str = text.trim((asked or {}).text or "")
     var saved:  rec = session.setting("saved")
     var prompt: str = saved[name] or ""
     if name == "" or text.trim(prompt) == "" do
-        var names: []str = []
-        for key, value in saved do
-            if text.trim(value) != "" do
-                names.push(key)
-            end
-        end
+        var names: []str = saved_names(saved, false)
         var hint: str = "Add a prompt in Settings → Prompts → Saved."
         if names.len > 0 do
-            hint = "Saved prompts: " + text.join(names, ", ")
+            hint = "Saved prompts: " + text.join(names, ", ") + ". Open /prompts to manage them."
         end
         var lead: str = "Usage: /prompt <name>. "
         if name != "" do
@@ -39,3 +289,10 @@ fun prompt_load(asked: any) any do
 end
 
 role.provide("command.prompt", prompt_load, { about: "Load a saved prompt for editing: /prompt <name>", is_draft: true })
+shown.provide({ title: "Prompts", about: "Browse, load, edit, rename and delete saved prompts", empty: "No saved prompts. Add one in Settings → Prompts → Saved." })
+
+journal.on("setting", fun(entry: any) do
+    if entry.data is rec and entry.data.extension == "prompts" do
+        shown.tell()
+    end
+end)

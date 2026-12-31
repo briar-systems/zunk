@@ -155,6 +155,7 @@ Attachments are copied to `.zunk/blob` in the project, so a session still has th
 | `/effort` | Change the reasoning effort |
 | `/mode` | Choose Plan, Build or Autonomous working mode for this session |
 | `/prompt <name>` | Load a [saved prompt](#saved-prompts) into the input box without sending it |
+| `/prompts` | Browse, load, edit, rename and delete [saved prompts](#saved-prompts) |
 | `/retry` | Restore a failed turn's prompt to the input box for review |
 | `/attach` | Attach a file to your message |
 | `/provider` | Manage providers, sign-in and API keys |
@@ -200,7 +201,9 @@ Press `↑` or click a queued message to edit it. Set `terminal.queue_mode` to `
 
 ## Saved prompts
 
-In **Settings → Prompts → Saved**, add a name such as `review` and write the prompt. It can span several lines. Press `ctrl+s` to save. Type `/prompt review` and press `enter` to put it in the input box. Edit it or press `enter` again to send. `/prompt` lists the saved names.
+In **Settings → Prompts → Saved**, add a name such as `review` and write the prompt. It can span several lines. Press `ctrl+s` to save. While a prompt is selected there, press `ctrl+r` to rename it or `del` to remove it.
+
+Type `/prompt review` and press `enter` to put it in the input box. Edit it or press `enter` again to send. `/prompt` lists the saved names. Use `/prompts` (which can also be pinned beside Chat) to browse saved prompts, inspect their full text, load one into the input box, edit it, rename it, or delete it with confirmation.
 
 ## Undo, retry and rewind
 
