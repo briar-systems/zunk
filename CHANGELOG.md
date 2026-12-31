@@ -7,6 +7,10 @@
 - Browse, load, edit, rename and delete saved prompts in `/prompts`, and rename arbitrary keys in Settings tables such as **Settings → Prompts → Saved** with `ctrl+r` (#428).
 - `zunk.view` adds `rename` (and `details` entries accept `rename`) to keep open details attached when an item's ID changes. `terminal.draft` accepts `focus: true` to return focus to the input box (#428).
 
+### Fixed
+
+- `+ Add` in a table of Settings refuses a name that is there already. It replaced its value with an empty one (#429).
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
