@@ -117,7 +117,7 @@ pub rec PtyScreen {
 # pty_handle:  control handle for writing, resizing, interrupting, and reaping
 # pty_open:    whether pty_handle has not yet been closed
 # pty_output:  output stream owned solely by pty_session_run until EOF
-# state_lock:  guards vt, stripper, log, seq, total_bytes, and done
+# state_lock:  guards vt, stripper, log, seq, changed_at, total_bytes, and done
 # cond:        notifies waiters when new output arrives or the session ends
 # vt:          headless terminal emulator tracking the visible screen
 # stripper:    incremental escape stripper feeding log
@@ -125,6 +125,7 @@ pub rec PtyScreen {
 # screen:      final viewport metadata and title
 # saved_text:  size of the final screen text on disk
 # seq:         monotonically incremented each time output bytes arrive
+# changed_at:  when seq last changed, by clock_now
 # total_bytes: total raw bytes read from the PTY for flood protection
 # done:        true once job state is finalized after the reader finishes
 pub rec PtySession {
@@ -140,6 +141,7 @@ pub rec PtySession {
     screen:      PtyScreen;
     saved_text:  usize;
     seq:         u64;
+    changed_at:  i64;
     total_bytes: usize;
     done:        bool;
 }
@@ -450,7 +452,8 @@ fun pty_session_ingest(s: *PtySession, data: *u8, len: usize, reply: *Bytes, pla
     pty_stripper_feed(?s.stripper, data, len, plain);
     if (!output.output_append(?s.log, plain.data, plain.len, true)) { ret PROCESS_WRITE_ERROR; }
     val rerr: err[A.Error] = vt_screen.take_reply(?s.vt, reply);
-    s.seq = s.seq + 1;
+    s.seq        = s.seq + 1;
+    s.changed_at = clock_now();
     condition.broadcast(?s.cond);
     ret 0;
 }
@@ -706,39 +709,32 @@ pub fun pty_session_interrupt(s: *PtySession, why: *Bytes) bool {
 # stop:    nonzero once the calling extension is told to stop
 # wait_ms: maximum wait duration in milliseconds
 # idle_ms: settle window after the last received chunk
+# mark:    what an earlier part of the same wait left here, or -1 for a new wait. receives -1 once
+#          output came and settled or the session ended, and otherwise what to go on with
 # ret:     false if stop became nonzero
-pub fun pty_session_wait_output(s: *PtySession, stop: *i64, wait_ms: i64, idle_ms: i64) bool {
-    if (wait_ms <= 0) { ret atomic.load(stop) == 0; }
-
-    val start:    i64 = clock_now();
-    val deadline: i64 = start + wait_ms;
+pub fun pty_session_wait_output(s: *PtySession, stop: *i64, wait_ms: i64, idle_ms: i64, mark: *i64) bool {
+    val deadline: i64 = clock_now() + wait_ms;
 
     mutex.lock(?s.state_lock);
     fin { mutex.unlock(?s.state_lock); }
 
-    val initial_seq: u64 = s.seq;
-    var last_seq:    u64 = s.seq;
-    var last_change: i64 = start;
+    if (@mark < 0) { @mark = s.seq::i64; }
 
     for {
         if (atomic.load(stop) != 0) { ret false; }
-        if (s.done)                 { ret true; }
 
-        val now: i64 = clock_now();
-        if (s.seq != last_seq) {
-            last_seq    = s.seq;
-            last_change = now;
+        val now:         i64  = clock_now();
+        val is_settling: bool = s.seq::i64 != @mark && idle_ms > 0;
+        val quiet_at:    i64  = s.changed_at + idle_ms;
+        if (s.done || is_settling && now >= quiet_at) {
+            @mark = -1;
+            ret true;
         }
-        if (now >= deadline)                                                        { ret true; }
-        if (last_seq != initial_seq && idle_ms > 0 && now - last_change >= idle_ms) { ret true; }
+        if (now >= deadline) { ret true; }
 
         var step: i64 = deadline - now;
-        if (step > PTY_WAIT_STEP_MS) { step = PTY_WAIT_STEP_MS; }
-        if (last_seq != initial_seq && idle_ms > 0) {
-            val left_idle: i64 = last_change + idle_ms - now;
-            if (left_idle < step) { step = left_idle; }
-        }
-        if (step <= 0) { step = 1; }
+        if (step > PTY_WAIT_STEP_MS)              { step = PTY_WAIT_STEP_MS; }
+        if (is_settling && quiet_at - now < step) { step = quiet_at - now; }
 
         val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(step));
     }

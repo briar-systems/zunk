@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- The Jobs view and its Stop button work while the model waits for an interactive job. They stood still for up to 30 seconds. The model hears once, not twice, of such a job that ends during the wait (#432).
 - `+ Add` in a table of Settings refuses a name that is there already. It replaced its value with an empty one (#429).
 
 ## [0.9.0] - 2026-12-31
