@@ -31,14 +31,16 @@ use zunk.api.http.client.HttpRequest;
 use zunk.api.http.client.HttpStep;
 use zunk.api.http.client.HttpStream;
 use zunk.api.http.client.http_check_public_host;
+use zunk.api.http.client.http_client_drop;
+use zunk.api.http.client.http_reason_is_lost;
 use zunk.api.http.client.http_request_drop;
 use zunk.api.http.client.http_stream_close;
 use zunk.api.http.client.http_stream_next_event;
 use zunk.api.http.client.http_stream_open;
 use zunk.api.http.client.http_stream_read;
+use zunk.api.seen.seen_drop;
 use zunk.api.seen.seen_record;
 use zunk.core.core.ExtensionHost;
-#[testing]
 use zunk.core.ext.instance.Instance;
 use zunk.core.ext.instance.Resource;
 use zunk.core.ext.instance.resource_drop;
@@ -96,6 +98,14 @@ fun http_api_drop_stream(thing: ptr) {
     http_stream_close(thing);
 }
 
+# give back what an extension took through the module, for Module.drop
+# ---
+# instance: the extension
+pub fun http_api_drop(instance: *Instance) {
+    http_client_drop(instance);
+    seen_drop(instance);
+}
+
 # never set, for a request that goes on when its extension is told to stop
 var http_api_never: i64 = 0;
 
@@ -128,6 +138,9 @@ fun http_api_build_request(call: *vm.Call, whole: bool, request: *HttpRequest) b
     request.whole   = 0;
     if (whole) { request.whole = request.quiet; }
     request.public_only = vm.as_bool(vm.at(call.vm, of, "public_only"));
+
+    val host: *ExtensionHost = vm.host(call);
+    request.owner = host.instance;
 
     val body: View = vm.as_str(vm.at(call.vm, of, "body"));
     bytes_append(?request.body, body.data, body.len);
@@ -515,6 +528,16 @@ fun http_api_close(call: *vm.Call) vm.Value {
     ret vm.NIL;
 }
 
+# zunk.http.is_lost
+# ---
+# call: the native call
+# ret:  whether the reason says so
+fun http_api_is_lost(call: *vm.Call) vm.Value {
+    val why: str = http_api_copy_text(vm.arg_some(call, 0));
+    fin { text_drop(why); }
+    ret vm.bool(http_reason_is_lost(why));
+}
+
 # zunk.http.form
 # ---
 # call: the native call
@@ -556,6 +579,7 @@ fun http_api_form_read(call: *vm.Call) vm.Value {
 # ---
 # program: the vm to register the functions with
 pub fun http_api_bind(program: *vm.Vm) {
+    vm.native(program, "zunk.http.is_lost", http_api_is_lost);
     vm.native(program, "zunk.http.send", http_api_send);
     vm.native(program, "zunk.http.open", http_api_open);
     vm.native(program, "zunk.http.read", http_api_read);

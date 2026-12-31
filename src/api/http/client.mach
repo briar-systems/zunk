@@ -1,7 +1,7 @@
 # a blocking http client over mach-fetch, for extension threads
 #
-# each request has its own connection and event loop, so a slow one only holds up the
-# extension that sent it. https peers are checked against the host's trust anchors, read once.
+# each extension has its own event loop, so a slow request only holds up the extension that sent
+# it, and its connections are kept for its next request. https peers are checked against the host's trust anchors, read once.
 
 use fetch.client;
 use fetch.client.endpoints;
@@ -50,6 +50,8 @@ use zunk.util.memory.text_copy_n;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+use zunk.util.memory.vector_push;
+use zunk.util.memory.vector_remove;
 
 # a request header
 # ---
@@ -71,7 +73,9 @@ pub rec HttpHeader {
 # decompress:  whether gzip, deflate, and zstd content-encodings are decoded automatically
 # max_bytes:   maximum decoded response body bytes, or 0 for default
 # redirects:   redirect policy for following 3xx responses
-# public_only: refuse local, loopback, link-local, unspecified, private, CGNAT, and multicast/reserved targets
+# public_only: refuse local, loopback, link-local, unspecified, private, CGNAT, and multicast/reserved targets.
+#              it gets a connection of its own, as one that is kept was opened without looking
+# owner:       whose connections it may use, or nil for one of its own
 pub rec HttpRequest {
     method:      str;
     url:         str;
@@ -83,6 +87,7 @@ pub rec HttpRequest {
     max_bytes:   usize;
     redirects:   redirect.Policy;
     public_only: bool;
+    owner:       ptr;
 }
 
 # how much of an answer is buffered
@@ -109,6 +114,66 @@ var trust_anchors: bundle.Loaded;
 var trust_is_loaded: bool;
 # guards the first read of trust_anchors
 var trust_lock: mutex.Mutex;
+
+# the event loop of an extension, with the connections it has open
+# ---
+# owner: the extension
+# loop:  the loop, which only the thread that runs the extension uses
+rec HttpClient {
+    owner: ptr;
+    loop:  client.Loop;
+}
+
+# guards http_clients
+var http_clients_lock: mutex.Mutex;
+# the loop of every extension that sent a request
+var http_clients: Vector[*HttpClient];
+
+# find the loop of an extension, and open it for its first request
+# ---
+# owner: the extension
+# ret:   the loop, or nil when it cannot be opened
+fun http_client_loop(owner: ptr) *client.Loop {
+    mutex.lock(?http_clients_lock);
+    fin { mutex.unlock(?http_clients_lock); }
+    if (http_clients.data == nil) { http_clients = vector_make[*HttpClient](); }
+
+    var i: usize = 0;
+    for (i < http_clients.len) {
+        if (http_clients.data[i].owner == owner) { ret ?http_clients.data[i].loop; }
+        i = i + 1;
+    }
+
+    val made: *HttpClient = object_make[HttpClient]();
+    made.owner = owner;
+    if (!client.open_loop(?made.loop, ?trust_anchors.bundle.store)) {
+        object_drop[HttpClient](made);
+        ret nil;
+    }
+    vector_push[*HttpClient](?http_clients, made);
+    ret ?made.loop;
+}
+
+# close the connections of an extension that is gone, whose streams are all closed
+# ---
+# owner: the extension
+pub fun http_client_drop(owner: ptr) {
+    var gone: *HttpClient = nil;
+    mutex.lock(?http_clients_lock);
+    var i: usize = 0;
+    for (i < http_clients.len && gone == nil) {
+        if (http_clients.data[i].owner == owner) {
+            gone = http_clients.data[i];
+            vector_remove[*HttpClient](?http_clients, i, 1);
+        }
+        i = i + 1;
+    }
+    mutex.unlock(?http_clients_lock);
+    if (gone == nil) { ret; }
+
+    for (client.close_loop(?gone.loop) == client.PENDING) {}
+    object_drop[HttpClient](gone);
+}
 
 # shared worker pool for synchronous pre-connect DNS SSRF checks
 var resolve_pool_lock: mutex.Mutex;
@@ -375,6 +440,22 @@ fun http_cause_message(c: client.Cause) str {
     ret "connection failed";
 }
 
+# the causes that say the peer was not reached or was lost, which may be over a moment later
+val HTTP_CAUSES_LOST: [5]client.Cause = [5]client.Cause{client.CAUSE_ADDRESS, client.CAUSE_CONNECT, client.CAUSE_HANDSHAKE, client.CAUSE_WRITE, client.CAUSE_READ};
+
+# whether a reason says that the peer was not reached or was lost
+# ---
+# why: the reason, as http_stream_open and http_stream_read give it
+# ret: whether it does
+pub fun http_reason_is_lost(why: str) bool {
+    var i: usize = 0;
+    for (i < $length_of(HTTP_CAUSES_LOST)) {
+        if (str_equals(why, http_cause_message(HTTP_CAUSES_LOST[i]))) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
 # how a read of an answer went
 pub def HttpStep: u8;
 pub val HTTP_STEP_MORE:   HttpStep = 1;  # there is more of it
@@ -384,7 +465,8 @@ pub val HTTP_STEP_FAILED: HttpStep = 3;  # the rest of it will not come
 # an open request and its answer
 # ---
 # request:         the request, which the exchange reads from
-# loop:            the connection's event loop
+# loop:            the event loop, which is own or the one of the extension
+# own:             the loop of a request that shares no connection
 # exchange:        the exchange, which points into the buffers below
 # out:             the encoded request
 # window:          the buffer the answer arrives in
@@ -399,7 +481,8 @@ pub val HTTP_STEP_FAILED: HttpStep = 3;  # the rest of it will not come
 # blocked_private: true when public_only rejected a resolved address at connect time
 pub rec HttpStream {
     request:         HttpRequest;
-    loop:            client.Loop;
+    loop:            *client.Loop;
+    own:             client.Loop;
     exchange:        client.Exchange;
     out:             Bytes;
     window:          Bytes;
@@ -473,7 +556,9 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
     }
 
     val s: *HttpStream = object_make[HttpStream]();
-    if (!client.open_loop(?s.loop, ?trust_anchors.bundle.store)) {
+    if (own.owner != nil && !own.public_only)                  { s.loop = http_client_loop(own.owner); }
+    or (client.open_loop(?s.own, ?trust_anchors.bundle.store)) { s.loop = ?s.own; }
+    if (s.loop == nil) {
         bytes_append_str(why, "could not open a connection");
         http_request_drop(?own);
         object_drop[HttpStream](s);
@@ -481,7 +566,7 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
     }
 
     if (own.public_only) {
-        client.set_addresses(client.client(?s.loop), client.Addresses{ctx: s::ptr, resolve: http_resolve_public});
+        client.set_addresses(client.client(s.loop), client.Addresses{ctx: s::ptr, resolve: http_resolve_public});
     }
 
     # the exchange keeps pointers into the stream, so everything lives in it from here
@@ -513,10 +598,13 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
     q.idle_timeout_ns = own.quiet::u64 * 1000000;
     if (own.whole > 0) { q.timeout_ns = own.whole::u64 * 1000000; }
 
+    # a kept connection its peer has closed since is only noticed when the loop runs
+    client.turn(s.loop, 0);
+
     # run the loop until the head is there
-    var at: client.Status = client.begin(?s.exchange, client.client(?s.loop), q, now.instant());
+    var at: client.Status = client.begin(?s.exchange, client.client(s.loop), q, now.instant());
     for (at == client.PENDING && atomic.load(stop) == 0) {
-        client.turn(?s.loop, HTTP_POLL_MS);
+        client.turn(s.loop, HTTP_POLL_MS);
         at = client.poll(?s.exchange, now.instant());
     }
 
@@ -545,7 +633,7 @@ pub fun http_stream_open(request: HttpRequest, stop: *i64, why: *Bytes) *HttpStr
 pub fun http_stream_read(stream: *HttpStream, stop: *i64, out: *View, why: *Bytes) HttpStep {
     var at: client.Status = client.body(?stream.exchange, now.instant(), out);
     for (at == client.PENDING && atomic.load(stop) == 0) {
-        client.turn(?stream.loop, HTTP_POLL_MS);
+        client.turn(stream.loop, HTTP_POLL_MS);
         at = client.body(?stream.exchange, now.instant(), out);
     }
 
@@ -581,14 +669,34 @@ pub fun http_stream_next_event(stream: *HttpStream, stop: *i64, event: *events.E
     ret HTTP_STEP_FAILED;
 }
 
+# read what is left of an answer when that is hardly anything. one whose last event was read often
+# has only its end left, and its connection is kept once that is read too
+# ---
+# stream: the stream
+fun http_stream_read_rest(stream: *HttpStream) {
+    var rest: View;
+    var turn: i32 = 0;
+    for (turn < 2) {
+        for {
+            val at: client.Status = client.body(?stream.exchange, now.instant(), ?rest);
+            if (at != client.OK && at != client.PENDING) { ret; }
+            if (at == client.PENDING)                    { brk; }
+        }
+        if (turn == 0) { client.turn(stream.loop, HTTP_POLL_MS); }
+        turn = turn + 1;
+    }
+}
+
 # close a stream, whether or not its answer was read to the end
 # ---
 # stream: the stream
 pub fun http_stream_close(stream: *HttpStream) {
+    if (stream.status != 0 && stream.loop != ?stream.own) { http_stream_read_rest(stream); }
+
     # the system may still write into the buffers, so they outlive the exchange
     client.finish(?stream.exchange);
-    for (!client.destroy_exchange(?stream.exchange)) { client.turn(?stream.loop, 10); }
-    for (client.close_loop(?stream.loop) == client.PENDING) {}
+    for (!client.destroy_exchange(?stream.exchange)) { client.turn(stream.loop, 10); }
+    for (stream.loop == ?stream.own && client.close_loop(?stream.own) == client.PENDING) {}
 
     text_drop(stream.url);
     http_request_drop(?stream.request);
