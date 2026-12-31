@@ -18,13 +18,33 @@ var MARKS_QUOTED: rec = { sh: "$`\\", cmd: "&|<>()%^!\n\r" }
 var UNBOUND: []str = [
     "sh", "bash", "zsh", "fish", "dash", "ksh", "cmd", "powershell", "pwsh", "eval", "exec", "source", ".", "command", "builtin", "!",
     "env", "xargs", "parallel", "sudo", "doas", "su", "nohup", "time", "timeout", "nice", "setsid", "watch", "find", "ssh", "sed", "awk", "gawk",
-    "python", "python3", "node", "deno", "ruby", "perl", "php", "lua", "npx", "bunx", "uvx", "rm", "dd", "chmod", "chown", "kill",
-    "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn dlx", "yarn exec", "uv run", "docker run", "docker exec", "podman run", "podman exec", "kubectl exec"
+    "python", "python3", "node", "deno", "ruby", "perl", "php", "lua", "npx", "bunx", "uvx", "rm", "dd", "chmod", "chown", "kill", "uniq",
+    "npm exec", "npm x", "pnpm exec", "pnpm dlx", "yarn dlx", "yarn exec", "uv run", "docker run", "docker exec", "podman run", "podman exec", "kubectl exec",
+    "docker compose run", "docker compose exec", "bun x", "go run", "poetry run", "nix run", "nix shell", "nix develop",
+    "git config", "git difftool", "git mergetool", "git filter-branch", "git bisect run", "git submodule foreach"
+]
+
+# options that run a program they name or write to a file they name, which nobody expects of what
+# the command begins with. a command that has one is not like the others
+var OPTIONS_UNBOUND: []any = [
+    { of: "rg", options: ["--pre", "--hostname-bin"] },
+    { of: "fd", options: ["-x", "-X", "--exec", "--exec-batch"] },
+    { of: "fdfind", options: ["-x", "-X", "--exec", "--exec-batch"] },
+    { of: "sort", options: ["-o", "--output", "--compress-program"] },
+    { of: "tree", options: ["-o"] },
+    { of: "file", options: ["-C", "--compile"] },
+    { of: "yq", options: ["-i", "-s", "--inplace", "--split-exp"] },
+    { of: "make", options: ["-f", "-E", "--eval", "--file", "--makefile"] },
+    { of: "go", options: ["-exec", "-toolexec", "-vettool"] },
+    { of: "git", options: ["--output", "--exec", "--upload-pack", "--receive-pack", "--open-files-in-pager"] },
+    { of: "git grep", options: ["-O"] },
+    { of: "git rebase", options: ["-x"] },
+    { of: "git archive", options: ["-o"] }
 ]
 
 # programs that do one thing, so their name says enough
 var SIMPLE: []str = [
-    "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "tree", "stat", "file", "du", "df", "diff", "sort", "uniq", "cut", "tr", "echo", "printf",
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "fd", "tree", "stat", "file", "du", "df", "diff", "sort", "cut", "tr", "echo", "printf",
     "pwd", "which", "date", "uname", "ps", "jq", "yq", "mkdir", "touch", "cp", "mv", "pytest", "jest", "vitest", "eslint", "prettier", "tsc", "ruff", "mypy", "black"
 ]
 
@@ -35,7 +55,7 @@ var GROUPS: []str = [
 ]
 
 # what has another subcommand below its first
-var DEEP: []str = ["gh", "aws", "gcloud", "az", "npm run", "pnpm run", "yarn run", "bun run", "docker compose", "git remote", "git stash", "git worktree", "git submodule"]
+var DEEP: []str = ["gh", "aws", "gcloud", "az", "npm run", "pnpm run", "yarn run", "bun run", "docker compose", "git bisect", "git remote", "git stash", "git worktree", "git submodule"]
 
 # split a command into its words
 # ---
@@ -126,6 +146,55 @@ fun program_name(word: str) str do
     ret name
 end
 
+# whether a word gives an option
+# ---
+# word:   the word
+# option: the option: a letter after -, a name after --, or a name after - as go has them
+# ret:    whether it does, also among other letters, cut short or with its value
+fun option_fits(word: str, option: str) bool do
+    var name: str = text.split(word, "=")[1]
+    if option.len == 2 do
+        ret not text.starts(word, "--") and text.find(word, option[2]) != 0
+    end
+    if not text.starts(option, "--") do
+        ret name == option or name == "-" + option
+    end
+    ret name.len > 2 and text.starts(option, name)
+end
+
+# whether a command has an option that runs a program or writes to a file
+# ---
+# words: its words
+# from:  the first one to look at
+# ret:   whether it does
+fun option_is_unbound(words: []str, from: int) bool do
+    var name: str = program_name(words[1])
+    var unbound: []any = []
+    for one in OPTIONS_UNBOUND do
+        if one.of == name or words.len > 1 and one.of == "{name} {words[2]}" do
+            unbound.push(one.options)
+        end
+    end
+
+    for word in words[from..] do
+        # what comes after it is no option
+        if word == "--" do
+            ret false
+        end
+        if not text.starts(word, "-") do
+            cnt
+        end
+        for options in unbound do
+            for option in options as []any do
+                if option_fits(word, option) do
+                    ret true
+                end
+            end
+        end
+    end
+    ret false
+end
+
 # find what to allow for a command and those like it: its program and subcommand
 # ---
 # words: its words, or nil
@@ -140,7 +209,7 @@ fun prefix_find(words: []str) str do
             ret ""
         end
     end
-    if list.find(UNBOUND, name) != 0 do
+    if list.find(UNBOUND, name) != 0 or option_is_unbound(words, 2) do
         ret ""
     end
     if list.find(SIMPLE, name) != 0 do
@@ -162,6 +231,9 @@ fun prefix_find(words: []str) str do
         if words.len == 2 or not word_is_plain(words[3]) do
             ret ""
         end
+        if list.find(UNBOUND, "{known} {words[3]}") != 0 do
+            ret ""
+        end
         ret "{start} {words[3]}"
     end
     ret start
@@ -171,7 +243,7 @@ end
 # ---
 # words:  its words, or nil
 # prefix: how these begin
-# ret:    whether it does, word for word
+# ret:    whether it does, word for word, and has no option after that which could do anything
 fun prefix_fits(words: []str, prefix: str) bool do
     var wanted: []str = words_read(prefix, "sh")
     if words == nil or wanted == nil or wanted.len > words.len do
@@ -182,5 +254,5 @@ fun prefix_fits(words: []str, prefix: str) bool do
             ret false
         end
     end
-    ret true
+    ret not option_is_unbound(words, wanted.len + 1)
 end
