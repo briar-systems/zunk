@@ -95,7 +95,7 @@ val PIPE_REAP_POLL_NS: i64 = 2000000;
 # out_r:          parent read end of child stdout, owned by stdout reader until joined
 # err_r:          parent read end of child stderr, owned by stderr reader until joined
 # state_lock:     guards log, stderr_buf, stderr_head, stderr_wrapped,
-#                 seq, total_bytes, failure, out_eof, err_eof, and done
+#                 seq, changed_at, total_bytes, failure, out_eof, err_eof, and done
 # cond:           notifies waiters when stdout arrives, readers hit EOF, or session ends
 # log:            captured stdout bytes followed on exit by the stderr tail
 # saved_err:      length of the saved stderr tail
@@ -103,6 +103,7 @@ val PIPE_REAP_POLL_NS: i64 = 2000000;
 # stderr_head:    oldest-byte index in stderr_buf once wrapped
 # stderr_wrapped: true once stderr_buf has wrapped into a fixed-size ring
 # seq:            monotonically incremented each time stdout bytes arrive
+# changed_at:     when seq last changed, by clock_now
 # total_bytes:    total stdout bytes read for flood protection
 # read_bytes:     how many of these were read by whoever started the session
 # failure:        PROCESS_FLOODED or PROCESS_WRITE_ERROR when output capture fails
@@ -131,6 +132,7 @@ pub rec PipeSession {
     stderr_head:    usize;
     stderr_wrapped: bool;
     seq:            u64;
+    changed_at:     i64;
     total_bytes:    usize;
     read_bytes:     usize;
     failure:        ProcessEnd;
@@ -208,7 +210,8 @@ fun pipe_stdout_reader(arg: *u8) {
             if (s.total_bytes - s.read_bytes > PROCESS_OUTPUT_MAX) { s.failure = PROCESS_FLOODED; }
             or (!output.output_append(?s.log, ?buf[0], got, true)) { s.failure = PROCESS_WRITE_ERROR; }
             or {
-                s.seq = s.seq + 1;
+                s.seq        = s.seq + 1;
+                s.changed_at = clock_now();
             }
             condition.broadcast(?s.cond);
         }
@@ -614,39 +617,32 @@ pub fun pipe_session_note_read(s: *PipeSession, upto: usize) {
 # stop:    nonzero once the calling extension is told to stop
 # wait_ms: maximum wait duration in milliseconds
 # idle_ms: settle window after the last received stdout chunk
+# mark:    what an earlier part of the same wait left here, or -1 for a new wait. receives -1 once
+#          output came and settled or the session ended, and otherwise what to go on with
 # ret:     false if stop became nonzero
-pub fun pipe_session_wait_output(s: *PipeSession, stop: *i64, wait_ms: i64, idle_ms: i64) bool {
-    if (wait_ms <= 0) { ret atomic.load(stop) == 0; }
-
-    val start:    i64 = clock_now();
-    val deadline: i64 = start + wait_ms;
+pub fun pipe_session_wait_output(s: *PipeSession, stop: *i64, wait_ms: i64, idle_ms: i64, mark: *i64) bool {
+    val deadline: i64 = clock_now() + wait_ms;
 
     mutex.lock(?s.state_lock);
     fin { mutex.unlock(?s.state_lock); }
 
-    val initial_seq: u64 = s.seq;
-    var last_seq:    u64 = s.seq;
-    var last_change: i64 = start;
+    if (@mark < 0) { @mark = s.seq::i64; }
 
     for {
         if (atomic.load(stop) != 0) { ret false; }
-        if (s.done)                 { ret true; }
 
-        val now: i64 = clock_now();
-        if (s.seq != last_seq) {
-            last_seq    = s.seq;
-            last_change = now;
+        val now:         i64  = clock_now();
+        val is_settling: bool = s.seq::i64 != @mark && idle_ms > 0;
+        val quiet_at:    i64  = s.changed_at + idle_ms;
+        if (s.done || is_settling && now >= quiet_at) {
+            @mark = -1;
+            ret true;
         }
-        if (now >= deadline)                                                        { ret true; }
-        if (last_seq != initial_seq && idle_ms > 0 && now - last_change >= idle_ms) { ret true; }
+        if (now >= deadline) { ret true; }
 
         var step: i64 = deadline - now;
-        if (step > PIPE_WAIT_STEP_MS) { step = PIPE_WAIT_STEP_MS; }
-        if (last_seq != initial_seq && idle_ms > 0) {
-            val left_idle: i64 = last_change + idle_ms - now;
-            if (left_idle < step) { step = left_idle; }
-        }
-        if (step <= 0) { step = 1; }
+        if (step > PIPE_WAIT_STEP_MS)             { step = PIPE_WAIT_STEP_MS; }
+        if (is_settling && quiet_at - now < step) { step = quiet_at - now; }
 
         val ws: condition.WaitStatus = condition.wait_until(?s.cond, ?s.state_lock, clock_after(step));
     }
@@ -754,8 +750,9 @@ test pipe_session__bidirectional_stderr_separation_close_input_and_stop {
         val spawned: thread.Operation = thread.spawn_with(pipe_test_runner, (?ctx)::*u8, ?worker);
         if (sel spawned.err) { ret 3; }
 
-        if (!pipe_session_write(s, "alpha\n", 6, ?why))    { ret 4; }
-        if (!pipe_session_wait_output(s, ?stop, 2000, 50)) { ret 5; }
+        var mark: i64 = -1;
+        if (!pipe_session_write(s, "alpha\n", 6, ?why))           { ret 4; }
+        if (!pipe_session_wait_output(s, ?stop, 2000, 50, ?mark)) { ret 5; }
 
         var out:  Bytes = vector_make[u8]();
         var err:  Bytes = vector_make[u8]();
@@ -861,7 +858,8 @@ test pipe_session__stop_terminates_blocked_child_cleanly {
         val spawned: thread.Operation = thread.spawn_with(pipe_test_runner, (?ctx)::*u8, ?worker);
         if (sel spawned.err) { ret 3; }
 
-        if (!pipe_session_wait_output(s, ?stop, 2000, 50)) { ret 4; }
+        var mark: i64 = -1;
+        if (!pipe_session_wait_output(s, ?stop, 2000, 50, ?mark)) { ret 4; }
         atomic.store(?stop, 1);
         pipe_session_stop(s);
 

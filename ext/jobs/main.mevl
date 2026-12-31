@@ -59,6 +59,9 @@ var WAIT_MOST: int = 30000
 # how much of a wait is one step, in milliseconds. the view and its actions get their turn in between
 var WAIT_STEP: int = 100
 
+# how long the output of a pty job has to pause before a wait for it is over, in milliseconds
+var WAIT_QUIET: int = 100
+
 # the fields of tool.job that need a pty
 var PTY_FIELDS: []str = ["input", "keys", "rows", "cols", "interrupt", "screen"]
 
@@ -323,8 +326,8 @@ end
 # ---
 # one:   the PTY work entry
 # input: tool.job arguments
-# ret:   formatted incremental output and/or screen snapshot
-fun job_interact_pty(one: work, input: any) str do
+# ret:   formatted incremental output and/or screen snapshot, or the next step of the wait for it
+fun job_interact_pty(one: work, input: any) any do
     if one.job == 0 do
         fail "job {one.id} ran in an earlier zunk process"
     end
@@ -371,24 +374,66 @@ fun job_interact_pty(one: work, input: any) str do
         var want_wait: bool = input.wait_ms != nil or has_action
         if want_wait do
             var wait_ms: int = math.min(math.max(input.wait_ms or 500, 0), WAIT_MOST) as int
-            process.wait_output(one.job, wait_ms)
+            ret pty_wait(one, time.clock() + wait_ms / 1000, -1, input.screen == true)
         end
     end
+    ret pty_describe(one, input.screen == true)
+end
 
+# describe a pty job with the output that was not reported yet
+# ---
+# one:        the job
+# has_screen: whether to include a screen snapshot
+# ret:        what the model is told
+fun pty_describe(one: work, has_screen: bool) str do
     var looked: rec = process.look(one.job, one.cursor, session.setting("output_limit") as int, true)
 
-    var blocks: []str = [state_describe(one)]
-    if input.screen == true do
+    var blocks: []str = [state_tell(one)]
+    if has_screen do
         blocks.push(pty_screen_format(one))
     end
     if looked.offset > one.cursor do
         blocks.push(output_show(one, looked, one.cursor, true))
         one.cursor = looked.offset as int
     end
-    or input.screen != true do
+    or not has_screen do
         blocks.push("(no new output)")
     end
     ret text.join(blocks, "\n\n")
+end
+
+# withdraw the notification of an end, as the answer that is given tells of it
+# ---
+# one: the job
+fun say_withdraw(one: work) do
+    if one.say != 0 do
+        journal.append("say.back", { say: one.say })
+        one.say = 0
+    end
+end
+
+# wait for new output of a pty job that then pauses, or for its end, a step at a time
+# ---
+# one:        the job, which ran when the wait began
+# until:      when the time is up, by time.clock
+# mark:       what the step before got from process.wait_output, or -1 for the first one
+# has_screen: whether the answer includes a screen snapshot
+# ret:        the next step, or what the model is told
+fun pty_wait(one: work, until: num, mark: int, has_screen: bool) any do
+    if one.ended == "" do
+        var left: int = math.max((until - time.clock()) * 1000, 0) as int
+        var next: int = process.wait_output(one.job, math.min(left, WAIT_STEP) as int, WAIT_QUIET, mark)
+        if process.look(one.job, 0, 0).ended != "running" do
+            job_end(one)
+        end
+        or next != -1 and left > WAIT_STEP do
+            ret fun() any do
+                ret pty_wait(one, until, next, has_screen)
+            end
+        end
+    end
+    say_withdraw(one)
+    ret pty_describe(one, has_screen)
 end
 
 # describe a job with the end of its output
@@ -419,11 +464,7 @@ fun job_wait(one: work, until: num, is_cut: bool) any do
         end
     end
 
-    # this answer tells of the end, so the model does not have to hear of it again
-    if one.say != 0 do
-        journal.append("say.back", { say: one.say })
-        one.say = 0
-    end
+    say_withdraw(one)
     if one.ended == "" and is_cut do
         ret "{job_describe(one)}\n[the wait was cut to {WAIT_MOST} ms, the longest possible. you are notified when the job finishes]"
     end
