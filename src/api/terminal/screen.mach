@@ -63,9 +63,9 @@ pub def ScreenCondition: fun(ptr) bool;
 # track:      how much of the mouse to report, an index of TRACK_NAMES
 # width:      the terminal's columns, 0 until it is entered
 # height:     the terminal's rows
-# frame:      the newest frame
+# frame:      what the extension draws into, the newest frame while is_pending
 # cursor:     the cursor's place in it
-# is_pending: the frame is not shown yet
+# is_pending: the main thread has not taken the frame over yet
 # copied:     a sequence to write to the terminal, empty when there is none
 # queue:      wakes the main thread, nil until the terminal is entered
 rec ScreenState {
@@ -85,6 +85,17 @@ rec ScreenState {
 
 # the one screen of the process
 var screen_state: ScreenState;
+
+# what the main thread shows, which it writes without the lock while the next frame is drawn
+# ---
+# frame:  the frame it took over last
+# cursor: the cursor's place in it
+# is_due: the frame is not on the terminal yet
+rec ScreenShown {
+    frame:  buffer.Buffer;
+    cursor: render.Cursor;
+    is_due: bool;
+}
 
 # the terminal session while it is entered, so a dying process can restore the terminal
 var screen_session: *session.Session = nil;
@@ -260,6 +271,10 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
         buffer.free(?screen_state.frame);
     }
 
+    var shown: ScreenShown;
+    buffer.init(?shown.frame, memory_allocator);
+    fin { buffer.free(?shown.frame); }
+
     # the first round does not wait, so the size is known at once
     var wait: i64 = 0;
     var tick: i64 = clock_now() + SCREEN_TICK_MS;
@@ -270,7 +285,7 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
             session.leave(?s);
             if (!screen_enter(?s, track)) { ret "could not reinitialize the terminal"; }
             session.watch(?s, wake.ok);
-            screen_ask_frame();
+            shown.is_due = true;
         }
 
         val got: res[io.Input, session.Error] = session.poll(?s, wait);
@@ -286,7 +301,7 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
             screen_emit(?b);
         }
 
-        if (!screen_present(?s)) { ret "the terminal was closed"; }
+        if (!screen_present(?s, ?shown)) { ret "the terminal was closed"; }
         wait = 100;
     }
     ret nil;
@@ -300,13 +315,6 @@ pub fun screen_run(is_running: ScreenCondition, ctx: ptr) str {
 fun screen_enter(s: *session.Session, track: usize) bool {
     val on: err[session.Error] = session.enter(s, memory_allocator, session.Options{paste: true, mouse: TRACK_NAMES[track].track, keys: true});
     ret !sel on.err;
-}
-
-# have the newest frame shown again
-fun screen_ask_frame() {
-    mutex.lock(?screen_state.lock);
-    screen_state.is_pending = true;
-    mutex.unlock(?screen_state.lock);
 }
 
 # take pending events off the loop's queue
@@ -529,22 +537,36 @@ fun screen_on_input(in: io.Input) {
 
 # show the newest frame unless it is shown already
 # ---
-# s:   the terminal session
-# ret: false when the terminal is gone
-fun screen_present(s: *session.Session) bool {
+# s:     the terminal session
+# shown: what is on the terminal, replaced by the newest frame
+# ret:   false when the terminal is gone
+fun screen_present(s: *session.Session, shown: *ScreenShown) bool {
     mutex.lock(?screen_state.lock);
-    fin { mutex.unlock(?screen_state.lock); }
+    var copied: Bytes = screen_state.copied;
+    screen_state.copied = Bytes{};
+    fin { vector_drop[u8](?copied); }
 
-    if (screen_state.copied.len > 0) {
-        val sent: err[session.Error] = session.write(s, screen_state.copied.data, screen_state.copied.len);
+    # the frame that was shown is drawn over next
+    if (screen_state.is_pending) {
+        val taken: buffer.Buffer = screen_state.frame;
+        screen_state.frame      = shown.frame;
+        screen_state.is_pending = false;
+        shown.frame             = taken;
+        shown.cursor            = screen_state.cursor;
+        shown.is_due            = true;
+    }
+    mutex.unlock(?screen_state.lock);
+
+    # a write waits for as long as the terminal takes nothing
+    if (copied.len > 0) {
+        val sent: err[session.Error] = session.write(s, copied.data, copied.len);
         if (sel sent.err) { ret false; }
-        screen_state.copied.len = 0;
     }
 
-    if (!screen_state.is_pending) { ret true; }
-    screen_state.is_pending = false;
-    val shown: err[session.Error] = session.draw(s, ?screen_state.frame, screen_state.cursor);
-    ret !sel shown.err;
+    if (!shown.is_due) { ret true; }
+    shown.is_due = false;
+    val drawn: err[session.Error] = session.draw(s, ?shown.frame, shown.cursor);
+    ret !sel drawn.err;
 }
 
 # look up a color
