@@ -8,23 +8,42 @@ use zunk.file
 use zunk.journal
 use zunk.session
 
-# the comparisons of files, by the hashes before and after, each as change_compare gives it
+# the comparisons of the listed files and those made since then, by change_key. each is { found } with
+# what change_compare gives, so that one that cannot be made is not tried again
 var compared: any = {}
 
 # a file is only compared up to this size
 var COMPARED_BYTES: int = 400000
 
-# compare a file with what it held before
+# name the comparison of a file with what it held before
+# ---
+# before: the hash of what it held, or nil for no file
+# after:  the hash of what it holds, or nil
+# ret:    its key in compared
+fun change_key(before: any, after: any) str do
+    ret "{before} {after}"
+end
+
+# compare a file with what it held before, unless that is known already
 # ---
 # before: the hash of what it held, or nil for no file
 # after:  the hash of what it holds, or nil
 # ret:    as diff.text_compare gives it, with hunks as hunk_list gives them, or nil when they cannot
 #         be compared
 fun change_compare(before: any, after: any) any do
-    var key: str = "{before} {after}"
-    if compared[key] != nil do
-        ret compared[key]
+    var key: str = change_key(before, after)
+    if compared[key] == nil do
+        compared[key] = { found: change_read(before, after) }
     end
+    ret compared[key].found
+end
+
+# read what a file held before and after, and compare them
+# ---
+# before: the hash of what it held, or nil for no file
+# after:  the hash of what it holds, or nil
+# ret:    as change_compare gives it
+fun change_read(before: any, after: any) any do
     var held: []any = []
     for hash in [before, after] do
         var said: any = ""
@@ -41,7 +60,6 @@ fun change_compare(before: any, after: any) any do
     end
     var found: any = diff.text_compare(held[1], held[2])
     found.hunks = hunk_list(found)
-    compared[key] = found
     ret found
 end
 
@@ -127,16 +145,19 @@ fun action_list(c: history.change, found: any) []any do
     ret actions
 end
 
-# list the files
+# list the files, and forget the comparisons of any other change
 # ---
 # ret: the items, and how many lines came and went in all
 fun change_list() any do
     var items: []any = []
+    var needed: rec = {}
     var added: int = 0
     var removed: int = 0
     for path, c in change_find(history.turn_read()) do
         var item: any = { id: path, label: path_show(path), has_details: true, mention: path_show(path) }
         var count: any = change_compare(c.before, c.after)
+        var key: str = change_key(c.before, c.after)
+        needed[key] = compared[key]
         item.actions = action_list(c as history.change, count)
         if count != nil do
             item.value = "+{count.added} -{count.removed}"
@@ -151,6 +172,8 @@ fun change_list() any do
         end
         items.push(item)
     end
+    compared = needed
+
     var sum: str = ""
     if items.len > 1 do
         sum = "+{added} -{removed}"
