@@ -10,6 +10,9 @@ use std.crypto.rand;
 use fs:       std.filesystem;
 use io_error: std.io.error;
 use std.io.stream;
+use std.sync.atomic;
+use std.sync.mutex;
+use std.sync.thread;
 use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -26,9 +29,13 @@ use zunk.util.memory.bytes_append_byte;
 use zunk.util.memory.bytes_append_str;
 use zunk.util.memory.bytes_str;
 use zunk.util.memory.memory_allocator;
+#[testing]
+use zunk.util.memory.memory_test_init;
 use zunk.util.memory.text_drop;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+#[testing]
+use zunk.util.memory.vector_push;
 use zunk.util.path.path_resolve;
 
 # the length of a hash in hex digits
@@ -109,6 +116,103 @@ pub fun blob_store(dir: str, data: *u8, n: usize, out: *Bytes) bool {
 
     val wrote: err[fs.FsError] = fs.replace_bytes_atomic(memory_allocator, at, data, n, 0o600, 0o700);
     ret !sel wrote.err;
+}
+
+# a file whose contents are to be stored
+# ---
+# path: where it is
+# hash: receives the hash of what it holds, appended
+pub rec BlobFile {
+    path: str;
+    hash: *Bytes;
+}
+
+# how many threads store files. nearly all of their time is spent waiting for a flush, and file
+# systems write what several threads wait for at once, so there are more than there are processors
+val BLOB_THREADS: usize = 64;
+
+# only one file larger than this is in memory at a time
+val BLOB_LARGE_SIZE: usize = 1 << 20;
+
+# files that several threads store
+# ---
+# dir:    the blob folder, or nil when there is none
+# files:  the files
+# stop:   no further file is begun once this is not 0
+# next:   the index of the first file nobody has begun
+# failed: one more than the index of a file that could not be stored, or 0
+# large:  held by who has a large file in memory
+rec BlobWork {
+    dir:    str;
+    files:  *Vector[BlobFile];
+    stop:   *i64;
+    next:   i64;
+    failed: i64;
+    large:  mutex.Mutex;
+}
+
+# store what one file holds
+# ---
+# work: the work it is part of
+# file: the file
+# ret:  whether it is stored
+fun blob_work_store(work: *BlobWork, file: *BlobFile) bool {
+    val seen: res[fs.Metadata, io_error.Error] = fs.metadata(file.path);
+    if (sel seen.err) { ret false; }
+    val is_large: bool = seen.ok.size > BLOB_LARGE_SIZE;
+    if (is_large) { mutex.lock(?work.large); }
+    fin {
+        if (is_large) { mutex.unlock(?work.large); }
+    }
+
+    var got: res[Vector[u8], fs.FsError] = fs.read_bytes(memory_allocator, file.path);
+    if (sel got.err) { ret false; }
+    fin { vector_drop[u8](?got.ok); }
+    ret blob_store(work.dir, got.ok.data, got.ok.len, file.hash);
+}
+
+# store files until there are none left, one failed or the work is stopped
+# ---
+# arg: the work
+fun blob_work_run(arg: *u8) {
+    val work: *BlobWork = arg::*BlobWork;
+    for (atomic.load(work.stop) == 0 && atomic.load(?work.failed) == 0) {
+        val at: i64 = atomic.fetch_add(?work.next, 1);
+        if (at >= work.files.len::i64)                    { ret; }
+        if (!blob_work_store(work, ?work.files.data[at])) { atomic.store(?work.failed, at + 1); }
+    }
+}
+
+# store what many files hold. each is stored as blob_store does it, so a crash leaves no part of one
+# under its hash, and all of them are on disk when this returns
+# ---
+# dir:    the blob folder, or nil when there is none
+# files:  the files
+# stop:   gives up once this is not 0
+# failed: receives the index of a file that could not be stored, when there is one
+# ret:    whether all are stored. when not and the work was not stopped, failed is set
+pub fun blob_store_files(dir: str, files: *Vector[BlobFile], stop: *i64, failed: *usize) bool {
+    var work: BlobWork = BlobWork{dir: dir, files: files, stop: stop, large: mutex.make()};
+
+    # this thread works too, so whatever could not be started is only slower
+    var threads: [BLOB_THREADS]thread.Thread;
+    var started: usize = 0;
+    for (started + 1 < BLOB_THREADS && started + 1 < files.len) {
+        val began: thread.Operation = thread.spawn_with(blob_work_run, (?work)::*u8, ?threads[started]);
+        if (sel began.err) { brk; }
+        started = started + 1;
+    }
+    blob_work_run((?work)::*u8);
+    for (started > 0) {
+        started = started - 1;
+        val joined: thread.Operation = thread.join(?threads[started]);
+    }
+
+    if (work.failed != 0) {
+        @failed = (work.failed - 1)::usize;
+        ret false;
+    }
+    ret work.next >= files.len::i64;
 }
 
 # hash and count lines in exactly n bytes, optionally copying them into a pending blob
@@ -259,4 +363,61 @@ pub fun blob_read(dir: str, h: str, out: *Bytes) bool {
     bytes_append(out, got.ok.data, got.ok.len);
     vector_drop[u8](?got.ok);
     ret true;
+}
+
+# make a folder for a test
+# ---
+# ret: its path, or nil when it could not be made
+#[testing]
+fun blob_test_folder() str {
+    if (!memory_test_init()) { ret nil; }
+    var file: res[fs.TempFile, fs.FsError] = fs.temp_create(memory_allocator, "zunk-blob");
+    if (sel file.err) { ret nil; }
+    val gone: err[io_error.Error] = fs.temp_close_and_remove(?file.ok);
+    val made: err[io_error.Error] = fs.create_dir(file.ok.path, 0o700);
+    if (sel made.err) { ret nil; }
+    ret file.ok.path;
+}
+
+test blob_store_files__stores_all_or_names_one_that_failed {
+    val root: str = blob_test_folder();
+    if (root == nil) { ret 1; }
+    fin { fs.remove_all(memory_allocator, root); }
+    val dir: str = path_resolve(root, "blob");
+
+    # half of them hold the same, so several threads store one hash at once
+    var hashes: [100]Bytes;
+    var files:  Vector[BlobFile] = vector_make[BlobFile]();
+    var i:      usize            = 0;
+    for (i < 100) {
+        val name: [4]u8 = [4]u8{'f', '0' + (i / 10)::u8, '0' + (i % 10)::u8, 0};
+        val path: str   = path_resolve(root, ?name[0]);
+        var text: str   = "same";
+        if (i % 2 == 1) { text = path; }
+        val wrote: err[fs.FsError] = fs.write_bytes(path, text, str_len(text), 0o600);
+        if (sel wrote.err) { ret 2; }
+        hashes[i] = vector_make[u8]();
+        vector_push[BlobFile](?files, BlobFile{path: path, hash: ?hashes[i]});
+        i = i + 1;
+    }
+
+    # nothing is begun once it is stopped
+    var stop:   i64   = 1;
+    var failed: usize = 0;
+    if (blob_store_files(dir, ?files, ?stop, ?failed) || hashes[0].len != 0) { ret 3; }
+
+    stop = 0;
+    if (!blob_store_files(dir, ?files, ?stop, ?failed)) { ret 4; }
+    i = 0;
+    for (i < 100) {
+        var held: Bytes = vector_make[u8]();
+        if (!blob_read(dir, bytes_str(?hashes[i]), ?held))                   { ret 5; }
+        if (i % 2 == 0 && !str_equals(bytes_str(?held), "same"))             { ret 6; }
+        if (i % 2 == 1 && !str_equals(bytes_str(?held), files.data[i].path)) { ret 7; }
+        hashes[i].len = 0;
+        i             = i + 1;
+    }
+
+    fs.remove_file(files.data[42].path);
+    if (blob_store_files(dir, ?files, ?stop, ?failed) || failed != 42) { ret 8; }
 }
