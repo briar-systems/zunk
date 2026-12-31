@@ -2,6 +2,9 @@
 #
 # suggest_update looks at the draft and is asked before a key is taken and when the screen is
 # drawn. what is marked, and that the list was closed, holds until the draft changes.
+#
+# a project can be large, so its files are read a step at a time, and keys are taken in between.
+# nothing is suggested before all of them are there, as the best one may come last.
 
 use draw.look
 use draw.plain
@@ -13,10 +16,14 @@ use talk.editor
 use zunk.attachment
 use zunk.file
 use zunk.session
+use zunk.timer
 use zunk.utf8
 
 # how many files of the project are looked through
 var FILES_MOST: int = 20000
+
+# how long a step looks at files, in seconds. a key that comes meanwhile waits for its end
+var STEP_SECONDS: num = 0.01
 
 # how many files are suggested in all
 var FOUND_MOST: int = 100
@@ -50,21 +57,71 @@ var seen_cursor: int = -1
 var files: []any = []
 var files_from: int = -1
 
-# read the files of the project
-fun files_load() do
-    files = []
+# a way through the project that reads its files, a step at a time
+# ---
+# skip: what is passed over, which stays the same on all of the way
+# next: where the next step goes on, or nil for the start
+def walk as {
+    skip: any
+    next: str = nil
+}
+
+# the way that is not at its end yet, or nil when all files are there
+var reading: walk = nil
+
+# whether the draft has an @ whose files are still being read
+var is_waiting: bool = false
+
+# draws the screen again, which the screen sets
+var redraw: fun() = nil
+
+# read more files of the project. one that cannot be read has none
+# ---
+# seconds: how long to look for them, or nil for all that are left
+fun files_step(seconds: any) do
     var got: any = nil
     var _: err = try do
-        got = file.find(".", { skip: session.setting("suggest_exclude"), git: true, most: FILES_MOST })
+        got = file.find(".", { skip: reading.skip, git: true, most: FILES_MOST - files.len, seconds: seconds, from: reading.next })
     end
     if got == nil do
+        files = []
+        reading = nil
         ret
     end
+
     for path in got.files do
         var low: str = text.lower(path)
         var parts: []str = text.split(low, "/")
         files.push({ path: path, low: low, name: parts[parts.len] })
     end
+    reading.next = got.next
+    if not got.more or files.len >= FILES_MOST do
+        reading = nil
+    end
+end
+
+# takes the next step once the keys that came during the last one are handled
+var reader: int = timer.make(fun() do
+    # a key that could not wait has read the rest, or the @ is gone
+    if reading == nil do
+        ret
+    end
+    files_step(STEP_SECONDS)
+    if reading != nil do
+        timer.set(reader, 0)
+        ret
+    end
+    if is_waiting do
+        suggest_again()
+        redraw()
+    end
+end)
+
+# read the files of the project from the start
+fun files_load() do
+    files = []
+    reading = walk{ skip: session.setting("suggest_exclude") }
+    timer.set(reader, 0)
 end
 
 # say how well a file fits what was written
@@ -73,6 +130,10 @@ end
 # want: what was written, in small letters
 # ret:  a rank, the lowest for the best, or 0 when it does not fit
 fun file_rank(one: any, want: str) int do
+    # its name is a part of its path, and most files have it in neither
+    if text.find(one.low, want) == 0 do
+        ret 0
+    end
     if text.starts(one.name, want) do
         ret 1
     end
@@ -82,10 +143,7 @@ fun file_rank(one: any, want: str) int do
     if text.find(one.name, want) != 0 do
         ret 3
     end
-    if text.find(one.low, want) != 0 do
-        ret 4
-    end
-    ret 0
+    ret 4
 end
 
 # find the files that fit, the best first and in the order of their paths
@@ -99,6 +157,11 @@ fun files_find(want: str) []suggestion do
         var rank: int = file_rank(one, want)
         if rank != 0 and ranks[rank].len < FOUND_MOST do
             ranks[rank].push(one.path)
+        end
+
+        # no other one can come before these
+        if ranks[1].len == FOUND_MOST do
+            brk
         end
     end
     var found: []suggestion = []
@@ -122,6 +185,7 @@ fun suggest_update() do
     seen_cursor = draft.cursor
     all = []
     kind = ""
+    is_waiting = false
     marked = 1
     top = 1
 
@@ -144,6 +208,7 @@ fun suggest_update() do
         end
         if from == draft.cursor or draft.said[from + 1] != "@" do
             files_from = -1
+            reading = nil
             ret
         end
 
@@ -151,6 +216,10 @@ fun suggest_update() do
         if files_from != from do
             files_load()
             files_from = from
+        end
+        if reading != nil do
+            is_waiting = true
+            ret
         end
         all = files_find(draft.said[(from + 2)..draft.cursor])
         kind = "file"
@@ -161,10 +230,23 @@ fun suggest_update() do
     end
 end
 
-# close the list until the draft changes
+# look for what fits again although the draft is the same, as all files are there now
+fun suggest_again() do
+    seen_cursor = -1
+    suggest_update()
+end
+
+# read the files that are left at once, for a key that cannot be taken without them
+fun suggest_finish() do
+    files_step(nil)
+    suggest_again()
+end
+
+# close the list until the draft changes, also one that is still waited for
 fun suggest_close() do
     all = []
     kind = ""
+    is_waiting = false
 end
 
 # mark another one, past the last the first again
