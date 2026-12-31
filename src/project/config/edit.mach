@@ -1,61 +1,100 @@
 # changing one setting in the text of a zunk.toml, with everything else left as it was written
 #
-# only the common way to write one is known: a line under its own [setting.name] heading. text
-# written another way still parses, but what is made of it here may not. whoever saves the
-# result therefore reads it back first.
+# a setting can be a line under a heading, a heading of its own with more below it, a dotted name,
+# braces, or a mix of them. the parsed text knows where every name, value and heading is, so the
+# text is changed there: one difference to what is wanted at a time, and then it is read again,
+# until there is none.
+#
+# what does not differ is not touched, so a comment next to it stays. a table that is removed takes
+# the comments between its heading and its last line along, and those above and below it stay. a
+# list that differs is written anew. names have no order in toml, so new ones go last.
 
+use std.allocator.Error;
+use std.collections.vector.Vector;
+use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
+use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 #[testing]
 use std.types.string.str_contains;
 use std.types.string.str_equals;
 use std.types.string.str_len;
+use toml.error.TomlError;
+use toml.key;
+use toml.lookup;
+use toml.parse;
+use toml.tree;
+use toml.value;
+use toml.write;
+use zunk.core.ext.setting.setting_copy_toml;
 use zunk.util.json.JsonDoc;
 use zunk.util.json.JsonValue;
 use zunk.util.json.json_doc_drop;
 use zunk.util.json.json_doc_parse;
 use zunk.util.json.json_doc_root;
 use zunk.util.json.json_value_append_key;
+use zunk.util.json.json_value_append_text;
 use zunk.util.json.json_value_at;
 use zunk.util.json.json_value_count;
+use zunk.util.json.json_value_get;
 use zunk.util.json.json_value_is_array;
 use zunk.util.json.json_value_is_null;
 use zunk.util.json.json_value_is_object;
-use zunk.util.json.json_write_string;
+use zunk.util.json.json_value_is_string;
 use zunk.util.json.json_write_value;
 use zunk.util.memory.Bytes;
 use zunk.util.memory.bytes_append;
 use zunk.util.memory.bytes_append_byte;
 use zunk.util.memory.bytes_append_str;
+use zunk.util.memory.bytes_find;
 use zunk.util.memory.bytes_str;
+use zunk.util.memory.memory_allocator;
+use zunk.util.memory.memory_refuse;
 #[testing]
 use zunk.util.memory.memory_test_init;
+use zunk.util.memory.text_copy_n;
+use zunk.util.memory.text_drop;
+use zunk.util.memory.vector_append;
 use zunk.util.memory.vector_drop;
 use zunk.util.memory.vector_make;
+use zunk.util.memory.vector_push;
 use zunk.util.memory.vector_remove;
 
-# where a setting is in the text, or where it would go
+# what came of looking for a difference
+def EditStep: u8;
+# there is none
+val EDIT_SAME: EditStep = 0;
+# one was changed, so the text has to be read again
+val EDIT_CHANGED: EditStep = 1;
+# one cannot be changed
+val EDIT_REFUSED: EditStep = 2;
+
+# the lines that belong to a table without a heading in between
+val EDIT_LINES: u8 = 1;
+# what has a heading of its own below a table
+val EDIT_HEADINGS: u8 = 2;
+
+# the end of the text, as an offset no name is at
+val EDIT_EVERYWHERE: usize = 0xffffffffffffffff;
+
+# a text that is changed, and the place in it that is looked at
 # ---
-# has_section: its heading is there
-# section:     the offset of the line its heading is on
-# section_end: the offset after the last line that belongs to the heading
-# has_setting: the setting is there
-# line:        the offset of the line it starts on
-# next:        the offset after its last line
-# value:       the offset of its value
-# value_end:   the offset after its value
-rec EditPlace {
-    has_section: bool;
-    section:     usize;
-    section_end: usize;
-    has_setting: bool;
-    line:        usize;
-    next:        usize;
-    value:       usize;
-    value_end:   usize;
+# text: the text
+# path: the names that lead there from the top of the file, borrowed
+# home: the table whose names are written in that place: that of the heading above it, that in the
+#       braces around it, or the whole file
+# base: how many names of the path lead to home
+# why:  receives the reason on failure, appended
+rec Edit {
+    text: *Bytes;
+    path: Vector[str];
+    home: *value.Value;
+    base: usize;
+    why:  *Bytes;
 }
 
 # the offset after a line
@@ -70,6 +109,17 @@ fun edit_line_end(text: *Bytes, at: usize) usize {
     ret i;
 }
 
+# the offset of the start of a line
+# ---
+# text: the text
+# at:   an offset on the line
+# ret:  where the line starts
+fun edit_line_start(text: *Bytes, at: usize) usize {
+    var i: usize = at;
+    for (i > 0 && text.data[i - 1] != '\n') { i = i - 1; }
+    ret i;
+}
+
 # the offset after spaces and tabs
 # ---
 # text: the text
@@ -79,244 +129,6 @@ fun edit_skip_blanks(text: *Bytes, at: usize) usize {
     var i: usize = at;
     for (i < text.len && (text.data[i] == ' ' || text.data[i] == '\t')) { i = i + 1; }
     ret i;
-}
-
-# the offset after a string, which may take several lines when it has three quotes
-# ---
-# text: the text
-# at:   the offset of its first quote
-# ret:  the offset after its last quote
-fun edit_string_end(text: *Bytes, at: usize) usize {
-    val quote: u8    = text.data[at];
-    var i:     usize = at + 1;
-    val long:  bool  = at + 2 < text.len && text.data[at + 1] == quote && text.data[at + 2] == quote;
-    if (long) { i = at + 3; }
-
-    for (i < text.len) {
-        # only a string in double quotes has escapes
-        if (quote == '"' && text.data[i] == '\\') {
-            i = i + 2;
-            cnt;
-        }
-        if (!long && (text.data[i] == quote || text.data[i] == '\n'))                                                    { ret i + 1; }
-        if (long && i + 2 < text.len && text.data[i] == quote && text.data[i + 1] == quote && text.data[i + 2] == quote) { ret i + 3; }
-        i = i + 1;
-    }
-    ret text.len;
-}
-
-# the offset after a value, which goes on over lines inside brackets
-# ---
-# text: the text
-# at:   where it starts
-# ret:  the offset after its last character, before any comment
-fun edit_value_end(text: *Bytes, at: usize) usize {
-    var depth: usize = 0;
-    var last:  usize = at;
-    var i:     usize = at;
-    for (i < text.len) {
-        val c: u8 = text.data[i];
-        if (c == '"' || c == '\'') {
-            i    = edit_string_end(text, i);
-            last = i;
-            cnt;
-        }
-        if (depth == 0 && (c == '\n' || c == '#')) { ret last; }
-        if (c == '#') {
-            i = edit_line_end(text, i);
-            cnt;
-        }
-
-        if (c == '[' || c == '{')                            { depth = depth + 1; }
-        if ((c == ']' || c == '}') && depth > 0)             { depth = depth - 1; }
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { last = i + 1; }
-        i = i + 1;
-    }
-    ret last;
-}
-
-# whether a span of the text is a name, which may have spaces around and quotes in it
-# ---
-# text: the text
-# from: where the span starts
-# to:   where it ends
-# name: the name
-# ret:  whether it is
-fun edit_span_is(text: *Bytes, from: usize, to: usize, name: str) bool {
-    var n: usize = 0;
-    var i: usize = from;
-    for (i < to) {
-        val c: u8 = text.data[i];
-        i = i + 1;
-        if (c == ' ' || c == '\t' || c == '"' || c == '\'') { cnt; }
-        if (name[n] != c)                                   { ret false; }
-        n = n + 1;
-    }
-    ret name[n] == 0;
-}
-
-# find a setting
-# ---
-# text:    the text
-# heading: the heading it is under, without its brackets
-# name:    the setting's name
-# ret:     where it is
-fun edit_find(text: *Bytes, heading: str, name: str) EditPlace {
-    var place:  EditPlace = EditPlace{};
-    var inside: bool      = false;
-    var line:   usize     = 0;
-    for (line < text.len) {
-        val at: usize = edit_skip_blanks(text, line);
-        if (at == text.len) { brk; }
-
-        # a line without anything on it, or only a comment
-        if (text.data[at] == '\n' || text.data[at] == '\r' || text.data[at] == '#') {
-            line = edit_line_end(text, at);
-            cnt;
-        }
-
-        if (text.data[at] == '[') {
-            var to: usize = at + 1;
-            for (to < text.len && text.data[to] != ']' && text.data[to] != '\n') { to = to + 1; }
-            inside = edit_span_is(text, at + 1, to, heading);
-            if (inside) { place.section = line; }
-            line = edit_line_end(text, at);
-            if (inside) {
-                place.has_section = true;
-                place.section_end = line;
-            }
-            cnt;
-        }
-
-        # a key, whose value may take several lines
-        var equals: usize = at;
-        for (equals < text.len && text.data[equals] != '=' && text.data[equals] != '\n') { equals = equals + 1; }
-        val value: usize = edit_skip_blanks(text, equals + 1);
-        val end:   usize = edit_value_end(text, value);
-        val next:  usize = edit_line_end(text, end);
-        if (inside) {
-            place.section_end = next;
-            if (edit_span_is(text, at, equals, name)) {
-                place.has_setting = true;
-                place.line        = line;
-                place.next        = next;
-                place.value       = value;
-                place.value_end   = end;
-                ret place;
-            }
-        }
-        line = next;
-    }
-    ret place;
-}
-
-# write a json value as toml
-# ---
-# out: receives the toml, appended
-# v:   the value
-# ret: whether toml can say it, which it cannot when there is a null in it
-fun edit_write_value(out: *Bytes, v: *JsonValue) bool {
-    if (json_value_is_null(v)) { ret false; }
-    val is_table: bool = json_value_is_object(v);
-    if (!is_table && !json_value_is_array(v)) {
-        # texts, numbers and bools are written alike in both. on its own, as json puts commas
-        # between what it writes to one place
-        var one: Bytes = vector_make[u8]();
-        json_write_value(?one, v);
-        bytes_append(out, one.data, one.len);
-        vector_drop[u8](?one);
-        ret true;
-    }
-
-    if (is_table) { bytes_append_byte(out, '{'); }
-    or            { bytes_append_byte(out, '['); }
-    var i: usize = 0;
-    for (i < json_value_count(v)) {
-        if (i > 0) { bytes_append_str(out, ", "); }
-        if (is_table) {
-            var key: Bytes = vector_make[u8]();
-            json_value_append_key(v, i, ?key);
-            edit_write_name(out, bytes_str(?key));
-            vector_drop[u8](?key);
-            bytes_append_str(out, " = ");
-        }
-        if (!edit_write_value(out, json_value_at(v, i))) { ret false; }
-        i = i + 1;
-    }
-    if (is_table) { bytes_append_byte(out, '}'); }
-    or            { bytes_append_byte(out, ']'); }
-    ret true;
-}
-
-# write a name, in quotes unless it is one toml takes without them
-# ---
-# out:  receives the name, appended
-# name: the name
-fun edit_write_name(out: *Bytes, name: str) {
-    var i: usize = 0;
-    for (name[i] != 0) {
-        val c: u8 = name[i];
-        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) {
-            var quoted: Bytes = vector_make[u8]();
-            json_write_string(?quoted, name);
-            bytes_append(out, quoted.data, quoted.len);
-            vector_drop[u8](?quoted);
-            ret;
-        }
-        i = i + 1;
-    }
-    bytes_append_str(out, name);
-}
-
-# give a name a value, or change the one it has
-# ---
-# text:    the text, changed in place
-# heading: the heading it is under, without its brackets
-# name:    the name
-# json:    the value as json text
-# ret:     whether toml can say the value. the text is unchanged when it cannot
-pub fun edit_set(text: *Bytes, heading: str, name: str, json: str) bool {
-    var doc: JsonDoc;
-    if (!json_doc_parse(json, str_len(json), ?doc)) { ret false; }
-    fin { json_doc_drop(?doc); }
-
-    var value: Bytes = vector_make[u8]();
-    var out:   Bytes = vector_make[u8]();
-    fin {
-        vector_drop[u8](?value);
-        vector_drop[u8](?out);
-    }
-    if (!edit_write_value(?value, json_doc_root(?doc))) { ret false; }
-
-    # change only the value, so a comment after it stays
-    val place: EditPlace = edit_find(text, heading, name);
-    if (place.has_setting) {
-        bytes_append(?out, text.data, place.value);
-        bytes_append(?out, value.data, value.len);
-        bytes_append(?out, ?text.data[place.value_end], text.len - place.value_end);
-    }
-    or {
-        var at: usize = text.len;
-        if (place.has_section) { at = place.section_end; }
-        bytes_append(?out, text.data, at);
-        if (at > 0 && text.data[at - 1] != '\n') { bytes_append_byte(?out, '\n'); }
-
-        if (!place.has_section) {
-            if (at > 0) { bytes_append_byte(?out, '\n'); }
-            bytes_append_byte(?out, '[');
-            bytes_append_str(?out, heading);
-            bytes_append_str(?out, "]\n");
-        }
-        edit_write_name(?out, name);
-        bytes_append_str(?out, " = ");
-        bytes_append(?out, value.data, value.len);
-        bytes_append_byte(?out, '\n');
-        bytes_append(?out, ?text.data[at], text.len - at);
-    }
-
-    text.len = 0;
-    bytes_append(text, out.data, out.len);
-    ret true;
 }
 
 # whether nothing but free lines is between two offsets
@@ -335,66 +147,938 @@ fun edit_is_blank(text: *Bytes, from: usize, to: usize) bool {
     ret true;
 }
 
-# remove a name with its value, and its heading when nothing else is under it. nothing changes
-# when it is not there
+# the offset after the free lines that start at an offset
 # ---
-# text:    the text, changed in place
-# heading: the heading it is under, without its brackets
+# text: the text
+# at:   the start of a line
+# ret:  the start of the next line with something on it, or the end of the text
+fun edit_skip_lines(text: *Bytes, at: usize) usize {
+    var i: usize = at;
+    for (i < text.len && edit_is_blank(text, i, edit_line_end(text, i))) { i = edit_line_end(text, i); }
+    ret i;
+}
+
+# put something else in the place of a span of the text
+# ---
+# text: the text
+# from: where the span starts
+# to:   where it ends
+# put:  what goes there
+fun edit_replace(text: *Bytes, from: usize, to: usize, put: *Bytes) {
+    var rest: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?rest); }
+    bytes_append(?rest, ?text.data[to], text.len - to);
+    text.len = from;
+    bytes_append(text, put.data, put.len);
+    bytes_append(text, rest.data, rest.len);
+}
+
+# cut a heading with its lines, and the free lines that only kept it apart
+# ---
+# text: the text
+# from: the start of the heading's line
+# to:   the end of its last line
+fun edit_cut_heading(text: *Bytes, from: usize, to: usize) {
+    var start: usize = from;
+    var end:   usize = edit_skip_lines(text, to);
+    if (end == text.len) {
+        for (start > 0 && edit_is_blank(text, edit_line_start(text, start - 1), start)) { start = edit_line_start(text, start - 1); }
+    }
+    # those below still keep apart what is right above the heading
+    or (from > 0 && !edit_is_blank(text, edit_line_start(text, from - 1), from)) { end = to; }
+    vector_remove[u8](text, start, end - start);
+}
+
+# write a text in double quotes
+# ---
+# out:  receives it, appended
+# said: the text, without a 0 in it
+fun edit_write_text(out: *Bytes, said: *Bytes) {
+    val body: res[str, Error] = write.escape(memory_allocator, bytes_str(said));
+    if (sel body.err) { memory_refuse(); }
+    bytes_append_byte(out, '"');
+    bytes_append_str(out, body.ok);
+    bytes_append_byte(out, '"');
+    text_drop(body.ok);
+}
+
+# write a name, in quotes unless it is one toml takes without them
+# ---
+# out:  receives the name, appended
+# name: the name
+fun edit_write_name(out: *Bytes, name: str) {
+    var is_plain: bool  = name[0] != 0;
+    var i:        usize = 0;
+    for (name[i] != 0) {
+        val c: u8 = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) { is_plain = false; }
+        i = i + 1;
+    }
+    if (is_plain) {
+        bytes_append_str(out, name);
+        ret;
+    }
+
+    var said: Bytes = vector_make[u8]();
+    bytes_append_str(?said, name);
+    edit_write_text(out, ?said);
+    vector_drop[u8](?said);
+}
+
+# write the names that lead somewhere, with dots between them
+# ---
+# out:  receives them, appended
+# path: the names
+# from: the first one to write
+# to:   the one after the last
+fun edit_write_path(out: *Bytes, path: *Vector[str], from: usize, to: usize) {
+    var i: usize = from;
+    for (i < to) {
+        if (i > from) { bytes_append_byte(out, '.'); }
+        edit_write_name(out, path.data[i]);
+        i = i + 1;
+    }
+}
+
+# read a name of a json object
+# ---
+# v:    the object
+# i:    which one
+# name: receives the name, appended
+# why:  receives the reason on failure, appended
+# ret:  whether toml can say it
+fun edit_read_name(v: *JsonValue, i: usize, name: *Bytes, why: *Bytes) bool {
+    json_value_append_key(v, i, name);
+    if (bytes_find(name.data, name.len, 0) == name.len) { ret true; }
+    bytes_append_str(why, "a name has a null character in it");
+    ret false;
+}
+
+# write a json value as toml
+# ---
+# out: receives the toml, appended
+# v:   the value
+# why: receives the reason on failure, appended
+# ret: whether toml can say it, which it cannot when there is a null in it
+fun edit_write_value(out: *Bytes, v: *JsonValue, why: *Bytes) bool {
+    if (json_value_is_null(v)) {
+        bytes_append_str(why, "TOML has no null");
+        ret false;
+    }
+    if (json_value_is_string(v)) {
+        var said: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?said); }
+        json_value_append_text(v, ?said);
+        if (bytes_find(said.data, said.len, 0) < said.len) {
+            bytes_append_str(why, "a text has a null character in it");
+            ret false;
+        }
+        edit_write_text(out, ?said);
+        ret true;
+    }
+
+    val is_table: bool = json_value_is_object(v);
+    if (!is_table && !json_value_is_array(v)) {
+        # numbers and bools are written alike in both. on its own, as json puts commas between what
+        # it writes to one place
+        var one: Bytes = vector_make[u8]();
+        json_write_value(?one, v);
+        bytes_append(out, one.data, one.len);
+        vector_drop[u8](?one);
+        ret true;
+    }
+
+    if (is_table) { bytes_append_byte(out, '{'); }
+    or            { bytes_append_byte(out, '['); }
+    var i: usize = 0;
+    for (i < json_value_count(v)) {
+        if (i > 0) { bytes_append_str(out, ", "); }
+        if (is_table) {
+            var name: Bytes = vector_make[u8]();
+            fin { vector_drop[u8](?name); }
+            if (!edit_read_name(v, i, ?name, why)) { ret false; }
+            edit_write_name(out, bytes_str(?name));
+            bytes_append_str(out, " = ");
+        }
+        if (!edit_write_value(out, json_value_at(v, i), why)) { ret false; }
+        i = i + 1;
+    }
+    if (is_table) { bytes_append_byte(out, '}'); }
+    or            { bytes_append_byte(out, ']'); }
+    ret true;
+}
+
+# whether a toml value is what a json value says. names have no order
+# ---
+# v:    the toml value
+# want: the json value
+# ret:  whether it is
+fun edit_is_said(v: *value.Value, want: *JsonValue) bool {
+    val is_table: bool = v.tag == value.TYPE_TABLE;
+    if (is_table != json_value_is_object(want))                   { ret false; }
+    if ((v.tag == value.TYPE_ARRAY) != json_value_is_array(want)) { ret false; }
+    if (is_table || v.tag == value.TYPE_ARRAY) {
+        val count: usize = edit_count(v);
+        if (count != json_value_count(want)) { ret false; }
+        var i: usize = 0;
+        for (i < count) {
+            var one: *JsonValue = json_value_at(want, i);
+            if (is_table)                                           { one = json_value_get(want, edit_name(v, i)); }
+            if (one == nil || !edit_is_said(edit_child(v, i), one)) { ret false; }
+            i = i + 1;
+        }
+        ret true;
+    }
+
+    val said: str   = setting_copy_toml(v);
+    var one:  Bytes = vector_make[u8]();
+    json_write_value(?one, want);
+    val is_same: bool = str_equals(said, bytes_str(?one));
+    vector_drop[u8](?one);
+    text_drop(said);
+    ret is_same;
+}
+
+# count what is in a table or an array
+# ---
+# v:   the value
+# ret: how many there are, 0 for anything else
+fun edit_count(v: *value.Value) usize {
+    if (v.tag == value.TYPE_TABLE) { ret v.data.table.len; }
+    if (v.tag == value.TYPE_ARRAY) { ret v.data.array.len; }
+    ret 0;
+}
+
+# what is at an index of a table or an array
+# ---
+# v:   the table or array
+# i:   the index, which it has
+# ret: the value
+fun edit_child(v: *value.Value, i: usize) *value.Value {
+    if (v.tag == value.TYPE_TABLE) { ret ?(v.data.table.values::*value.Value)[i]; }
+    ret ?(v.data.array.items::*value.Value)[i];
+}
+
+# the name at an index of a table
+# ---
+# v:   the table
+# i:   the index, which it has
+# ret: the name, valid as long as the table
+fun edit_name(v: *value.Value, i: usize) str {
+    ret (v.data.table.keys::*str)[i];
+}
+
+# whether a value is written in one piece, as a number, a list or braces are
+# ---
+# v:   the value
+# ret: whether it is, and not a table or list that is made of lines and headings
+fun edit_is_literal(v: *value.Value) bool {
+    ret v.origin == value.ORIGIN_LITERAL;
+}
+
+# whether a value has a heading of its own
+# ---
+# v:   the value
+# ret: whether it is a table with one
+fun edit_is_headed(v: *value.Value) bool {
+    ret v.tag == value.TYPE_TABLE && v.origin == value.ORIGIN_DEFINED;
+}
+
+# where the last line of a table ends
+# ---
+# text: the text
+# v:    the value, whose own heading counts too
+# what: EDIT_LINES, EDIT_HEADINGS or both
+# ret:  the offset after that line, or 0 when there is none
+fun edit_last(text: *Bytes, v: *value.Value, what: u8) usize {
+    var last: usize = 0;
+    if (edit_is_headed(v)) { last = edit_line_end(text, v.span.at + v.span.len); }
+    var i: usize = 0;
+    for (i < edit_count(v)) {
+        val one: *value.Value = edit_child(v, i);
+        var end: usize        = 0;
+        i = i + 1;
+        if (edit_is_literal(one)) {
+            if ((what & EDIT_LINES) != 0) { end = edit_line_end(text, one.span.at + one.span.len); }
+        }
+        or (one.origin == value.ORIGIN_DOTTED) { end = edit_last(text, one, what); }
+        or ((what & EDIT_HEADINGS) != 0)       { end = edit_last(text, one, EDIT_LINES | EDIT_HEADINGS); }
+        if (end > last)                        { last = end; }
+    }
+    ret last;
+}
+
+# where the last name with its value before an offset ends, inside braces
+# ---
+# v:    the table in the braces, or one that dotted names in them make
+# upto: the offset
+# ret:  the offset after the value, or 0 when there is none
+fun edit_last_member(v: *value.Value, upto: usize) usize {
+    var last: usize = 0;
+    var i:    usize = 0;
+    for (i < edit_count(v)) {
+        val one: *value.Value = edit_child(v, i);
+        var end: usize        = 0;
+        i = i + 1;
+        if (!edit_is_literal(one)) { end = edit_last_member(one, upto); }
+        or (one.key.at < upto)     { end = one.span.at + one.span.len; }
+        if (end > last)            { last = end; }
+    }
+    ret last;
+}
+
+# where the names before a value start
+# ---
+# e:   the text, with the table the names are written in as its home
+# v:   the value
+# ret: the offset of the first of them
+fun edit_names_start(e: *Edit, v: *value.Value) usize {
+    if (!edit_is_literal(e.home)) { ret edit_skip_blanks(e.text, edit_line_start(e.text, v.key.at)); }
+    val last: usize = edit_last_member(e.home, v.key.at);
+    if (last == 0) { ret edit_skip_blanks(e.text, e.home.span.at + 1); }
+    ret edit_skip_blanks(e.text, edit_skip_blanks(e.text, last) + 1);
+}
+
+# write a value where another one is
+# ---
+# e:    the text
+# v:    the value that is there, written in one piece
+# want: the new one
+# ret:  whether it was changed
+fun edit_put_value(e: *Edit, v: *value.Value, want: *JsonValue) EditStep {
+    var put: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?put); }
+    if (!edit_write_value(?put, want, e.why)) { ret EDIT_REFUSED; }
+
+    # it is written like this already and still reads as something else
+    if (put.len == v.span.len && memory.equal[u8](put.data, ?e.text.data[v.span.at], put.len)) {
+        bytes_append_str(e.why, "TOML cannot say the new value exactly");
+        ret EDIT_REFUSED;
+    }
+    edit_replace(e.text, v.span.at, v.span.at + v.span.len, ?put);
+    ret EDIT_CHANGED;
+}
+
+# write a heading with one line under it, or with a line for each name of a table
+# ---
+# e:      the text, whose path leads to the value
+# at:     the end of the line it goes after
+# want:   the value
+# is_own: the heading is the value's own, and not that of the table it is in
+# ret:    whether it was changed
+fun edit_put_heading(e: *Edit, at: usize, want: *JsonValue, is_own: bool) EditStep {
+    var put: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?put); }
+
+    # comments right below a line belong to it, unless they lead to the next heading
+    var from: usize = at;
+    for (from < e.text.len && e.text.data[edit_skip_blanks(e.text, from)] == '#') { from = edit_line_end(e.text, from); }
+    if (from < e.text.len && edit_skip_lines(e.text, from) == from) { from = at; }
+
+    # keep a free line around it
+    if (from > 0 && e.text.data[from - 1] != '\n')                                   { bytes_append_str(?put, "\n\n"); }
+    or (from > 0 && !edit_is_blank(e.text, edit_line_start(e.text, from - 1), from)) { bytes_append_byte(?put, '\n'); }
+
+    var names: usize = e.path.len;
+    if (!is_own) { names = names - 1; }
+    bytes_append_byte(?put, '[');
+    edit_write_path(?put, ?e.path, 0, names);
+    bytes_append_str(?put, "]\n");
+    if (!is_own) {
+        edit_write_name(?put, e.path.data[names]);
+        bytes_append_str(?put, " = ");
+        if (!edit_write_value(?put, want, e.why)) { ret EDIT_REFUSED; }
+        bytes_append_byte(?put, '\n');
+    }
+
+    var i: usize = 0;
+    for (is_own && i < json_value_count(want)) {
+        var name: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?name); }
+        if (!edit_read_name(want, i, ?name, e.why)) { ret EDIT_REFUSED; }
+        edit_write_name(?put, bytes_str(?name));
+        bytes_append_str(?put, " = ");
+        if (!edit_write_value(?put, json_value_at(want, i), e.why)) { ret EDIT_REFUSED; }
+        bytes_append_byte(?put, '\n');
+        i = i + 1;
+    }
+    if (from < e.text.len && edit_skip_lines(e.text, from) == from) { bytes_append_byte(?put, '\n'); }
+    edit_replace(e.text, from, from, ?put);
+    ret EDIT_CHANGED;
+}
+
+# write a name with its value into a table
+# ---
+# e:    the text, whose path leads to the value
+# v:    the table, which does not have the name
+# want: the value
+# ret:  whether it was changed
+fun edit_put_name(e: *Edit, v: *value.Value, want: *JsonValue) EditStep {
+    val is_braces: bool = edit_is_literal(e.home);
+
+    # a table goes under a heading where the ones next to it do, and a table that is only named by
+    # the headings below it has no lines
+    if (!is_braces) {
+        var below: usize = 0;
+        var what:  u8    = EDIT_LINES | EDIT_HEADINGS;
+        if (v.origin == value.ORIGIN_DOTTED)          { what = EDIT_HEADINGS; }
+        if (edit_has_heading(v))                      { below = edit_last(e.text, v, what); }
+        if (below != 0 && json_value_is_object(want)) { ret edit_put_heading(e, below, want, true); }
+        if (v.origin == value.ORIGIN_IMPLICIT)        { ret edit_put_heading(e, below, want, false); }
+    }
+
+    var put: Bytes = vector_make[u8]();
+    fin { vector_drop[u8](?put); }
+    var at: usize = 0;
+    if (is_braces) {
+        at = edit_last_member(e.home, EDIT_EVERYWHERE);
+        if (at == 0) { at = e.home.span.at + 1; }
+        or           { bytes_append_str(?put, ", "); }
+    }
+    or {
+        at = edit_last(e.text, v, EDIT_LINES);
+        if (at > 0 && e.text.data[at - 1] != '\n') { bytes_append_byte(?put, '\n'); }
+    }
+    edit_write_path(?put, ?e.path, e.base, e.path.len);
+    bytes_append_str(?put, " = ");
+    if (!edit_write_value(?put, want, e.why)) { ret EDIT_REFUSED; }
+    if (!is_braces)                           { bytes_append_byte(?put, '\n'); }
+    edit_replace(e.text, at, at, ?put);
+    ret EDIT_CHANGED;
+}
+
+# whether something below a table has a heading
+# ---
+# v:   the table
+# ret: whether there is one
+fun edit_has_heading(v: *value.Value) bool {
+    var i: usize = 0;
+    for (i < edit_count(v)) {
+        val one: *value.Value = edit_child(v, i);
+        if (one.origin == value.ORIGIN_DEFINED || (!edit_is_literal(one) && edit_has_heading(one))) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# find what to cut first of a value that goes: the last of what is under headings, and a heading
+# with its lines only once no other is below it
+# ---
+# v:   the value
+# ret: a table with a heading, or a value written in one piece
+fun edit_find_cut(v: *value.Value) *value.Value {
+    if (edit_is_literal(v)) { ret v; }
+    var line: *value.Value = v;
+    var i:    usize        = edit_count(v);
+    for (i > 0) {
+        i = i - 1;
+        val one: *value.Value = edit_find_cut(edit_child(v, i));
+        if (edit_is_headed(one)) { ret one; }
+        line = one;
+    }
+    if (edit_is_headed(v)) { ret v; }
+    ret line;
+}
+
+# cut a value with its name, or a part of it when it is in several places
+# ---
+# e: the text
+# v: the value
+fun edit_cut(e: *Edit, v: *value.Value) {
+    val one: *value.Value = edit_find_cut(v);
+    if (edit_is_headed(one)) {
+        edit_cut_heading(e.text, edit_line_start(e.text, one.span.at), edit_last(e.text, one, EDIT_LINES));
+        ret;
+    }
+
+    val end: usize = one.span.at + one.span.len;
+    if (!edit_is_literal(e.home)) {
+        val line: usize = edit_line_start(e.text, one.key.at);
+        vector_remove[u8](e.text, line, edit_line_end(e.text, end) - line);
+        ret;
+    }
+
+    # the comma goes with it: the one before, or the one after the first
+    var from: usize = edit_last_member(e.home, one.key.at);
+    var to:   usize = end;
+    if (from == 0) {
+        from = edit_names_start(e, one);
+        to   = edit_skip_blanks(e.text, end);
+        if (e.text.data[to] == ',') { to = edit_skip_blanks(e.text, to + 1); }
+    }
+    vector_remove[u8](e.text, from, to - from);
+}
+
+# find every place a value's name is written in
+# ---
+# e:       the text, whose path leads to the table the value is in
+# v:       the value, or something below it
+# is_home: the names before it are written in the home of the value
+# out:     receives the places, appended
+fun edit_find_names(e: *Edit, v: *value.Value, is_home: bool, out: *Vector[value.Span]) {
+    val is_headed: bool = edit_is_headed(v);
+    if (edit_is_literal(v) || is_headed) {
+        if (!is_headed && !is_home) { ret; }
+        var at:  usize = 0;
+        var nth: usize = e.path.len;
+        if (is_headed) {
+            at = v.span.at;
+            for (e.text.data[at] == '[') { at = at + 1; }
+            at = edit_skip_blanks(e.text, at);
+        }
+        or {
+            at  = edit_names_start(e, v);
+            nth = nth - e.base;
+        }
+
+        # the text was read, so this only fails without memory
+        var names: tree.KeySegs   = tree.keysegs_init();
+        val read:  err[TomlError] = key.parse_key_path(memory_allocator, bytes_str(e.text), ?at, ?names);
+        if (sel read.err) { memory_refuse(); }
+        vector_push[value.Span](out, names.spans[nth]);
+        tree.keysegs_dnit(memory_allocator, ?names);
+        if (!is_headed) { ret; }
+    }
+
+    var i: usize = 0;
+    for (i < edit_count(v)) {
+        edit_find_names(e, edit_child(v, i), is_home && v.origin == value.ORIGIN_DOTTED, out);
+        i = i + 1;
+    }
+}
+
+# give a value another name, in every place it is written in
+# ---
+# e:    the text, whose path leads to the table the value is in
+# v:    the value
+# name: the new name
+fun edit_rename(e: *Edit, v: *value.Value, name: str) {
+    var places: Vector[value.Span] = vector_make[value.Span]();
+    var put:    Bytes              = vector_make[u8]();
+    fin {
+        vector_drop[value.Span](?places);
+        vector_drop[u8](?put);
+    }
+    edit_write_name(?put, name);
+    edit_find_names(e, v, true, ?places);
+
+    # from the last to the first, so that the others stay where they are
+    for (places.len > 0) {
+        var last: usize = 0;
+        var i:    usize = 1;
+        for (i < places.len) {
+            if (places.data[i].at > places.data[last].at) { last = i; }
+            i = i + 1;
+        }
+        val place: value.Span = places.data[last];
+        edit_replace(e.text, place.at, place.at + place.len, ?put);
+        vector_remove[value.Span](?places, last, 1);
+    }
+}
+
+# change the first difference between a table and what it should be. each change leaves one less, so
+# there is an end to them
+# ---
+# e:    the text, whose path leads to the table
+# v:    the table
+# want: the object it should be
+# ret:  whether there was one
+fun edit_step_table(e: *Edit, v: *value.Value, want: *JsonValue) EditStep {
+    val home: *value.Value = e.home;
+    val base: usize        = e.base;
+    fin {
+        e.home = home;
+        e.base = base;
+    }
+    if (v.origin != value.ORIGIN_DOTTED) {
+        e.home = v;
+        e.base = e.path.len;
+    }
+
+    # names it should have and does not, each given to the same value under a name that goes
+    var i: usize = 0;
+    for (i < json_value_count(want)) {
+        var name: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?name); }
+        if (!edit_read_name(want, i, ?name, e.why)) { ret EDIT_REFUSED; }
+        i = i + 1;
+        if (lookup.table_find(?v.data.table, bytes_str(?name)) != nil) { cnt; }
+
+        val one: *JsonValue = json_value_get(want, bytes_str(?name));
+        var k:   usize      = 0;
+        for (k < edit_count(v)) {
+            if (json_value_get(want, edit_name(v, k)) == nil && edit_is_said(edit_child(v, k), one)) {
+                edit_rename(e, edit_child(v, k), bytes_str(?name));
+                ret EDIT_CHANGED;
+            }
+            k = k + 1;
+        }
+    }
+
+    # names it has
+    i = 0;
+    for (i < edit_count(v)) {
+        val one: *JsonValue = json_value_get(want, edit_name(v, i));
+        if (one != nil) {
+            vector_push[str](?e.path, edit_name(v, i));
+            val step: EditStep = edit_step_value(e, edit_child(v, i), one);
+            e.path.len = e.path.len - 1;
+            if (step != EDIT_SAME) { ret step; }
+        }
+        i = i + 1;
+    }
+
+    # new ones come before others go, so that the table does not go with its last name
+    i = 0;
+    for (i < json_value_count(want)) {
+        var name: Bytes = vector_make[u8]();
+        fin { vector_drop[u8](?name); }
+        json_value_append_key(want, i, ?name);
+        i = i + 1;
+        if (lookup.table_find(?v.data.table, bytes_str(?name)) != nil) { cnt; }
+
+        vector_push[str](?e.path, bytes_str(?name));
+        val step: EditStep = edit_put_name(e, v, json_value_get(want, bytes_str(?name)));
+        e.path.len = e.path.len - 1;
+        ret step;
+    }
+
+    i = 0;
+    for (i < edit_count(v)) {
+        if (json_value_get(want, edit_name(v, i)) == nil) {
+            edit_cut(e, edit_child(v, i));
+            ret EDIT_CHANGED;
+        }
+        i = i + 1;
+    }
+    ret EDIT_SAME;
+}
+
+# change the first difference between a value and what it should be
+# ---
+# e:    the text, whose path leads to the value
+# v:    the value
+# want: what it should be
+# ret:  whether there was one
+fun edit_step_value(e: *Edit, v: *value.Value, want: *JsonValue) EditStep {
+    if (edit_is_said(v, want))                                   { ret EDIT_SAME; }
+    if (v.tag == value.TYPE_TABLE && json_value_is_object(want)) { ret edit_step_table(e, v, want); }
+    if (edit_is_literal(v))                                      { ret edit_put_value(e, v, want); }
+
+    # it is in lines and headings, and has to go before something else can have its name
+    edit_cut(e, v);
+    ret EDIT_CHANGED;
+}
+
+# change the first difference between a text and what it should say about a name
+# ---
+# e:    the text
+# top:  what is in it
+# path: the names that lead to the value, borrowed
+# want: the value, or nil for none
+# ret:  whether there was one
+fun edit_step(e: *Edit, top: *value.Value, path: *Vector[str], want: *JsonValue) EditStep {
+    var v: *value.Value = top;
+    e.path.len = 0;
+    e.home     = top;
+    e.base     = 0;
+
+    var i: usize = 0;
+    for (i + 1 < path.len) {
+        val below: *value.Value = lookup.table_find(?v.data.table, path.data[i]);
+        if (below == nil) {
+            if (want == nil) { ret EDIT_SAME; }
+
+            # a table that is not there gets a heading at the end, unless it would be in braces
+            vector_append[str](?e.path, ?path.data[i], path.len - i);
+            if (edit_is_literal(e.home)) { ret edit_put_name(e, v, want); }
+            ret edit_put_heading(e, e.text.len, want, false);
+        }
+        vector_push[str](?e.path, path.data[i]);
+        if (below.tag != value.TYPE_TABLE) {
+            edit_write_path(e.why, ?e.path, 0, e.path.len);
+            bytes_append_str(e.why, " is not a table");
+            ret EDIT_REFUSED;
+        }
+        v = below;
+        if (v.origin != value.ORIGIN_DOTTED) {
+            e.home = v;
+            e.base = e.path.len;
+        }
+        i = i + 1;
+    }
+
+    val name: str          = path.data[i];
+    val held: *value.Value = lookup.table_find(?v.data.table, name);
+    if (held == nil && want == nil) { ret EDIT_SAME; }
+    if (want == nil) {
+        edit_cut(e, held);
+        ret EDIT_CHANGED;
+    }
+    vector_push[str](?e.path, name);
+    if (held == nil) { ret edit_put_name(e, v, want); }
+    ret edit_step_value(e, held, want);
+}
+
+# cut the heading a name was removed from when there is nothing under it now, not even a comment
+# ---
+# text: the text
+# top:  what is in it
+# path: the names that led to the value
+# ret:  whether it was cut
+fun edit_cut_empty(text: *Bytes, top: *value.Value, path: *Vector[str]) bool {
+    var v: *value.Value = top;
+    var i: usize        = 0;
+    for (i + 1 < path.len) {
+        v = lookup.table_find(?v.data.table, path.data[i]);
+        if (v == nil) { ret false; }
+        i = i + 1;
+    }
+    if (!edit_is_headed(v)) { ret false; }
+
+    val end:   usize = v.span.at + v.span.len;
+    val under: usize = edit_line_end(text, end);
+    val next:  usize = edit_skip_lines(text, under);
+    if (!edit_is_blank(text, end, under))                                  { ret false; }
+    if (next < text.len && text.data[edit_skip_blanks(text, next)] != '[') { ret false; }
+    edit_cut_heading(text, edit_line_start(text, v.span.at), under);
+    ret true;
+}
+
+# whether everything in a value is in another one too, written the same, apart from one name
+# ---
+# a:      the value
+# a_text: the text it is from
+# b:      the other, or nil when it is not there
+# b_text: the text that is from
+# path:   the names that lead to the one that may differ
+# count:  how many those are, 0 when nothing may differ
+# ret:    whether it is
+fun edit_is_kept(a: *value.Value, a_text: *Bytes, b: *value.Value, b_text: *Bytes, path: *str, count: usize) bool {
+    if (b != nil && a.tag != b.tag) { ret false; }
+    if (count == 0) {
+        if (b == nil || edit_is_literal(a) != edit_is_literal(b)) { ret false; }
+        if (edit_is_literal(a))                                   { ret a.span.len == b.span.len && memory.equal[u8](?a_text.data[a.span.at], ?b_text.data[b.span.at], a.span.len); }
+    }
+
+    var i: usize = 0;
+    for (i < edit_count(a)) {
+        var held: *value.Value = nil;
+        var left: usize        = 0;
+        if (a.tag == value.TYPE_TABLE) {
+            if (b != nil)                                          { held = lookup.table_find(?b.data.table, edit_name(a, i)); }
+            if (count > 0 && str_equals(edit_name(a, i), path[0])) { left = count; }
+        }
+        or (i < edit_count(b)) { held = edit_child(b, i); }
+        val one: *value.Value = edit_child(a, i);
+        i = i + 1;
+        if (left == 1)                                                                { cnt; }
+        if (left > 1 && !edit_is_kept(one, a_text, held, b_text, ?path[1], left - 1)) { ret false; }
+        if (left == 0 && !edit_is_kept(one, a_text, held, b_text, path, 0))           { ret false; }
+    }
+    ret true;
+}
+
+# read a text
+# ---
+# text: the text
+# out:  receives what is in it, released with tree.value_dnit
+# ret:  whether it is toml
+fun edit_read(text: *Bytes, out: *value.Value) bool {
+    var parsed: res[value.Table, TomlError] = parse.parse_bytes(memory_allocator, text.data, text.len);
+    if (sel parsed.err) { ret false; }
+    @out       = value.value_table(parsed.ok);
+    out.origin = value.ORIGIN_DEFINED;
+    ret true;
+}
+
+# have a text say something about a name, or nothing
+# ---
+# text: the text, changed in place
+# path: the names that lead to the value, borrowed
+# want: the value, or nil for none
+# why:  receives the reason on failure, appended
+# ret:  whether it says that now, and the same as before about everything else
+fun edit_change(text: *Bytes, path: *Vector[str], want: *JsonValue, why: *Bytes) bool {
+    var before: Bytes       = vector_make[u8]();
+    var was:    value.Value = value.Value{};
+    var now:    value.Value = value.Value{};
+    var e:      Edit        = Edit{text: text, path: vector_make[str](), why: why};
+    fin {
+        tree.value_dnit(memory_allocator, ?was);
+        tree.value_dnit(memory_allocator, ?now);
+        vector_drop[u8](?before);
+        vector_drop[str](?e.path);
+    }
+    bytes_append(?before, text.data, text.len);
+    if (!edit_read(text, ?was)) {
+        bytes_append_str(why, "it is not valid TOML");
+        ret false;
+    }
+
+    var is_cut: bool = false;
+    for {
+        tree.value_dnit(memory_allocator, ?now);
+        now = value.Value{};
+        if (!edit_read(text, ?now)) {
+            bytes_append_str(why, "TOML cannot say the new value");
+            ret false;
+        }
+        val step: EditStep = edit_step(?e, ?now, path, want);
+        if (step == EDIT_REFUSED) { ret false; }
+        if (step == EDIT_CHANGED) {
+            is_cut = want == nil;
+            cnt;
+        }
+        if (!is_cut || !edit_cut_empty(text, ?now, path)) { brk; }
+        is_cut = false;
+    }
+
+    # the steps ended because nothing differs. what is left to know is that nothing else changed
+    if (edit_is_kept(?was, ?before, ?now, text, path.data, path.len) && edit_is_kept(?now, text, ?was, ?before, path.data, path.len)) { ret true; }
+    bytes_append_str(why, "something else in it would change");
+    ret false;
+}
+
+# have a text say something about a name, or nothing
+# ---
+# text:    the text, changed in place. on failure it is of no use
+# heading: the names of the tables the name is in, with dots between them
 # name:    the name
-pub fun edit_remove(text: *Bytes, heading: str, name: str) {
-    val place: EditPlace = edit_find(text, heading, name);
-    if (!place.has_setting) { ret; }
-    vector_remove[u8](text, place.line, place.next - place.line);
+# json:    the value as json text, or nil to say nothing about it
+# why:     receives the reason on failure, appended
+# ret:     whether it says that now, and the same as before about everything else
+pub fun edit_set(text: *Bytes, heading: str, name: str, json: str, why: *Bytes) bool {
+    var path: Vector[str] = vector_make[str]();
+    fin {
+        for (path.len > 1) {
+            path.len = path.len - 1;
+            text_drop(path.data[path.len - 1]);
+        }
+        vector_drop[str](?path);
+    }
+    var from: usize = 0;
+    for {
+        var to: usize = from;
+        for (heading[to] != 0 && heading[to] != '.') { to = to + 1; }
+        vector_push[str](?path, text_copy_n(?heading[from], to - from));
+        if (heading[to] == 0) { brk; }
+        from = to + 1;
+    }
+    vector_push[str](?path, name);
+    if (json == nil) { ret edit_change(text, ?path, nil, why); }
 
-    # what is under the heading goes on to the next one
-    val under: usize = edit_line_end(text, place.section);
-    var end:   usize = under;
-    for (end < text.len && text.data[edit_skip_blanks(text, end)] != '[') { end = edit_line_end(text, end); }
-    if (!edit_is_blank(text, under, end)) { ret; }
-
-    # the free lines above it only kept it apart from what is before
-    var from: usize = place.section;
-    for (from > 0 && end == text.len && text.data[from - 1] == '\n' && (from == 1 || text.data[from - 2] == '\n')) { from = from - 1; }
-    vector_remove[u8](text, from, end - from);
+    var doc: JsonDoc;
+    if (!json_doc_parse(json, str_len(json), ?doc)) {
+        bytes_append_str(why, "the new value is not valid JSON");
+        ret false;
+    }
+    fin { json_doc_drop(?doc); }
+    ret edit_change(text, ?path, json_doc_root(?doc), why);
 }
 
 test edit_set__keeps_the_rest_as_it_was {
     if (!memory_test_init()) { ret 1; }
     var text: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?text); }
+    var why:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[u8](?why);
+    }
     bytes_append_str(?text, "# mine\n[ext]\nundo = false\n\n[setting.check]\nlist = [ # why\n  \"a]\",\n]\ncommand = \"make # test\"   # slow\n\n[role]\nloop = \"x\"");
 
-    if (!edit_set(?text, "setting.check", "command", "\"ninja\""))                            { ret 2; }
+    if (!edit_set(?text, "setting.check", "command", "\"ninja\"", ?why))                      { ret 2; }
     if (!str_contains(bytes_str(?text), "command = \"ninja\"   # slow\n\n[role]"))            { ret 3; }
-    if (!edit_set(?text, "setting.check", "seconds", "5"))                                    { ret 4; }
+    if (!edit_set(?text, "setting.check", "seconds", "5", ?why))                              { ret 4; }
     if (!str_contains(bytes_str(?text), "# slow\nseconds = 5\n\n[role]\nloop = \"x\""))       { ret 5; }
-    if (!edit_set(?text, "setting.check", "list", "[\"b\",{\"c\":true}]"))                    { ret 6; }
+    if (!edit_set(?text, "setting.check", "list", "[\"b\",{\"c\":true}]", ?why))              { ret 6; }
     if (!str_contains(bytes_str(?text), "\nlist = [\"b\", {c = true}]\ncommand"))             { ret 7; }
-    if (!edit_set(?text, "setting.openai", "model", "\"m\""))                                 { ret 8; }
+    if (!edit_set(?text, "setting.openai", "model", "\"m\"", ?why))                           { ret 8; }
     if (!str_contains(bytes_str(?text), "loop = \"x\"\n\n[setting.openai]\nmodel = \"m\"\n")) { ret 9; }
 
     # a name with a dot in it is one name only in quotes
-    if (!edit_set(?text, "role", "tool.x", "\"y\"") || !str_contains(bytes_str(?text), "loop = \"x\"\n\"tool.x\" = \"y\"\n")) { ret 11; }
-    if (!edit_set(?text, "role", "tool.x", "\"z\"") || !str_contains(bytes_str(?text), "\"tool.x\" = \"z\"\n"))               { ret 12; }
+    if (!edit_set(?text, "role", "tool.x", "\"y\"", ?why) || !str_contains(bytes_str(?text), "loop = \"x\"\n\"tool.x\" = \"y\"\n")) { ret 11; }
+    if (!edit_set(?text, "role", "tool.x", "\"z\"", ?why) || !str_contains(bytes_str(?text), "\"tool.x\" = \"z\"\n"))               { ret 12; }
 
-    if (edit_set(?text, "setting.openai", "model", "null")) { ret 10; }
+    if (edit_set(?text, "setting.openai", "model", "null", ?why)) { ret 10; }
 }
 
-test edit_remove__takes_every_line_of_it {
+test edit_set__removes_every_line_of_a_value {
     if (!memory_test_init()) { ret 1; }
     var text: Bytes = vector_make[u8]();
-    fin { vector_drop[u8](?text); }
+    var why:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[u8](?why);
+    }
     bytes_append_str(?text, "[setting.x]\na = \"\"\"\nb = 1\n\"\"\"\nb = 2\n");
-    edit_remove(?text, "setting.x", "a");
+    if (!edit_set(?text, "setting.x", "a", nil, ?why))         { ret 9; }
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n")) { ret 2; }
-    edit_remove(?text, "setting.y", "b");
+    if (!edit_set(?text, "setting.y", "b", nil, ?why))         { ret 9; }
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n")) { ret 3; }
 
     # a heading goes with the last setting under it, unless a comment is left
     bytes_append_str(?text, "\n[setting.y]\nc = 1\n\n[setting.z]\n# why\nd = 1\n");
-    edit_remove(?text, "setting.y", "c");
-    edit_remove(?text, "setting.z", "d");
+    if (!edit_set(?text, "setting.y", "c", nil, ?why))                               { ret 9; }
+    if (!edit_set(?text, "setting.z", "d", nil, ?why))                               { ret 9; }
     if (!str_equals(bytes_str(?text), "[setting.x]\nb = 2\n\n[setting.z]\n# why\n")) { ret 4; }
-    edit_remove(?text, "setting.x", "b");
-    if (!str_equals(bytes_str(?text), "[setting.z]\n# why\n")) { ret 5; }
+    if (!edit_set(?text, "setting.x", "b", nil, ?why))                               { ret 9; }
+    if (!str_equals(bytes_str(?text), "[setting.z]\n# why\n"))                       { ret 5; }
+}
+
+# whether a change of the setting s of the extension x leaves a text as it should
+# ---
+# before: the text
+# json:   the value as json text, or nil for none
+# after:  what it should be then
+# ret:    whether it is
+#[testing]
+fun edit_test_changes(before: str, json: str, after: str) bool {
+    var text: Bytes = vector_make[u8]();
+    var why:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[u8](?why);
+    }
+    bytes_append_str(?text, before);
+    ret edit_set(?text, "setting.x", "s", json, ?why) && str_equals(bytes_str(?text), after);
+}
+
+test edit_set__changes_tables_under_headings {
+    if (!memory_test_init()) { ret 1; }
+    val text: str = "[setting.x.s.a] # mine\n# where\nurl = \"u\" # local\nkey = 1\n\n# the other\n[setting.x.s.b]\nurl = \"v\"\n[setting.x.s.b.head]\nk = \"w\"\n\n# last\n[role]\n";
+
+    # a field, a new entry, a new name and one entry less
+    if (!edit_test_changes(text, "{\"a\":{\"url\":\"n\"},\"b\":{\"url\":\"v\",\"head\":{\"k\":\"w\",\"m\":2}}}", "[setting.x.s.a] # mine\n# where\nurl = \"n\" # local\n\n# the other\n[setting.x.s.b]\nurl = \"v\"\n[setting.x.s.b.head]\nk = \"w\"\nm = 2\n\n# last\n[role]\n"))     { ret 2; }
+    if (!edit_test_changes("[setting.x.s.a]\nurl = \"u\"\n\n# last\n[role]\n", "{\"a\":{\"url\":\"u\"},\"b c\":{\"url\":\"v\",\"l\":[1]}}", "[setting.x.s.a]\nurl = \"u\"\n\n[setting.x.s.\"b c\"]\nurl = \"v\"\nl = [1]\n\n# last\n[role]\n"))                                        { ret 3; }
+    if (!edit_test_changes(text, "{\"a\":{\"url\":\"u\",\"key\":1},\"c\":{\"url\":\"v\",\"head\":{\"k\":\"w\"}}}", "[setting.x.s.a] # mine\n# where\nurl = \"u\" # local\nkey = 1\n\n# the other\n[setting.x.s.c]\nurl = \"v\"\n[setting.x.s.c.head]\nk = \"w\"\n\n# last\n[role]\n")) { ret 4; }
+    if (!edit_test_changes(text, "{\"b\":{\"url\":\"v\",\"head\":{\"k\":\"w\"}}}", "# the other\n[setting.x.s.b]\nurl = \"v\"\n[setting.x.s.b.head]\nk = \"w\"\n\n# last\n[role]\n"))                                                                                                  { ret 5; }
+
+    # all of it goes, or is something else than a table
+    if (!edit_test_changes(text, nil, "# the other\n\n# last\n[role]\n"))                                                  { ret 6; }
+    if (!edit_test_changes("[setting.x.s]\na = \"t\"\n", "{}", "[setting.x.s]\n"))                                         { ret 7; }
+    if (!edit_test_changes("[[setting.x.s]]\na = 1\n[[setting.x.s]]\na = 2\n", "[{\"a\":1}]", "[[setting.x.s]]\na = 1\n")) { ret 8; }
+}
+
+test edit_set__changes_dotted_names_and_braces {
+    if (!memory_test_init())                                                                                                                                                                                     { ret 1; }
+    if (!edit_test_changes("[setting]\nx.s.a.u = 1 # one\nx . s . a . v = 2\nx.t = 3\n", "{\"b\":{\"u\":1,\"v\":2},\"c\":{}}", "[setting]\nx.s.b.u = 1 # one\nx . s . b . v = 2\nx.s.c = {}\nx.t = 3\n"))        { ret 2; }
+    if (!edit_test_changes("setting = { x = { s = { a = 1, b.c = 0x02 }, t = 1979-05-27 } } # all\n", "{\"b\":{\"c\":2,\"d\":3}}", "setting = { x = { s = { b.c = 0x02, b.d = 3 }, t = 1979-05-27 } } # all\n")) { ret 3; }
+    if (!edit_test_changes("setting = { x = { s = 1, t = 2 } }\n", nil, "setting = { x = { t = 2 } }\n"))                                                                                                        { ret 4; }
+    if (!edit_test_changes("setting = { y = { t = 2 } }\n", "1", "setting = { y = { t = 2 }, x.s = 1 }\n"))                                                                                                      { ret 5; }
+
+    # a dotted name next to a heading below the same table
+    if (!edit_test_changes("[setting.x]\ns.a = 1\nt = 2\n\n[setting.x.s.b]\nc = 3\n", "{\"a\":1,\"b\":{\"c\":3},\"d\":4,\"e\":{\"f\":5}}", "[setting.x]\ns.a = 1\ns.d = 4\nt = 2\n\n[setting.x.s.b]\nc = 3\n\n[setting.x.s.e]\nf = 5\n")) { ret 6; }
+}
+
+test edit_set__says_why_it_cannot {
+    if (!memory_test_init()) { ret 1; }
+    var text: Bytes = vector_make[u8]();
+    var why:  Bytes = vector_make[u8]();
+    fin {
+        vector_drop[u8](?text);
+        vector_drop[u8](?why);
+    }
+    bytes_append_str(?text, "setting.x = 5\n");
+    if (edit_set(?text, "setting.x", "s", "1", ?why) || !str_equals(bytes_str(?why), "setting.x is not a table")) { ret 2; }
 }
