@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-31
+
 ### Added
 
 - Browse, load, edit, rename and delete saved prompts in `/prompts`, and rename arbitrary keys in Settings tables such as **Settings → Prompts → Saved** with `ctrl+r` (#428).
