@@ -4,6 +4,7 @@
 
 ### Added
 
+- `terminal.wrap_part` counts the lines of a wrapped text and gives the first or last of them (#420).
 - Models on OpenRouter, DeepSeek, Groq and Mistral get their own reasoning back in later requests, as their APIs document. For a custom provider, `thoughts` names the field that goes back (#417).
 
 ### Changed
@@ -11,11 +12,13 @@
 - A terminal that takes its output slowly no longer holds up the rest of the interface (#422).
 - The view of changes no longer keeps every earlier comparison in memory. After 100 edits of a 330 kB file zunk holds 48 MB instead of 330 MB (#422).
 - Typing `@` no longer holds up the terminal while the files of a large project are read. In one of 20000 files the key shows after 1 ms instead of 70 ms, and narrowing the suggestions down is faster (#421).
+- A long result or change is laid out only as far as it is shown. A result of 200 kB takes 3 ms instead of 13 ms, and a change of 5000 lines 19 ms instead of 116 ms (#420).
 
 ### Fixed
 
 - A turn with tools no longer stops after its first step on DeepSeek, which by its documentation refuses requests without the earlier reasoning (#417).
 - The reasoning of Mistral models is shown as reasoning, where raw data stood in the answer (#417).
+- A failure whose first line is very long is cut as other results are, where it filled the screen (#420).
 
 ## [0.8.0] - 2026-12-31
 
