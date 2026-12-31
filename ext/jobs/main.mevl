@@ -523,6 +523,42 @@ fun job_read(input: any) any do
     ret job_describe(one)
 end
 
+# tell a person what a call of tool.job would do
+# ---
+# input: tool.job arguments
+# ret:   { text, fails }, or nil for the list of jobs
+fun job_preview(input: any) any do
+    if input.id == nil do
+        ret nil
+    end
+    var does: str = "Looks at"
+    if input.stop == true do
+        does = "Stops"
+    end
+    or input.input != nil or input.keys != nil do
+        does = "Types into"
+    end
+    or input.interrupt == true do
+        does = "Interrupts"
+    end
+    or input.rows != nil or input.cols != nil do
+        does = "Resizes"
+    end
+
+    var one: work = work_find(input.id)
+    if one == nil do
+        ret { text: "{does} job {input.id}", fails: "there is no job {input.id}" }
+    end
+    var told: rec = { text: "{does} job {one.id}: {text.split(one.title, "\n")[1]}" }
+    if one.ended != "" and does != "Looks at" do
+        told.fails = "it has ended"
+    end
+    or not one.is_pty and pty_field_list(input).len > 0 do
+        told.fails = "it is not interactive"
+    end
+    ret told
+end
+
 # how many that have ended the list still shows
 var ENDED_SHOWN: int = 5
 
@@ -633,8 +669,10 @@ role.provide("tool.job", job_read, {
             screen: { type: "boolean", description: "Pty jobs only: include a rendered terminal screen snapshot and cursor state" },
             wait_ms: { type: "integer", description: "Wait up to this many milliseconds (at most {WAIT_MOST}) for the job to finish, or for new output of a pty job, before reading" }
         }
-    }
-})
+    },
+    # what is typed into a shell or an interpreter runs there, so input and keys are not harmless
+    harmless: { input: { id: true, stop: true, input: [nil, ""], rows: true, cols: true, interrupt: true, screen: true, wait_ms: true } }
+}, job_preview)
 shown.provide({ title: "Jobs", about: "Show background jobs", empty: "No background jobs" })
 journal.on("process.end", job_take_end)
 journal.on("work.start", work_take)

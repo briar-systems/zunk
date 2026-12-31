@@ -2371,6 +2371,54 @@ test job__with_a_pty_can_be_stopped_while_it_is_waited_for_and_its_end_is_told_o
     }
 }
 
+test job__asks_before_something_is_typed_into_it {
+    $if ($mach.build.sys == $mach.sys.windows) { ret 0; }
+    $or {
+        var s: Scenario;
+        if (!scenario_open_asked(?s, "[{\"choice\":\"yes\"},{\"choice\":\"no\"},{\"choice\":\"no\"},{\"choice\":\"yes\"}]", "[]") || !core_start(?s.core)) { ret 1; }
+        fin { scenario_close(?s); }
+        if (!scenario_call(?s, "tool.shell", "{\"command\":\"stty -echo; : > got; while read word; do echo $word >> got; done\",\"pty\":true,\"wait_ms\":0}")) { ret 2; }
+        if (!scenario_gets_file(?s, "got", ""))                                                                                                                { ret 3; }
+
+        var typed: Bytes = vector_make[u8]();
+        var keys:  Bytes = vector_make[u8]();
+        var rest:  Bytes = vector_make[u8]();
+        fin {
+            vector_drop[u8](?typed);
+            vector_drop[u8](?keys);
+            vector_drop[u8](?rest);
+        }
+        val work: i64 = scenario_find_entry(?s, "work.start", "got");
+        bytes_append_str(?typed, "{\"input\":\"a\\n\",\"id\":");
+        bytes_append_int(?typed, work);
+        bytes_append_byte(?typed, '}');
+        bytes_append_str(?keys, "{\"keys\":[\"enter\"],\"id\":");
+        bytes_append_int(?keys, work);
+        bytes_append_byte(?keys, '}');
+
+        # the question names the job, and nothing is typed without a yes
+        if (scenario_call(?s, "tool.job", bytes_str(?typed)) || !scenario_said(?s, "denied") || !scenario_asked(?s, "Types into job")) { ret 4; }
+        if (!scenario_asked(?s, "stty -echo") || scenario_call(?s, "tool.job", bytes_str(?keys)))                                      { ret 5; }
+        if (!scenario_file_is(?s, "got", ""))                                                                                          { ret 6; }
+        if (!scenario_call(?s, "tool.job", bytes_str(?typed)) || !scenario_gets_file(?s, "got", "a\n"))                                { ret 7; }
+
+        # the rest does not ask
+        val asked: i64 = scenario_find_last(?s, "ask");
+        if (!scenario_call(?s, "tool.job", "{}")) { ret 8; }
+        val calls: [3]str = [3]str{"{\"wait_ms\":0,\"screen\":true,\"input\":\"\",\"id\":", "{\"interrupt\":false,\"rows\":30,\"id\":", "{\"stop\":true,\"id\":"};
+        var i:     usize  = 0;
+        for (i < $length_of(calls)) {
+            rest.len = 0;
+            bytes_append_str(?rest, calls[i]);
+            bytes_append_int(?rest, work);
+            bytes_append_byte(?rest, '}');
+            if (!scenario_call(?s, "tool.job", bytes_str(?rest))) { ret 9; }
+            i = i + 1;
+        }
+        if (scenario_find_last(?s, "ask") != asked) { ret 10; }
+    }
+}
+
 # call a role about something with an id
 # ---
 # scenario: the session
@@ -4842,12 +4890,18 @@ test approve__plan_lets_a_tool_tell_which_calls_only_read {
 
     # in Build harmless tools and calls that only read are not asked about
     core_tell(?s.core, "terminal", "terminal.mode", "{\"name\":\"build\"}");
-    if (!scenario_gate_says(?s, "jar", "{\"verb\":\"peek\"}", "null"))          { ret 29; }
-    if (!scenario_gate_says(?s, "jar", "{\"verb\":\"pour\"}", "approval"))      { ret 30; }
-    if (!scenario_gate_says(?s, "jar_free", "{\"verb\":\"pour\"}", "null"))     { ret 31; }
-    if (!scenario_gate_says(?s, "jar_harmless", "{\"verb\":\"pour\"}", "null")) { ret 32; }
-    if (!scenario_gate_says(?s, "jar_old", "{\"verb\":\"pour\"}", "null"))      { ret 33; }
-    if (!scenario_gate_says(?s, "jar_runs", "{\"verb\":\"peek\"}", "approval")) { ret 34; }
+    if (!scenario_gate_says(?s, "jar", "{\"verb\":\"peek\"}", "null"))                         { ret 29; }
+    if (!scenario_gate_says(?s, "jar", "{\"verb\":\"pour\"}", "approval"))                     { ret 30; }
+    if (!scenario_gate_says(?s, "jar_free", "{\"verb\":\"pour\"}", "null"))                    { ret 31; }
+    if (!scenario_gate_says(?s, "jar_harmless", "{\"verb\":\"pour\"}", "null"))                { ret 32; }
+    if (!scenario_gate_says(?s, "jar_old", "{\"verb\":\"pour\"}", "null"))                     { ret 33; }
+    if (!scenario_gate_says(?s, "jar_runs", "{\"verb\":\"peek\"}", "approval"))                { ret 34; }
+    if (!scenario_gate_says(?s, "jar_some", "{\"verb\":\"pour\",\"jar\":\"a\"}", "null"))      { ret 35; }
+    if (!scenario_gate_says(?s, "jar_some", "{\"verb\":\"smash\"}", "approval"))               { ret 36; }
+    if (!scenario_gate_says(?s, "jar_some", "{\"verb\":\"pour\",\"force\":true}", "approval")) { ret 37; }
+    if (!scenario_gate_says(?s, "jar_some", "\"pour\"", "approval"))                           { ret 38; }
+    if (!scenario_gate_says(?s, "jar_vague", "{\"verb\":\"pour\"}", "approval"))               { ret 39; }
+    if (!scenario_gate_says(?s, "jar_some_runs", "{\"verb\":\"pour\"}", "approval"))           { ret 40; }
 }
 
 test context__plan_restrict_offers_what_a_tool_declares_to_only_read {

@@ -1,4 +1,4 @@
-# which calls of a tool only read, for whoever offers tools or lets them run
+# which calls of a tool only read, and which are harmless, for whoever offers tools or lets them run
 #
 # a tool says so in its metadata. is_read_only is for one that never changes anything. one that only
 # reads with some of its input has reads, { about, input }, instead:
@@ -10,6 +10,9 @@
 # what the model is told while it may only read, and can be missing. a tool with runs never only
 # reads, as its command can do anything. what is not understood here counts as no declaration that
 # anything only reads, whatever else the metadata has.
+#
+# is_harmless is for a tool that changes something, but nothing a person wants to be asked about. one
+# that is harmless with some of its input has harmless, { input }, in the same form.
 
 use std.list
 
@@ -32,19 +35,20 @@ fun accepted_is_valid(accepted: any) bool do
     ret true
 end
 
-# whether a tool's metadata has a declaration that is understood
+# whether a declaration in a tool's metadata is understood
 # ---
-# about: the metadata
-# ret:   whether its reads can be relied on
-fun declaration_is_valid(about: rec) bool do
-    var declared: any = about.reads
+# about:    the metadata
+# declared: its reads or harmless
+# parts:    the names of what the declaration can have
+# ret:      whether it can be relied on
+fun declaration_is_valid(about: rec, declared: any, parts: []str) bool do
     if not (declared is rec) or not (declared.input is rec) do
         ret false
     end
 
     # a part nobody here knows could be one that forbids something
     for key, _ in declared do
-        if key != "about" and key != "input" do
+        if list.find(parts, key) == 0 do
             ret false
         end
     end
@@ -77,7 +81,7 @@ fun can_read(about: any) bool do
     if about.reads == nil do
         ret about.is_read_only == true
     end
-    ret declaration_is_valid(about)
+    ret declaration_is_valid(about, about.reads, ["about", "input"])
 end
 
 # list the values to offer for an input. where leaving it out only reads as well, an empty value
@@ -153,6 +157,25 @@ fun offer(about: any) any do
     ret { about: about.reads.about, input: schema_narrow(about.input, about.reads.input) }
 end
 
+# whether the input of a call is one that a declaration names
+# ---
+# declared: the inputs of the declaration, which is valid
+# given:    the input of the call
+# ret:      whether every part of it has what it may have, and there is no other
+fun input_fits(declared: rec, given: rec) bool do
+    for name, _ in given do
+        if declared[name] == nil do
+            ret false
+        end
+    end
+    for name, accepted in declared do
+        if accepted != true and list.find(accepted as []any, given[name]) == 0 do
+            ret false
+        end
+    end
+    ret true
+end
+
 # whether a call of a tool only reads
 # ---
 # about: the tool's metadata
@@ -165,17 +188,23 @@ fun allows(about: any, value: any) bool do
     if about.reads == nil do
         ret true
     end
-    var given: rec = value or {}
-    var declared: rec = about.reads.input
-    for name, _ in given do
-        if declared[name] == nil do
-            ret false
-        end
+    ret input_fits(about.reads.input, value or {})
+end
+
+# whether a call of a tool changes nothing a person wants to be asked about
+# ---
+# about: the tool's metadata
+# value: the input of the call
+# ret:   whether it is known to be harmless. it can still change something, unlike with allows
+fun harms_nothing(about: any, value: any) bool do
+    if not (about is rec) do
+        ret false
     end
-    for name, accepted in declared do
-        if accepted != true and list.find(accepted as []any, given[name]) == 0 do
-            ret false
-        end
+    if about.harmless == nil do
+        ret about.is_harmless == true
     end
-    ret true
+    if about.runs != nil or not (value == nil or value is rec) or not declaration_is_valid(about, about.harmless, ["input"]) do
+        ret false
+    end
+    ret input_fits(about.harmless.input, value or {})
 end
