@@ -17,6 +17,7 @@
 - The end of a command is noticed at once, and one that runs for long is looked at less often (#402).
 - Showing the session list no longer reads the file of the open session again (#402).
 - A key typed into a draft of 50 kB shows after 2 ms instead of 85 ms, and a long block of code no longer costs more with every line that is written (#405).
+- The terminal draws at most about 30 frames a second for what others do. A fast answer takes less than a third of the CPU it did (#408).
 
 ### Fixed
 

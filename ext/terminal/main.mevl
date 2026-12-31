@@ -165,6 +165,9 @@ end
 # how long to collect changes before asking for a frame when the mailbox stays busy
 var DRAW_COALESCE_SECONDS: num = 0.016
 
+# how long a frame stands before what others do may draw the next, as each piece of an answer would
+var FRAME_SECONDS: num = 0.03
+
 # something to say in the status until the next key
 var retry_message: transcript.block = nil
 var notice: str = ""
@@ -2282,12 +2285,17 @@ var draw_timer: int = timer.make(fun() do
     end
 end)
 
+# when the last frame was drawn, by time.now()
+var drawn_at: num = 0
+
 # take an update and arrange to draw it. zunk does not tell an extension of its own faults,
 # so one is shown here
 # ---
-# take: what to do
-# with: what it is called with
-fun screen_update(take: fun(any), with: any) do
+# take:     what to do
+# with:     what it is called with
+# can_wait: whether it can share a frame with what comes soon after it. what the person does shows
+#           at once
+fun screen_update(take: fun(any), with: any, can_wait: bool = false) do
     var failure: err = try do
         take(with)
     end
@@ -2297,10 +2305,14 @@ fun screen_update(take: fun(any), with: any) do
 
     # read the rest of a burst before drawing. the last message might not draw at all, for
     # example an idle tick. give the frame its own place in the mailbox either way
-    if terminal.has_pending() do
+    var wait: num = 0
+    if can_wait do
+        wait = math.clamp(drawn_at + FRAME_SECONDS - time.now(), 0, FRAME_SECONDS)
+    end
+    if wait > 0 or terminal.has_pending() do
         if not draw_pending do
             draw_pending = true
-            timer.set(draw_timer, DRAW_COALESCE_SECONDS)
+            timer.set(draw_timer, math.max(wait, DRAW_COALESCE_SECONDS))
         end
         ret
     end
@@ -2310,6 +2322,7 @@ end
 # draw the latest state once. what cannot be drawn is most likely in a menu, which is closed then
 fun screen_flush() do
     draw_pending = false
+    drawn_at = time.now()
     var failure: err = try do
         screen_draw()
     end
@@ -2341,7 +2354,7 @@ end
 # ---
 # entry: the entry
 fun screen_on_entry(entry: any) do
-    screen_update(entry_take, entry)
+    screen_update(entry_take, entry, true)
 end
 
 # the ask role: show a question. its answer is an entry of its own, once there is one
